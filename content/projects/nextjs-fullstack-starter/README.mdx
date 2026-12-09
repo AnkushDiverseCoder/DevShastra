@@ -1,0 +1,86 @@
+## What you get
+
+The smallest setup that is still production-grade: one Next.js app serves the pages **and** a JSON API, backed by PostgreSQL. One example feature (notes) shows where your code goes.
+
+| Part | What is set up |
+|---|---|
+| **API** | Route handlers under `src/app/api`, Zod validation, RFC 9457 problem+json errors, 64 KB body limit, request ids, unexpected errors logged and never leaked |
+| **Data** | `pg` connection pool (one per process, survives dev reloads), 10 s statement timeout, keyset pagination, plain SQL you can read |
+| **Migrations** | `migrations/*.sql` applied in order by `scripts/migrate.mjs`, each in a transaction, guarded by an advisory lock so replicas can start together |
+| **Pages** | Server components read the data layer directly (no HTTP hop); the form uses a server action with the same Zod schema as the API |
+| **Ops** | `/api/health` (liveness) and `/api/ready` (database), env checked at startup, security headers, Docker image that migrates then serves, Compose, CI with a PostgreSQL service |
+
+## Run it
+
+```bash
+cp .env.example .env          # set DATABASE_PASSWORD
+docker compose up --build     # open http://localhost:3000
+```
+
+Without Docker: put `DATABASE_URL` in `.env.local`, then:
+
+```bash
+npm install
+npm run migrate
+npm run dev
+```
+
+## Project layout
+
+```text
+src/
+  lib/
+    env.ts          environment, validated on first use
+    db.ts           connection pool and query()
+    notes.ts        data layer: list (keyset), get, create, delete
+    validation.ts   Zod schemas shared by API and server actions
+    http.ts         problem+json, readJson (64 KB), route() wrapper with request ids
+  app/
+    api/notes/route.ts        GET list, POST create
+    api/notes/[id]/route.ts   GET one, DELETE
+    api/health, api/ready     liveness and readiness
+    page.tsx, actions.ts      UI with server actions
+migrations/001_create_note.sql
+scripts/migrate.mjs
+test/   validation, http helpers, and API tests against a real database
+```
+
+## API
+
+```http
+GET    /api/notes?cursor=&limit=     200 {items, nextCursor}
+POST   /api/notes   {title, body}    201 + Location, or 400 {fields}
+GET    /api/notes/{id}               200 or 404
+DELETE /api/notes/{id}               204 or 404
+```
+
+Every error has the same shape:
+
+```json
+{ "title": "Bad Request", "status": 400, "detail": "Some fields are invalid.", "fields": { "title": "Title is required." } }
+```
+
+## Production checklist (already done)
+
+- **One validation schema** for the API and the form, so they can never disagree.
+- **No SQL injection:** every query uses `$1` parameters.
+- **No connection storms:** one pool per process with a size limit and a connection timeout; slow queries are cut off at 10 s.
+- **Keyset pagination** instead of `OFFSET`, and no `COUNT(*)` on every page.
+- **Safe migrations** on deploy, even with several replicas starting at once.
+- **Errors:** clients get a clean problem+json; logs get the stack trace with the request id.
+- **Health:** liveness never touches the database, so a database blip does not restart every container.
+- **Tests:** unit tests for validation and HTTP helpers; route handlers tested against a real PostgreSQL in CI.
+
+## Scaling to 1M
+
+- The app is **stateless**: add replicas behind a load balancer. Keep replicas × `DATABASE_POOL_SIZE` under PostgreSQL's `max_connections`, or put PgBouncer in front.
+- Cache read-heavy pages with Next.js caching and `revalidatePath` / `revalidateTag` after writes.
+- Add an index for every new `where` / `order by` you write; check with `EXPLAIN ANALYZE`.
+- Add rate limiting (for example at the reverse proxy, or with Redis) before opening write endpoints to the internet.
+- When API traffic outgrows the UI, split the API into its own service: see the Next.js + Express template.
+
+## Make it yours
+
+1. For each feature, add a migration, a data module like `notes.ts`, a Zod schema, route handlers and pages.
+2. Add authentication (for example Auth.js) and check the session in route handlers and server actions.
+3. Point CI at your container registry and deploy the image.
