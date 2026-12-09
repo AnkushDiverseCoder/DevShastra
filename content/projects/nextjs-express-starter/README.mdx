@@ -1,0 +1,78 @@
+## What you get
+
+A separate API service and a web app, for when the API also serves mobile apps, other services or partners, or needs to scale on its own. One example feature (notes) shows where your code goes.
+
+| Part | What is set up |
+|---|---|
+| **API** | Express 5 + TypeScript (ESM), Helmet security headers, optional CORS allowlist, 64 KB JSON limit, Zod validation, RFC 9457 problem+json errors, `/health` and `/ready` |
+| **Logs** | pino JSON logs with a request id on every line (taken from `X-Request-Id` or generated, and echoed back); `Authorization` and cookies are redacted |
+| **Data** | `pg` pool with statement timeout, keyset pagination, repository interface so tests can swap the database |
+| **Lifecycle** | Env validated at startup, graceful shutdown on SIGTERM (finish requests, close the pool, 10 s cap), keep-alive longer than the load balancer's |
+| **Web** | Next.js 16 server components and server actions; the browser talks only to Next.js |
+| **Ops** | Advisory-locked SQL migrations on start, Docker images (non-root, healthchecks), Compose, CI with a PostgreSQL service |
+
+## Run it
+
+```bash
+cp .env.example .env          # set DATABASE_PASSWORD
+docker compose up --build     # open http://localhost:3000
+```
+
+Without Docker:
+
+```bash
+cd api && npm install && npm run migrate && npm run dev     # needs DATABASE_URL in api/.env; http://localhost:4000
+cd web && npm install && npm run dev                        # http://localhost:3000
+```
+
+## Project layout
+
+```text
+api/
+  src/
+    server.ts        env, logger, pool, listen, graceful shutdown
+    app.ts           createApp(): middleware order, routes, 404, error handler (no listen: testable)
+    env.ts           Zod-validated environment
+    errors.ts        HttpError, problem+json, error handler
+    validation.ts    Zod schemas
+    notes/           repository.ts (interface + PostgreSQL), routes.ts
+  migrations/  scripts/migrate.mjs
+  test/        app.test.ts (Supertest + in-memory repo), repository.test.ts (real PostgreSQL)
+web/           Next.js app (src/lib/api.ts is the typed API client)
+docker-compose.yml  .github/workflows/ci.yml  .env.example
+```
+
+## How a request flows
+
+```mermaid
+flowchart LR
+  B["Browser"] --> W["Next.js (web)"]
+  W -- "server-side fetch, 5 s timeout" --> A["Express API"]
+  M["Mobile app / other services"] -.-> A
+  A --> P[("PostgreSQL")]
+```
+
+Middleware order in `app.ts` matters: **logging and request id** first (so every line has it), then **Helmet**, **CORS**, the **JSON body limit**, the routes, the **404** handler, and the **error handler** last.
+
+## Production checklist (already done)
+
+- **Errors:** one problem+json format; bad JSON → 400, too large → 413, wrong type → 415; unexpected errors are logged with the request id and answered with a generic 500.
+- **Security:** Helmet headers, no `x-powered-by`, body size limit, CORS off unless you list origins, parameterised SQL, secrets redacted from logs.
+- **Graceful shutdown:** deploys and scale-downs do not cut requests or leak connections.
+- **Testable by design:** `createApp()` takes its dependencies, so HTTP tests run in milliseconds with an in-memory repository, and one test checks the real SQL against PostgreSQL.
+- **Keyset pagination**, connection pool limits and a 10 s statement timeout.
+
+## Scaling to 1M
+
+- Both services are **stateless**: scale the API and the web app separately behind a load balancer.
+- Keep API replicas × `DATABASE_POOL_SIZE` under PostgreSQL's `max_connections`, or add PgBouncer.
+- Add rate limiting per client (at the proxy, or with Redis) before exposing the API publicly.
+- Ship logs to a central store (they are already JSON) and alert on 5xx rates and latency.
+- Add Redis for hot reads and a queue (for example BullMQ) for slow work, so requests stay fast.
+
+## Make it yours
+
+1. For each feature: a migration, a repository (interface + PostgreSQL), Zod schemas, a router, and tests with the in-memory version.
+2. Add authentication: verify JWTs in a middleware before the routes; the web server forwards the user's token.
+3. Set `CORS_ORIGINS` only if browsers will call the API directly.
+4. Point CI at your container registry and deploy the two images.
