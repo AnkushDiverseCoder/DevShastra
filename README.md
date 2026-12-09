@@ -87,4 +87,5 @@ Starter templates are projects with `kind: template` in `project.yaml`; they are
 
 ## License
 
-[MIT](LICENSE): free to use, change and share, including in commercial projects, as long as the copyright notice is kept.
+- **Code** (the platform, project and template code, and code snippets): [MIT](LICENSE). Use it in any project, including commercial ones, as long as the copyright notice is kept.
+- **Written content** in `content/` (lessons, questions, cheat sheets, library entries): [CC BY-SA 4.0](content/LICENSE.md). Share and adapt it with credit, under the same licence.

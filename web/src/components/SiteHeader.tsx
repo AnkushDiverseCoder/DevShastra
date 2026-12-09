@@ -47,7 +47,17 @@ export function SiteFooter() {
         <p>
           <strong>{SITE.name}</strong> · {SITE.tagline}
         </p>
-        <p className="text-muted">Free and open source. Quality over quantity.</p>
+        <p className="text-muted">
+          Open source: code under{" "}
+          <a href="https://github.com/AnkushDiverseCoder/DevShastra/blob/main/LICENSE" className="underline">
+            MIT
+          </a>
+          , content under{" "}
+          <a href="https://creativecommons.org/licenses/by-sa/4.0/" className="underline" rel="license">
+            CC BY-SA 4.0
+          </a>
+          .
+        </p>
       </div>
     </footer>
   );
