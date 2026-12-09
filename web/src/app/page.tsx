@@ -1,12 +1,13 @@
 import Link from "next/link";
 
+import { LibraryGrid } from "@/components/library/LibraryGrid";
 import { ProgressBar, ProgressTransfer } from "@/components/progress/Progress";
 import { SectionIcon } from "@/components/SectionIcon";
-import { getSections, getSitemap } from "@/lib/api";
+import { getLibraryKinds, getSections, getSitemap } from "@/lib/api";
 import { SITE } from "@/lib/labels";
 
 export default async function HomePage() {
-  const [sections, sitemap] = await Promise.all([getSections(), getSitemap()]);
+  const [sections, sitemap, kinds] = await Promise.all([getSections(), getSitemap(), getLibraryKinds()]);
   const allKeys = sitemap.topics.map((t) => `${t.sectionSlug}/${t.slug}`);
   const keysBySection = new Map<string, string[]>();
   for (const t of sitemap.topics) {
@@ -88,6 +89,13 @@ export default async function HomePage() {
             })}
           </ol>
         )}
+      </section>
+
+      <section className="container-ds pb-16" aria-labelledby="library-title">
+        <h2 id="library-title" className="section-heading">
+          Library
+        </h2>
+        <LibraryGrid count={new Map(kinds.map((k) => [k.kind, k.count]))} />
       </section>
     </>
   );

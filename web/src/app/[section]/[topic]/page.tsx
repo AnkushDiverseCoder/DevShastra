@@ -7,6 +7,7 @@ import { Suspense } from "react";
 import { PrintButton } from "@/components/PrintButton";
 import { StatusPicker } from "@/components/progress/Progress";
 import { Questions } from "@/components/questions/Questions";
+import { RelatedEntries } from "@/components/library/Library";
 import { Skeleton } from "@/components/Skeleton";
 import { getQuestions, getSitemap, getTopic, PLACEHOLDER } from "@/lib/api";
 import { renderMdx } from "@/lib/mdx";
@@ -94,6 +95,8 @@ async function TopicView({ params }: Pick<Props, "params">) {
               </ul>
             </section>
           ) : null}
+
+          <RelatedEntries entries={topic.library} title="See also" id="library-title" />
 
           <nav className="pager no-print" aria-label="Topic navigation">
             {topic.prev ? (

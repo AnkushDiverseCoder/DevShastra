@@ -39,6 +39,11 @@ public record ContentChanged(Set<String> tags, Set<String> paths) {
             tags.add("topic:" + sectionSlug + "/" + topicSlug);
             paths.add("/" + sectionSlug + "/" + topicSlug);
             paths.add("/" + sectionSlug + "/" + topicSlug + "/cheatsheet");
+            // The prerequisite map and the tricky-code page are built from topics and questions.
+            tags.add("map");
+            tags.add("tricky");
+            paths.add("/map");
+            paths.add("/tricky-code");
             return this;
         }
 
@@ -51,6 +56,26 @@ public record ContentChanged(Set<String> tags, Set<String> paths) {
         public Builder project(String slug) {
             tags.add("project:" + slug);
             paths.add("/projects/" + slug);
+            return this;
+        }
+
+        public Builder templates() {
+            tags.add("projects");
+            paths.add("/templates");
+            return this;
+        }
+
+        /** The list page of one library, e.g. "errors". */
+        public Builder library(String kindPath) {
+            tags.add("library:" + kindPath);
+            paths.add("/" + kindPath);
+            paths.add("/library");
+            return this;
+        }
+
+        public Builder entry(String kindPath, String slug) {
+            tags.add("entry:" + kindPath + "/" + slug);
+            paths.add("/" + kindPath + "/" + slug);
             return this;
         }
 

@@ -14,7 +14,10 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import dev.devshastra.admin.AdminDtos.AdminEntry;
+import dev.devshastra.admin.AdminDtos.AdminEntrySummary;
 import dev.devshastra.admin.AdminDtos.AdminProject;
+import dev.devshastra.admin.AdminDtos.EntryForm;
 import dev.devshastra.admin.AdminDtos.AdminQuestion;
 import dev.devshastra.admin.AdminDtos.AdminSection;
 import dev.devshastra.admin.AdminDtos.AdminTopic;
@@ -29,10 +32,14 @@ import dev.devshastra.admin.AdminDtos.TopicForm;
 import dev.devshastra.cache.ContentChanged;
 import dev.devshastra.catalog.ContentStatus;
 import dev.devshastra.catalog.DocLink;
+import dev.devshastra.catalog.Entry;
+import dev.devshastra.catalog.EntryKind;
+import dev.devshastra.catalog.EntryRepository;
 import dev.devshastra.catalog.Level;
 import dev.devshastra.catalog.LevelCounts;
 import dev.devshastra.catalog.Project;
 import dev.devshastra.catalog.ProjectCode;
+import dev.devshastra.catalog.ProjectKind;
 import dev.devshastra.catalog.ProjectCodeRepository;
 import dev.devshastra.catalog.ProjectRepository;
 import dev.devshastra.catalog.QualityRules;
@@ -46,6 +53,7 @@ import dev.devshastra.catalog.SectionRepository;
 import dev.devshastra.catalog.Topic;
 import dev.devshastra.catalog.TopicRepository;
 import dev.devshastra.common.ApiExceptions;
+import dev.devshastra.common.Slugs;
 import dev.devshastra.common.ApiExceptions.BadRequest;
 import dev.devshastra.common.ApiExceptions.Conflict;
 import dev.devshastra.common.ApiExceptions.QualityRuleViolation;
@@ -66,17 +74,19 @@ public class AdminService {
     private final QuestionRepository questions;
     private final ProjectRepository projects;
     private final ProjectCodeRepository projectCode;
+    private final EntryRepository entries;
     private final JdbcClient jdbc;
     private final ApplicationEventPublisher events;
 
     public AdminService(SectionRepository sections, TopicRepository topics, QuestionRepository questions,
-            ProjectRepository projects, ProjectCodeRepository projectCode, JdbcClient jdbc,
+            ProjectRepository projects, ProjectCodeRepository projectCode, EntryRepository entries, JdbcClient jdbc,
             ApplicationEventPublisher events) {
         this.sections = sections;
         this.topics = topics;
         this.questions = questions;
         this.projects = projects;
         this.projectCode = projectCode;
+        this.entries = entries;
         this.jdbc = jdbc;
         this.events = events;
     }
@@ -107,7 +117,8 @@ public class AdminService {
         List<Project> allProjects = projects.findAllByOrderByTitleAsc();
         long publishedProjects = allProjects.stream().filter(p -> p.getStatus() == ContentStatus.PUBLISHED).count();
         return new Overview(sections.count(), all.size(), published, all.size() - published, questionTotal,
-                allProjects.size(), publishedProjects, needingWork);
+                allProjects.size(), publishedProjects, needingWork, entries.count(),
+                entries.countByStatus(ContentStatus.PUBLISHED));
     }
 
     // =====================================================================================
@@ -124,6 +135,7 @@ public class AdminService {
     }
 
     public AdminSection createSection(SectionForm form) {
+        requireFreeSectionSlug(form.slug());
         if (sections.findBySlug(form.slug()).isPresent()) {
             throw new Conflict("A section with slug '" + form.slug() + "' already exists.");
         }
@@ -137,6 +149,7 @@ public class AdminService {
         Section s = sections.findById(id).orElseThrow(() -> ApiExceptions.notFound("Section"));
         checkVersion(form.version(), s.getVersion());
         String oldSlug = s.getSlug();
+        requireFreeSectionSlug(form.slug());
         if (!oldSlug.equals(form.slug()) && sections.findBySlug(form.slug()).isPresent()) {
             throw new Conflict("A section with slug '" + form.slug() + "' already exists.");
         }
@@ -144,6 +157,10 @@ public class AdminService {
         sections.flush();
         if (!oldSlug.equals(form.slug())) {
             renameTopicKeys(oldSlug + "/", form.slug() + "/");
+            for (String table : List.of("project", "entry")) {
+                jdbc.sql("update " + table + " set section_slug = :new where section_slug = :old")
+                        .param("new", form.slug()).param("old", oldSlug).update();
+            }
             // Every URL in the section changed: refresh the whole site.
             events.publishEvent(ContentChanged.everything());
         } else {
@@ -392,6 +409,152 @@ public class AdminService {
     }
 
     // =====================================================================================
+    // Library entries
+    // =====================================================================================
+
+    @Transactional(readOnly = true)
+    public List<AdminEntrySummary> listEntries(String kindPath) {
+        List<Entry> list = kindPath == null || kindPath.isBlank()
+                ? entries.findAllByOrderByKindAscTitleAsc()
+                : entries.findByKindOrderByTitleAsc(entryKind(kindPath));
+        return list.stream()
+                .map(e -> new AdminEntrySummary(e.getId(), e.getKind().path(), e.getSlug(), e.getTitle(),
+                        e.getStatus().name(), entryIssues(e), e.getUpdatedAt()))
+                .toList();
+    }
+
+    @Transactional(readOnly = true)
+    public AdminEntry getEntry(Long id) {
+        return toAdmin(entry(id));
+    }
+
+    public AdminEntry createEntry(EntryForm form) {
+        EntryKind kind = entryKind(form.kind());
+        if (entries.existsByKindAndSlug(kind, form.slug())) {
+            throw new Conflict("This library already has an entry with slug '" + form.slug() + "'.");
+        }
+        Entry e = new Entry(kind, form.slug(), form.title());
+        apply(e, form);
+        entries.save(e);
+        events.publishEvent(entryChange(e, List.of(), null).build());
+        return toAdmin(e);
+    }
+
+    public AdminEntry updateEntry(Long id, EntryForm form) {
+        Entry e = entry(id);
+        checkVersion(form.version(), e.getVersion());
+        EntryKind kind = entryKind(form.kind());
+        EntryKind oldKind = e.getKind();
+        String oldSlug = e.getSlug();
+        String oldSection = e.getSectionSlug();
+        List<String> oldTopics = List.copyOf(e.getRelatedTopics());
+        if ((kind != oldKind || !oldSlug.equals(form.slug())) && entries.existsByKindAndSlug(kind, form.slug())) {
+            throw new Conflict("This library already has an entry with slug '" + form.slug() + "'.");
+        }
+        e.setKind(kind);
+        e.setSlug(form.slug());
+        apply(e, form);
+        if (e.getStatus() == ContentStatus.PUBLISHED) {
+            requireEntryQuality(e);
+        }
+        entries.flush();
+        ContentChanged.Builder change = entryChange(e, oldTopics, oldSection)
+                .library(oldKind.path()).entry(oldKind.path(), oldSlug);
+        events.publishEvent(change.build());
+        return toAdmin(e);
+    }
+
+    public AdminEntry setEntryStatus(Long id, String status) {
+        Entry e = entry(id);
+        ContentStatus target = parse(ContentStatus.class, status, "status");
+        if (target == ContentStatus.PUBLISHED) {
+            requireEntryQuality(e);
+        }
+        e.setStatus(target);
+        entries.flush();
+        events.publishEvent(entryChange(e, List.of(), null).build());
+        return toAdmin(e);
+    }
+
+    public void deleteEntry(Long id) {
+        Entry e = entry(id);
+        if (e.getStatus() == ContentStatus.PUBLISHED) {
+            throw new Conflict("Unpublish the entry before deleting it.");
+        }
+        ContentChanged.Builder change = entryChange(e, List.of(), null);
+        entries.delete(e);
+        events.publishEvent(change.build());
+    }
+
+    private Entry entry(Long id) {
+        return entries.findById(id).orElseThrow(() -> ApiExceptions.notFound("Entry"));
+    }
+
+    private static EntryKind entryKind(String value) {
+        return EntryKind.parse(value).orElseThrow(() -> new BadRequest(
+                "kind must be one of " + java.util.Arrays.stream(EntryKind.values()).map(EntryKind::path).toList()));
+    }
+
+    private void apply(Entry e, EntryForm form) {
+        e.setTitle(form.title());
+        e.setSummary(nz(form.summary()));
+        String section = form.sectionSlug() == null || form.sectionSlug().isBlank() ? null : form.sectionSlug().strip();
+        if (section != null && sections.findBySlug(section).isEmpty()) {
+            throw new BadRequest("Section '" + section + "' does not exist.");
+        }
+        e.setSectionSlug(section);
+        e.setBodyMdx(nz(form.bodyMdx()).strip());
+        e.setRelatedTopics(list(form.relatedTopics()));
+        e.setTags(list(form.tags()));
+        e.setDocs(list(form.docs()).stream().map(d -> new DocLink(d.title().strip(), d.url().strip())).toList());
+    }
+
+    private List<String> entryIssues(Entry e) {
+        return QualityRules.checkEntry(e.getKind(), e.getSummary(), e.getBodyMdx(), e.getDocs());
+    }
+
+    private void requireEntryQuality(Entry e) {
+        List<String> issues = entryIssues(e);
+        if (!issues.isEmpty()) {
+            throw new QualityRuleViolation("This entry is not ready to publish.", issues);
+        }
+    }
+
+    /** The entry's page, its library list, its section page and the topic pages that link to it. */
+    private ContentChanged.Builder entryChange(Entry e, List<String> extraTopics, String extraSection) {
+        ContentChanged.Builder change = ContentChanged.builder().library(e.getKind().path())
+                .entry(e.getKind().path(), e.getSlug()).sitemap();
+        for (String section : new String[] { e.getSectionSlug(), extraSection }) {
+            if (section != null) {
+                change.section(section);
+            }
+        }
+        for (String key : e.getRelatedTopics()) {
+            String[] parts = key.split("/", 2);
+            change.topic(parts[0], parts[1]);
+        }
+        for (String key : extraTopics) {
+            String[] parts = key.split("/", 2);
+            change.topic(parts[0], parts[1]);
+        }
+        return change;
+    }
+
+    private AdminEntry toAdmin(Entry e) {
+        List<DocLinkForm> docs = e.getDocs().stream().map(d -> new DocLinkForm(d.getTitle(), d.getUrl())).toList();
+        return new AdminEntry(e.getId(), e.getKind().path(), e.getKind().label(), e.getSlug(), e.getTitle(),
+                e.getSummary(), e.getSectionSlug(), e.getStatus().name(), e.getBodyMdx(),
+                List.copyOf(e.getRelatedTopics()), List.copyOf(e.getTags()), docs, e.getKind().requiredHeadings(),
+                entryIssues(e), e.getVersion(), e.getUpdatedAt());
+    }
+
+    private static void requireFreeSectionSlug(String slug) {
+        if (Slugs.RESERVED_SECTION_SLUGS.contains(slug)) {
+            throw new BadRequest("'" + slug + "' is used by the site itself. Pick another slug.");
+        }
+    }
+
+    // =====================================================================================
     // Helpers
     // =====================================================================================
 
@@ -401,7 +564,7 @@ public class AdminService {
     }
 
     private ContentChanged.Builder projectChange(Project p, List<String> extraTopics) {
-        ContentChanged.Builder change = ContentChanged.builder().projects().project(p.getSlug()).sitemap();
+        ContentChanged.Builder change = ContentChanged.builder().projects().templates().project(p.getSlug()).sitemap();
         for (String key : p.getRelatedTopics()) {
             String[] parts = key.split("/", 2);
             change.topic(parts[0], parts[1]);
@@ -439,7 +602,8 @@ public class AdminService {
                   select case when k like :match then :newPrefix || substr(k, length(:oldPrefix) + 1) else k end
                   from unnest(%s) as k)
                 where exists (select 1 from unnest(%s) as k where k like :match)""";
-        for (String[] target : new String[][] { { "topic", "prerequisites" }, { "project", "related_topics" } }) {
+        for (String[] target : new String[][] { { "topic", "prerequisites" }, { "project", "related_topics" },
+                { "entry", "related_topics" } }) {
             jdbc.sql(sql.formatted(target[0], target[1], target[1], target[1]))
                     .param("match", match)
                     .param("oldPrefix", oldPrefix)
@@ -532,6 +696,8 @@ public class AdminService {
         p.setTitle(form.title());
         p.setSummary(nz(form.summary()));
         p.setLevel(parse(Level.class, form.level(), "level"));
+        p.setKind(form.kind() == null || form.kind().isBlank() ? ProjectKind.PROJECT
+                : parse(ProjectKind.class, form.kind(), "kind"));
         p.setSectionSlug(form.sectionSlug() == null || form.sectionSlug().isBlank() ? null : form.sectionSlug());
         p.setRelatedTopics(list(form.relatedTopics()));
         p.setTags(list(form.tags()));
@@ -582,7 +748,7 @@ public class AdminService {
         return new AdminProject(p.getId(), p.getSlug(), p.getTitle(), p.getSummary(), p.getLevel().name(),
                 p.getStatus().name(), p.getSectionSlug(), List.copyOf(p.getRelatedTopics()), List.copyOf(p.getTags()),
                 List.copyOf(p.getStack()), p.getScaleTarget(), p.getReadmeMdx(), code == null ? 0 : code.sizeBytes(),
-                code == null ? null : code.sha256(), issues, p.getVersion(), p.getUpdatedAt());
+                code == null ? null : code.sha256(), issues, p.getVersion(), p.getUpdatedAt(), p.getKind().name());
     }
 
     private static String icon(String icon) {

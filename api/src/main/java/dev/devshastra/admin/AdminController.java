@@ -23,6 +23,9 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
+import dev.devshastra.admin.AdminDtos.AdminEntry;
+import dev.devshastra.admin.AdminDtos.AdminEntrySummary;
+import dev.devshastra.admin.AdminDtos.EntryForm;
 import dev.devshastra.admin.AdminDtos.AdminProject;
 import dev.devshastra.admin.AdminDtos.AdminQuestion;
 import dev.devshastra.admin.AdminDtos.AdminSection;
@@ -186,6 +189,40 @@ public class AdminController {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     void deleteProject(@PathVariable Long id) {
         admin.deleteProject(id);
+    }
+
+    // ---- Library entries ----
+
+    @GetMapping("/entries")
+    List<AdminEntrySummary> entries(@RequestParam(required = false) String kind) {
+        return admin.listEntries(kind);
+    }
+
+    @PostMapping("/entries")
+    @ResponseStatus(HttpStatus.CREATED)
+    AdminEntry createEntry(@Valid @RequestBody EntryForm form) {
+        return admin.createEntry(form);
+    }
+
+    @GetMapping("/entries/{id}")
+    AdminEntry entry(@PathVariable Long id) {
+        return admin.getEntry(id);
+    }
+
+    @PutMapping("/entries/{id}")
+    AdminEntry updateEntry(@PathVariable Long id, @Valid @RequestBody EntryForm form) {
+        return admin.updateEntry(id, form);
+    }
+
+    @PostMapping("/entries/{id}/status")
+    AdminEntry entryStatus(@PathVariable Long id, @Valid @RequestBody StatusForm form) {
+        return admin.setEntryStatus(id, form.status());
+    }
+
+    @DeleteMapping("/entries/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void deleteEntry(@PathVariable Long id) {
+        admin.deleteEntry(id);
     }
 
     // ---- Whole-site tools ----

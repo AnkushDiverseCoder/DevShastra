@@ -20,8 +20,14 @@ export function SiteHeader() {
           <Link href="/#sections" className="nav-link">
             Sections
           </Link>
+          <Link href="/library" className="nav-link">
+            Library
+          </Link>
           <Link href="/projects" className="nav-link">
             Projects
+          </Link>
+          <Link href="/map" className="nav-link">
+            Map
           </Link>
         </nav>
         <div className="ml-auto">

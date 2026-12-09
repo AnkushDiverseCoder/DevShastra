@@ -1,5 +1,11 @@
 package dev.devshastra.publicapi;
 
+import java.util.Arrays;
+import dev.devshastra.catalog.Entry;
+import dev.devshastra.catalog.EntryKind;
+import dev.devshastra.catalog.EntryRepository;
+import dev.devshastra.catalog.QuestionType;
+import dev.devshastra.publicapi.PublicDtos.*;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -52,15 +58,18 @@ public class CatalogService {
     private final QuestionRepository questions;
     private final ProjectRepository projects;
     private final ProjectCodeRepository projectCode;
+    private final EntryRepository entries;
     private final Set<ContentStatus> visible;
 
     public CatalogService(SectionRepository sections, TopicRepository topics, QuestionRepository questions,
-            ProjectRepository projects, ProjectCodeRepository projectCode, DevShastraProperties props) {
+            ProjectRepository projects, ProjectCodeRepository projectCode, EntryRepository entries,
+            DevShastraProperties props) {
         this.sections = sections;
         this.topics = topics;
         this.questions = questions;
         this.projects = projects;
         this.projectCode = projectCode;
+        this.entries = entries;
         this.visible = props.publicSite().showDrafts()
                 ? Set.of(ContentStatus.DRAFT, ContentStatus.PUBLISHED)
                 : Set.of(ContentStatus.PUBLISHED);
@@ -83,8 +92,10 @@ public class CatalogService {
                 .map(t -> new TopicSummary(t.getSlug(), t.getTitle(), t.getSummary(), t.getPosition(),
                         t.getReadMinutes(), t.getStatus().name(), counts.getOrDefault(t.getId(), LevelCounts.NONE)))
                 .toList();
+        List<EntrySummary> library = entries.findBySectionSlugAndStatusInOrderByKindAscTitleAsc(section.getSlug(), visible)
+                .stream().map(CatalogService::summary).toList();
         return new SectionDetail(section.getSlug(), section.getTitle(), section.getTagline(), section.getIcon(),
-                section.getPosition(), list);
+                section.getPosition(), list, library);
     }
 
     public TopicDetail getTopic(String sectionSlug, String topicSlug) {
@@ -111,7 +122,8 @@ public class CatalogService {
         return new TopicDetail(section.getSlug(), section.getTitle(), topic.getSlug(), topic.getTitle(),
                 topic.getSummary(), topic.getReadMinutes(), topic.getStatus().name(), topic.getLessonMdx(),
                 !topic.getCheatsheetMdx().isBlank(), docs(topic), prerequisites, List.copyOf(topic.getTags()),
-                prev, next, counts, relatedProjects, topic.getUpdatedAt());
+                prev, next, counts, relatedProjects, topic.getUpdatedAt(),
+                entries.findRelatedToTopic(topic.key(), names(visible)).stream().map(CatalogService::summary).toList());
     }
 
     public Cheatsheet getCheatsheet(String sectionSlug, String topicSlug) {
@@ -147,7 +159,7 @@ public class CatalogService {
                 .mapToLong(CodeInfo::sizeBytes).findFirst().orElse(0);
         return new ProjectDetail(p.getSlug(), p.getTitle(), p.getSummary(), p.getLevel().name(),
                 p.getStatus().name(), p.getSectionSlug(), List.copyOf(p.getTags()), List.copyOf(p.getStack()),
-                p.getScaleTarget(), p.getReadmeMdx(), related, size, p.getUpdatedAt());
+                p.getScaleTarget(), p.getReadmeMdx(), related, size, p.getUpdatedAt(), p.getKind().name());
     }
 
     public Sitemap sitemap() {
@@ -157,7 +169,79 @@ public class CatalogService {
                 .toList();
         List<String> projectSlugs = projects.findByStatusInOrderByTitleAsc(visible).stream()
                 .map(Project::getSlug).toList();
-        return new Sitemap(sectionSlugs, topicRefs, projectSlugs);
+        List<String> entryPaths = entries.findByStatusInOrderByKindAscTitleAsc(visible).stream()
+                .map(Entry::path).toList();
+        return new Sitemap(sectionSlugs, topicRefs, projectSlugs, entryPaths);
+    }
+
+    // ---- Library ----
+
+    public List<LibraryKind> libraryKinds() {
+        Map<EntryKind, Long> counts = entries.findByStatusInOrderByKindAscTitleAsc(visible).stream()
+                .collect(Collectors.groupingBy(Entry::getKind, Collectors.counting()));
+        return Arrays.stream(EntryKind.values())
+                .map(k -> new LibraryKind(k.path(), k.label(), counts.getOrDefault(k, 0L)))
+                .toList();
+    }
+
+    public LibraryList library(String kindPath) {
+        EntryKind kind = kind(kindPath);
+        return new LibraryList(kind.path(), kind.label(),
+                entries.findByKindAndStatusInOrderByTitleAsc(kind, visible).stream().map(CatalogService::summary).toList());
+    }
+
+    public EntryDetail entry(String kindPath, String slug) {
+        EntryKind kind = kind(kindPath);
+        Entry e = entries.findByKindAndSlug(kind, slug)
+                .filter(x -> visible.contains(x.getStatus()))
+                .orElseThrow(() -> ApiExceptions.notFound("Entry"));
+        Map<String, TopicRef> refs = visibleRefs();
+        List<TopicRefDto> related = e.getRelatedTopics().stream()
+                .map(refs::get).filter(r -> r != null)
+                .map(r -> new TopicRefDto(r.sectionSlug(), r.slug(), r.title()))
+                .toList();
+        List<DocLinkDto> docs = e.getDocs().stream().map(d -> new DocLinkDto(d.getTitle(), d.getUrl())).toList();
+        return new EntryDetail(kind.path(), kind.label(), e.getSlug(), e.getTitle(), e.getSummary(),
+                e.getSectionSlug(), e.getStatus().name(), e.getBodyMdx(), docs, related, List.copyOf(e.getTags()),
+                e.getUpdatedAt());
+    }
+
+    // ---- Tricky code and prerequisite map (built from topics and questions) ----
+
+    public List<TrickyQuestion> trickyCode() {
+        return questions.findByTypeInTopics(QuestionType.OUTPUT, visible).stream()
+                .map(q -> new TrickyQuestion(q.getTopic().getSection().getSlug(), q.getTopic().getSection().getTitle(),
+                        q.getTopic().getSlug(), q.getTopic().getTitle(), toDto(q)))
+                .toList();
+    }
+
+    public PrerequisiteMap prerequisiteMap() {
+        List<Topic> shown = topics.findAllOrdered().stream().filter(t -> visible.contains(t.getStatus())).toList();
+        Set<String> keys = new HashSet<>();
+        List<MapNode> nodes = new ArrayList<>(shown.size());
+        for (Topic t : shown) {
+            keys.add(t.key());
+            nodes.add(new MapNode(t.key(), t.getSection().getSlug(), t.getSection().getTitle(), t.getSlug(),
+                    t.getTitle()));
+        }
+        List<MapEdge> edges = new ArrayList<>();
+        for (Topic t : shown) {
+            for (String p : t.getPrerequisites()) {
+                if (keys.contains(p)) {
+                    edges.add(new MapEdge(p, t.key()));
+                }
+            }
+        }
+        return new PrerequisiteMap(nodes, edges);
+    }
+
+    private static EntryKind kind(String path) {
+        return EntryKind.parse(path).orElseThrow(() -> ApiExceptions.notFound("Library"));
+    }
+
+    static EntrySummary summary(Entry e) {
+        return new EntrySummary(e.getKind().path(), e.getSlug(), e.getTitle(), e.getSummary(), e.getSectionSlug(),
+                e.getStatus().name(), List.copyOf(e.getTags()));
     }
 
     Topic visibleTopic(String sectionSlug, String topicSlug) {
@@ -188,7 +272,7 @@ public class CatalogService {
         for (Project p : list) {
             out.add(new ProjectSummary(p.getSlug(), p.getTitle(), p.getSummary(), p.getLevel().name(),
                     p.getStatus().name(), p.getSectionSlug(), List.copyOf(p.getTags()), List.copyOf(p.getStack()),
-                    withCode.contains(p.getId())));
+                    withCode.contains(p.getId()), p.getKind().name()));
         }
         return out;
     }

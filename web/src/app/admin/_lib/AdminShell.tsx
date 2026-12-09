@@ -1,6 +1,6 @@
 "use client";
 
-import { FolderKanban, Gauge, Layers, LogOut, Package, Wrench } from "lucide-react";
+import { FolderKanban, Gauge, Layers, Library, LogOut, Package, Wrench } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { type FormEvent, type ReactNode, useEffect, useState, useSyncExternalStore } from "react";
@@ -29,7 +29,8 @@ function useSessionKey() {
 const NAV = [
   { href: "/admin", label: "Dashboard", icon: Gauge },
   { href: "/admin/sections", label: "Sections & topics", icon: Layers },
-  { href: "/admin/projects", label: "Projects", icon: Package },
+  { href: "/admin/library", label: "Library", icon: Library },
+  { href: "/admin/projects", label: "Projects & templates", icon: Package },
   { href: "/admin/content", label: "Import / export", icon: Wrench },
 ];
 

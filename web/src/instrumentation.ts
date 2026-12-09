@@ -18,7 +18,7 @@ export function register() {
       const sitemap = (await fetch(`${api}/api/sitemap`, { cache: "no-store" }).then((r) => {
         if (!r.ok) throw new Error(`API ${r.status}`);
         return r.json();
-      })) as { sections: string[]; topics: Array<{ sectionSlug: string; slug: string }>; projects: string[] };
+      })) as { sections: string[]; topics: Array<{ sectionSlug: string; slug: string }>; projects: string[]; entries?: string[] };
 
       const res = await fetch(`${self}/internal/revalidate`, {
         method: "POST",
@@ -30,10 +30,19 @@ export function register() {
       const paths = [
         "/",
         "/projects",
+        "/templates",
+        "/library",
+        "/compare",
+        "/errors",
+        "/internals",
+        "/breakdowns",
+        "/tricky-code",
+        "/map",
         "/sitemap.xml",
         ...sitemap.sections.map((s) => `/${s}`),
         ...sitemap.topics.flatMap((t) => [`/${t.sectionSlug}/${t.slug}`, `/${t.sectionSlug}/${t.slug}/cheatsheet`]),
         ...sitemap.projects.map((p) => `/projects/${p}`),
+        ...(sitemap.entries ?? []).map((e) => `/${e}`),
       ];
       // A few at a time so a large site does not overload the API on start-up.
       for (let i = 0; i < paths.length; i += 6) {

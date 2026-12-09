@@ -14,6 +14,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import dev.devshastra.cache.ContentChanged;
 import dev.devshastra.catalog.DocLink;
+import dev.devshastra.catalog.Entry;
+import dev.devshastra.catalog.EntryRepository;
 import dev.devshastra.catalog.Project;
 import dev.devshastra.catalog.ProjectCode;
 import dev.devshastra.catalog.ProjectCodeRepository;
@@ -26,6 +28,7 @@ import dev.devshastra.catalog.Topic;
 import dev.devshastra.catalog.TopicRepository;
 import dev.devshastra.common.ApiExceptions;
 import dev.devshastra.config.DevShastraProperties;
+import dev.devshastra.content.ContentBundle.EntryData;
 import dev.devshastra.content.ContentBundle.ProjectData;
 import dev.devshastra.content.ContentBundle.QuestionData;
 import dev.devshastra.content.ContentBundle.SectionData;
@@ -41,7 +44,7 @@ public class ContentImporter {
 
     private static final Logger log = LoggerFactory.getLogger(ContentImporter.class);
 
-    public record ImportReport(int sections, int topics, int questions, int projects, long durationMs) {
+    public record ImportReport(int sections, int topics, int questions, int projects, int entries, long durationMs) {
     }
 
     private final ContentLoader loader;
@@ -50,6 +53,7 @@ public class ContentImporter {
     private final QuestionRepository questions;
     private final ProjectRepository projects;
     private final ProjectCodeRepository projectCode;
+    private final EntryRepository entries;
     private final JdbcClient jdbc;
     private final TransactionTemplate tx;
     private final ApplicationEventPublisher events;
@@ -58,13 +62,14 @@ public class ContentImporter {
 
     public ContentImporter(ContentLoader loader, SectionRepository sections, TopicRepository topics,
             QuestionRepository questions, ProjectRepository projects, ProjectCodeRepository projectCode,
-            JdbcClient jdbc, TransactionTemplate tx, ApplicationEventPublisher events, DevShastraProperties props) {
+            EntryRepository entries, JdbcClient jdbc, TransactionTemplate tx, ApplicationEventPublisher events, DevShastraProperties props) {
         this.loader = loader;
         this.sections = sections;
         this.topics = topics;
         this.questions = questions;
         this.projects = projects;
         this.projectCode = projectCode;
+        this.entries = entries;
         this.jdbc = jdbc;
         this.tx = tx;
         this.events = events;
@@ -90,7 +95,7 @@ public class ContentImporter {
             });
             long ms = (System.nanoTime() - start) / 1_000_000;
             ImportReport report = new ImportReport(bundle.sections().size(), bundle.topicCount(),
-                    bundle.questionCount(), bundle.projects().size(), ms);
+                    bundle.questionCount(), bundle.projects().size(), bundle.entries().size(), ms);
             log.info("Imported content folder {}: {}", contentDir.toAbsolutePath(), report);
             return report;
         } finally {
@@ -100,7 +105,7 @@ public class ContentImporter {
 
     private void deleteAll() {
         // Children first. Plain DELETE (not TRUNCATE) so concurrent readers are never blocked.
-        for (String table : List.of("project_code", "project", "question", "topic_doc", "topic", "section")) {
+        for (String table : List.of("entry_doc", "entry", "project_code", "project", "question", "topic_doc", "topic", "section")) {
             jdbc.sql("delete from " + table).update();
         }
     }
@@ -146,6 +151,7 @@ public class ContentImporter {
         for (ProjectData p : bundle.projects()) {
             Project project = new Project(p.slug(), p.title());
             project.setSummary(p.summary());
+            project.setKind(p.kind());
             project.setLevel(p.level());
             project.setStatus(p.status());
             project.setSectionSlug(p.sectionSlug());
@@ -159,5 +165,18 @@ public class ContentImporter {
                 projectCode.save(new ProjectCode(project.getId(), p.codeZip(), ProjectZips.sha256(p.codeZip())));
             }
         }
+        List<Entry> allEntries = new ArrayList<>();
+        for (EntryData e : bundle.entries()) {
+            Entry entry = new Entry(e.kind(), e.slug(), e.title());
+            entry.setSummary(e.summary());
+            entry.setSectionSlug(e.sectionSlug());
+            entry.setStatus(e.status());
+            entry.setBodyMdx(e.bodyMdx());
+            entry.setRelatedTopics(e.relatedTopics());
+            entry.setTags(e.tags());
+            entry.setDocs(e.docs().stream().map(d -> new DocLink(d.title(), d.url())).toList());
+            allEntries.add(entry);
+        }
+        entries.saveAll(allEntries);
     }
 }

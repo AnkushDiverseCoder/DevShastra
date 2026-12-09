@@ -46,6 +46,10 @@ public class Project {
     @Column(nullable = false)
     private ContentStatus status = ContentStatus.DRAFT;
 
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false)
+    private ProjectKind kind = ProjectKind.PROJECT;
+
     @Column(name = "section_slug")
     private String sectionSlug;
 
@@ -94,6 +98,7 @@ public class Project {
     public String getSummary() { return summary; }
     public Level getLevel() { return level; }
     public ContentStatus getStatus() { return status; }
+    public ProjectKind getKind() { return kind; }
     public String getSectionSlug() { return sectionSlug; }
     public List<String> getRelatedTopics() { return relatedTopics; }
     public List<String> getTags() { return tags; }
@@ -108,6 +113,7 @@ public class Project {
     public void setSummary(String summary) { this.summary = summary; }
     public void setLevel(Level level) { this.level = level; }
     public void setStatus(ContentStatus status) { this.status = status; }
+    public void setKind(ProjectKind kind) { this.kind = kind; }
     public void setSectionSlug(String sectionSlug) { this.sectionSlug = sectionSlug; }
     public void setScaleTarget(String scaleTarget) { this.scaleTarget = scaleTarget; }
     public void setReadmeMdx(String readmeMdx) { this.readmeMdx = readmeMdx; }

@@ -1,0 +1,165 @@
+## 1. Problem and myths
+
+A user pastes a long URL and gets a short one like `sho.rt/aZ3k9Qx`. Anyone who opens the short link is redirected to the long URL. The owner can see how many clicks each link gets.
+
+It looks trivial, and that is the trap. The interview is really about **ID generation**, a **read-heavy cache design** and **keeping analytics off the hot path**.
+
+Myths to drop early:
+
+- *"Hash the URL with MD5 and keep 7 characters."* Truncated hashes collide, so you need a collision check anyway. And the same URL always gets the same code, so two users cannot have separate links (and separate stats) for one page.
+- *"It needs NoSQL to scale."* Writes are about 40 per second. One PostgreSQL primary handles that easily. The hard part is reads, and caching solves reads.
+- *"301 is always right because it is permanent."* Browsers cache a 301, so repeat clicks never reach you and you lose analytics. See the trade-offs.
+
+## 2. Requirements
+
+**Functional**
+
+- Create a short link for a URL, optionally with a custom alias and an expiry date.
+- Redirect a short link to its URL.
+- Show click counts per link per day.
+
+**Out of scope:** user accounts and billing, link editing, QR codes.
+
+**Non-functional**
+
+| Requirement | Target | Why |
+|---|---|---|
+| Redirect latency | p99 under 20 ms at the server | A redirect is pure overhead for the visitor |
+| Availability of redirects | 99.99% | A broken short link breaks every page that embeds it |
+| Durability | A created link is never lost | Links get printed on posters and in emails |
+| Uniqueness | Every code maps to exactly one URL | A wrong redirect is a security issue |
+| Analytics freshness | Within 1 minute | Dashboards, not billing |
+
+## 3. Capacity estimation
+
+- **Writes:** 100M new links per month ÷ ~2.6M seconds ≈ **40 writes/s**, about **400/s** at a 10× peak.
+- **Reads:** at 100 reads per write, ≈ **4,000 redirects/s** on average and **40,000/s** at peak.
+- **Storage:** about 500 bytes per link (URL, code, metadata). 100M × 12 months × 5 years = 6B links ≈ **3 TB**, plus indexes.
+- **Code length:** base62 (`0-9a-zA-Z`). 62⁷ ≈ 3.5 trillion codes, so **7 characters** cover hundreds of years at this rate.
+- **Cache:** traffic is heavily skewed. If 20% of last month's links serve 80% of clicks: 20M × 500 B ≈ **10 GB**, which fits in one Redis node (use a replica for availability).
+
+## 4. Data model
+
+```mermaid
+erDiagram
+  LINK {
+    bigint id PK
+    varchar code UK "7 chars, base62"
+    text long_url
+    bigint owner_id
+    timestamptz created_at
+    timestamptz expires_at "nullable"
+  }
+  CLICK_DAILY {
+    varchar code PK
+    date day PK
+    bigint clicks
+  }
+  LINK ||--o{ CLICK_DAILY : "counted in"
+```
+
+- `code` has a unique index. A redirect is a single index lookup.
+- Raw click events are **not** stored row by row in the main database. They are aggregated into `click_daily`, so analytics storage grows by days, not by clicks.
+
+## 5. API design
+
+```http
+POST /api/v1/links
+Idempotency-Key: 3f2c...          # a retried request returns the same link
+Content-Type: application/json
+
+{ "url": "https://example.com/very/long/path", "alias": "launch", "expiresAt": "2027-01-31T00:00:00Z" }
+
+201 Created
+{ "code": "launch", "shortUrl": "https://sho.rt/launch" }
+```
+
+```http
+GET /launch
+302 Found
+Location: https://example.com/very/long/path
+Cache-Control: private, max-age=60
+```
+
+```http
+GET /api/v1/links/launch/stats?from=2026-12-01&to=2026-12-31
+200 OK
+{ "code": "launch", "days": [ { "day": "2026-12-01", "clicks": 1520 } ] }
+```
+
+- Validate `url`: `http` or `https` only, a maximum length, and no links to the shortener itself (that would create loops).
+- `404` for unknown codes, and `410 Gone` for expired ones.
+
+## 6. Architecture
+
+```mermaid
+flowchart LR
+  U["Browser"] --> CDN["CDN / edge"]
+  CDN --> LB["Load balancer"]
+  LB --> R["Redirect service (stateless, many instances)"]
+  LB --> W["Link API (create, stats)"]
+  R --> C[("Redis cache")]
+  R -. "miss" .-> DB[("PostgreSQL primary + replicas")]
+  W --> DB
+  R -- "click event" --> Q[["Kafka: clicks"]]
+  Q --> A["Click aggregator"]
+  A --> DB
+```
+
+Redirect path:
+
+```mermaid
+sequenceDiagram
+  participant B as Browser
+  participant R as Redirect service
+  participant C as Redis
+  participant D as PostgreSQL (replica)
+  participant K as Kafka
+  B->>R: GET /aZ3k9Qx
+  R->>C: GET link:aZ3k9Qx
+  alt cache hit
+    C-->>R: long URL
+  else cache miss
+    R->>D: select long_url, expires_at where code = ?
+    D-->>R: row
+    R->>C: SET link:aZ3k9Qx (TTL 24h)
+  end
+  R--)K: click(code, time, referrer, country) async
+  R-->>B: 302 Location: long URL
+```
+
+Create path: the Link API takes a code (next section), inserts the row on the primary and returns it. Nothing is cached on write. The first redirect fills the cache.
+
+## 7. Deep dives
+
+**Generating codes without collisions.** Each Link API instance reserves a **block of IDs** from a database sequence, for example 10,000 at a time (`nextval` on a sequence with `INCREMENT BY 10000`). It hands them out from memory: no coordination per request, and no collisions. Plain sequential IDs are guessable (`aZ3k9Qx`, then `aZ3k9Qy`), so pass each ID through a **bijective scramble** over `[0, 62⁷)`, such as a small Feistel network with a secret key, then encode it in base62. Codes look random but are unique by construction. Custom aliases use the same `code` column and its unique index. A taken alias returns `409 Conflict`.
+
+**Redirects at 40,000/s.** Redirect instances are stateless and scale horizontally. Redis absorbs most reads. Misses go to read replicas, never to the primary. For very hot links, a small in-process cache (a few seconds TTL) in each instance stops a single viral link from hammering one Redis key.
+
+**Analytics off the hot path.** The redirect sends the click event to Kafka without waiting, and replies immediately. The aggregator consumes in batches and runs `insert ... on conflict (code, day) do update set clicks = clicks + excluded.clicks` once per batch per code, not once per click. If Kafka is slow, the producer buffer fills, and after a short timeout clicks are dropped rather than redirects delayed. That is a deliberate choice: counts are approximate, redirects are not.
+
+**Expiry and deletion.** Store `expires_at` and check it on read. A nightly job removes expired rows and deletes their cache keys. Cache TTLs are short enough that a deleted link stops working within minutes even if the delete misses the cache.
+
+**Abuse.** Check new URLs against a malicious-URL list before creating them. Rate limit creation per user and per IP. A disabled link returns `410` and is removed from the cache immediately.
+
+## 8. Trade-offs and interview tips
+
+| Decision | Option A | Option B | Pick |
+|---|---|---|---|
+| Redirect status | `301`: browsers cache it, so less load | `302`: every click reaches you | `302` when analytics matter; `301` for "set and forget" links |
+| Code generation | Random code + retry on collision | Sequence blocks + scramble | Blocks: no retries, works at any scale |
+| Click storage | Row per click | Aggregated per day | Aggregate; keep raw events in cheap storage only if needed |
+| Database | PostgreSQL | Key-value store | PostgreSQL until writes or size truly demand sharding by `code` |
+
+Interview tips:
+
+- Do the estimate first. "40 writes per second" ends the NoSQL debate in one sentence.
+- Say which path is hot (redirects) and design that path first.
+- Mention idempotency on create, and `410` vs `404`. Those details show production experience.
+
+## 9. Summary
+
+- 7-character base62 codes from **pre-allocated ID blocks plus a scramble**: unique, unguessable, no coordination per request.
+- **Redirects:** stateless service, then Redis, then read replicas, with `302` to keep analytics.
+- **Clicks:** async to Kafka, aggregated per code per day, never on the redirect path.
+- **Scale:** 40k redirects/s is a caching problem; 400 writes/s is easy for one PostgreSQL primary.

@@ -59,6 +59,50 @@ public final class QualityRules {
         return issues;
     }
 
+    /**
+     * Library entries need a summary, a body with every heading of their kind's format, at least
+     * one official docs link, and (for under-the-hood entries) at least one diagram.
+     */
+    public static List<String> checkEntry(EntryKind kind, String summary, String bodyMdx, List<DocLink> docs) {
+        List<String> issues = new ArrayList<>();
+        if (isBlank(summary)) {
+            issues.add("The summary is empty.");
+        }
+        if (isBlank(bodyMdx)) {
+            issues.add("The body is empty.");
+        } else {
+            List<String> headings = headings(bodyMdx);
+            for (String required : kind.requiredHeadings()) {
+                String want = required.toLowerCase(java.util.Locale.ROOT);
+                if (headings.stream().noneMatch(h -> h.startsWith(want))) {
+                    issues.add("Add the section \"## " + required + "\".");
+                }
+            }
+            if (kind == EntryKind.INTERNALS && !bodyMdx.contains("```mermaid")) {
+                issues.add("Add at least one diagram (a ```mermaid block).");
+            }
+        }
+        if (docs.isEmpty()) {
+            issues.add("Add at least one official documentation link.");
+        }
+        return issues;
+    }
+
+    /** H2 headings in lower case, without a leading number like "3." or "3)". Code blocks are skipped. */
+    static List<String> headings(String mdx) {
+        List<String> out = new ArrayList<>();
+        boolean inCode = false;
+        for (String line : mdx.split("\\R")) {
+            String t = line.strip();
+            if (t.startsWith("```")) {
+                inCode = !inCode;
+            } else if (!inCode && t.startsWith("## ")) {
+                out.add(t.substring(3).strip().replaceFirst("^\\d+[.)]\\s*", "").toLowerCase(java.util.Locale.ROOT));
+            }
+        }
+        return out;
+    }
+
     /** Only absolute https links count as documentation links. */
     public static boolean isDocsUrl(String url) {
         if (isBlank(url)) {

@@ -22,7 +22,7 @@ export function Questions({ questions }: { questions: Question[] }) {
   return <QuestionBrowser items={items} />;
 }
 
-async function QuestionCard({ q, number }: { q: Question; number: number }) {
+export async function QuestionCard({ q, number }: { q: Question; number: number }) {
   const [question, short, answer, code] = await Promise.all([
     renderMarkdown(q.question),
     renderMarkdown(q.shortAnswer),

@@ -1,5 +1,6 @@
 package dev.devshastra.catalog;
 
+import java.util.Collection;
 import java.util.List;
 
 import org.springframework.data.jpa.repository.JpaRepository;
@@ -9,6 +10,15 @@ import org.springframework.data.repository.query.Param;
 import dev.devshastra.catalog.Repositories.LevelCount;
 
 public interface QuestionRepository extends JpaRepository<Question, Long> {
+
+    /** Every question of one type in visible topics, in reading order (used for the tricky-code page). */
+    @Query("""
+            select q from Question q join fetch q.topic t join fetch t.section s
+            where q.type = :type and t.status in :statuses
+            order by s.position, t.position, q.position""")
+    List<Question> findByTypeInTopics(@Param("type") QuestionType type,
+            @Param("statuses") Collection<ContentStatus> statuses);
+
 
     List<Question> findByTopicIdOrderByPositionAsc(Long topicId);
 

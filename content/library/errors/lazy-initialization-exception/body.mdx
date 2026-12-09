@@ -1,0 +1,69 @@
+```text
+org.hibernate.LazyInitializationException: failed to lazily initialize a collection of role:
+com.shop.Order.items: could not initialize proxy - no Session
+```
+
+## What it means
+
+An entity was loaded with a **lazy** association: a proxy for a `@ManyToOne`, or an uninitialised collection for a `@OneToMany`. Later, code touched that association, so Hibernate had to run a query. But the `Session` (the JPA persistence context) that loaded the entity is already closed, so there is nothing to run the query with.
+
+## Why it happens
+
+```mermaid
+sequenceDiagram
+  participant C as Controller
+  participant S as OrderService (@Transactional)
+  participant H as Hibernate Session
+  C->>S: findOrder(42)
+  S->>H: em.find(Order, 42)
+  H-->>S: Order (items = lazy collection)
+  S-->>C: Order
+  Note over H: transaction commits, Session closes
+  C->>C: order.getItems().size()
+  C--xH: needs a query, but there is no Session
+```
+
+Common triggers in Spring Boot:
+
+- The transaction ends in the service, and the controller or a JSON serializer (Jackson) walks the lazy association.
+- `spring.jpa.open-in-view=false`, which is the right setting, so the Session no longer lives until the view is rendered.
+- `@Async` methods, scheduled jobs or new threads, where the entity crosses into code with no transaction.
+- Returning entities from `@Cacheable` methods: the cached copy is detached.
+
+## How to fix it
+
+Load exactly what the use case needs, inside the transaction.
+
+1. **Fetch join** in the query:
+
+```java
+@Query("select o from Order o join fetch o.items where o.id = :id")
+Optional<Order> findWithItems(@Param("id") Long id);
+```
+
+2. **Entity graph** on a Spring Data method, which does the same thing without writing JPQL:
+
+```java
+@EntityGraph(attributePaths = "items")
+Optional<Order> findById(Long id);
+```
+
+3. **Map to a DTO inside the `@Transactional` service method**, and return the DTO. The controller never sees an entity:
+
+```java
+@Transactional(readOnly = true)
+public OrderView getOrder(long id) {
+    Order o = orders.findWithItems(id).orElseThrow();
+    return OrderView.from(o); // records with plain fields
+}
+```
+
+4. **DTO projection** for read-only screens: `select new com.shop.OrderLine(i.sku, i.qty) from OrderItem i where i.order.id = :id`. No entities and no proxies, and only the columns you need.
+
+## How to prevent it
+
+- Keep `spring.jpa.open-in-view=false`. Spring Boot logs a warning when it is left on. With it on, the error is hidden, but lazy loads happen during JSON rendering: N+1 queries, and a database connection held for the whole request.
+- Never return entities from controllers. Return records or DTOs.
+- Do **not** "fix" it with `FetchType.EAGER`, which loads the association on every query forever, or with `hibernate.enable_lazy_load_no_trans`, which opens a new connection for every lazy access.
+- Turn on SQL logging in tests and assert the number of queries for important endpoints. That catches N+1 problems before production does.
+- Careful with **fetch join plus pagination** on a collection. Hibernate then paginates in memory and warns about it (`HHH90003004`). Page the ids first, then fetch those rows with their items.

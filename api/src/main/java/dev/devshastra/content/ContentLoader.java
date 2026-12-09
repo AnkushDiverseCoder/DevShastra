@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -18,17 +19,21 @@ import org.springframework.stereotype.Component;
 
 import dev.devshastra.catalog.ContentStatus;
 import dev.devshastra.catalog.DocLink;
+import dev.devshastra.catalog.EntryKind;
 import dev.devshastra.catalog.Level;
 import dev.devshastra.catalog.LevelCounts;
+import dev.devshastra.catalog.ProjectKind;
 import dev.devshastra.catalog.QualityRules;
 import dev.devshastra.catalog.QuestionType;
 import dev.devshastra.common.Slugs;
 import dev.devshastra.content.ContentBundle.DocData;
+import dev.devshastra.content.ContentBundle.EntryData;
 import dev.devshastra.content.ContentBundle.ProjectData;
 import dev.devshastra.content.ContentBundle.QuestionData;
 import dev.devshastra.content.ContentBundle.SectionData;
 import dev.devshastra.content.ContentBundle.TopicData;
 import dev.devshastra.content.ContentFiles.DocFile;
+import dev.devshastra.content.ContentFiles.EntryFile;
 import dev.devshastra.content.ContentFiles.ProjectFile;
 import dev.devshastra.content.ContentFiles.QuestionFile;
 import dev.devshastra.content.ContentFiles.SectionFile;
@@ -70,6 +75,10 @@ public class ContentLoader {
                 errors.add(where + ": slug must be lowercase words joined by hyphens");
                 continue;
             }
+            if (Slugs.RESERVED_SECTION_SLUGS.contains(s.slug())) {
+                errors.add(where + ": '" + s.slug() + "' is used by the site itself; pick another slug");
+                continue;
+            }
             if (!sectionSlugs.add(s.slug())) {
                 errors.add(where + ": duplicate section slug");
                 continue;
@@ -84,12 +93,13 @@ public class ContentLoader {
 
         checkUnlistedFolders(root, sectionSlugs, errors);
         List<ProjectData> projects = loadProjects(root.resolve("projects"), errors);
-        checkReferences(sections, projects, errors);
+        List<EntryData> entries = loadEntries(root.resolve("library"), errors);
+        checkReferences(sections, projects, entries, errors);
 
         if (!errors.isEmpty()) {
             throw new ContentValidationException(errors);
         }
-        return new ContentBundle(sections, projects);
+        return new ContentBundle(sections, projects, entries);
     }
 
     private List<TopicData> loadTopics(Path sectionDir, String sectionSlug, List<String> errors) {
@@ -235,6 +245,8 @@ public class ContentLoader {
             if (blank(p.title())) {
                 errors.add(where + "/project.yaml: title is required");
             }
+            ProjectKind kind = parseEnum(ProjectKind.class, p.kind() == null ? "project" : p.kind(),
+                    where + ": kind", errors);
             Level level = parseEnum(Level.class, p.level() == null ? "hard" : p.level(), where + ": level", errors);
             ContentStatus status = parseEnum(ContentStatus.class, p.status() == null ? "draft" : p.status(),
                     where + ": status", errors);
@@ -246,13 +258,71 @@ public class ContentLoader {
                     errors.add(where + ": published project breaks a rule: " + issue);
                 }
             }
-            projects.add(new ProjectData(slug, nz(p.title()), nz(p.summary()), level, status, p.section(),
+            projects.add(new ProjectData(slug, nz(p.title()), nz(p.summary()), kind, level, status, p.section(),
                     list(p.topics()), list(p.tags()), list(p.stack()), nz(p.scaleTarget()), readme, zip));
         }
         return projects;
     }
 
-    private void checkReferences(List<SectionData> sections, List<ProjectData> projects, List<String> errors) {
+    private List<EntryData> loadEntries(Path libraryDir, List<String> errors) {
+        if (!Files.isDirectory(libraryDir)) {
+            return List.of();
+        }
+        List<EntryData> entries = new ArrayList<>();
+        for (Path kindDir : listDirs(libraryDir)) {
+            String kindName = kindDir.getFileName().toString();
+            EntryKind kind = EntryKind.parse(kindName).filter(k -> k.path().equals(kindName)).orElse(null);
+            if (kind == null) {
+                errors.add("library/" + kindName + ": unknown library; use one of "
+                        + Arrays.stream(EntryKind.values()).map(EntryKind::path).toList());
+                continue;
+            }
+            for (Path dir : listDirs(kindDir)) {
+                String slug = dir.getFileName().toString();
+                String where = "library/" + kindName + "/" + slug;
+                if (!Slugs.isSlug(slug)) {
+                    errors.add(where + ": folder name must be a slug");
+                    continue;
+                }
+                int before = errors.size();
+                EntryFile e = readYaml(dir.resolve("entry.yaml"), new TypeReference<>() { }, errors);
+                if (e == null) {
+                    continue;
+                }
+                if (blank(e.title())) {
+                    errors.add(where + "/entry.yaml: title is required");
+                }
+                ContentStatus status = parseEnum(ContentStatus.class, e.status() == null ? "draft" : e.status(),
+                        where + ": status", errors);
+                List<DocData> docs = new ArrayList<>();
+                for (DocFile d : list(e.docs())) {
+                    if (blank(d.title()) || !QualityRules.isDocsUrl(d.url())) {
+                        errors.add(where + "/entry.yaml: every doc needs a title and an https url");
+                    } else {
+                        docs.add(new DocData(d.title().strip(), d.url().strip()));
+                    }
+                }
+                for (String t : list(e.topics())) {
+                    if (!Slugs.isTopicKey(t)) {
+                        errors.add(where + "/entry.yaml: topic '" + t + "' must look like section-slug/topic-slug");
+                    }
+                }
+                String body = readText(dir.resolve("body.mdx"), true, where, errors);
+                if (status == ContentStatus.PUBLISHED && errors.size() == before) {
+                    List<DocLink> links = docs.stream().map(d -> new DocLink(d.title(), d.url())).toList();
+                    for (String issue : QualityRules.checkEntry(kind, e.summary(), body, links)) {
+                        errors.add(where + ": published entry breaks a rule: " + issue);
+                    }
+                }
+                entries.add(new EntryData(kind, slug, nz(e.title()), nz(e.summary()), blankToNull(e.section()),
+                        status, body, list(e.topics()), list(e.tags()), docs));
+            }
+        }
+        return entries;
+    }
+
+    private void checkReferences(List<SectionData> sections, List<ProjectData> projects, List<EntryData> entries,
+            List<String> errors) {
         Set<String> topicKeys = new HashSet<>();
         for (SectionData s : sections) {
             for (TopicData t : s.topics()) {
@@ -275,12 +345,26 @@ public class ContentLoader {
                 }
             }
         }
+        Set<String> sectionSlugs = new HashSet<>();
+        sections.forEach(s -> sectionSlugs.add(s.slug()));
+        for (EntryData e : entries) {
+            String where = "library/" + e.kind().path() + "/" + e.slug();
+            if (e.sectionSlug() != null && !sectionSlugs.contains(e.sectionSlug())) {
+                errors.add(where + ": section '" + e.sectionSlug() + "' does not exist");
+            }
+            for (String key : e.relatedTopics()) {
+                if (Slugs.isTopicKey(key) && !topicKeys.contains(key)) {
+                    errors.add(where + ": topic '" + key + "' does not exist");
+                }
+            }
+        }
     }
 
     private void checkUnlistedFolders(Path root, Set<String> sectionSlugs, List<String> errors) {
         for (Path dir : listDirs(root)) {
             String name = dir.getFileName().toString();
-            if (!name.equals("projects") && !name.startsWith(".") && !sectionSlugs.contains(name)) {
+            if (!name.equals("projects") && !name.equals("library") && !name.startsWith(".")
+                    && !sectionSlugs.contains(name)) {
                 errors.add(name + "/: folder is not listed in sections.yaml");
             }
         }
@@ -341,6 +425,10 @@ public class ContentLoader {
 
     private static boolean blank(String s) {
         return s == null || s.isBlank();
+    }
+
+    private static String blankToNull(String s) {
+        return s == null || s.isBlank() ? null : s.strip();
     }
 
     private static String nz(String s) {

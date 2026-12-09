@@ -175,6 +175,38 @@ export type AdminProject = {
   issues: string[];
   version: number;
   updatedAt: string;
+  kind: "PROJECT" | "TEMPLATE";
+};
+
+export type EntryKind = "compare" | "errors" | "internals" | "breakdowns";
+
+export const KIND_LABELS: Record<EntryKind, string> = {
+  compare: "X vs Y",
+  errors: "Error encyclopedia",
+  internals: "Under the hood",
+  breakdowns: "System design breakdowns",
+};
+
+export type AdminEntrySummary = {
+  id: number;
+  kind: EntryKind;
+  slug: string;
+  title: string;
+  status: Status;
+  issues: string[];
+  updatedAt: string;
+};
+
+export type AdminEntry = AdminEntrySummary & {
+  kindLabel: string;
+  summary: string;
+  sectionSlug: string | null;
+  bodyMdx: string;
+  relatedTopics: string[];
+  tags: string[];
+  docs: DocLink[];
+  requiredHeadings: string[];
+  version: number;
 };
 
 export type Overview = {
@@ -185,6 +217,8 @@ export type Overview = {
   questions: number;
   projects: number;
   publishedProjects: number;
+  entries: number;
+  publishedEntries: number;
   topicsNeedingWork: Array<{
     id: number;
     sectionSlug: string;

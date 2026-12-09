@@ -14,6 +14,10 @@ import java.util.zip.ZipOutputStream;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import dev.devshastra.catalog.Entry;
+import dev.devshastra.catalog.EntryRepository;
+import dev.devshastra.catalog.ProjectKind;
+import dev.devshastra.content.ContentFiles.EntryFile;
 import dev.devshastra.catalog.Project;
 import dev.devshastra.catalog.ProjectCodeRepository;
 import dev.devshastra.catalog.ProjectRepository;
@@ -49,14 +53,16 @@ public class ContentExporter {
     private final QuestionRepository questions;
     private final ProjectRepository projects;
     private final ProjectCodeRepository projectCode;
+    private final EntryRepository entries;
 
     public ContentExporter(SectionRepository sections, TopicRepository topics, QuestionRepository questions,
-            ProjectRepository projects, ProjectCodeRepository projectCode) {
+            ProjectRepository projects, ProjectCodeRepository projectCode, EntryRepository entries) {
         this.sections = sections;
         this.topics = topics;
         this.questions = questions;
         this.projects = projects;
         this.projectCode = projectCode;
+        this.entries = entries;
     }
 
     @Transactional(readOnly = true)
@@ -90,6 +96,7 @@ public class ContentExporter {
             for (Project p : projects.findAllByOrderByTitleAsc()) {
                 String dir = "content/projects/" + p.getSlug() + "/";
                 ProjectFile file = new ProjectFile(p.getTitle(), p.getSummary(),
+                        p.getKind() == ProjectKind.PROJECT ? null : p.getKind().name().toLowerCase(Locale.ROOT),
                         p.getLevel().name().toLowerCase(Locale.ROOT), p.getStatus().name().toLowerCase(Locale.ROOT),
                         p.getSectionSlug(), List.copyOf(p.getRelatedTopics()), List.copyOf(p.getTags()),
                         List.copyOf(p.getStack()), p.getScaleTarget());
@@ -100,6 +107,15 @@ public class ContentExporter {
                         put(zip, dir + "code/" + entry.getKey(), entry.getValue());
                     }
                 });
+            }
+            for (Entry e : entries.findAllByOrderByKindAscTitleAsc()) {
+                String dir = "content/library/" + e.path() + "/";
+                EntryFile file = new EntryFile(e.getTitle(), e.getSummary(),
+                        e.getStatus().name().toLowerCase(Locale.ROOT), e.getSectionSlug(),
+                        List.copyOf(e.getRelatedTopics()), List.copyOf(e.getTags()),
+                        e.getDocs().stream().map(d -> new DocFile(d.getTitle(), d.getUrl())).toList());
+                put(zip, dir + "entry.yaml", yaml.writeValueAsString(file));
+                put(zip, dir + "body.mdx", e.getBodyMdx() + "\n");
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);

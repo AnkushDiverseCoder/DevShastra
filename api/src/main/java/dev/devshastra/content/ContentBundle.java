@@ -3,11 +3,13 @@ package dev.devshastra.content;
 import java.util.List;
 
 import dev.devshastra.catalog.ContentStatus;
+import dev.devshastra.catalog.EntryKind;
+import dev.devshastra.catalog.ProjectKind;
 import dev.devshastra.catalog.Level;
 import dev.devshastra.catalog.QuestionType;
 
 /** Content parsed and validated from the content folder, ready to store. */
-public record ContentBundle(List<SectionData> sections, List<ProjectData> projects) {
+public record ContentBundle(List<SectionData> sections, List<ProjectData> projects, List<EntryData> entries) {
 
     public record SectionData(String slug, String title, String tagline, String icon, List<TopicData> topics) {
     }
@@ -25,7 +27,13 @@ public record ContentBundle(List<SectionData> sections, List<ProjectData> projec
             String docsUrl, List<String> tags) {
     }
 
-    public record ProjectData(String slug, String title, String summary, Level level, ContentStatus status,
+    public record EntryData(EntryKind kind, String slug, String title, String summary, String sectionSlug,
+            ContentStatus status, String bodyMdx, List<String> relatedTopics, List<String> tags,
+            List<DocData> docs) {
+    }
+
+    public record ProjectData(String slug, String title, String summary, ProjectKind kind, Level level,
+            ContentStatus status,
             String sectionSlug, List<String> relatedTopics, List<String> tags, List<String> stack,
             String scaleTarget, String readmeMdx, byte[] codeZip) {
     }

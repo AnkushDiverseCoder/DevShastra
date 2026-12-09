@@ -18,9 +18,13 @@ import com.fasterxml.jackson.annotation.JsonProperty;
  *     cheatsheet.mdx                   optional for drafts
  *     questions.yaml                   list of QuestionFile
  *   projects/lru-cache/
- *     project.yaml                     ProjectFile
+ *     project.yaml                     ProjectFile (kind: project | template)
  *     README.mdx                       required
  *     code/                            the project's source, zipped on import
+ *   library/
+ *     compare/arraylist-vs-linkedlist/  one folder per entry; kinds: compare, errors, internals, breakdowns
+ *       entry.yaml                     EntryFile
+ *       body.mdx                       required
  * </pre>
  */
 public final class ContentFiles {
@@ -47,7 +51,12 @@ public final class ContentFiles {
     }
 
     @JsonInclude(JsonInclude.Include.NON_EMPTY)
-    public record ProjectFile(String title, String summary, String level, String status, String section,
-            List<String> topics, List<String> tags, List<String> stack, String scaleTarget) {
+    public record ProjectFile(String title, String summary, String kind, String level, String status,
+            String section, List<String> topics, List<String> tags, List<String> stack, String scaleTarget) {
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_EMPTY)
+    public record EntryFile(String title, String summary, String status, String section, List<String> topics,
+            List<String> tags, List<DocFile> docs) {
     }
 }

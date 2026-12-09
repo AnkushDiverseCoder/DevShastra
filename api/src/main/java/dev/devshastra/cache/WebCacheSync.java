@@ -16,6 +16,7 @@ import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
 import org.springframework.web.client.RestClient;
 
+import dev.devshastra.catalog.EntryKind;
 import dev.devshastra.config.DevShastraProperties;
 import dev.devshastra.publicapi.CatalogService;
 import dev.devshastra.publicapi.PublicDtos.Sitemap;
@@ -96,6 +97,14 @@ public class WebCacheSync {
             paths.add("/" + t.sectionSlug() + "/" + t.slug() + "/cheatsheet");
         });
         map.projects().forEach(p -> paths.add("/projects/" + p));
+        paths.add("/templates");
+        paths.add("/library");
+        paths.add("/map");
+        paths.add("/tricky-code");
+        for (EntryKind k : EntryKind.values()) {
+            paths.add("/" + k.path());
+        }
+        map.entries().forEach(e -> paths.add("/" + e));
         return paths;
     }
 }

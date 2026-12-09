@@ -10,7 +10,7 @@ import dev.devshastra.catalog.ContentStatus;
 import dev.devshastra.publicapi.PublicDtos.SearchHit;
 
 /**
- * Full-text search over topics, questions and projects using PostgreSQL tsvector columns and
+ * Full-text search over topics, questions, projects and library entries using PostgreSQL tsvector columns and
  * GIN indexes. Matches in snippets are wrapped in « and » so the client can highlight them
  * without rendering any HTML.
  */
@@ -43,6 +43,14 @@ public class SearchService {
                        ts_rank(p.search, q.query) * 1.2
                 from project p, q
                 where p.search @@ q.query and p.status in (:statuses)
+              union all
+                select case e.kind when 'COMPARE' then 'compare' when 'ERROR' then 'errors'
+                            when 'INTERNALS' then 'internals' else 'breakdowns' end, e.title,
+                       ts_headline('english', e.summary, q.query, :opts),
+                       null, null, e.slug,
+                       ts_rank(e.search, q.query) * 1.3
+                from entry e, q
+                where e.search @@ q.query and e.status in (:statuses)
             ) hits
             order by rank desc, title
             limit :limit

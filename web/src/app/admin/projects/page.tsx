@@ -26,6 +26,7 @@ export default function AdminProjects() {
           title: String(f.get("title")).trim(),
           summary: "",
           level: String(f.get("level")),
+          kind: String(f.get("kind")),
           sectionSlug: null,
           relatedTopics: [],
           tags: [],
@@ -67,6 +68,12 @@ export default function AdminProjects() {
               <option>ADVANCED</option>
             </select>
           </Field>
+          <Field label="Kind">
+            <select name="kind" className="select w-full" defaultValue="PROJECT">
+              <option value="PROJECT">Mini project</option>
+              <option value="TEMPLATE">Starter template</option>
+            </select>
+          </Field>
           <div className="wide">
             <ErrorBox error={createError} />
           </div>
@@ -99,7 +106,10 @@ export default function AdminProjects() {
                       <Link href={`/admin/projects/${p.id}`} className="font-semibold hover:text-[var(--saffron)]">
                         {p.title}
                       </Link>
-                      <div className="text-xs text-muted">/projects/{p.slug}</div>
+                      <div className="text-xs text-muted">
+                        /projects/{p.slug}
+                        {p.kind === "TEMPLATE" ? " · starter template" : ""}
+                      </div>
                     </td>
                     <td>
                       <StatusBadge status={p.status} />

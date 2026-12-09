@@ -16,6 +16,7 @@ export default function AdminDashboard() {
     ["Draft topics", data.draftTopics],
     ["Questions", data.questions],
     ["Projects published", `${data.publishedProjects} / ${data.projects}`],
+    ["Library entries published", `${data.publishedEntries} / ${data.entries}`],
   ];
 
   return (

@@ -21,7 +21,7 @@ export type TopicSummary = {
   questionCounts: LevelCounts;
 };
 
-export type SectionDetail = Omit<SectionSummary, "topicCount"> & { topics: TopicSummary[] };
+export type SectionDetail = Omit<SectionSummary, "topicCount"> & { topics: TopicSummary[]; library: EntrySummary[] };
 
 export type TopicRef = { sectionSlug: string; slug: string; title: string };
 export type DocLink = { title: string; url: string };
@@ -36,6 +36,7 @@ export type ProjectSummary = {
   tags: string[];
   stack: string[];
   hasCode: boolean;
+  kind: "PROJECT" | "TEMPLATE";
 };
 
 export type TopicDetail = {
@@ -56,6 +57,7 @@ export type TopicDetail = {
   questionCounts: LevelCounts;
   projects: ProjectSummary[];
   updatedAt: string;
+  library: EntrySummary[];
 };
 
 export type Cheatsheet = {
@@ -94,10 +96,46 @@ export type ProjectDetail = Omit<ProjectSummary, "hasCode"> & {
   updatedAt: string;
 };
 
-export type Sitemap = { sections: string[]; topics: TopicRef[]; projects: string[] };
+/** entries are paths like "errors/lazy-initialization-exception". */
+export type Sitemap = { sections: string[]; topics: TopicRef[]; projects: string[]; entries: string[] };
+
+export const ENTRY_KINDS = ["compare", "errors", "internals", "breakdowns"] as const;
+export type EntryKind = (typeof ENTRY_KINDS)[number];
+
+export type EntrySummary = {
+  kind: EntryKind;
+  slug: string;
+  title: string;
+  summary: string;
+  sectionSlug: string | null;
+  status: "DRAFT" | "PUBLISHED";
+  tags: string[];
+};
+
+export type EntryDetail = EntrySummary & {
+  kindLabel: string;
+  bodyMdx: string;
+  docs: DocLink[];
+  relatedTopics: TopicRef[];
+  updatedAt: string;
+};
+
+export type LibraryKind = { kind: EntryKind; label: string; count: number };
+export type LibraryList = { kind: EntryKind; label: string; entries: EntrySummary[] };
+
+export type TrickyQuestion = {
+  sectionSlug: string;
+  sectionTitle: string;
+  topicSlug: string;
+  topicTitle: string;
+  question: Question;
+};
+
+export type MapNode = { key: string; sectionSlug: string; sectionTitle: string; slug: string; title: string };
+export type PrerequisiteMap = { nodes: MapNode[]; edges: Array<{ from: string; to: string }> };
 
 export type SearchHit = {
-  kind: "topic" | "question" | "project";
+  kind: "topic" | "question" | "project" | EntryKind;
   title: string;
   snippet: string;
   sectionSlug: string | null;

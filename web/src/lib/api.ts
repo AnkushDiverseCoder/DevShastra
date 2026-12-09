@@ -4,6 +4,11 @@ import { cacheLife, cacheTag } from "next/cache";
 
 import type {
   Cheatsheet,
+  EntryDetail,
+  EntryKind,
+  LibraryKind,
+  LibraryList,
+  PrerequisiteMap,
   ProjectDetail,
   ProjectSummary,
   Question,
@@ -11,7 +16,9 @@ import type {
   SectionSummary,
   Sitemap,
   TopicDetail,
+  TrickyQuestion,
 } from "./types";
+import { ENTRY_KINDS } from "./types";
 
 /**
  * Data layer for public pages. Every function is cached with the longest lifetime and tagged,
@@ -19,7 +26,7 @@ import type {
  * something (the API then calls /internal/revalidate with the matching tags).
  *
  * Tags: "content" (everything), "sections", "section:<slug>", "topic:<section>/<topic>",
- * "projects", "project:<slug>", "sitemap".
+ * "projects", "project:<slug>", "sitemap", "library:<kind>", "entry:<kind>/<slug>", "map", "tricky".
  */
 
 const API = process.env.API_INTERNAL_URL ?? "http://localhost:8080";
@@ -94,7 +101,42 @@ export async function getSitemap() {
   "use cache";
   cacheLife("max");
   cacheTag("content", "sitemap");
-  return (await get<Sitemap>("/api/sitemap")) ?? { sections: [], topics: [], projects: [] };
+  return (await get<Sitemap>("/api/sitemap")) ?? { sections: [], topics: [], projects: [], entries: [] };
+}
+
+export async function getLibraryKinds() {
+  "use cache";
+  cacheLife("max");
+  cacheTag("content", ...ENTRY_KINDS.map((k) => `library:${k}`));
+  return (await get<LibraryKind[]>("/api/library")) ?? [];
+}
+
+export async function getLibrary(kind: EntryKind) {
+  "use cache";
+  cacheLife("max");
+  cacheTag("content", `library:${kind}`);
+  return get<LibraryList>(`/api/library/${kind}`);
+}
+
+export async function getEntry(kind: EntryKind, slug: string) {
+  "use cache";
+  cacheLife("max");
+  cacheTag("content", `entry:${kind}/${slug}`);
+  return get<EntryDetail>(`/api/library/${kind}/${encodeURIComponent(slug)}`);
+}
+
+export async function getTrickyCode() {
+  "use cache";
+  cacheLife("max");
+  cacheTag("content", "tricky");
+  return (await get<TrickyQuestion[]>("/api/tricky-code")) ?? [];
+}
+
+export async function getPrerequisiteMap() {
+  "use cache";
+  cacheLife("max");
+  cacheTag("content", "map");
+  return (await get<PrerequisiteMap>("/api/map")) ?? { nodes: [], edges: [] };
 }
 
 /** Placeholder param used when the API is unreachable at build time (see Next.js docs on empty generateStaticParams). */

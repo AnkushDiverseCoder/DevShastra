@@ -10,6 +10,11 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import dev.devshastra.publicapi.PublicDtos.EntryDetail;
+import dev.devshastra.publicapi.PublicDtos.LibraryKind;
+import dev.devshastra.publicapi.PublicDtos.LibraryList;
+import dev.devshastra.publicapi.PublicDtos.PrerequisiteMap;
+import dev.devshastra.publicapi.PublicDtos.TrickyQuestion;
 import dev.devshastra.publicapi.PublicDtos.Cheatsheet;
 import dev.devshastra.publicapi.PublicDtos.ProjectDetail;
 import dev.devshastra.publicapi.PublicDtos.ProjectSummary;
@@ -66,6 +71,31 @@ public class PublicController {
     @GetMapping("/projects/{slug}")
     ProjectDetail project(@PathVariable String slug) {
         return catalog.getProject(slug);
+    }
+
+    @GetMapping("/library")
+    List<LibraryKind> libraryKinds() {
+        return catalog.libraryKinds();
+    }
+
+    @GetMapping("/library/{kind}")
+    LibraryList library(@PathVariable String kind) {
+        return catalog.library(kind);
+    }
+
+    @GetMapping("/library/{kind}/{slug}")
+    EntryDetail entry(@PathVariable String kind, @PathVariable String slug) {
+        return catalog.entry(kind, slug);
+    }
+
+    @GetMapping("/tricky-code")
+    List<TrickyQuestion> trickyCode() {
+        return catalog.trickyCode();
+    }
+
+    @GetMapping("/map")
+    PrerequisiteMap prerequisiteMap() {
+        return catalog.prerequisiteMap();
     }
 
     @GetMapping("/sitemap")

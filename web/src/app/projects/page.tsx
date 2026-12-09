@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 
+import { ProjectGrid } from "@/components/ProjectGrid";
 import { getProjects } from "@/lib/api";
 
 export const metadata: Metadata = {
@@ -9,7 +10,7 @@ export const metadata: Metadata = {
 };
 
 export default async function ProjectsPage() {
-  const projects = await getProjects();
+  const projects = (await getProjects()).filter((p) => p.kind !== "TEMPLATE");
   return (
     <div className="container-ds py-10">
       <nav className="breadcrumbs" aria-label="Breadcrumb">
@@ -23,27 +24,7 @@ export default async function ProjectsPage() {
       {projects.length === 0 ? (
         <p className="mt-8 text-muted">Projects are being written.</p>
       ) : (
-        <ul className="mt-8 grid gap-4 sm:grid-cols-2">
-          {projects.map((p) => (
-            <li key={p.slug}>
-              <Link href={`/projects/${p.slug}`} className="project-card h-full" prefetch>
-                <span className="flex flex-wrap items-center gap-2">
-                  <span className={`badge badge-${p.level.toLowerCase()}`}>{p.level.toLowerCase()}</span>
-                  {p.status === "DRAFT" ? <span className="badge badge-draft">Draft</span> : null}
-                </span>
-                <span className="project-title">{p.title}</span>
-                <span className="text-sm text-muted">{p.summary}</span>
-                <span className="mt-auto flex flex-wrap gap-1.5 pt-3">
-                  {p.stack.map((s) => (
-                    <span key={s} className="chip">
-                      {s}
-                    </span>
-                  ))}
-                </span>
-              </Link>
-            </li>
-          ))}
-        </ul>
+        <ProjectGrid projects={projects} />
       )}
     </div>
   );

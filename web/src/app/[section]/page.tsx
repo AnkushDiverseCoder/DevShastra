@@ -4,6 +4,7 @@ import { notFound } from "next/navigation";
 import { Suspense } from "react";
 
 import { ProgressBar, StatusDot } from "@/components/progress/Progress";
+import { RelatedEntries } from "@/components/library/Library";
 import { SectionIcon } from "@/components/SectionIcon";
 import { Skeleton } from "@/components/Skeleton";
 import { getSection, getSections, PLACEHOLDER } from "@/lib/api";
@@ -85,6 +86,8 @@ async function SectionView({ params }: Pick<PageProps<"/[section]">, "params">) 
           </ol>
         </>
       )}
+
+      <RelatedEntries entries={section.library ?? []} title="From the library" id="section-library" />
     </div>
   );
 }

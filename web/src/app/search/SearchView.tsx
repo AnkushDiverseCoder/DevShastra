@@ -18,6 +18,7 @@ function Highlight({ text }: { text: string }) {
 
 function href(hit: SearchHit) {
   if (hit.kind === "project") return `/projects/${hit.key}`;
+  if (hit.kind !== "topic" && hit.kind !== "question") return `/${hit.kind}/${hit.key}`;
   const base = `/${hit.sectionSlug}/${hit.topicSlug}`;
   return hit.kind === "question" ? `${base}#q-${hit.key}` : base;
 }

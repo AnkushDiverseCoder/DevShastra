@@ -72,6 +72,19 @@ Each topic is a folder `content/<section>/<NN-topic-slug>/` with:
 
 A topic can be published only when it is complete. The API checks this on import and on every save.
 
+### Library entries
+
+Cross-cutting reference pages live in `content/library/<kind>/<slug>/` with `entry.yaml` (title, summary, status, optional section, related topics, tags, official docs links) and `body.mdx`. Each kind has a fixed format, and an entry can be published only when its body has every required `##` section:
+
+| Kind (URL) | Required sections |
+|---|---|
+| `compare` (X vs Y) | At a glance · When to use which |
+| `errors` (error encyclopedia) | What it means · Why it happens · How to fix it · How to prevent it |
+| `internals` (under the hood) | The big picture · Step by step, plus at least one ```mermaid diagram |
+| `breakdowns` (system design) | Problem and myths · Requirements · Capacity estimation · Data model · API design · Architecture · Deep dives · Trade-offs and interview tips · Summary |
+
+Starter templates are projects with `kind: template` in `project.yaml`; they are listed on `/templates`. The tricky-code page (`/tricky-code`) collects every output question, and the prerequisite map (`/map`) is built from each topic's prerequisites, so neither needs its own content.
+
 ## License
 
 [MIT](LICENSE): free to use, change and share, including in commercial projects, as long as the copyright notice is kept.

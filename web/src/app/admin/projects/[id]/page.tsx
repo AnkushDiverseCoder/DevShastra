@@ -14,6 +14,7 @@ type Draft = {
   title: string;
   summary: string;
   level: string;
+  kind: string;
   sectionSlug: string;
   relatedTopics: string;
   tags: string;
@@ -27,6 +28,7 @@ const toDraft = (p: AdminProject): Draft => ({
   title: p.title,
   summary: p.summary,
   level: p.level,
+  kind: p.kind,
   sectionSlug: p.sectionSlug ?? "",
   relatedTopics: p.relatedTopics.join(", "),
   tags: p.tags.join(", "),
@@ -179,6 +181,12 @@ function ProjectEditor({ project, onSaved }: { project: AdminProject; onSaved: (
             <option>MEDIUM</option>
             <option>HARD</option>
             <option>ADVANCED</option>
+          </select>
+        </Field>
+        <Field label="Kind" hint="templates are listed on /templates">
+          <select className="select w-full" value={draft.kind} onChange={(e) => set("kind", e.target.value)}>
+            <option value="PROJECT">Mini project</option>
+            <option value="TEMPLATE">Starter template</option>
           </select>
         </Field>
         <Field label="Section slug" hint="optional, e.g. java-core">

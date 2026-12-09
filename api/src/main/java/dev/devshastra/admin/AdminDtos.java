@@ -104,19 +104,47 @@ public final class AdminDtos {
             List<@NotBlank @Size(max = 60) String> stack,
             @Size(max = 300) String scaleTarget,
             String readmeMdx,
+            String kind,
             Long version) {
     }
 
     public record AdminProject(Long id, String slug, String title, String summary, String level, String status,
             String sectionSlug, List<String> relatedTopics, List<String> tags, List<String> stack,
             String scaleTarget, String readmeMdx, long codeSizeBytes, String codeSha256, List<String> issues,
-            long version, Instant updatedAt) {
+            long version, Instant updatedAt, String kind) {
+    }
+
+    // ---- Library entries ----
+
+    public record EntryForm(
+            @NotBlank String kind,
+            @NotBlank @Pattern(regexp = Slugs.REGEX, message = "lowercase words joined by hyphens") @Size(max = 120) String slug,
+            @NotBlank @Size(max = 200) String title,
+            @Size(max = 600) String summary,
+            @Size(max = 80) String sectionSlug,
+            String bodyMdx,
+            List<@Pattern(regexp = Slugs.TOPIC_KEY_REGEX, message = "use section-slug/topic-slug") String> relatedTopics,
+            List<@NotBlank @Size(max = 40) String> tags,
+            List<@Valid DocLinkForm> docs,
+            Long version) {
+    }
+
+    /** kind is the URL segment (compare, errors, internals, breakdowns). */
+    public record AdminEntry(Long id, String kind, String kindLabel, String slug, String title, String summary,
+            String sectionSlug, String status, String bodyMdx, List<String> relatedTopics, List<String> tags,
+            List<DocLinkForm> docs, List<String> requiredHeadings, List<String> issues, long version,
+            Instant updatedAt) {
+    }
+
+    public record AdminEntrySummary(Long id, String kind, String slug, String title, String status,
+            List<String> issues, Instant updatedAt) {
     }
 
     // ---- Dashboard ----
 
     public record Overview(long sections, long topics, long publishedTopics, long draftTopics, long questions,
-            long projects, long publishedProjects, List<AdminTopicIssue> topicsNeedingWork) {
+            long projects, long publishedProjects, List<AdminTopicIssue> topicsNeedingWork, long entries,
+            long publishedEntries) {
     }
 
     public record AdminTopicIssue(Long id, String sectionSlug, String slug, String title, String status,

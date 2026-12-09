@@ -43,7 +43,11 @@ async function ProjectView({ params }: Pick<Props, "params">) {
   return (
     <div className="container-ds py-10">
       <nav className="breadcrumbs" aria-label="Breadcrumb">
-        <Link href="/">Home</Link> <span aria-hidden>›</span> <Link href="/projects">Projects</Link>{" "}
+        <Link href="/">Home</Link> <span aria-hidden>›</span> {project.kind === "TEMPLATE" ? (
+          <Link href="/templates">Starter templates</Link>
+        ) : (
+          <Link href="/projects">Projects</Link>
+        )}{" "}
         <span aria-hidden>›</span> <span>{project.title}</span>
       </nav>
       <div className="topic-layout mt-6">

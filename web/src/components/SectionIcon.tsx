@@ -4,13 +4,16 @@ import {
   Box,
   Braces,
   Briefcase,
+  Bug,
   Cloud,
   Coffee,
+  Cog,
   GitGraph,
   Layers,
   type LucideIcon,
   Network,
   Rocket,
+  Scale,
   Shapes,
   Terminal,
 } from "lucide-react";
@@ -29,6 +32,9 @@ const ICONS: Record<string, LucideIcon> = {
   rocket: Rocket,
   briefcase: Briefcase,
   book: BookOpen,
+  scale: Scale,
+  bug: Bug,
+  cog: Cog,
 };
 
 /** Maps the section's icon name (set in the admin console) to an icon. Unknown names fall back to a book. */
