@@ -1,0 +1,70 @@
+## The problem
+
+Your service calls something slow (a database, another API) for the same keys again and again. You want a small in-memory cache that:
+
+- never grows past a fixed size (no memory leaks),
+- evicts the **least recently used** entry when full,
+- works correctly with many request threads at once,
+- stays fast under contention,
+- tells you its hit rate so you know it's actually helping.
+
+## Build it yourself first
+
+Hints:
+
+1. `LinkedHashMap` with `accessOrder = true` keeps entries in LRU order, and `removeEldestEntry` makes eviction easy.
+2. `LinkedHashMap` is not thread-safe. Even `get` changes it (it moves the entry to the end).
+3. One lock around one map works, but every thread waits for that lock. How can you split the cache so threads rarely block each other?
+
+## Compare: typical vs production
+
+| Concern | Typical solution | This solution |
+|---|---|---|
+| Thread safety | `Collections.synchronizedMap(new LinkedHashMap<>(…))` | Lock **striping**: N independent segments, each with its own lock |
+| Contention | Every thread queues on one lock | Threads only contend when keys hash to the same segment |
+| Size bound | Often unbounded `HashMap` | Hard bound: capacity split across segments |
+| Loading values | `get` then `put` (two threads load the same key) | `computeIfAbsent` loads each key once per segment |
+| Null handling | Allowed, ambiguous ("absent" or "null value"?) | Rejected with a clear exception |
+| Observability | None | Hit, miss, eviction counters with `LongAdder` |
+| Trade-off | Exact global LRU | LRU **per segment** (approximate globally). The standard trade made by production caches. |
+
+## Design
+
+```mermaid
+flowchart LR
+  K["key"] --> H["spread(hashCode)"]
+  H --> S0["segment 0<br/>lock + LinkedHashMap"]
+  H --> S1["segment 1<br/>lock + LinkedHashMap"]
+  H --> Sn["segment n-1<br/>lock + LinkedHashMap"]
+```
+
+- **Segments**: a power of two (default: the next power of two ≥ 4 × CPU cores), so the segment index is a cheap bit mask.
+- **Hash spreading**: `h ^ (h >>> 16)` mixes the high bits in, as `HashMap` does, so poor `hashCode()` values still spread across segments.
+- **Capacity**: split evenly; each segment evicts its own eldest entry.
+- **Stats**: `LongAdder` counters scale better than `AtomicLong` when many threads update them.
+
+## Scaling to 1M
+
+- **Throughput**: each operation is a hash, a lock on one segment and a `LinkedHashMap` operation (O(1)). With 64 segments, contention is low even with hundreds of threads. The `ThroughputTest` in the project checks millions of operations across many threads.
+- **Memory**: bounded by `capacity`. Each entry costs roughly 40–60 bytes of map overhead plus your key and value.
+- **When to go further**: when you need a better hit rate than LRU (W-TinyLFU), time-based expiry, or async refresh, use Caffeine. When the cache must be shared by several service instances, use Redis.
+
+## Self-review checklist
+
+- [ ] Is `get` safe to call from many threads while others `put`?
+- [ ] Can the cache ever exceed its capacity, even for a moment?
+- [ ] Does `computeIfAbsent` call the loader only once for the same key?
+- [ ] What happens if the loader throws or returns `null`?
+- [ ] Are the stats exact? (They are eventually consistent: `LongAdder.sum()` is not a snapshot.)
+
+## Plug it in
+
+Copy `ConcurrentLruCache.java` and `CacheStats.java` into your project (they have no dependencies), then:
+
+```java
+var users = new ConcurrentLruCache<Long, UserDto>(10_000);
+
+UserDto user = users.computeIfAbsent(id, userRepository::loadDto);
+
+log.info("user cache: {}", users.stats()); // hits, misses, hit rate, evictions
+```

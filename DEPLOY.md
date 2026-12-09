@@ -1,0 +1,110 @@
+# Deploying DevShastra on Dokploy
+
+DevShastra runs as **two Dokploy Applications from the same GitHub repository**, plus a Dokploy **PostgreSQL** database.
+
+```
+Browser ──HTTPS──▶ web (Next.js, public domain) ──/api/* proxy──▶ api (Spring Boot, no domain) ──▶ PostgreSQL
+                    ▲                                                │
+                    └──────── /internal/revalidate (secret) ◀────────┘  after every admin save
+```
+
+- Only **web** gets a domain. The API is reached through web's `/api/*` proxy on Dokploy's internal network.
+- Every page is served from the Next.js cache. When you save something in the admin console, the API tells web which pages changed and requests them again, so the live site updates in under a second.
+
+## What you need
+
+- A server with Dokploy installed, and a domain pointing at it (an `A` record).
+- This repository on GitHub, connected to Dokploy (Settings → Git → GitHub).
+- Three secrets. Generate each one with `openssl rand -base64 48`:
+  - an admin password (at least 12 characters, you will type it to sign in),
+  - `DEVSHASTRA_JWT_SECRET` (at least 32 characters),
+  - `REVALIDATE_SECRET` (at least 32 characters, the **same value** in api and web).
+
+## 1. Create the project and database
+
+1. **Projects → Create Project** → name it `devshastra`.
+2. In the project: **Create Service → Database → PostgreSQL**.
+   - Database name `devshastra`, user `devshastra`, a strong password. Version 17.
+   - Deploy it. On its page, copy the **Internal Host** (looks like `devshastra-db-ab12cd`).
+   - Optional but recommended: **Backups** tab → schedule daily backups to S3.
+
+## 2. Create the `api` application
+
+**Create Service → Application** → name `api`.
+
+| Tab | Setting | Value |
+|---|---|---|
+| General → Provider | GitHub | this repo, branch `main` |
+| General → Build Type | Dockerfile | |
+| | Docker File | `api/Dockerfile` |
+| | Docker Context Path | `.` |
+| Environment | see below | |
+| Domains | **none** | the API stays private |
+
+Environment:
+
+```env
+DB_URL=jdbc:postgresql://<postgres internal host>:5432/devshastra
+DB_USER=devshastra
+DB_PASSWORD=<postgres password>
+DEVSHASTRA_ADMIN_USERNAME=admin
+DEVSHASTRA_ADMIN_PASSWORD=<admin password>
+DEVSHASTRA_JWT_SECRET=<secret>
+REVALIDATE_SECRET=<secret shared with web>
+WEB_INTERNAL_URL=http://<web app name>:3000
+SHOW_DRAFTS=false
+```
+
+`<web app name>` is the **App Name** Dokploy shows on the web application's General tab (for example `devshastra-web-x1y2z3`). Create the web application first if you want to copy it, or fill it in afterwards and redeploy the API.
+
+Deploy. On the first start the API creates the tables (Flyway) and, because the database is empty, imports the `content/` folder from the repository.
+
+## 3. Create the `web` application
+
+**Create Service → Application** → name `web`.
+
+| Tab | Setting | Value |
+|---|---|---|
+| General → Provider | GitHub | same repo, branch `main` |
+| General → Build Type | Dockerfile | |
+| | Docker File | `web/Dockerfile` |
+| | Docker Context Path | `web` |
+| Environment | see below | |
+| Domains | your domain | container port **3000**, HTTPS on, certificate Let's Encrypt |
+
+Environment:
+
+```env
+API_INTERNAL_URL=http://<api app name>:8080
+REVALIDATE_SECRET=<same secret as the api>
+SITE_URL=https://<your domain>
+```
+
+Deploy. In the logs you should see:
+
+```
+[devshastra] cache filled on start-up: N pages
+```
+
+The image is built without the API (Dokploy builds cannot reach it), so on start-up web fetches everything once and caches it. It retries until the API is up, so the start order does not matter.
+
+## 4. Check it
+
+- `https://<your domain>/` shows the 12 sections.
+- `https://<your domain>/admin` → sign in with the admin username and password.
+- Edit a section's tagline, save, and reload the home page: the change is there.
+
+## Day-to-day
+
+- **Writing content:** use the admin console. Drafts stay hidden until a topic passes the quality rules (lesson, cheat sheet, docs link, exactly 15 Medium / 20 Hard / 15 Advanced questions).
+- **Back up content to git:** Admin → Import / export → *Download content ZIP*, unzip it over `content/`, commit. The database is the source of truth; git is your readable backup and history.
+- **Load content from git:** commit to `content/`, redeploy the API, then Admin → Import / export → *Replace all content*. This replaces everything in the database, so export first if you edited anything in the admin console.
+- **Auto deploy:** turn on *Autodeploy* for both applications so a push to `main` redeploys them.
+- **After deploying a new web version:** nothing to do; the start-up fill rebuilds the cache. *Refresh all pages* in the admin console does the same on demand.
+
+## Notes
+
+- Run **one replica** of web. The page cache is kept in each web container; several replicas would need a shared cache handler (Redis) so a save refreshes all of them.
+- The API needs about 512 MB of memory, web about 256 MB.
+- `/internal/revalidate` only accepts requests with the right `REVALIDATE_SECRET`. Admin sign-in is limited to 5 failed attempts per 15 minutes per IP.
+- If you lose the admin password, set a new `DEVSHASTRA_ADMIN_PASSWORD` in the API's environment and redeploy.

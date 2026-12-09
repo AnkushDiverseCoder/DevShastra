@@ -1,0 +1,314 @@
+# Draft: 12 of 50 questions (target 15 Medium / 20 Hard / 15 Advanced).
+
+- id: jdk-jre-jvm
+  level: medium
+  type: concept
+  question: What is the difference between the JDK, the JRE and the JVM, and which one should a production Docker image contain?
+  short: The JVM runs bytecode, the JRE adds the core libraries, the JDK adds build tools. Production needs only a runtime, ideally a small one built with jlink.
+  answer: |
+    - **JVM**: the virtual machine that loads, verifies and executes bytecode (interpreter + JIT + garbage collector).
+    - **JRE**: the JVM plus the standard class libraries. Since Java 11 vendors no longer ship a separate JRE download; the concept lives on as "a runtime image".
+    - **JDK**: the runtime plus development tools such as `javac`, `jar`, `javap`, `jshell`, `jlink` and `jdeps`.
+
+    A production container only runs code, so it does not need `javac`. Use a JRE-style base image, or build a custom runtime with `jlink` that contains only the modules your app needs. This makes images smaller and removes tools an attacker could use.
+  code: |
+    # Find the modules your app needs, then build a minimal runtime
+    jdeps --ignore-missing-deps --print-module-deps --multi-release 21 app.jar
+    jlink --add-modules java.base,java.logging,java.sql \
+          --strip-debug --no-man-pages --no-header-files \
+          --output /opt/java-runtime
+  codeLang: bash
+  followUps:
+    - What does jdeps report for a Spring Boot fat jar, and why might you need --ignore-missing-deps?
+    - Why can a jlink runtime break code that uses reflection on a module you left out?
+  mistakes:
+    - Saying the JVM compiles Java source. javac does that; the JVM runs bytecode.
+    - Shipping a full JDK image to production "just in case".
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/jlink.html
+  tags: [jdk, jlink, docker]
+
+- id: platform-independence
+  level: medium
+  type: concept
+  question: Java is called platform independent, yet you download a different JDK for Linux, macOS and Windows. Explain.
+  short: Bytecode is platform independent; the JVM that runs it is platform specific. You compile once and run the same .class files on any JVM.
+  answer: |
+    `javac` produces bytecode defined by the JVM specification, not machine code for a CPU. Every JVM implementation understands the same bytecode, but each one is built for a specific operating system and CPU because it must eventually execute native instructions and call that OS.
+
+    So the **program** is portable and the **JVM** is not. Native libraries called through JNI or the Foreign Function & Memory API are the exception: those must be built per platform.
+  followUps:
+    - What happens to portability when a library uses JNI?
+    - Is a GraalVM native image platform independent?
+  mistakes:
+    - Claiming Java needs no platform-specific software at all.
+  docs: https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-1.html
+  tags: [jvm, bytecode]
+
+- id: unsupported-class-version
+  level: medium
+  type: debug
+  question: |
+    A deployment fails with:
+    `UnsupportedClassVersionError: com/app/Main has been compiled by a more recent version of the Java Runtime (class file version 65.0), this version of the Java Runtime only recognizes class file versions up to 61.0`.
+    What happened and how do you fix it?
+  short: The code was compiled for Java 21 (65) but runs on Java 17 (61). Run it on Java 21, or compile with --release 17.
+  answer: |
+    Every class file stores a major version. 61 is Java 17 and 65 is Java 21. A JVM can run class files up to its own version, never newer ones.
+
+    Fixes:
+    1. Upgrade the runtime (for example the Docker base image) to Java 21.
+    2. Or build for the older target: `javac --release 17` (in Maven, `<maven.compiler.release>17</maven.compiler.release>`). `--release` also stops you from using Java 21 APIs that don't exist on 17, which `-source`/`-target` alone does not.
+  code: |
+    <properties>
+      <maven.compiler.release>17</maven.compiler.release>
+    </properties>
+  codeLang: xml
+  followUps:
+    - Why is -source 17 -target 17 not enough when compiling on JDK 21?
+  mistakes:
+    - Thinking a newer JVM can't run older class files. It can.
+  docs: https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-4.html#jvms-4.1
+  tags: [bytecode, maven, versions]
+
+- id: javap-string-concat
+  level: medium
+  type: internals
+  question: What bytecode does `String s = "id=" + id;` compile to on Java 9 and later, and why did it change from Java 8?
+  short: Java 9+ emits an invokedynamic call to StringConcatFactory.makeConcatWithConstants. Java 8 emitted a StringBuilder chain. The JVM can now choose the best strategy at runtime.
+  answer: |
+    Up to Java 8, `javac` turned string `+` into `new StringBuilder().append(...).append(...).toString()` directly in the bytecode.
+
+    Since Java 9 (JEP 280), `javac` emits a single `invokedynamic` instruction bootstrapped by `java.lang.invoke.StringConcatFactory`. The concatenation strategy is chosen by the JVM at runtime, so it can be improved in later JDKs without recompiling your code, and it allocates less.
+
+    You can check this yourself with `javap -c`.
+  code: |
+    // javac Demo.java && javap -c Demo
+    //   aload_1
+    //   invokedynamic #7,  0  // InvokeDynamic #0:makeConcatWithConstants:(Ljava/lang/String;)Ljava/lang/String;
+    public class Demo {
+        String label(String id) {
+            return "id=" + id;
+        }
+    }
+  codeLang: java
+  followUps:
+    - Is StringBuilder still better inside a loop? Why?
+  mistakes:
+    - Saying string + always creates a StringBuilder on modern Java.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/invoke/StringConcatFactory.html
+  tags: [bytecode, strings, invokedynamic]
+
+- id: class-init-order
+  level: hard
+  type: output
+  question: What does this program print, and why?
+  short: "42, Parent init, 10, Child init, 5. The constant is inlined, and reading Child.x only initializes Parent because x is declared in Parent."
+  answer: |
+    1. `Child.CONST` is a compile-time constant (`static final` primitive with a constant value). `javac` copies `42` into `Main`, so no class is initialized. Prints `42`.
+    2. `Child.x` refers to a field **declared in `Parent`**. A static field access initializes only the class that declares the field (JLS §12.4.1), so only `Parent` runs its initializer. Prints `Parent init`, then `10`.
+    3. `Child.y` is declared in `Child`, so `Child` is initialized now (its superclass already is). Prints `Child init`, then `5`.
+  code: |
+    class Parent {
+        static { System.out.println("Parent init"); }
+        static int x = 10;
+    }
+
+    class Child extends Parent {
+        static { System.out.println("Child init"); }
+        static final int CONST = 42;
+        static int y = 5;
+    }
+
+    public class Main {
+        public static void main(String[] args) {
+            System.out.println(Child.CONST);
+            System.out.println(Child.x);
+            System.out.println(Child.y);
+        }
+    }
+  codeLang: java
+  followUps:
+    - What changes if CONST is declared as `static final Integer CONST = 42;`?
+    - Does `Child[] arr = new Child[3];` initialize Child?
+  mistakes:
+    - Expecting "Child init" before 10 because the code says Child.x.
+    - Forgetting that compile-time constants are inlined.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-12.html#jls-12.4.1
+  tags: [classloading, initialization]
+
+- id: parent-delegation
+  level: hard
+  type: internals
+  question: How does parent delegation work in class loading, and why can't you replace java.lang.String with your own class on the class path?
+  short: A loader asks its parent first, up to the bootstrap loader, so core classes always come from the JDK. Defining classes in java.* from any other loader is also forbidden.
+  answer: |
+    `ClassLoader.loadClass` follows this order:
+    1. Return the class if this loader already loaded it.
+    2. Otherwise ask the **parent** loader.
+    3. Only if the parent cannot find it, call `findClass` to load it yourself.
+
+    The chain is Application → Platform → Bootstrap. A request for `java.lang.String` goes all the way up and the bootstrap loader returns the real one from `java.base`, so your copy is never used.
+
+    Even if you write a custom loader that skips delegation, `defineClass` throws a `SecurityException` ("Prohibited package name") for any class in a `java.*` package unless it comes from the bootstrap loader.
+
+    Why it matters: core types stay trustworthy, and every part of the program agrees on what `String` is.
+  followUps:
+    - Which real systems deliberately break parent-first delegation, and why? (servlet containers, OSGi)
+    - What is the thread context class loader for?
+  mistakes:
+    - Thinking the first class found on the class path wins.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/ClassLoader.html
+  tags: [classloading, security]
+
+- id: classcast-same-name
+  level: hard
+  type: debug
+  question: "After a hot reload in development you see `ClassCastException: com.app.User cannot be cast to com.app.User`. How is that possible?"
+  short: The two User classes were defined by different class loaders, so they are different runtime types even though the names match.
+  answer: |
+    At runtime a class is identified by **its fully qualified name and its defining class loader**. Tools that reload code (Spring Boot DevTools, app servers, plugin systems) load your classes with a new loader on every restart.
+
+    If an object created by the old loader survives (in a cache, a static field, a session, or a library loaded by a parent loader) and is cast to `User` from the new loader, the cast fails.
+
+    Fixes: don't keep application objects in places that outlive a restart, keep shared libraries and their objects in one loader, or configure DevTools' restart class loader includes and excludes.
+  followUps:
+    - How does Spring Boot DevTools use two class loaders to make restarts fast?
+  mistakes:
+    - Looking for two different User classes in the source code.
+  docs: https://docs.spring.io/spring-boot/reference/using/devtools.html#using.devtools.restart.limitations
+  tags: [classloading, spring, debugging]
+
+- id: cnfe-vs-ncdfe
+  level: hard
+  type: debug
+  question: 'What is the difference between ClassNotFoundException and NoClassDefFoundError? Describe a case where you get "NoClassDefFoundError: Could not initialize class X" even though X.class is on the class path.'
+  short: CNFE is a checked exception from explicit loading by name. NCDFE is an error when a class that existed at compile time can't be loaded or initialized at runtime, for example because its static initializer failed earlier.
+  answer: |
+    - **ClassNotFoundException** (checked): thrown by `Class.forName`, `ClassLoader.loadClass` and similar when no class with that name is found. Your code asked for a class by name.
+    - **NoClassDefFoundError** (error): the JVM needed a class while linking or running code that was compiled against it, and it isn't available.
+
+    The surprising case: the first time `X` is initialized, its static initializer throws. The JVM reports `ExceptionInInitializerError` and marks `X` as **erroneous**. Every later use of `X` fails with `NoClassDefFoundError: Could not initialize class X`, even though the file is right there. The real cause is in the earlier `ExceptionInInitializerError`, so always look for the first error in the logs.
+  code: |
+    class Config {
+        static final int PORT = Integer.parseInt(System.getenv("PORT")); // NPE if PORT unset
+    }
+    // 1st use: ExceptionInInitializerError (cause: NumberFormatException/NullPointerException)
+    // 2nd use: NoClassDefFoundError: Could not initialize class Config
+  codeLang: java
+  followUps:
+    - Why is it dangerous to catch Throwable around code that triggers class initialization?
+  mistakes:
+    - Treating both as "the jar is missing".
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/NoClassDefFoundError.html
+  tags: [classloading, errors, debugging]
+
+- id: tiered-compilation
+  level: hard
+  type: internals
+  question: Explain tiered compilation in HotSpot. Why does a Java service often get faster during its first minutes in production?
+  short: Code starts in the interpreter, hot methods are compiled by C1 for quick gains, then by C2 with profile-guided optimizations. Until that happens the service is "cold".
+  answer: |
+    HotSpot combines an interpreter and two JIT compilers:
+    - **Interpreter**: no compile cost, slow execution, collects a profile (call counts, branch frequencies, receiver types).
+    - **C1** (client compiler): compiles quickly with simple optimizations. Intermediate tiers also keep profiling.
+    - **C2** (server compiler): uses the profile for aggressive optimizations such as inlining, escape analysis and loop optimizations.
+
+    A method moves up the tiers as its counters cross thresholds. Long loops can switch to compiled code mid-execution with on-stack replacement (OSR).
+
+    In production this means the first requests run slower (cold JIT, cold caches, lazy class loading). Teams handle it with warm-up traffic before joining a load balancer, readiness probes, or start-up features like CDS and the newer AOT cache.
+  followUps:
+    - What does -XX:+PrintCompilation show, and how do you read it?
+    - How do CDS archives and the Leyden AOT cache reduce start-up time?
+  mistakes:
+    - Saying the JVM compiles everything to native code at start-up.
+  docs: https://docs.oracle.com/en/java/javase/21/vm/java-hotspot-virtual-machine-performance-enhancements.html
+  tags: [jit, performance]
+
+- id: deoptimization
+  level: advanced
+  type: internals
+  question: Your service has one implementation of `PaymentGateway`, and a call to `gateway.charge()` has been inlined by C2. A plugin later loads a second implementation. What does the JVM do, and what will you see?
+  short: C2 inlined the call based on class hierarchy analysis. Loading a second implementation invalidates that assumption, so the compiled code is deoptimized and the method returns to the interpreter until it is recompiled with a type check or a virtual call.
+  answer: |
+    With only one loaded implementation, C2 can use **class hierarchy analysis (CHA)** to treat the interface call as monomorphic and inline `charge()` directly, without a type check.
+
+    When a new class that implements the interface is loaded, the JVM checks dependencies recorded for compiled code. Code that relied on "only one implementation" is **made not entrant**: running frames are deoptimized (their state is rebuilt as interpreter frames) and new calls go to the interpreter. Later the method is recompiled with the new profile, for example with an inline cache guarding two types (bimorphic) or a real virtual call if it becomes megamorphic.
+
+    You might see a short latency spike and entries marked `made not entrant` in `-XX:+PrintCompilation` output. It is correct behaviour, but it explains why loading classes late (plugins, lazy beans) can cause hiccups after warm-up.
+  followUps:
+    - What are monomorphic, bimorphic and megamorphic call sites?
+    - What is an "uncommon trap"?
+  mistakes:
+    - Thinking the JVM must stop the world and recompile everything.
+  docs: https://docs.oracle.com/en/java/javase/21/vm/java-hotspot-virtual-machine-performance-enhancements.html
+  tags: [jit, performance, internals]
+
+- id: microbenchmark-trap
+  level: advanced
+  type: scenario
+  question: A teammate benchmarks two sorting methods with a System.nanoTime() loop and reports that one takes 0 ns. What went wrong, and how should the benchmark be written?
+  short: The JIT removed work whose result was never used (dead code elimination), and warm-up and OSR distort timing. Use JMH with warm-up iterations, forks and a Blackhole.
+  answer: |
+    Hand-written loops measure the JVM's behaviour more than your code:
+    - **Dead code elimination**: if the result is never used, C2 can delete the work entirely, giving "0 ns".
+    - **Warm-up**: the first iterations run in the interpreter, later ones in C1/C2 code.
+    - **OSR**: the timing loop itself gets compiled mid-run, mixing two kinds of code.
+    - **Constant folding**: inputs known at compile time can be pre-computed.
+    - **Profile pollution**: benchmarking A then B in one JVM shares profiles and inlining decisions.
+
+    **JMH** (Java Microbenchmark Harness, from the OpenJDK project) handles all of this: separate forked JVMs, warm-up iterations, `@State` inputs that can't be folded, and `Blackhole` to consume results.
+  code: |
+    @State(Scope.Thread)
+    @Warmup(iterations = 5) @Measurement(iterations = 5) @Fork(2)
+    @BenchmarkMode(Mode.AverageTime) @OutputTimeUnit(TimeUnit.MICROSECONDS)
+    public class SortBench {
+        int[] data;
+
+        @Setup(Level.Invocation)
+        public void setUp() {
+            data = ThreadLocalRandom.current().ints(10_000).toArray();
+        }
+
+        @Benchmark
+        public void arraysSort(Blackhole bh) {
+            Arrays.sort(data);
+            bh.consume(data);
+        }
+    }
+  codeLang: java
+  followUps:
+    - Why does JMH fork a new JVM per benchmark by default?
+  mistakes:
+    - Running the benchmark once inside an IDE and trusting the number.
+  docs: https://github.com/openjdk/jmh
+  tags: [jit, performance, benchmarking]
+
+- id: clinit-deadlock
+  level: advanced
+  type: debug
+  question: Two threads start at the same time. One touches class A first, the other touches class B first. A's static initializer reads a field of B, and B's reads a field of A. The app hangs. Why, and how do you find and fix it?
+  short: Each thread holds one class's initialization lock and waits for the other's. Find it in a thread dump (threads waiting on class initialization), and fix it by removing the cycle between static initializers.
+  answer: |
+    Class initialization (JLS §12.4.2) is guarded by a per-class lock. A thread initializing a class holds it; other threads that need the class wait until initialization finishes.
+
+    - Thread 1 starts initializing **A** (holds A's lock), then needs **B** → waits.
+    - Thread 2 starts initializing **B** (holds B's lock), then needs **A** → waits.
+
+    Neither can finish: a deadlock with no `synchronized` in your code. In a thread dump (`jcmd <pid> Thread.print` or `jstack`) both threads are in `RUNNABLE` or waiting inside `<clinit>`, often shown as "waiting on the Class initialization monitor".
+
+    Fixes: break the dependency cycle between static initializers, move heavy work out of static blocks into explicit initialization, or use the holder idiom so each value is created on its own when first needed.
+  code: |
+    class A {
+        static final Object VALUE = B.VALUE;   // needs B
+    }
+    class B {
+        static final Object VALUE = A.VALUE;   // needs A
+    }
+    // Thread 1: A.VALUE   Thread 2: B.VALUE   → may deadlock
+  codeLang: java
+  followUps:
+    - Why does the same code work fine when only one thread runs it? What value does the second class see then?
+  mistakes:
+    - Looking only for synchronized blocks when hunting deadlocks.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-12.html#jls-12.4.2
+  tags: [classloading, concurrency, debugging]

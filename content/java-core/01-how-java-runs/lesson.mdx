@@ -1,0 +1,125 @@
+## TL;DR
+
+- `javac` turns `.java` source into **bytecode** (`.class` files). Bytecode is the same on every OS.
+- The **JVM** loads classes on demand, checks them, and runs them: first in an **interpreter**, then compiles the hot parts to native code with the **JIT**.
+- That is why Java starts slower than C but often runs as fast once it is "warm".
+
+## The idea
+
+Java's promise is "write once, run anywhere". The trick is one extra layer:
+
+```mermaid
+flowchart LR
+  A["Hello.java<br/>(source)"] -->|javac| B["Hello.class<br/>(bytecode)"]
+  B -->|"java Hello"| C["JVM<br/>(per OS + CPU)"]
+  C --> D["Linux x64"]
+  C --> E["macOS ARM"]
+  C --> F["Windows x64"]
+```
+
+Your code is compiled once, to bytecode. The **JVM** is the part that is different on each platform. You ship the same `.jar` everywhere.
+
+| Name | What it is | You use it to |
+|---|---|---|
+| **JVM** | The virtual machine that runs bytecode | Run programs |
+| **JRE** | JVM + core libraries (`java.base`, …) | Run programs (old term; since Java 11 there is no separate JRE download) |
+| **JDK** | JRE + tools: `javac`, `jar`, `javap`, `jshell`, `jlink`, `jdeps` | Build programs |
+
+<Callout type="tip">
+In production you don't need the full JDK. `jlink` builds a small runtime with only the modules your app uses, which makes Docker images much smaller.
+</Callout>
+
+## Under the hood
+
+### 1. Compile: source to bytecode
+
+```bash
+javac Hello.java        # creates Hello.class
+javap -c -v Hello       # shows the bytecode and the constant pool
+```
+
+A `.class` file starts with the magic number `0xCAFEBABE`, followed by a version number. Java 8 is 52, Java 17 is 61, Java 21 is 65. A JVM refuses class files newer than itself (`UnsupportedClassVersionError`).
+
+Bytecode is a **stack machine** language: instructions push and pop values on an operand stack.
+
+```java
+int add(int a, int b) {
+    return a + b;
+}
+```
+
+```text
+iload_1    // push a
+iload_2    // push b
+iadd       // pop two ints, push their sum
+ireturn    // return the top of the stack
+```
+
+### 2. Load, link, initialize
+
+Classes are loaded **lazily**, the first time they are needed, not all at start-up.
+
+```mermaid
+flowchart LR
+  L[Loading<br/>find bytes, create Class] --> V[Verification<br/>is the bytecode safe?]
+  V --> P[Preparation<br/>static fields = default values]
+  P --> R[Resolution<br/>symbolic refs to real refs, lazily]
+  R --> I[Initialization<br/>run static initializers once]
+```
+
+**Class loaders** find the bytes. Since Java 9 there are three built-in ones:
+
+| Loader | Loads |
+|---|---|
+| Bootstrap | Core modules such as `java.base` (part of the JVM, written in native code) |
+| Platform | Other Java SE and JDK modules (was the "Extension" loader before Java 9) |
+| Application (system) | Your classes and libraries from the class path or module path |
+
+They use **parent delegation**: a loader first asks its parent. So `java.lang.String` always comes from the bootstrap loader, and nobody can sneak in a fake one.
+
+A class's identity at runtime is **its name plus the loader that defined it**. Two loaders can load "the same" class twice, and the two are different types. That's the cause of the strange `ClassCastException: Foo cannot be cast to Foo`.
+
+**Initialization** runs the static initializers (`<clinit>`) exactly once. The JVM takes a lock for this, so it is thread-safe. It happens on first active use: `new`, calling a static method, reading or writing a non-constant static field, or reflection.
+
+### 3. Execute: interpreter, then JIT
+
+```mermaid
+flowchart LR
+  A[Bytecode] --> B[Interpreter<br/>starts instantly, collects profile]
+  B -->|method gets hot| C[C1 compiler<br/>quick native code]
+  C -->|still hot| D[C2 compiler<br/>heavily optimized native code]
+  D -.->|assumption broken| B
+```
+
+HotSpot uses **tiered compilation**:
+
+- The **interpreter** runs bytecode right away and counts calls and loop iterations.
+- Hot methods go to **C1**, which compiles fast with light optimization.
+- Methods that stay hot go to **C2**, which uses the collected profile to optimize aggressively: inlining, escape analysis, loop unrolling, removing dead code.
+- Long-running loops can switch to compiled code mid-loop (**on-stack replacement**).
+- If an assumption stops being true (for example, a second implementation of an interface is loaded), compiled code is thrown away (**deoptimization**) and the method goes back to the interpreter.
+
+Compiled code lives in the **code cache**. Watch it happen:
+
+```bash
+java -XX:+PrintCompilation Hello
+```
+
+<Callout type="warn">
+Because of warm-up, a quick `System.nanoTime()` loop measures the interpreter, or measures nothing at all if the JIT removes your "unused" result. Use **JMH** for benchmarks.
+</Callout>
+
+## Gotchas
+
+- **Compile-time constants are inlined.** `static final int X = 42;` is copied into the classes that use it. Reading it does not initialize its class, and changing it needs the users recompiled too.
+- **`ClassNotFoundException` ≠ `NoClassDefFoundError`.** The first is a checked exception from `Class.forName` or `loadClass`. The second means the class was there at compile time but can't be loaded or initialized now.
+- **`--release` beats `-source/-target`.** `javac --release 17` also checks you only use Java 17 APIs.
+- **Static initializers that call each other across threads can deadlock** on the class initialization lock.
+
+## What changed
+
+- **Java 9:** modules (JPMS); the Extension class loader became the Platform class loader; `+` on strings compiles to `invokedynamic` (`StringConcatFactory`).
+- **Java 11:** run a single source file directly: `java Hello.java`. No separate JRE download.
+- **Java 22:** launch programs made of several source files without compiling first.
+- **Java 24–25:** an AOT cache (Project Leyden) can store loaded and linked classes from a training run to speed up start-up.
+- **Java 25:** compact source files and instance `main` methods are final, so a beginner program can be just `void main() { ... }`.
