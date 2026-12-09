@@ -1,4 +1,4 @@
-import { Code2, GitFork, LayoutTemplate } from "lucide-react";
+import { Code2, GitFork, LayoutTemplate, PlayCircle } from "lucide-react";
 import Link from "next/link";
 
 import { SectionIcon } from "@/components/SectionIcon";
@@ -7,6 +7,7 @@ import { ENTRY_KINDS } from "@/lib/types";
 
 export function LibraryGrid({ count }: { count: Map<string, number> }) {
   const extras = [
+    { href: "/visualizer", label: "DSA visualizer", blurb: "Watch algorithms run step by step with the Java line highlighted.", Icon: PlayCircle },
     { href: "/tricky-code", label: "Tricky code", blurb: "Predict-the-output puzzles from every topic, in one place.", Icon: Code2 },
     { href: "/templates", label: "Starter templates", blurb: "Production-ready project skeletons to start a new app from.", Icon: LayoutTemplate },
     { href: "/map", label: "Prerequisite map", blurb: "Which topic to read before which, across all sections.", Icon: GitFork },

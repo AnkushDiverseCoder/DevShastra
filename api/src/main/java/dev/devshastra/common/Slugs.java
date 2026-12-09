@@ -13,7 +13,7 @@ public final class Slugs {
     /** Top-level paths used by the site itself; a section cannot take these slugs. */
     public static final java.util.Set<String> RESERVED_SECTION_SLUGS = java.util.Set.of(
             "admin", "api", "internal", "projects", "templates", "search", "library", "compare", "errors",
-            "internals", "breakdowns", "tricky-code", "map", "sitemap.xml", "robots.txt");
+            "internals", "breakdowns", "tricky-code", "map", "visualizer", "sitemap.xml", "robots.txt");
 
     private static final Pattern SLUG = Pattern.compile(REGEX);
     private static final Pattern TOPIC_KEY = Pattern.compile(TOPIC_KEY_REGEX);
