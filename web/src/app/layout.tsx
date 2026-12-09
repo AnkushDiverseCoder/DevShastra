@@ -16,16 +16,22 @@ export const metadata: Metadata = {
   openGraph: { siteName: SITE.name, type: "website" },
 };
 
-export const viewport: Viewport = {
-  themeColor: [
-    { media: "(prefers-color-scheme: light)", color: "#fffaf5" },
-    { media: "(prefers-color-scheme: dark)", color: "#0c0a09" },
-  ],
-};
+// The header is dark in both themes, so the browser bar matches it.
+export const viewport: Viewport = { themeColor: "#0c0a09" };
+
+/** Applies the saved theme before the first paint, so the page never flashes the wrong one. */
+const THEME_SCRIPT = `try{var t=localStorage.getItem("devshastra:theme");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}`;
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
-    <html lang="en" className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}>
+    <html
+      lang="en"
+      className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
+      suppressHydrationWarning
+    >
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: THEME_SCRIPT }} />
+      </head>
       <body className="flex min-h-full flex-col">
         <a href="#main" className="skip-link">
           Skip to content

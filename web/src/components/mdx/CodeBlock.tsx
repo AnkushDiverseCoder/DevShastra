@@ -27,7 +27,7 @@ export function CodeBlock(props: ComponentProps<"pre">) {
   }
 
   return (
-    <div className="code-block group">
+    <div className="code-block ink group">
       <div className="code-toolbar">
         <span className="code-lang">{lang && lang !== "text" ? lang : ""}</span>
         <button type="button" onClick={copy} className="code-copy" aria-label="Copy code">

@@ -15,7 +15,11 @@ export function Mermaid({ chart }: { chart: string }) {
     const el = ref.current;
     if (!el || !chart.trim()) return;
     let cancelled = false;
-    const dark = window.matchMedia("(prefers-color-scheme: dark)");
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const isDark = () => {
+      const chosen = document.documentElement.dataset.theme;
+      return chosen ? chosen === "dark" : media.matches;
+    };
 
     async function draw() {
       try {
@@ -23,10 +27,10 @@ export function Mermaid({ chart }: { chart: string }) {
         mermaid.initialize({
           startOnLoad: false,
           securityLevel: "strict",
-          theme: dark.matches ? "dark" : "neutral",
+          theme: isDark() ? "dark" : "neutral",
           fontFamily: "inherit",
         });
-        const { svg } = await mermaid.render(`${id}-${dark.matches ? "d" : "l"}`, chart);
+        const { svg } = await mermaid.render(`${id}-${isDark() ? "d" : "l"}`, chart);
         if (!cancelled && el) el.innerHTML = svg;
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : "Diagram error");
@@ -43,12 +47,17 @@ export function Mermaid({ chart }: { chart: string }) {
       { rootMargin: "400px" },
     );
     observer.observe(el);
-    const onTheme = () => draw();
-    dark.addEventListener("change", onTheme);
+    // Redraw on a theme change, but only diagrams that were already drawn.
+    const onTheme = () => {
+      if (el.querySelector("svg")) draw();
+    };
+    media.addEventListener("change", onTheme);
+    window.addEventListener("devshastra:theme", onTheme);
     return () => {
       cancelled = true;
       observer.disconnect();
-      dark.removeEventListener("change", onTheme);
+      media.removeEventListener("change", onTheme);
+      window.removeEventListener("devshastra:theme", onTheme);
     };
   }, [chart, id]);
 

@@ -3,10 +3,11 @@ import Link from "next/link";
 import { SITE } from "@/lib/labels";
 
 import { HeaderSearch } from "./HeaderSearch";
+import { ThemeToggle } from "./ThemeToggle";
 
 export function SiteHeader() {
   return (
-    <header className="site-header">
+    <header className="site-header ink">
       <div className="container-ds flex h-14 items-center gap-4">
         <Link href="/" className="brand" aria-label={`${SITE.name} home`}>
           <span className="brand-mark" aria-hidden>
@@ -30,8 +31,9 @@ export function SiteHeader() {
             Map
           </Link>
         </nav>
-        <div className="ml-auto">
+        <div className="ml-auto flex items-center gap-2">
           <HeaderSearch />
+          <ThemeToggle />
         </div>
       </div>
     </header>
@@ -40,7 +42,7 @@ export function SiteHeader() {
 
 export function SiteFooter() {
   return (
-    <footer className="site-footer">
+    <footer className="site-footer ink">
       <div className="container-ds flex flex-col gap-2 py-8 text-sm sm:flex-row sm:items-center sm:justify-between">
         <p>
           <strong>{SITE.name}</strong> · {SITE.tagline}

@@ -16,7 +16,7 @@ export default async function HomePage() {
 
   return (
     <>
-      <section className="hero">
+      <section className="hero ink">
         <div className="container-ds py-14 sm:py-20">
           <p className="eyebrow">{SITE.tagline}</p>
           <h1 className="hero-title">
