@@ -8,6 +8,7 @@ import { Skeleton } from "@/components/Skeleton";
 import { Breadcrumbs, PageHeader, Stat, StatStrip } from "@/components/ui";
 import { getProject, getSitemap, PLACEHOLDER } from "@/lib/api";
 import { renderMdx } from "@/lib/mdx";
+import { firstSentence } from "@/lib/text";
 
 type Props = PageProps<"/projects/[slug]">;
 
@@ -59,7 +60,7 @@ async function ProjectView({ params }: Pick<Props, "params">) {
         }
         title={project.title}
         badge={project.status === "DRAFT" ? <span className="badge badge-draft">Draft</span> : undefined}
-        lead={project.summary}
+        lead={firstSentence(project.summary)}
         actions={
           project.codeSizeBytes > 0 ? (
             <a href={`/api/download/project/${project.slug}`} className="btn-dark no-print" download>

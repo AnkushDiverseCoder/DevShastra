@@ -19,7 +19,6 @@ export default function SearchPage() {
           </span>
         }
         title="Search"
-        lead="Topics, questions, library entries and projects. Press / or Ctrl K on any page to open search."
       />
       <div className="container-ds page-body">
         <Suspense fallback={<p className="text-muted">Loading search…</p>}>

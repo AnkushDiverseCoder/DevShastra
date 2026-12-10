@@ -24,7 +24,6 @@ export default async function ProjectsPage() {
           </span>
         }
         title="Mini projects"
-        lead="Hard, production-grade code you can plug into real apps. Try building each one yourself first, then compare with the reference solution and download it."
       />
       {projects.length > 0 ? (
         <StatStrip label="Projects in numbers">

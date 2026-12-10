@@ -10,6 +10,7 @@ import { SectionIcon } from "@/components/SectionIcon";
 import { Skeleton } from "@/components/Skeleton";
 import { Breadcrumbs, ButtonLink, EmptyState, PageHeader, Stat, StatStrip, UnderlineTabs } from "@/components/ui";
 import { getSection, getSections, PLACEHOLDER } from "@/lib/api";
+import { firstSentence } from "@/lib/text";
 
 export async function generateStaticParams() {
   const sections = await getSections();
@@ -53,7 +54,7 @@ async function SectionView({ params }: Pick<PageProps<"/[section]">, "params">) 
           </span>
         }
         title={section.title}
-        lead={section.tagline}
+        lead={firstSentence(section.tagline)}
         actions={
           first ? (
             <ButtonLink href={`/${section.slug}/${first.slug}`} variant="dark" icon={<BookOpen size={17} aria-hidden />} prefetch>

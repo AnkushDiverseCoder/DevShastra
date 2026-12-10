@@ -12,6 +12,7 @@ import { Skeleton } from "@/components/Skeleton";
 import { Breadcrumbs, ButtonLink, IconLink, PageHeader, SegmentBar, Stat, StatStrip, UnderlineTabs } from "@/components/ui";
 import { getQuestions, getSitemap, getTopic, PLACEHOLDER } from "@/lib/api";
 import { renderMdx } from "@/lib/mdx";
+import { firstSentence } from "@/lib/text";
 
 type Props = PageProps<"/[section]/[topic]">;
 
@@ -60,7 +61,7 @@ async function TopicView({ params }: Pick<Props, "params">) {
         }
         title={topic.title}
         badge={topic.status === "DRAFT" ? <span className="badge badge-draft">Draft</span> : undefined}
-        lead={topic.summary.replace(/`/g, "")}
+        lead={firstSentence(topic.summary)}
         actions={
           <div className="flex items-center gap-2 no-print">
             {topic.hasCheatsheet ? (

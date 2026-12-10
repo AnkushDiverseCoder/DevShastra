@@ -36,7 +36,7 @@ export default async function TrickyCodePage() {
           </span>
         }
         title="Tricky code"
-        lead="Read the code, decide what it prints, then open the answer. Every output question from every topic, grouped by topic."
+        lead="Guess the output, then open the answer."
         tabs={tabs.length > 1 ? <UnderlineTabs label="Topics" tabs={tabs} active={tabs[0].href} /> : undefined}
       />
       {all.length > 0 ? (

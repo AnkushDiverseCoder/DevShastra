@@ -46,8 +46,7 @@ export default async function HomePage() {
             <span className="hero-title-soft"> Ek jagah, poori depth.</span>
           </h1>
           <p className="hero-lead reveal" style={{ "--i": 2 } as React.CSSProperties}>
-            Every topic from scratch to internals, 50 interview questions each with answers, cheat sheets and
-            production-grade code you can download. Every answer links to the official docs.
+            Lessons, 50 interview questions per topic, and code. Every answer links to the official docs.
           </p>
           <div className="mt-7 flex flex-wrap gap-3 reveal" style={{ "--i": 3 } as React.CSSProperties}>
             {firstSection ? (
@@ -207,7 +206,6 @@ export default async function HomePage() {
               <h2 id="library-title" className="section-heading mb-0">
                 Library and tools
               </h2>
-              <p className="text-sm text-muted">Reference material that cuts across sections.</p>
             </div>
             <Link href="/library" className="inline-flex items-center gap-1.5 text-sm font-medium text-[var(--primary)]">
               All of it <ArrowRight size={15} aria-hidden />

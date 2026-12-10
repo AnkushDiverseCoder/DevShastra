@@ -25,7 +25,6 @@ export default async function LibraryPage() {
           </span>
         }
         title="Library"
-        lead="Reference material that cuts across sections. Every entry follows a fixed format and links to the official docs."
       />
       <StatStrip label="Library in numbers">
         <Stat label="Entries" value={total} foot="across the four libraries" />

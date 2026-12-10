@@ -23,7 +23,6 @@ export default function VisualizerIndex() {
           </span>
         }
         title="DSA visualizer"
-        lead="See how an algorithm runs: every step is animated, explained in one line, and matched to the Java line that does it. Use the example or your own numbers."
       />
       <StatStrip label="Visualizer in numbers">
         <Stat label="Algorithms" value={ALGORITHMS.length} foot="each step explained" />

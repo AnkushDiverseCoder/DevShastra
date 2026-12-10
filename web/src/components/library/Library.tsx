@@ -12,6 +12,7 @@ import { getEntry, getLibrary, getLibraryKinds, getSitemap, PLACEHOLDER } from "
 import { LIBRARIES } from "@/lib/labels";
 import { renderMdx } from "@/lib/mdx";
 import { ENTRY_KINDS, type EntryKind, type EntrySummary } from "@/lib/types";
+import { firstSentence } from "@/lib/text";
 
 /**
  * Shared pages for the four libraries (/compare, /errors, /internals, /breakdowns).
@@ -49,7 +50,6 @@ export async function LibraryListPage({ kind }: { kind: EntryKind }) {
           </span>
         }
         title={meta.label}
-        lead={meta.blurb}
         tabs={<LibraryTabs active={kind} />}
       />
       <div className="container-ds page-body">
@@ -157,7 +157,7 @@ async function EntryView({ kind, params }: { kind: EntryKind; params: SlugParams
         }
         title={entry.title}
         badge={entry.status === "DRAFT" ? <span className="badge badge-draft">Draft</span> : undefined}
-        lead={entry.summary}
+        lead={firstSentence(entry.summary)}
         actions={
           <div className="flex items-center gap-2 no-print">
             <PrintButton className="icon-btn">

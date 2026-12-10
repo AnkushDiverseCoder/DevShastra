@@ -8,6 +8,7 @@ import { Breadcrumbs, PageHeader, Stat, StatStrip } from "@/components/ui";
 import { Visualizer } from "@/components/visualizer/Visualizer";
 import { renderCode } from "@/lib/mdx";
 import { ALGORITHMS, findAlgorithm } from "@/lib/visualizer/algorithms";
+import { firstSentence } from "@/lib/text";
 
 type Props = PageProps<"/visualizer/[algo]">;
 
@@ -45,7 +46,7 @@ async function AlgorithmView({ params }: Pick<Props, "params">) {
           />
         }
         title={algo.title}
-        lead={algo.summary}
+        lead={firstSentence(algo.summary)}
         actions={
           algo.docs ? (
             <a href={algo.docs.url} target="_blank" rel="noopener noreferrer" className="btn-secondary">

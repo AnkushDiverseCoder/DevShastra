@@ -54,7 +54,7 @@ export default async function MapPage() {
           </span>
         }
         title="Prerequisite map"
-        lead="What to read before what. An arrow from A to B means: read A first. The dot shows your progress (saved in this browser)."
+        lead="An arrow from A to B means: read A first."
       />
       {nodes.length > 0 ? (
         <StatStrip label="Map in numbers">

@@ -76,6 +76,10 @@ violet lifted for contrast. Code blocks stay dark in both modes.
 - Code: **JetBrains Mono** (`--font-mono`).
 - Numbers in stats are large (2–2.6rem) and tightly tracked.
 
+## Text under titles
+
+Keep it to a minimum. A page title gets **no description** when the title says enough (Projects, Library, Search). Otherwise one short sentence: a rule the reader needs ("An arrow from A to B means: read A first.") or the first sentence of the content's own summary (`firstSentence()` in `src/lib/text.ts`). Details belong in the page body, not under the title.
+
 ## Motion
 
 Subtle and short. Durations: 140ms (hover), 260ms (state), 520ms (entry).

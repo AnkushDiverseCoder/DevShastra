@@ -56,7 +56,6 @@ async function CheatsheetView({ params }: Pick<Props, "params">) {
             />
           }
           title={`${sheet.title} cheat sheet`}
-          lead="The whole topic on one page, for revision before an interview. Save it as a PDF to print or keep offline."
           actions={
             <>
               <ButtonLink href={topicHref} variant="secondary" icon={<ArrowLeft size={17} aria-hidden />}>

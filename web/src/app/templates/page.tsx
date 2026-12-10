@@ -24,7 +24,6 @@ export default async function TemplatesPage() {
           </span>
         }
         title="Starter templates"
-        lead="Skeletons to start a real app from: project layout, config per environment, security, logging, health checks, Docker and CI already set up. Download, rename, build your feature."
       />
       {templates.length > 0 ? (
         <StatStrip label="Templates in numbers">
