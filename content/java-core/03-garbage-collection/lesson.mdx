@@ -1,0 +1,255 @@
+## TL;DR
+
+- The garbage collector frees objects that **no live thread can reach** any more. It starts from the **GC roots** (stack variables, static fields, JVM-internal references) and marks everything it can reach. Everything else is garbage, even objects that point at each other in a cycle.
+- Collectors free memory in three ways: **sweep** (leave holes), **compact** (slide live objects together) or **copy** (evacuate live objects to empty space). Copying costs time per *live* object, so it is perfect for the young generation, where almost everything dies.
+- **G1** is the default on JDK 21: a heap of equal regions, short stop-the-world pauses aimed at **200 ms**, concurrent marking of the old generation. **ZGC** moves objects while your threads keep running, with pauses **under a millisecond**. **Parallel** gives the best raw throughput; **Serial** suits tiny heaps.
+- A GC can't fix a **memory leak**: an object your code still references is, by definition, alive. Most leaks are a collection, cache, listener list or `ThreadLocal` that only grows.
+
+## The idea
+
+An object is **alive** if a running thread could still use it. The JLS puts it this way: a reachable object is one that can be accessed "from any live thread". The collector turns that into a graph walk:
+
+1. Start from the **GC roots**: local variables and parameters in every thread's stack frames, static fields of loaded classes, and references the JVM itself holds (JNI handles, objects used as locks, and so on).
+2. Follow every reference, marking each object it reaches.
+3. Anything not marked is unreachable. Its memory can be reused.
+
+```mermaid
+flowchart LR
+  subgraph R["GC roots"]
+    L["local: order"]
+    S["static: CACHE"]
+  end
+  L --> A["Order"]
+  A --> B["Customer"]
+  S --> C["HashMap"]
+  C --> D["Entry"]
+  X["Session"] --> Y["Cart"]
+  Y --> X
+  style X stroke-dasharray: 5 5
+  style Y stroke-dasharray: 5 5
+```
+
+`Session` and `Cart` point at each other, but nothing reachable points at them, so both are garbage. **Reference counting would leak this cycle; tracing from roots does not.** You never have to break cycles by hand in Java.
+
+<Callout type="tip">
+"Can the GC free this?" is always the same question: **is there still a path from a GC root to it?** If yes, it stays, no matter how long it has been since you last used it.
+</Callout>
+
+## Under the hood
+
+### 1. Marking: finding what is alive
+
+Marking walks the object graph from the roots. Cost grows with the number of **live** objects and references, not with the amount of garbage.
+
+To walk the graph safely, the collector needs the graph to hold still, or it needs help from the application:
+
+- **Stop-the-world (STW)** marking pauses every application thread. Simple and exact.
+- **Concurrent** marking runs alongside your threads. Your code keeps changing references while the GC walks, so the JVM adds small pieces of code called **barriers** to reference writes (and, for ZGC, reads) to tell the collector about changes. G1 marks the old generation concurrently; ZGC and Shenandoah do almost everything concurrently.
+
+### 2. Three ways to reclaim memory
+
+| Technique | What it does | Cost grows with | Fragmentation | Used by |
+|---|---|---|---|---|
+| **Mark-sweep** | Frees dead objects in place and records the holes | heap size (sweeping) | Yes | historically CMS (removed in JDK 14) |
+| **Mark-compact** | Slides live objects together | live data, plus fixing every reference | No | Serial and Parallel old generation, G1 full GC |
+| **Copying** (evacuation) | Copies live objects to empty space, then frees the whole source area | **live data only** | No | every young collection; G1 and ZGC everywhere |
+
+Copying needs spare space to copy into, but when 95% of the objects are dead it barely does any work. That is why the young generation is always collected by copying.
+
+### 3. Generations and the card table
+
+From the previous topic: new objects go into **Eden**, survivors are copied between two **survivor spaces**, and objects that survive enough collections are **promoted** to the **old generation**. This works because of the *weak generational hypothesis*: most objects die young.
+
+A young collection must not scan the whole old generation, yet some old objects point at young ones. The JVM tracks those pointers cheaply:
+
+- The heap is divided into **cards** of **512 bytes** (G1 logs `CardTable entry size: 512` at startup).
+- A **write barrier** runs on every reference store into an object. When an old object gets a reference to a young object, the barrier marks the card **dirty**.
+- A young collection treats dirty cards as extra roots and scans only those, not the whole old generation.
+
+G1 goes one step further: each region keeps a **remembered set**, the cards elsewhere that point *into* it, so it can collect any set of regions on their own.
+
+### 4. Stop-the-world pauses and safepoints
+
+Even concurrent collectors need short pauses, for example to scan thread stacks or flip phases. The JVM can only stop a thread at a **safepoint**, a point where it knows exactly which stack slots hold references. Every thread must reach one before the pause starts.
+
+`-Xlog:safepoint` shows each pause and how long threads took to get there:
+
+```text
+Safepoint "G1CollectForAllocation", Time since last: 12851584 ns, Reaching safepoint: 2250 ns, ...
+```
+
+If **Reaching safepoint** is large, one thread was slow to stop (a long loop without a safepoint check, or a slow memory-mapped file read). That time is part of your pause even though the GC itself did nothing.
+
+### 5. The collectors
+
+| Collector | Flag | Pauses | Best for |
+|---|---|---|---|
+| **Serial** | `-XX:+UseSerialGC` | STW, one GC thread | Small heaps, one CPU, short-lived tools |
+| **Parallel** | `-XX:+UseParallelGC` | STW, many GC threads | Batch jobs: maximum throughput, pauses don't matter |
+| **G1** (default) | `-XX:+UseG1GC` | Short STW pauses towards a target (200 ms default); old generation marked concurrently | Most services |
+| **ZGC** | `-XX:+UseZGC` (JDK 21: add `-XX:+ZGenerational`) | Under a millisecond; marks **and moves** objects concurrently | Large heaps, strict latency |
+| **Shenandoah** | `-XX:+UseShenandoahGC` | Very short; concurrent compaction | Low latency (ships in OpenJDK builds; check yours) |
+| **Epsilon** | `-XX:+UnlockExperimentalVMOptions -XX:+UseEpsilonGC` | Never collects | Benchmarks and very short jobs |
+
+**Which one do you get?** On JDK 21 the JVM picks G1 on a "server-class machine" (**2 or more CPUs and at least 1792 MB of memory**), otherwise Serial. In a container, the CPU and memory limits count. So a pod with 1 CPU silently runs Serial; check it with `java -Xlog:gc -version`. From **JDK 27**, G1 is the default everywhere (JEP 523).
+
+### 6. G1 in detail
+
+G1 splits the heap into equal **regions**: about 2048 of them, sized as a power of two between **1 MB and 32 MB** (a 4 GB heap gets 2 MB regions, 64 GB gets 32 MB). Each region is Eden, survivor, old, humongous or free at any moment, so the generations need not be contiguous.
+
+```mermaid
+flowchart LR
+  Y["Young pauses"] -->|old gen hits IHOP| M["Concurrent Start,<br/>then concurrent marking"]
+  M --> R["Remark + Cleanup<br/>pauses"]
+  R --> MX["Mixed pauses<br/>young + some old regions"]
+  MX -->|enough reclaimed| Y
+```
+
+- **Young pauses** copy live objects out of Eden and survivor regions.
+- When the old generation fills to the **Initiating Heap Occupancy Percent** (starts at `45`, then G1 adapts it), G1 starts **concurrent marking**.
+- After marking, **mixed collections** copy young regions plus the old regions with the most garbage. That's the "garbage-first" in the name. G1 spreads them over up to 8 pauses (`G1MixedGCCountTarget`) and skips regions whose garbage is under 5% of the heap (`G1HeapWastePercent`).
+- **Humongous objects** are objects of **at least half a region**. They go straight into contiguous old regions and the rest of their last region stays empty. Allocating many of them can trigger a collection (`G1 Humongous Allocation`) and waste memory.
+- If a pause finds no free space to copy into, it ends with **(Evacuation Failure)**. If that keeps happening G1 falls back to a **full GC** (`Pause Full (G1 Compaction Pause)`), which compacts the whole heap stop-the-world. A full GC in a G1 log means the heap is too small or marking started too late.
+
+One concurrent cycle from a JDK 21 run (`-Xmx64m -Xlog:gc`):
+
+```text
+GC(12) Pause Young (Normal) (G1 Evacuation Pause) 47M->35M(64M) 0.607ms
+GC(13) Pause Young (Concurrent Start) (G1 Evacuation Pause) 52M->40M(64M) 0.662ms
+GC(14) Pause Remark 54M->42M(64M) 0.078ms
+GC(15) Pause Young (Normal) (G1 Evacuation Pause) 45M->34M(64M) 0.676ms
+GC(14) Pause Cleanup 37M->37M(64M) 0.016ms
+GC(14) Concurrent Mark Cycle 2.341ms
+GC(16) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 50M->40M(64M) 0.604ms
+```
+
+`47M->35M(64M)` means heap used before, after, and (committed size). The last number is the pause length. All `GC(14)` lines belong to one concurrent cycle, and young pauses (`GC(15)`) keep running while it marks.
+
+Earlier in the same run, marking started but the heap filled before it finished:
+
+```text
+GC(5) Pause Young (Concurrent Start) (G1 Evacuation Pause) 50M->40M(64M) 0.811ms
+GC(7) Pause Young (Normal) (G1 Evacuation Pause) (Evacuation Failure) 55M->50M(64M) 0.777ms
+GC(8) Pause Young (Normal) (G1 Evacuation Pause) (Evacuation Failure) 59M->58M(64M) 0.364ms
+GC(10) Pause Young (Normal) (G1 Evacuation Pause) (Evacuation Failure) 63M->63M(64M) 0.166ms
+GC(11) Pause Full (G1 Compaction Pause) 63M->28M(64M) 2.018ms
+```
+
+### 7. ZGC: moving objects without stopping
+
+ZGC relocates objects **while application threads run**. It stores a few metadata bits in each reference ("colored pointers") and adds a **load barrier** to every reference read. If a thread loads a reference to an object that has moved, the barrier fixes the reference on the spot. Pauses only scan roots and switch phases, so they stay **under a millisecond regardless of heap size** (the docs cite heaps from a few hundred megabytes to 16 TB).
+
+The cost is CPU: barriers on every read and concurrent GC threads. ZGC also needs **headroom**. If your threads allocate faster than ZGC frees, they wait (an *allocation stall*), so the main tuning knob is a bigger `-Xmx`.
+
+**Generations:** on JDK 21 plain `-XX:+UseZGC` is the old single-generation ZGC. Add `-XX:+ZGenerational` to get Generational ZGC (JEP 439), which collects young objects more often and needs less heap. It became the default in JDK 23, and the non-generational mode was removed in JDK 24.
+
+### 8. Reference types and cleanup
+
+`java.lang.ref` lets you hold an object **without keeping it alive**:
+
+| Type | `get()` returns | Cleared when | Use it for |
+|---|---|---|---|
+| **Strong** (a normal reference) | the object | never by the GC | everything |
+| **`SoftReference`** | the object until cleared | the JVM needs memory; **always before an `OutOfMemoryError`** | memory-sensitive caches (with care) |
+| **`WeakReference`** | the object until cleared | at the next GC that finds it only weakly reachable | canonicalizing maps, `WeakHashMap`, listener registries |
+| **`PhantomReference`** | **always `null`** | after the object is gone; enqueued on its `ReferenceQueue` | knowing *when* to release native resources |
+
+HotSpot keeps a soft reference alive for `SoftRefLRUPolicyMSPerMB` (1000) ms per MB of free heap since its last use, so soft caches behave differently on big and small heaps.
+
+**Finalization is deprecated for removal** (JEP 421, JDK 18). `finalize()` runs at an unknown time, at most once, may never run, and can even resurrect the object. Use **try-with-resources** for deterministic cleanup and a **`Cleaner`** as the safety net:
+
+```java
+public final class NativeBuffer implements AutoCloseable {
+    private static final Cleaner CLEANER = Cleaner.create();
+
+    // The cleanup state must not refer back to NativeBuffer, or NativeBuffer never becomes unreachable.
+    private record Release(long address) implements Runnable {
+        public void run() { freeNative(address); }
+    }
+
+    private final Cleaner.Cleanable cleanable;
+
+    NativeBuffer(long address) { cleanable = CLEANER.register(this, new Release(address)); }
+
+    @Override public void close() { cleanable.clean(); }   // runs the cleanup at most once
+
+    private static native void freeNative(long address);   // your JNI or FFM call
+}
+```
+
+### 9. Memory leaks in a garbage-collected language
+
+A leak in Java is an object that is **still reachable but never used again**. The GC is doing its job; your code is holding on. The usual suspects:
+
+- A `static` `Map` or `List` used as a cache with no size limit or expiry.
+- Listeners and callbacks registered and never removed.
+- `ThreadLocal` values in thread pools, which live as long as the pool thread. Call `remove()` in `finally`.
+- Inner classes and lambdas that keep their outer object alive. Since javac 18, an inner class that never uses the outer instance no longer stores a hidden `this$0` field, but one that does use it (and any serializable inner class) still keeps the outer object reachable.
+- Class loaders kept alive by one leftover reference (a thread, a JDBC driver, a static field), which keeps every class they loaded in metaspace.
+
+The signature in a GC log: the heap **after** each full or mixed collection keeps rising. Take a heap dump (`jcmd <pid> GC.heap_dump`), open it in a heap analyzer, and look at the **path to GC roots** of the biggest retained objects.
+
+## Code
+
+Turn on GC logging in every production JVM. It costs almost nothing:
+
+```bash
+java -Xlog:gc*:file=/var/log/app/gc.log:time,uptime,level,tags:filecount=5,filesize=10m \
+     -jar app.jar
+```
+
+Look at a running JVM:
+
+```bash
+jstat -gcutil <pid> 1000        # every second: survivor, eden, old, metaspace %, GC counts and times
+jcmd <pid> GC.heap_info         # collector, region size, heap usage
+jcmd <pid> GC.class_histogram   # which classes hold the most memory
+```
+
+Read GC activity from inside the application (what monitoring agents do):
+
+```java
+for (GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+    System.out.printf("%s: %d collections, %d ms%n", gc.getName(), gc.getCollectionCount(), gc.getCollectionTime());
+}
+// G1 on JDK 21: "G1 Young Generation", "G1 Concurrent GC", "G1 Old Generation"
+```
+
+A sensible starting point for a service in a container:
+
+```bash
+java -XX:+UseG1GC \
+     -XX:MaxRAMPercentage=70 \
+     -XX:MaxGCPauseMillis=200 \
+     -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/dumps \
+     -Xlog:gc*:file=/logs/gc.log:time,uptime,level,tags:filecount=5,filesize=10m \
+     -jar app.jar
+```
+
+Change one flag at a time, and only with a GC log that shows the problem.
+
+## Gotchas
+
+- **`System.gc()` is only a request.** The Javadoc promises a "best effort" and nothing more. With G1 it triggers a full STW collection (`Pause Full (System.gc())`); `-XX:+ExplicitGCInvokesConcurrent` turns it into a concurrent cycle and `-XX:+DisableExplicitGC` ignores it.
+- **A lower `MaxGCPauseMillis` is not free.** G1 meets it by using a smaller young generation, so it collects more often and uses more CPU in total.
+- **Heap too small is the most common "GC problem".** Every collector gets slower and runs more often as live data approaches `-Xmx`.
+- **Humongous arrays waste memory.** On a 1 MB region, an array just over 512 KB takes a whole region, and a `byte[1048576]` (1 MB plus its header) takes **two**. A JDK 21 test with `-Xmx64m` fitted only 31 of those, against 61 slightly smaller arrays.
+- **`OutOfMemoryError: GC overhead limit exceeded`** comes from the Parallel collector: more than 98% of time in GC while recovering less than 2% of the heap. The same leak under G1 ends in `Java heap space`.
+- **One CPU means Serial on JDK 21.** Small containers lose G1 without anyone choosing it.
+
+## What changed
+
+- **Java 9:** G1 becomes the default (JEP 248); unified GC logging with `-Xlog` (JEP 271). CMS deprecated (JEP 291).
+- **Java 10:** G1's full GC becomes parallel (JEP 307).
+- **Java 11:** ZGC (experimental, JEP 333) and Epsilon (JEP 318).
+- **Java 12:** Shenandoah (experimental, JEP 189); G1 returns unused memory to the OS (JEP 346).
+- **Java 14:** CMS removed (JEP 363).
+- **Java 15:** ZGC and Shenandoah become production features (JEPs 377 and 379).
+- **Java 18:** finalization deprecated for removal (JEP 421).
+- **Java 21:** Generational ZGC (JEP 439), enabled with `-XX:+ZGenerational`.
+- **Java 22:** G1 region pinning, so JNI critical regions no longer block GC (JEP 423).
+- **Java 23:** generational mode is ZGC's default (JEP 474).
+- **Java 24:** non-generational ZGC removed (JEP 490).
+- **Java 25:** Generational Shenandoah is a product feature (JEP 521).
+- **Java 26:** G1 throughput improved by cheaper write barriers (JEP 522).
+- **Java 27:** G1 is the default collector in all environments, including 1-CPU machines (JEP 523).

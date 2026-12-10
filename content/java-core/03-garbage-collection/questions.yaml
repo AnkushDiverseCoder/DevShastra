@@ -1,0 +1,1698 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Every output, flag default and log line below was checked on JDK 21 (64-bit HotSpot, 8 CPUs, default flags)
+# unless the answer says otherwise.
+
+- id: gc-roots
+  level: medium
+  type: concept
+  question: What are GC roots, and how does the collector use them to decide what is garbage?
+  short: GC roots are references the collector knows are alive without looking further, mainly local variables in live threads' stack frames, static fields of loaded classes, and references held by the JVM itself. Everything reachable from a root is live; everything else is garbage.
+  answer: |
+    The JLS defines a reachable object as one that "can be accessed in any potential continuing computation from any live thread". A collector can't predict the future, so it uses a safe approximation: **anything reachable through references from a root is live.**
+
+    The roots are:
+
+    - **Stack frames of live threads**: local variables and parameters that hold references (and, in compiled code, registers that hold them).
+    - **Static fields** of loaded classes. Classes themselves stay reachable through their class loader.
+    - **JVM-internal references**: JNI global references, objects used as monitors by running threads, the thread objects themselves, and similar.
+
+    The collector **marks** everything reachable from these roots by following references. Unmarked objects are garbage, regardless of how they reference each other.
+
+    That's why "the object is old" or "I haven't used it in an hour" doesn't matter. Only a path from a root does.
+  followUps:
+    - Is an object referenced only by a WeakReference reachable?
+    - Why can an object become unreachable while one of its own methods is still running?
+  mistakes:
+    - Thinking objects are freed when their last method returns, or after a timeout.
+    - Thinking only objects with zero incoming references are collected.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-12.html#jls-12.6.1
+  tags: [gc-roots, reachability]
+
+- id: cycle-is-garbage
+  level: medium
+  type: output
+  question: Two objects point at each other and nothing else points at them. What does this print on JDK 21 with the default collector?
+  code: |
+    import java.lang.ref.WeakReference;
+
+    public class Cycle {
+        static class Node { Node other; }
+
+        public static void main(String[] args) {
+            Node a = new Node(), b = new Node();
+            a.other = b;
+            b.other = a;
+            WeakReference<Node> wa = new WeakReference<>(a);
+            a = null;
+            b = null;
+            System.gc();
+            System.out.println("cycle collected: " + (wa.get() == null));
+        }
+    }
+  codeLang: java
+  short: "cycle collected: true. The cycle is unreachable from any GC root, so a tracing collector frees both objects. The references between them don't matter."
+  answer: |
+    ```text
+    cycle collected: true
+    ```
+
+    Java's collectors **trace from roots**; they don't count references. After `a = null; b = null;` the only paths to the two `Node`s are through each other, and neither is reachable from a stack frame or a static field. The `WeakReference` doesn't count, because weak references don't keep objects alive. So the full GC that `System.gc()` triggers under G1 frees both and clears `wa`.
+
+    Two caveats:
+    - `System.gc()` is only a request. It happens to run a full collection with G1's defaults, but the spec doesn't promise that. With `-XX:+DisableExplicitGC` this prints `false`.
+    - In real code you never need `System.gc()` or nulling to free a cycle. The next normal collection does it.
+  followUps:
+    - Which memory-management technique would leak this cycle?
+    - What would change if a static field also pointed at a?
+  mistakes:
+    - Believing circular references cause memory leaks in Java.
+    - Treating the WeakReference as a reference that keeps a alive.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/ref/package-summary.html
+  tags: [reachability, cycles, weak-reference]
+
+- id: tracing-vs-refcounting
+  level: medium
+  type: concept
+  question: Why does the JVM use tracing garbage collection instead of reference counting?
+  short: Reference counting can't free cycles and adds a counter update to every reference assignment, including across threads. Tracing from roots handles cycles naturally, and its cost depends on the live data, which suits programs where most objects die young.
+  answer: |
+    **Reference counting** keeps a count per object and frees it when the count hits zero. Two problems for Java:
+
+    1. **Cycles never reach zero.** A parent and child pointing at each other would leak unless the programmer breaks the cycle.
+    2. **Every reference write updates counts**: increment the new target, decrement the old one. With many threads those updates must be atomic, which is expensive.
+
+    **Tracing** (mark from roots, then reclaim the rest):
+
+    - Frees cycles without any help, because reachability is about paths from roots, not incoming counts.
+    - Costs nothing on ordinary reference writes, apart from a small write barrier for generational bookkeeping.
+    - Lets the collector **move** objects (copying, compaction), which removes fragmentation and makes allocation a pointer bump.
+
+    The cost is that freeing is not immediate: memory is reclaimed when a collection runs, not the moment the last reference disappears. That's why Java needs `try-with-resources` for files and sockets instead of relying on the GC.
+  followUps:
+    - How does a tracing collector know about old-to-young references without scanning the whole heap?
+    - Why is a copying collector cheap when most objects are dead?
+  mistakes:
+    - Saying the JVM counts references.
+    - Saying tracing has no overhead on the application.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/garbage-collector-implementation1.html
+  tags: [gc-algorithms, reference-counting]
+
+- id: system-gc-hint
+  level: medium
+  type: concept
+  question: Does `System.gc()` force a garbage collection? What does it actually do with G1, and should you call it?
+  short: It's only a request; the Javadoc promises a best effort and nothing else. With G1's defaults it runs a full stop-the-world collection. -XX:+ExplicitGCInvokesConcurrent makes it a concurrent cycle, -XX:+DisableExplicitGC ignores it. Application code almost never should call it.
+  answer: |
+    The `System.gc()` Javadoc says the call **suggests** that the JVM expend effort on recycling unused objects, and that there is no guarantee about how much is freed or when.
+
+    What HotSpot does on JDK 21 (from `-Xlog:gc`):
+
+    | Flags | Log line |
+    |---|---|
+    | default (G1) | `Pause Full (System.gc())`: a full stop-the-world compaction |
+    | `-XX:+ExplicitGCInvokesConcurrent` | `Pause Young (Concurrent Start) (System.gc())` followed by a concurrent mark cycle |
+    | `-XX:+DisableExplicitGC` | nothing: the call is ignored |
+
+    Why you shouldn't call it:
+    - A full GC is the most expensive pause G1 has, and it runs on the calling thread's schedule, not when it's needed.
+    - The JVM collects when it needs memory anyway.
+
+    The rare legitimate uses are tests and benchmarks that want a known starting point. Libraries sometimes call it too: the JDK's direct-buffer code calls `System.gc()` when direct memory runs out, which is why `-XX:+DisableExplicitGC` can break apps that use direct buffers heavily.
+  followUps:
+    - What does -XX:+DisableExplicitGC break?
+    - How would you find out who is calling System.gc() in production?
+  mistakes:
+    - Calling System.gc() after a big operation "to free memory".
+    - Assuming System.gc() returns only after all garbage is gone.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/System.html#gc()
+  tags: [system-gc, g1]
+
+- id: young-mixed-full
+  level: medium
+  type: concept
+  question: In a G1 log you see Pause Young, Pause Young (Mixed) and Pause Full. What is the difference?
+  short: A young pause collects only Eden and survivor regions. A mixed pause collects the young regions plus some old regions that concurrent marking found to be mostly garbage. A full pause compacts the entire heap stop-the-world, and in G1 it is a fallback that means something went wrong.
+  answer: |
+    - **Pause Young (Normal)**: copies live objects out of Eden and survivor regions into survivor or old regions. Cost depends on the amount of live young data, usually a few milliseconds.
+    - **Pause Young (Mixed)**: after a concurrent marking cycle, G1 knows which old regions are mostly garbage. A mixed pause collects the young regions **plus** a batch of those old regions. G1 spreads the old regions over several mixed pauses (`G1MixedGCCountTarget`, default 8) to keep each one short.
+    - **Pause Full (G1 Compaction Pause)**: compacts the whole heap with every application thread stopped. G1 does this only when it cannot free memory any other way, typically after **(Evacuation Failure)** pauses. `System.gc()` also causes a full pause by default, and the log then says `Pause Full (System.gc())`.
+
+    Other collectors use "minor" (young) and "major/full" (old or whole heap). G1 adds the mixed collection in between so it rarely needs a full one.
+  followUps:
+    - What triggers the concurrent marking that makes mixed collections possible?
+    - What does (Evacuation Failure) mean?
+  mistakes:
+    - Thinking every old-generation collection in G1 is a full GC.
+    - Thinking a full GC is a normal, healthy part of a G1 log.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/garbage-first-g1-garbage-collector1.html
+  tags: [g1, gc-log, mixed-gc]
+
+- id: stop-the-world
+  level: medium
+  type: concept
+  question: What is a stop-the-world pause, and which collectors have them?
+  short: A stop-the-world pause halts every application thread while the GC works. All HotSpot collectors have them. Serial and Parallel do all their work in such pauses, G1 does copying in pauses but marks the old generation concurrently, and ZGC and Shenandoah keep pauses very short by doing marking and moving concurrently.
+  answer: |
+    During a **stop-the-world (STW)** pause every application thread is stopped at a safepoint, so the collector sees a heap that isn't changing. Requests in flight simply wait, which shows up as latency spikes.
+
+    | Collector | What runs in STW pauses |
+    |---|---|
+    | Serial | everything, with one GC thread |
+    | Parallel | everything, with many GC threads |
+    | G1 | evacuation (copying) of young and selected old regions, plus short remark and cleanup pauses; old-generation marking is concurrent |
+    | ZGC | only short pauses to scan roots and switch phases; marking **and relocation** are concurrent |
+    | Shenandoah | similar to ZGC: concurrent marking and compaction |
+
+    "Concurrent" is not free: the GC competes with your threads for CPU, and barriers add work to reference reads or writes. So the choice is a trade between pause length, throughput and memory.
+  followUps:
+    - Why can't a JVM stop a thread at any instruction?
+    - Which collector gives the best throughput for a batch job, and why?
+  mistakes:
+    - Saying ZGC has no pauses at all.
+    - Saying concurrent collectors cost nothing.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/available-collectors.html
+  tags: [stop-the-world, collectors]
+
+- id: default-collector
+  level: medium
+  type: concept
+  question: Which garbage collector does JDK 21 use if you don't choose one, and when does it pick something else?
+  short: "G1 on a server-class machine: 2 or more CPUs and at least 1792 MB of memory. Otherwise Serial. Container limits count, so a 1-CPU pod gets Serial. From JDK 27 the JVM always picks G1 (JEP 523)."
+  answer: |
+    The JVM's **ergonomics** pick the collector at startup. On JDK 21:
+
+    - **G1** if the machine is "server-class": at least **2 processors** and at least **1792 MB** of physical memory (2 GB minus 256 MB of slack in the HotSpot source).
+    - **Serial** otherwise.
+
+    In a container the JVM sees the container's CPU and memory limits, so a pod limited to 1 CPU or 1 GB gets **Serial**. Checked on an 8-CPU machine:
+
+    ```text
+    java -XX:+PrintFlagsFinal -version                         → UseG1GC = true {ergonomic}
+    java -XX:ActiveProcessorCount=1 -XX:+PrintFlagsFinal -version → UseSerialGC = true {ergonomic}
+    ```
+
+    Always check what you actually got with `java -Xlog:gc -version` (prints `Using G1`) or the start of your GC log, and set the collector explicitly in production.
+
+    **JDK 27** changed this: JEP 523 makes G1 the default in all environments.
+  followUps:
+    - Why would Serial ever be a good choice?
+    - How do you see which flags were set by ergonomics?
+  mistakes:
+    - Assuming G1 is always the default on JDK 21.
+    - Forgetting that container limits change the choice.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/ergonomics1.html
+  tags: [ergonomics, default-gc, containers]
+
+- id: choose-collector
+  level: medium
+  type: scenario
+  question: "Pick a collector for each: (1) a nightly batch job that crunches 20 GB, (2) a typical Spring Boot REST service, (3) a trading gateway that must answer in under 5 ms at p99 with a 64 GB heap, (4) a CLI tool that runs for 2 seconds."
+  short: (1) Parallel, for maximum throughput when pauses don't matter. (2) G1, the default balance. (3) Generational ZGC, for sub-millisecond pauses on a large heap. (4) Serial, or even Epsilon if it never needs to collect, because startup and footprint matter most.
+  answer: |
+    1. **Batch job → Parallel** (`-XX:+UseParallelGC`). It uses all cores in stop-the-world pauses and has no concurrent work or extra barriers, so it finishes the job fastest. Nobody is waiting on an individual pause.
+    2. **REST service → G1** (default). Pauses aim at 200 ms by default and are usually far shorter, the old generation is marked concurrently, and it needs little tuning.
+    3. **Trading gateway → ZGC** (`-XX:+UseZGC -XX:+ZGenerational` on JDK 21). Pauses stay under a millisecond independent of heap size. Budget extra CPU and heap headroom for it.
+    4. **Short CLI tool → Serial** (`-XX:+UseSerialGC`). Smallest footprint and fastest startup. A short job that allocates less than the heap could use **Epsilon**, which never collects.
+
+    Then **measure**: enable GC logging and check pause times and total GC time against your goal before and after.
+  followUps:
+    - What does ZGC cost compared with G1?
+    - When would Shenandoah be an alternative?
+  mistakes:
+    - Choosing ZGC for everything because "low pause is always better".
+    - Choosing a collector without looking at GC logs.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/available-collectors.html
+  tags: [collectors, tuning]
+
+- id: weak-vs-soft
+  level: medium
+  type: output
+  question: What does this print on JDK 21 with the default settings (plenty of free heap)?
+  code: |
+    import java.lang.ref.*;
+
+    public class Refs {
+        public static void main(String[] args) {
+            WeakReference<byte[]> weak = new WeakReference<>(new byte[1024]);
+            SoftReference<byte[]> soft = new SoftReference<>(new byte[1024]);
+            System.gc();
+            System.out.println("weak=" + (weak.get() == null ? "cleared" : "alive")
+                    + " soft=" + (soft.get() == null ? "cleared" : "alive"));
+        }
+    }
+  codeLang: java
+  short: "weak=cleared soft=alive. A weakly reachable object is cleared at the next GC that sees it. A softly reachable one is kept while memory is plentiful, and is guaranteed to be cleared before an OutOfMemoryError."
+  answer: |
+    ```text
+    weak=cleared soft=alive
+    ```
+
+    Both arrays are reachable only through reference objects:
+
+    - **WeakReference**: the collector clears it as soon as it finds the referent only weakly reachable. The full GC from `System.gc()` does.
+    - **SoftReference**: the JVM keeps it while there is free memory. HotSpot's policy keeps a soft reference for `SoftRefLRUPolicyMSPerMB` (1000) milliseconds per MB of free heap since it was last read. With lots of free heap, it survives.
+
+    The one hard rule: **all soft references are cleared before the JVM throws `OutOfMemoryError`**. A JDK 21 test that filled a 64 MB heap found the soft reference cleared under G1, Parallel and Serial.
+  followUps:
+    - Why is a SoftReference cache risky in a server?
+    - When is a PhantomReference enqueued?
+  mistakes:
+    - Thinking a WeakReference survives until memory is low (that's soft).
+    - Thinking soft references are cleared at every GC.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/ref/SoftReference.html
+  tags: [references, soft-reference, weak-reference]
+
+- id: java-memory-leak
+  level: medium
+  type: concept
+  question: Java has a garbage collector. How can a Java program still have a memory leak?
+  short: The GC frees only unreachable objects. A leak in Java is an object that is still reachable but never used again, for example in a static map, an unbounded cache, a listener list or a ThreadLocal. The GC can't know you're done with it.
+  answer: |
+    A garbage collector answers "is this reachable?", not "will this be used again?". If your code keeps a reference, the object is alive by definition.
+
+    Typical leaks:
+
+    - **Unbounded caches and static collections**: `static Map<String, Report> CACHE` that only gets `put`.
+    - **Listeners and callbacks** registered with a long-lived object and never removed.
+    - **`ThreadLocal` values** in thread pools: the pool thread lives forever, so does its value.
+    - **Collections that grow by mistake**: a "pending" list where failed items are never removed.
+    - **Class loader leaks** after redeploys, which keep whole applications' classes in metaspace.
+
+    The symptom: the heap **after** each collection keeps rising until `OutOfMemoryError`. The fix is always in the code: bound the cache, remove the listener, call `remove()`, so the object becomes unreachable.
+  followUps:
+    - How would you prove a leak from a GC log?
+    - What does a heap dump show that a GC log doesn't?
+  mistakes:
+    - Saying memory leaks are impossible in Java.
+    - Trying to fix a leak with GC flags or a bigger heap.
+  docs: https://docs.oracle.com/en/java/javase/21/troubleshoot/troubleshooting-memory-leaks.html
+  tags: [memory-leak, reachability]
+
+- id: enable-gc-logging
+  level: medium
+  type: code
+  question: Write the JVM option that logs all GC activity to a rotating file in production, with timestamps, and explain each part.
+  short: -Xlog:gc*:file=/logs/gc.log:time,uptime,level,tags:filecount=5,filesize=10m. That's every gc tag at info level, to a file, with wall-clock time, JVM uptime, level and tags on each line, rotating across 5 files of 10 MB.
+  answer: |
+    Since JDK 9, GC logging goes through **unified logging** (`-Xlog`):
+
+    ```bash
+    java -Xlog:gc*:file=/logs/gc.log:time,uptime,level,tags:filecount=5,filesize=10m -jar app.jar
+    ```
+
+    | Part | Meaning |
+    |---|---|
+    | `gc*` | all tags that start with `gc` (heap, phases, ergonomics…) at `info` level |
+    | `file=/logs/gc.log` | output file instead of stdout |
+    | `time,uptime,level,tags` | decorations: wall-clock time, seconds since JVM start, level, tags |
+    | `filecount=5,filesize=10m` | rotate across 5 files of up to 10 MB each |
+
+    A line then looks like:
+
+    ```text
+    [2026-12-10T13:34:18.506+0530][0.003s][info][gc     ] Using G1
+    ```
+
+    Overhead is negligible, and without it you can't diagnose GC problems after the fact. The old `-XX:+PrintGCDetails` still works on JDK 21 but warns that it is deprecated and maps to `-Xlog:gc*`.
+  followUps:
+    - What does -Xlog:gc (without the star) show?
+    - How do you see safepoint pauses in the log?
+  mistakes:
+    - Using the JDK 8 flags (-XX:+PrintGCDateStamps, -Xloggc) on modern JDKs.
+    - Logging to stdout in a container and losing it on restart.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html
+  tags: [gc-log, unified-logging, production]
+
+- id: read-gc-log-line
+  level: medium
+  type: concept
+  question: "Explain every part of this JDK 21 log line: `[0.020s][info][gc] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 24M->1M(130M) 0.430ms`"
+  short: At 0.020 s after start, GC number 0 was a normal young pause caused by Eden filling up (G1 Evacuation Pause). The heap went from 24 MB used to 1 MB used, the heap's committed size is 130 MB, and the pause took 0.43 ms.
+  answer: |
+    | Part | Meaning |
+    |---|---|
+    | `[0.020s]` | JVM uptime when the line was logged |
+    | `[info][gc]` | log level and tag |
+    | `GC(0)` | GC id, which counts up and links related lines (a concurrent cycle logs several lines with the same id) |
+    | `Pause Young` | a stop-the-world young collection |
+    | `(Normal)` | the kind: Normal, Concurrent Start, Prepare Mixed or Mixed |
+    | `(G1 Evacuation Pause)` | the cause: Eden is full. Others include `G1 Humongous Allocation` and `System.gc()` |
+    | `24M->1M` | heap used before → after |
+    | `(130M)` | committed heap size after the GC |
+    | `0.430ms` | pause length |
+
+    What to watch: the **after** number over time (rising after every old collection means a leak or a heap that's too small), pause lengths against your goal, and any `(Evacuation Failure)` or `Pause Full`.
+  followUps:
+    - Which line types appear during a G1 concurrent cycle?
+    - What does a rising "after" value tell you?
+  mistakes:
+    - Reading 130M as the maximum heap (it's the committed size).
+    - Reading the "after" value of a young pause as live data (old garbage is still counted).
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/garbage-first-garbage-collector-tuning.html
+  tags: [gc-log, g1]
+
+- id: finalize-deprecated
+  level: medium
+  type: concept
+  question: Why is `finalize()` deprecated, and what should you use instead to release resources?
+  short: Finalizers run at an unpredictable time or never, run at most once, slow down allocation and GC, and can resurrect objects. JEP 421 deprecated finalization for removal in JDK 18. Use try-with-resources for deterministic cleanup and java.lang.ref.Cleaner as a safety net.
+  answer: |
+    Problems with `finalize()`:
+
+    - **No timing guarantee.** It runs after the GC finds the object unreachable, which may be much later or never (for example at JVM exit).
+    - **At most once**, even if the object is resurrected and becomes garbage again.
+    - **Resurrection**: `finalize()` can store `this` somewhere and bring the object back.
+    - **Cost**: finalizable objects need extra GC cycles and a finalizer thread; a slow finalizer can make memory pile up.
+    - **Security and correctness issues**, such as finalizer attacks on partially constructed objects.
+
+    JEP 421 (JDK 18) deprecated finalization **for removal**. `javac` warns: `[removal] finalize() in Object has been deprecated and marked for removal`. You can test your app without it using `--finalization=disabled`.
+
+    Instead:
+    1. **`AutoCloseable` + try-with-resources**: cleanup happens exactly when the block ends.
+    2. **`Cleaner`** as a backstop in case a caller forgets `close()`. Its action must not reference the object being cleaned.
+  followUps:
+    - Why must a Cleaner action not capture the object it cleans?
+    - What does --finalization=disabled do?
+  mistakes:
+    - Relying on finalize() or Cleaner to close files in time.
+    - Thinking finalize() runs when the object goes out of scope.
+  docs: https://openjdk.org/jeps/421
+  tags: [finalization, cleaner, resources]
+
+- id: null-out-references
+  level: medium
+  type: concept
+  question: Should you set local variables to `null` when you're done with them to help the GC?
+  short: Almost never. A local stops being a root once the JIT sees it is no longer used, and leaving the method ends it anyway. Nulling matters only for references that outlive their use inside long-lived objects, such as array slots in a hand-written stack or cache.
+  answer: |
+    **Locals:** the JIT tracks which stack slots are still live. Once compiled code no longer uses a variable, it isn't treated as a root, even before the method returns. When the method returns, the frame is gone. Writing `x = null;` at the end of a method does nothing useful and clutters the code.
+
+    **Where nulling does matter:** a long-lived object that holds references in slots it no longer uses. Example:
+
+    ```java
+    public E pop() {
+        E e = elements[--size];
+        elements[size] = null;   // without this, the array keeps the popped object alive
+        return e;
+    }
+    ```
+
+    The array is reachable, so every slot in it is reachable, even slots beyond `size`. That is a real leak, and `ArrayList.remove` nulls the slot for exactly this reason.
+
+    Similar cases: clearing a field that holds a large temporary result in a long-lived service object, and removing map entries you no longer need.
+  followUps:
+    - Can an object be collected while a method that uses it is still running?
+    - How does ArrayList avoid this leak?
+  mistakes:
+    - Nulling every variable "for performance".
+    - Forgetting to clear slots in array-backed data structures.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-12.html#jls-12.6.1
+  tags: [reachability, best-practices]
+
+- id: gc-overhead-limit
+  level: medium
+  type: concept
+  question: "What does `OutOfMemoryError: GC overhead limit exceeded` mean, and how is it different from `Java heap space`?"
+  short: The Parallel collector throws it when more than 98% of time goes to GC and less than 2% of the heap is recovered. The heap isn't technically full, but the app makes almost no progress. Java heap space means an allocation simply couldn't be satisfied. Both usually mean a leak or a heap that's too small.
+  answer: |
+    From the GC tuning guide: the **Parallel** collector throws `OutOfMemoryError` "if more than 98% of the total time is spent in garbage collection and less than 2% of the heap is recovered". The message is `GC overhead limit exceeded`.
+
+    Without this check, a nearly full heap leads to back-to-back full GCs that each free a few bytes. The app looks alive but does almost nothing. Failing fast is better.
+
+    `Java heap space` means an allocation failed even after a full collection.
+
+    On JDK 21, the same leaking program (a `HashMap` that only grows) under `-Xmx32m` ended with:
+    - `-XX:+UseParallelGC` → `GC overhead limit exceeded`
+    - default G1 → `Java heap space`
+
+    Either way, the fix is the same: find what keeps growing (heap dump) or give the app the heap it really needs. `-XX:-UseGCOverheadLimit` only hides the symptom.
+  followUps:
+    - What would you check first in the heap dump?
+    - Why is disabling the overhead limit a bad idea?
+  mistakes:
+    - Disabling UseGCOverheadLimit to "fix" the error.
+    - Thinking G1 throws the same message on JDK 21.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/parallel-collector3.html
+  tags: [oom, parallel-gc]
+
+- id: weakhashmap-literal-keys
+  level: hard
+  type: output
+  question: Which keys are left in the map after the GC? (JDK 21, default settings.)
+  code: |
+    import java.util.*;
+
+    public class Keys {
+        public static void main(String[] args) throws Exception {
+            Map<Object, String> m = new WeakHashMap<>();
+            m.put("literal", "x");
+            m.put(new String("built"), "y");
+            m.put(Integer.valueOf(100), "cached");
+            m.put(Integer.valueOf(1000), "not cached");
+            System.gc();
+            Thread.sleep(100);
+            System.out.println(new TreeSet<>(m.keySet().stream().map(String::valueOf).toList()));
+        }
+    }
+  codeLang: java
+  short: "[100, literal]. The string literal is interned and stays reachable from the class's constant pool, and Integer.valueOf(100) comes from the Integer cache (-128..127). The new String and Integer 1000 are only weakly reachable, so their entries are removed."
+  answer: |
+    ```text
+    [100, literal]
+    ```
+
+    `WeakHashMap` holds its **keys** weakly. An entry disappears once its key is no longer strongly reachable from anywhere else.
+
+    | Key | Strongly reachable elsewhere? | Result |
+    |---|---|---|
+    | `"literal"` | yes: string literals are interned and the class refers to them | stays |
+    | `new String("built")` | no: a fresh object only the map knows | removed |
+    | `Integer.valueOf(100)` | yes: values from -128 to 127 come from `Integer`'s cache | stays |
+    | `Integer.valueOf(1000)` | no: a new `Integer` each call | removed |
+
+    The lesson: `WeakHashMap` only makes sense with keys whose identity you control, typically objects with identity semantics. With interned strings, cached boxes or enum constants as keys, entries never go away and the map becomes an ordinary leaky map.
+  followUps:
+    - What happens if a value refers to its own key?
+    - Why does WeakHashMap compare keys with equals but expire them by identity?
+  mistakes:
+    - Using WeakHashMap with String literal keys as a cache.
+    - Expecting removal immediately without any GC.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/WeakHashMap.html
+  tags: [weak-reference, weakhashmap, interning]
+
+- id: phantom-reference
+  level: hard
+  type: output
+  question: What does this print, and what are phantom references for?
+  code: |
+    import java.lang.ref.*;
+
+    public class Phantom {
+        public static void main(String[] args) throws Exception {
+            ReferenceQueue<Object> q = new ReferenceQueue<>();
+            Object o = new Object();
+            PhantomReference<Object> ph = new PhantomReference<>(o, q);
+            System.out.println("get: " + ph.get());
+            o = null;
+            System.gc();
+            System.out.println("enqueued: " + (q.remove(1000) == ph));
+        }
+    }
+  codeLang: java
+  short: "get: null, then enqueued: true. PhantomReference.get() always returns null, so you can never resurrect the object. The reference is put on its queue after the object becomes phantom reachable, which tells you it is safe to release resources tied to it. Cleaner is built on this."
+  answer: |
+    ```text
+    get: null
+    enqueued: true
+    ```
+
+    - `PhantomReference.get()` **always** returns `null`, even while the object is alive. There's no way to reach the object through it.
+    - Once the object is only phantom reachable, the GC enqueues the reference on its `ReferenceQueue`. `q.remove(1000)` waits up to one second for that.
+
+    Use: post-mortem cleanup of resources **outside** the heap (native memory, file handles). You keep the data needed for cleanup (an address, a handle) in your own reference subclass or side table, and when the reference shows up on the queue you release it.
+
+    You rarely write this by hand. `java.lang.ref.Cleaner` packages exactly this pattern: register an object and a cleanup action, and a Cleaner thread runs the action after the object becomes phantom reachable.
+  followUps:
+    - Why can't phantom references resurrect objects while finalizers can?
+    - Why must the cleanup data not refer to the object itself?
+  mistakes:
+    - Expecting get() to return the object until it's collected.
+    - Using phantom references for caching.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/ref/PhantomReference.html
+  tags: [phantom-reference, cleaner]
+
+- id: finalize-resurrection
+  level: hard
+  type: output
+  question: The object stores itself into a static field from `finalize()`. What does this print on JDK 21, and what changes with `--finalization=disabled`?
+  code: |
+    public class Resurrect {
+        static Resurrect saved;
+
+        @Override
+        protected void finalize() {
+            System.out.println("finalize called");
+            saved = this; // resurrect
+        }
+
+        public static void main(String[] args) throws Exception {
+            saved = new Resurrect();
+            for (int i = 1; i <= 2; i++) {
+                saved = null;
+                System.gc();
+                Thread.sleep(200);
+                System.out.println("round " + i + ": " + (saved == null ? "gone" : "alive"));
+            }
+        }
+    }
+  codeLang: java
+  short: "finalize called, round 1: alive, round 2: gone. finalize() runs at most once per object; it resurrected the object the first time, and the second time the GC frees it without calling finalize again. With --finalization=disabled it is never called, so it prints gone twice. javac also warns that finalize is deprecated for removal."
+  answer: |
+    ```text
+    finalize called
+    round 1: alive
+    round 2: gone
+    ```
+
+    Step by step:
+    1. Round 1: the object becomes unreachable. Because it has a `finalize()`, the GC doesn't free it but queues it for the finalizer thread. `finalize()` runs and stores `this` back into `saved`. The object is **resurrected**.
+    2. Round 2: it becomes unreachable again. The JVM calls `finalize()` **at most once** per object, so this time it is simply freed.
+
+    With `java --finalization=disabled Resurrect` (JDK 18+), finalizers never run:
+
+    ```text
+    round 1: gone
+    round 2: gone
+    ```
+
+    Compiling this gives `warning: [removal] finalize() in Object has been deprecated and marked for removal`. Resurrection is one of the reasons: an object can come back to life in an unexpected state, after cleanup has already happened.
+  followUps:
+    - Why does a finalizable object need at least two GC cycles to be freed?
+    - How does Cleaner avoid resurrection?
+  mistakes:
+    - Expecting finalize to run every time the object becomes unreachable.
+    - Expecting finalize to run promptly or at all.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-12.html#jls-12.6
+  tags: [finalization, resurrection]
+
+- id: card-table
+  level: hard
+  type: internals
+  question: A young collection must find every reference into the young generation, including ones from old objects. How does it avoid scanning the whole old generation?
+  short: With a card table and a write barrier. The heap is split into 512-byte cards. Every reference store runs a small barrier that marks the card dirty when it might create an old-to-young reference. A young GC scans only dirty cards as extra roots. G1 also keeps a remembered set per region.
+  answer: |
+    Scanning a multi-gigabyte old generation on every young GC would make young pauses as slow as full ones. Instead:
+
+    1. **Cards.** The heap is divided into small cards. HotSpot logs the size at startup: `CardTable entry size: 512`.
+    2. **Write barrier.** The JIT and interpreter add a few instructions to every reference store (`obj.field = ref`). They mark the card containing `obj` as dirty (G1 first filters out stores that can't matter, such as stores within the same region or of `null`).
+    3. **Young GC.** Roots = thread stacks + statics + **objects on dirty cards**. Only those parts of the old generation are scanned.
+
+    G1 refines this: each region has a **remembered set**, the cards elsewhere that may point into it. Background "refinement" threads turn dirty cards into remembered-set entries, so any region can be evacuated by looking only at its remembered set.
+
+    The cost is paid by the application: a few extra instructions on every reference write. JDK 26's JEP 522 made G1's barrier cheaper for exactly that reason.
+  followUps:
+    - Why does G1 need remembered sets when Parallel only needs a card table?
+    - What happens to a reference write that stores null?
+  mistakes:
+    - Thinking young collections scan the whole heap.
+    - Thinking write barriers are part of the GC threads rather than the application's code.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/garbage-first-g1-garbage-collector1.html
+  tags: [card-table, write-barrier, remembered-set]
+
+- id: copying-young-gen
+  level: hard
+  type: internals
+  question: Why do all HotSpot collectors collect the young generation by copying instead of mark-sweep?
+  short: Copying costs time proportional to the live objects only. In the young generation most objects are already dead, so very little is copied, the freed space is one contiguous block (no fragmentation), and allocation stays a simple pointer bump.
+  answer: |
+    Compare the work:
+
+    - **Mark-sweep**: mark live objects, then walk the area to build free lists. Sweeping costs time proportional to the **area**, and leaves holes.
+    - **Copying (evacuation)**: trace from roots and copy each live object to a survivor or old area. Everything left behind is garbage, and the whole source area becomes free at once. Cost is proportional to **live data**.
+
+    The weak generational hypothesis says most objects die young. After a young GC, a typical Eden might be 95–99% garbage, so copying moves only a few percent.
+
+    Bonuses:
+    - The free space is contiguous, so allocation is a pointer bump in a TLAB.
+    - Survivors are packed together, which helps CPU caches.
+    - Copying gives a natural place to count an object's **age** and promote it when it's old enough.
+
+    The price: you need empty space to copy into (the survivor spaces, or free regions in G1). If that space runs out, G1 reports an **evacuation failure**.
+  followUps:
+    - Why isn't the old generation collected by copying in Parallel GC?
+    - What does G1 do when it can't find space to copy into?
+  mistakes:
+    - Thinking copying is slow because "it moves every object".
+    - Forgetting that copying needs reserve space.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/garbage-collector-implementation1.html
+  tags: [copying, young-generation, generational-hypothesis]
+
+- id: g1-region-size
+  level: hard
+  type: internals
+  question: How does G1 choose its region size, and what are the region sizes for 2 GB, 4 GB, 16 GB and 128 GB heaps on JDK 21?
+  short: G1 aims for about 2048 regions, so it divides the maximum heap by 2048 and rounds to a power of two between 1 MB and 32 MB. 2 GB gives 1 MB, 4 GB gives 2 MB, 16 GB gives 8 MB, and 128 GB is capped at 32 MB. You can set up to 512 MB by hand with -XX:G1HeapRegionSize.
+  answer: |
+    Measured with `java -Xmx<size> -XX:+PrintFlagsFinal -version | grep G1HeapRegionSize`:
+
+    | Max heap | Region size |
+    |---|---|
+    | 256 MB – 2 GB | 1 MB (minimum) |
+    | 4 GB | 2 MB |
+    | 8 GB | 4 MB |
+    | 16 GB | 8 MB |
+    | 32 GB | 16 MB |
+    | 64 GB and more | 32 MB (largest automatic size) |
+
+    Rules:
+    - Region size is always a power of two. `-XX:G1HeapRegionSize=3m` is rounded up to 4 MB.
+    - On JDK 21 you can set up to **512 MB**; `1g` is rejected: `G1HeapRegionSize=1073741824 is outside the allowed range [ 0 ... 536870912 ]`.
+
+    Why it matters: objects of **half a region or more** are **humongous** and get their own contiguous regions. A 1 MB region makes every array of 512 KB or more humongous. Larger regions mean fewer humongous objects but coarser collection.
+  followUps:
+    - What happens to a 600 KB array on a 2 GB heap?
+    - Why can't you simply pick 512 MB regions for everything?
+  mistakes:
+    - Thinking region size grows without limit with the heap.
+    - Forgetting that region size depends on the maximum heap, not the current one.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/garbage-first-g1-garbage-collector1.html
+  tags: [g1, regions, humongous]
+
+- id: g1-concurrent-cycle
+  level: hard
+  type: internals
+  question: Walk through a G1 cycle from young-only pauses to mixed collections. What starts concurrent marking, and what do Remark and Cleanup do?
+  short: G1 runs young pauses until old-generation occupancy reaches the IHOP threshold (starts at 45%, then adaptive). The next young pause becomes Concurrent Start and kicks off concurrent marking. Remark finishes marking, processes references, unloads classes and frees fully empty regions. Cleanup decides if space reclamation is worth it, then Prepare Mixed and Mixed pauses collect young plus the emptiest old regions.
+  answer: |
+    Lines from a JDK 21 log, in order:
+
+    ```text
+    Pause Young (Normal) (G1 Evacuation Pause)
+    Pause Young (Concurrent Start) (G1 Evacuation Pause)
+    Concurrent Mark Cycle
+    Pause Remark
+    Pause Cleanup
+    Pause Young (Prepare Mixed) (G1 Evacuation Pause)
+    Pause Young (Mixed) (G1 Evacuation Pause)
+    ```
+
+    1. **Young-only phase.** Normal young pauses; survivors get promoted and the old generation grows.
+    2. **Trigger.** When old-generation occupancy crosses the **Initiating Heap Occupancy Percent**, G1 starts marking. `-XX:InitiatingHeapOccupancyPercent` (45) is only the starting value: **adaptive IHOP** then predicts when to start so marking finishes before the heap fills.
+    3. **Concurrent Start.** A young pause that also marks the roots, then **concurrent marking** runs with the application.
+    4. **Remark** (pause): finishes marking, processes reference objects, unloads classes and **reclaims completely empty regions**. That's why remark can show a big drop, such as `Pause Remark 127M->80M(190M)`.
+    5. **Cleanup** (pause): works out which old regions are worth collecting and whether a space-reclamation phase should follow.
+    6. **Space reclamation.** A Prepare Mixed pause, then **Mixed** pauses that collect young regions plus batches of old regions with the most garbage, until what's left isn't worth it (`G1HeapWastePercent`, 5%).
+  followUps:
+    - What happens if the heap fills before marking finishes?
+    - Why does G1 spread old regions over several mixed pauses?
+  mistakes:
+    - Thinking IHOP is a fixed 45% threshold on JDK 21.
+    - Thinking concurrent marking frees memory by itself.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/garbage-first-g1-garbage-collector1.html
+  tags: [g1, concurrent-marking, mixed-gc, ihop]
+
+- id: low-pause-target
+  level: hard
+  type: scenario
+  question: A team changes `-XX:MaxGCPauseMillis` from the default 200 to 10 to cut latency. Pauses get shorter but CPU use rises and throughput drops. Why, and what would you do instead?
+  short: G1 meets a smaller pause target mainly by shrinking the young generation, so it collects much more often and spends more total time in GC. Set a target you actually need, give the heap more room, check that the log shows the problem is pause length, and consider ZGC if you truly need single-digit milliseconds.
+  answer: |
+    `MaxGCPauseMillis` is a **goal**, not a guarantee. G1's main lever is the **young generation size**: fewer Eden regions means less to copy per pause. But smaller Eden fills faster:
+
+    - more young pauses per second,
+    - objects get less time to die before a collection, so more are copied and promoted,
+    - more old-generation growth, more marking and mixed collections.
+
+    Net effect: shorter pauses, **more total GC time**, less throughput. A very low target may also simply not be reachable if live data per pause is large.
+
+    Better approach:
+    1. Look at the GC log: is pause length really the problem, or is it pause frequency, a full GC, or time to safepoint?
+    2. Set the target from your real latency budget (say 50–100 ms), not "as low as possible".
+    3. Give G1 more heap so it has room to work.
+    4. If you need consistent pauses under ~10 ms, use **ZGC**, which is designed for it, and budget extra CPU.
+  followUps:
+    - Why does fixing -Xmn make this worse?
+    - How does G1 decide how many old regions to add to a mixed collection?
+  mistakes:
+    - Treating MaxGCPauseMillis as a hard limit.
+    - Lowering the pause target without measuring throughput.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/garbage-first-garbage-collector-tuning.html
+  tags: [g1, tuning, pause-time]
+
+- id: g1-full-gc-log
+  level: hard
+  type: debug
+  question: A service on G1 with a 64 MB heap has latency spikes. The GC log shows the lines below. What is happening, and how do you fix it?
+  code: |
+    GC(5) Pause Young (Concurrent Start) (G1 Evacuation Pause) 50M->40M(64M) 0.811ms
+    GC(7) Pause Young (Normal) (G1 Evacuation Pause) (Evacuation Failure) 55M->50M(64M) 0.777ms
+    GC(8) Pause Young (Normal) (G1 Evacuation Pause) (Evacuation Failure) 59M->58M(64M) 0.364ms
+    GC(9) Pause Young (Normal) (G1 Evacuation Pause) (Evacuation Failure) 61M->60M(64M) 0.158ms
+    GC(6) Pause Remark 61M->61M(64M) 0.114ms
+    GC(10) Pause Young (Normal) (G1 Evacuation Pause) (Evacuation Failure) 63M->63M(64M) 0.166ms
+    GC(11) Pause Full (G1 Compaction Pause) 63M->28M(64M) 2.018ms
+  codeLang: text
+  short: Concurrent marking (cycle GC(6)) started at GC(5) but the application filled the heap before marking finished. Young pauses then found no free regions to copy into (Evacuation Failure), and G1 fell back to a stop-the-world full compaction. The full GC got down to 28 MB, so live data is under half the heap. The heap lacks headroom for this allocation rate. Check the long-term trend for a leak, then give G1 more heap or start marking earlier.
+  answer: |
+    Reading the log (a real JDK 21 run):
+
+    - **`GC(5) … (Concurrent Start)`** starts marking cycle `GC(6)`. Its `Pause Remark` only arrives after three more young pauses, so marking was still running while the heap filled.
+    - **`(Evacuation Failure)`**: young pauses tried to copy live objects but ran out of free regions, so objects stayed where they were and the heap kept rising (`55M`, `59M`, `61M`, `63M` of 64 MB).
+    - **`Pause Full (G1 Compaction Pause) 63M->28M`**: G1's last resort, a stop-the-world compaction of the whole heap. On a real multi-gigabyte heap this is the latency spike.
+
+    The key number is **28M after the full GC**: live data is well under half the heap. This isn't "everything is live"; G1 simply had too little headroom to finish marking and mixed collections before allocation used up the free regions.
+
+    Fix, in order:
+    1. **Rule out a leak.** If the heap after full and mixed collections keeps rising over hours, take a heap dump and find what grows.
+    2. **More headroom.** Raise `-Xmx` so concurrent marking has time to finish; this is the usual fix.
+    3. **Start marking earlier or faster**: G1's adaptive IHOP learns from these failures, but you can raise `G1ReservePercent` (10), lower `InitiatingHeapOccupancyPercent` with `-XX:-G1UseAdaptiveIHOP`, or give marking more `ConcGCThreads`.
+
+    Pause-time flags won't help: the problem is space, not pause length.
+  followUps:
+    - How would you tell a leak from a heap that's simply too small?
+    - Why is the full GC much slower than young pauses on a large heap?
+  mistakes:
+    - Lowering MaxGCPauseMillis to fix full GCs.
+    - Ignoring Evacuation Failure lines because the pauses are short.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/garbage-first-garbage-collector-tuning.html
+  tags: [g1, full-gc, evacuation-failure, gc-log]
+
+- id: one-cpu-container-serial
+  level: hard
+  type: debug
+  question: Nobody set a GC flag, yet one microservice on JDK 21 has much longer pauses than the others. Its GC log starts like this. Why?
+  code: |
+    # Kubernetes: resources.limits.cpu: "1", memory: "1Gi"
+    [0.003s][info][gc] Using Serial
+    [12.410s][info][gc] GC(31) Pause Full (Allocation Failure) 590M->410M(682M) 1210.552ms
+  codeLang: text
+  short: With 1 CPU (and under 1792 MB) the container isn't a server-class machine, so JDK 21 ergonomics picked the Serial collector. Full collections then run single-threaded. Set -XX:+UseG1GC explicitly (and give the pod at least 2 CPUs if you can).
+  answer: |
+    JDK 21 chooses G1 only on a **server-class machine**: at least 2 CPUs and at least 1792 MB of memory. The JVM reads the **container's** limits, so `cpu: "1"` or `memory: "1Gi"` makes it pick **Serial**. You can reproduce it on any machine:
+
+    ```text
+    java -XX:ActiveProcessorCount=1 -XX:+PrintFlagsFinal -version | grep UseSerialGC
+         bool UseSerialGC = true {ergonomic}
+    ```
+
+    Serial does all its work in one thread in stop-the-world pauses, so a full collection of a few hundred MB takes much longer than under G1.
+
+    Fix:
+    - Always set the collector explicitly: `-XX:+UseG1GC`.
+    - Give latency-sensitive services at least 2 CPUs. With 1 CPU, G1's concurrent threads compete with the application anyway.
+    - Check the first lines of every service's GC log (`Using …`) as part of your deployment checks.
+
+    From JDK 27 (JEP 523) the default is G1 everywhere, but setting it explicitly still documents intent.
+  followUps:
+    - How many parallel GC threads does G1 use with 2 CPUs?
+    - Is Serial ever the right choice for a service?
+  mistakes:
+    - Assuming the GC is G1 because "it's the default".
+    - Blaming the code for pauses without checking which collector runs.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/ergonomics1.html
+  tags: [ergonomics, containers, serial-gc]
+
+- id: listener-leak
+  level: hard
+  type: debug
+  question: Each request creates a `PriceView` that subscribes to a global event bus. Memory grows until `OutOfMemoryError`. Find the leak and fix it.
+  code: |
+    public final class EventBus {
+        private static final List<Consumer<PriceChanged>> LISTENERS = new CopyOnWriteArrayList<>();
+
+        public static void subscribe(Consumer<PriceChanged> l) { LISTENERS.add(l); }
+        public static void publish(PriceChanged e) { LISTENERS.forEach(l -> l.accept(e)); }
+    }
+
+    public final class PriceView {
+        private final List<String> rows = new ArrayList<>();   // grows with the page
+
+        public PriceView() {
+            EventBus.subscribe(e -> rows.add(e.symbol()));     // uses this.rows
+        }
+    }
+  codeLang: java
+  short: The static LISTENERS list is a GC root path. Each lambda captures this (it uses rows), so every PriceView ever created stays reachable from the static list, along with its rows. Return an unsubscribe handle and call it when the view is done (try-with-resources), or use a bus that holds listeners weakly.
+  answer: |
+    Path to a GC root:
+
+    ```text
+    EventBus.class → static LISTENERS → lambda → PriceView (captured this) → rows → strings
+    ```
+
+    The lambda reads `rows`, a field, so it captures `this`. Nothing ever removes a listener, so every `PriceView` lives forever and keeps receiving events, which also wastes CPU.
+
+    Fix: make subscription a resource with a lifetime.
+
+    ```java
+    public static AutoCloseable subscribe(Consumer<PriceChanged> l) {
+        LISTENERS.add(l);
+        return () -> LISTENERS.remove(l);
+    }
+
+    public final class PriceView implements AutoCloseable {
+        private final List<String> rows = new ArrayList<>();
+        private final AutoCloseable subscription = EventBus.subscribe(e -> rows.add(e.symbol()));
+
+        @Override public void close() throws Exception { subscription.close(); }
+    }
+
+    try (PriceView view = new PriceView()) { … }
+    ```
+
+    Alternative: a bus that holds listeners through `WeakReference`, but then the listener must be strongly held by its owner, or it disappears at the next GC. Explicit unsubscribe is clearer.
+  followUps:
+    - Would the leak disappear if the lambda didn't use rows?
+    - How would this show up in a heap dump?
+  mistakes:
+    - Blaming CopyOnWriteArrayList.
+    - Fixing it with a bigger heap.
+  docs: https://docs.oracle.com/en/java/javase/21/troubleshoot/troubleshooting-memory-leaks.html
+  tags: [memory-leak, listeners, lambdas]
+
+- id: weakhashmap-value-refers-key
+  level: hard
+  type: debug
+  question: "A metadata cache uses `WeakHashMap` so entries vanish with their owners, but it never shrinks: after a GC, all 1000 entries are still there. Why?"
+  code: |
+    record Meta(Object owner, String info) { }
+
+    Map<Object, Meta> cache = new WeakHashMap<>();
+    for (int i = 0; i < 1000; i++) {
+        Object owner = new Object();
+        cache.put(owner, new Meta(owner, "data"));
+    }
+    System.gc();
+    System.out.println(cache.size());   // 1000, expected 0
+  codeLang: java
+  short: WeakHashMap holds keys weakly but values strongly. Each value (Meta) refers to its own key (owner), so the map itself keeps every key strongly reachable and nothing is ever removed. Don't store the key in the value, or wrap that back-reference in a WeakReference.
+  answer: |
+    The `WeakHashMap` Javadoc warns about exactly this: values are held by **strong** references, so values must not strongly refer to their own keys, directly or indirectly.
+
+    The chain:
+
+    ```text
+    cache (strong) → entry → value Meta (strong) → owner
+    ```
+
+    `owner` is strongly reachable through the map's own value, so the weak key is never cleared. On JDK 21 the program prints `1000`; the same loop with a value that doesn't mention the key prints `0`.
+
+    Fixes:
+    - Remove the back-reference: `record Meta(String info)`.
+    - If the value needs it, hold it weakly: `record Meta(WeakReference<Object> owner, String info)`.
+    - Or store the data on the owner itself, if you control that class.
+  followUps:
+    - Which keys never expire in a WeakHashMap even without this bug?
+    - How does a value refer to its key "indirectly through the map"?
+  mistakes:
+    - Thinking WeakHashMap values are weak too.
+    - Assuming entries vanish immediately without a GC.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/WeakHashMap.html
+  tags: [weakhashmap, memory-leak]
+
+- id: soft-reference-cache
+  level: hard
+  type: scenario
+  question: A developer proposes caching rendered reports with `Map<String, SoftReference<Report>>` "so the GC frees them when memory is tight". What can go wrong in a server?
+  short: Soft references are cleared on the GC's schedule, not yours. The cache can fill the heap and cause frequent GCs and long pauses before anything is cleared, then many entries are cleared at once and the hit rate collapses. Behaviour depends on heap size and SoftRefLRUPolicyMSPerMB. Prefer a cache with an explicit size limit and expiry.
+  answer: |
+    What the spec and HotSpot give you:
+    - Soft references are guaranteed to be cleared **before `OutOfMemoryError`**. Otherwise the timing is up to the JVM.
+    - HotSpot keeps a soft reference for about `SoftRefLRUPolicyMSPerMB` (1000) ms per MB of free heap since it was last used.
+
+    Problems that follow:
+    1. **The heap runs nearly full.** Reports stay as long as there's free memory, so the old generation fills up, which means more marking cycles and mixed collections, or full GCs with Serial and Parallel.
+    2. **Mass clearing.** When memory gets tight the GC can clear lots of entries at once, and every request then misses and re-renders: a load spike exactly when memory is low.
+    3. **Unpredictable.** Behaviour changes with `-Xmx`, the collector and traffic. A cache that works in test can thrash in production.
+    4. **Map entries still leak.** The `SoftReference` objects and keys stay in the map after clearing unless you remove them.
+
+    Better: a cache with an **explicit size bound and expiry**, for example a `LinkedHashMap` with `removeEldestEntry` for a simple LRU, or a dedicated caching library, so memory use is a number you choose.
+  followUps:
+    - When does a SoftReference make sense?
+    - How would you size a bounded cache?
+  mistakes:
+    - Treating soft references as an LRU cache.
+    - Forgetting to remove cleared entries from the map.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/other-considerations.html
+  tags: [soft-reference, caching]
+
+- id: cleaner-captures-this
+  level: hard
+  type: code
+  question: This class uses a `Cleaner` to free native memory if the caller forgets `close()`. The cleanup never runs for forgotten objects. Why, and how do you fix it?
+  code: |
+    public final class NativeBuffer implements AutoCloseable {
+        private static final Cleaner CLEANER = Cleaner.create();
+        private final long address;
+        private final Cleaner.Cleanable cleanable;
+
+        NativeBuffer(long address) {
+            this.address = address;
+            this.cleanable = CLEANER.register(this, () -> freeNative(this.address));
+        }
+
+        @Override public void close() { cleanable.clean(); }
+    }
+  codeLang: java
+  short: The cleanup lambda uses this.address, so it captures this. The Cleaner holds the action strongly, the action holds the NativeBuffer, so the buffer never becomes phantom reachable and the action never runs. Put the cleanup state in a separate static class or record that holds only the address.
+  answer: |
+    `Cleaner.register(obj, action)` runs `action` after `obj` becomes **phantom reachable**. The Cleaner keeps the action strongly reachable until then. Here the lambda reads `this.address`, so it captures `this`:
+
+    ```text
+    Cleaner → action (lambda) → NativeBuffer
+    ```
+
+    The buffer can never become unreachable, so the action never runs, and every forgotten buffer leaks both heap and native memory. The `Cleaner` Javadoc warns that the cleaning action must not refer to the object being registered.
+
+    Fix: keep the cleanup state in an object that doesn't know the buffer:
+
+    ```java
+    public final class NativeBuffer implements AutoCloseable {
+        private static final Cleaner CLEANER = Cleaner.create();
+
+        private record Release(long address) implements Runnable {
+            public void run() { freeNative(address); }
+        }
+
+        private final Cleaner.Cleanable cleanable;
+
+        NativeBuffer(long address) {
+            this.cleanable = CLEANER.register(this, new Release(address));
+        }
+
+        @Override public void close() { cleanable.clean(); }   // runs the action at most once
+    }
+    ```
+
+    A static nested class or record has no hidden reference to an outer instance. A JDK 21 test with this pattern released both the closed and the forgotten object.
+  followUps:
+    - Why does clean() run the action at most once?
+    - Should code rely on the Cleaner to free resources in time?
+  mistakes:
+    - Using a lambda or inner class that touches instance fields as the cleaning action.
+    - Treating the Cleaner as the primary cleanup instead of close().
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/ref/Cleaner.html
+  tags: [cleaner, resources, memory-leak]
+
+- id: fixed-young-gen-g1
+  level: hard
+  type: scenario
+  question: A service moved from Parallel to G1 but kept its old `-Xmn2g` flag. G1 now ignores `MaxGCPauseMillis` and pauses are long. Why?
+  short: G1 meets its pause target mainly by resizing the young generation every cycle. Fixing the young size with -Xmn or NewRatio takes that lever away, so the pause-time goal is effectively disabled. Remove the young-generation flags when moving to G1 and let it size the young generation.
+  answer: |
+    The G1 tuning guide is explicit: avoid fixing the young generation size with `-Xmn`, `-XX:NewRatio` and similar options, because young size is G1's main means of meeting the pause target. Setting a single value "overrides and practically disables pause-time control".
+
+    Why: the pause length of a young collection depends mostly on how much is live in the young regions, which grows with the young generation's size. G1 predicts that cost from earlier pauses and picks how many Eden regions to use next time. With `-Xmn2g` it can't shrink Eden when pauses run long.
+
+    Fix:
+    1. Remove `-Xmn`, `NewRatio`, `SurvivorRatio` and other flags carried over from Parallel or CMS. The guide recommends starting a migration by removing old options.
+    2. Set only `-Xmx` (and `-Xms` if you want a fixed heap) and `MaxGCPauseMillis` if 200 ms doesn't fit.
+    3. If you must bound young size, the experimental `G1NewSizePercent` (5) and `G1MaxNewSizePercent` (60) set a range, not a single value.
+  followUps:
+    - What does G1 do with the young generation when pauses are below target?
+    - Which old flags are most harmful when moving to G1?
+  mistakes:
+    - Carrying Parallel or CMS tuning flags over to G1.
+    - Assuming MaxGCPauseMillis always wins.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/garbage-first-garbage-collector-tuning.html
+  tags: [g1, tuning, young-generation]
+
+- id: gc-time-ratio
+  level: hard
+  type: internals
+  question: "`GCTimeRatio` is 99 for Parallel but 12 for G1 on JDK 21. What does the flag mean, and what do these numbers say about the two collectors?"
+  short: The target share of time in GC is 1 / (1 + GCTimeRatio). Parallel's 99 means aim for 1% GC time, maximum throughput. G1's 12 means about 7.7%, since G1 trades some throughput for short pauses. If the goal is missed, the collector grows the heap.
+  answer: |
+    Checked with `-XX:+PrintFlagsFinal`:
+
+    | Collector | `GCTimeRatio` | Target GC time `1/(1+N)` | `MaxGCPauseMillis` |
+    |---|---|---|---|
+    | Parallel | 99 | 1% | no goal by default |
+    | G1 | 12 | about 7.7% | 200 ms |
+
+    It's a **throughput goal**. If the collector spends more than that share of time in GC, it grows the heap (up to `-Xmx`) so collections happen less often.
+
+    What the numbers say:
+    - **Parallel** is built for throughput: no pause goal unless you set one, and an aggressive 1% target.
+    - **G1** balances: its first goal is the pause target, and it accepts more GC time (concurrent marking, refinement, more frequent smaller pauses) to keep pauses short.
+
+    The Parallel collector also documents a priority: pause goal first, then throughput, then footprint.
+  followUps:
+    - Which goal does Parallel try to meet first?
+    - What happens when the throughput goal can't be met at -Xmx?
+  mistakes:
+    - Reading GCTimeRatio=99 as "99% GC time".
+    - Thinking G1 aims for the same throughput as Parallel.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/parallel-collector3.html
+  tags: [throughput, parallel-gc, g1, tuning]
+
+- id: leak-or-small-heap
+  level: hard
+  type: debug
+  question: "Here is the heap after each mixed or full collection over 6 hours, for two services with `-Xmx4g`. Which one leaks, and what does the other one need?"
+  code: |
+    Service A  (heap used after old-generation collections)
+      09:00  1.1G   10:00  1.4G   11:00  1.8G   12:00  2.3G   13:00  2.9G   14:00  3.6G
+
+    Service B
+      09:00  3.2G   10:00  3.3G   11:00  3.2G   12:00  3.3G   13:00  3.2G   14:00  3.3G
+      (frequent concurrent cycles, occasional "Evacuation Failure")
+  codeLang: text
+  short: Service A leaks. Its live set after old collections keeps climbing and will hit 4 GB. Take a heap dump and find what grows. Service B is stable at about 3.2 GB but that's 80% of the heap, so G1 has little room. It needs a bigger heap, not a code fix.
+  answer: |
+    The number that matters is the heap **after** old-generation collections (mixed or full), because that approximates live data.
+
+    **Service A: leak.** Live data grows steadily, about 0.5 GB per hour, regardless of load. More heap would only delay the `OutOfMemoryError`. Next steps:
+    - `jcmd <pid> GC.class_histogram` twice, an hour apart, to see which classes grow.
+    - A heap dump (`jcmd <pid> GC.heap_dump`), then follow the biggest growing objects' **paths to GC roots**.
+
+    **Service B: heap too small.** Live data is flat at about 3.2 GB, so nothing leaks, but with only ~0.8 GB free G1 runs marking cycles constantly and sometimes can't find space to evacuate. Give it more heap (for example 6–8 GB) or reduce the live set (smaller caches). Pause-time flags won't help.
+
+    Rule of thumb: a flat line means size the heap; a rising line means find the leak.
+  followUps:
+    - Why not look at the heap after young collections?
+    - What if the live set rises only during business hours?
+  mistakes:
+    - Reading peak heap use instead of heap after collections.
+    - Treating every OutOfMemoryError as a leak.
+  docs: https://docs.oracle.com/en/java/javase/21/troubleshoot/troubleshooting-memory-leaks.html
+  tags: [memory-leak, gc-log, heap-sizing]
+
+- id: jstat-gcutil
+  level: hard
+  type: scenario
+  question: "`jstat -gcutil <pid> 1000` on a G1 service prints the columns below. What does each one mean, and what pattern would worry you?"
+  code: |
+    S0     S1     E      O      M     CCS    YGC     YGCT     FGC    FGCT     CGC    CGCT       GCT
+     -   100.00  37.50  71.23  98.11  95.40   1532   18.204     0     0.000    48     0.912   19.116
+  codeLang: text
+  short: S0/S1/E/O/M/CCS are % used of the survivor spaces, Eden, old generation, metaspace and compressed class space. YGC/YGCT, FGC/FGCT and CGC/CGCT are counts and total seconds of young, full and concurrent collections, and GCT is total GC time. Worry if FGC rises, if O stays high right after collections, or if GCT grows fast relative to wall time.
+  answer: |
+    | Column | Meaning |
+    |---|---|
+    | `S0`, `S1` | % used of the two survivor spaces (G1 shows `-` for the one it isn't using) |
+    | `E` | % of Eden used |
+    | `O` | % of the old generation used |
+    | `M`, `CCS` | % of metaspace and compressed class space used |
+    | `YGC`, `YGCT` | number of young collections, total seconds |
+    | `FGC`, `FGCT` | number of full collections, total seconds |
+    | `CGC`, `CGCT` | number of concurrent cycles (G1 remark and cleanup pauses), total seconds |
+    | `GCT` | total GC time in seconds |
+
+    From this sample: 1532 young GCs took 18.2 s, about 12 ms each, and there were **no** full GCs. Healthy.
+
+    Warning signs over successive samples:
+    - **`FGC` increasing** on G1: evacuation failures or `System.gc()` calls.
+    - **`O` high right after mixed collections and rising**: a leak or an undersized heap.
+    - **`GCT` growing faster than ~5–10% of wall-clock time**: the app spends too much time collecting.
+    - `M` near 100% and rising: class metadata growth (class loader leak, dynamic proxies).
+
+    For detail, use the GC log; `jstat` is the quick live view.
+  followUps:
+    - How do you compute GC time as a share of wall-clock time from two samples?
+    - Why might M show 98% without being a problem?
+  mistakes:
+    - Reading O as "free" instead of "used".
+    - Reading a high E as a problem (Eden fills by design).
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/jstat.html
+  tags: [jstat, monitoring]
+
+- id: gc-mxbean-monitoring
+  level: hard
+  type: code
+  question: Without external tools, report from inside the application what share of the last minute was spent in GC. Which collector names will you see on JDK 21?
+  short: Read GarbageCollectorMXBean.getCollectionTime() for every collector, subtract the value from a minute ago, and divide by 60,000 ms. Names depend on the collector, for example "G1 Young Generation", "G1 Concurrent GC" and "G1 Old Generation" for G1, or "PS Scavenge" and "PS MarkSweep" for Parallel.
+  answer: |
+    ```java
+    import java.lang.management.*;
+    import java.util.concurrent.*;
+
+    public final class GcShare {
+        private long lastTotal = totalGcMillis();
+
+        static long totalGcMillis() {
+            long sum = 0;
+            for (GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+                long t = gc.getCollectionTime();   // ms, or -1 if not supported
+                if (t > 0) sum += t;
+            }
+            return sum;
+        }
+
+        public void start() {
+            Executors.newSingleThreadScheduledExecutor().scheduleAtFixedRate(() -> {
+                long now = totalGcMillis();
+                System.out.printf("GC time last minute: %.1f%%%n", (now - lastTotal) / 600.0);
+                lastTotal = now;
+            }, 1, 1, TimeUnit.MINUTES);
+        }
+    }
+    ```
+
+    Bean names checked on JDK 21:
+
+    | Collector | Beans |
+    |---|---|
+    | G1 | `G1 Young Generation`, `G1 Concurrent GC`, `G1 Old Generation` |
+    | Parallel | `PS Scavenge`, `PS MarkSweep` |
+    | Serial | `Copy`, `MarkSweepCompact` |
+    | ZGC (JDK 21 default mode) | `ZGC Cycles`, `ZGC Pauses` |
+    | Generational ZGC | `ZGC Minor Cycles`, `ZGC Minor Pauses`, `ZGC Major Cycles`, `ZGC Major Pauses` |
+
+    Caveat: for concurrent collectors, "cycle" beans count time that overlaps with the running application. Count **pause** beans when you want stop-the-world time only.
+  followUps:
+    - How would you get per-collection details such as cause and duration?
+    - Why can summing all G1 beans overstate pause time?
+  mistakes:
+    - Hard-coding one collector's bean names.
+    - Treating concurrent cycle time as application downtime.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.management/java/lang/management/GarbageCollectorMXBean.html
+  tags: [monitoring, mxbean]
+
+- id: humongous-allocations
+  level: hard
+  type: debug
+  question: A G1 service with a 2 GB heap logs many lines like the one below and its old generation fills faster than expected. The hot path builds `byte[600_000]` buffers. What is going on?
+  code: |
+    GC(0) Pause Young (Concurrent Start) (G1 Humongous Allocation) 29M->28M(64M) 0.510ms
+    GC(0) Humongous regions: 27->27
+  codeLang: text
+  short: With 1 MB regions (any heap up to 2 GB), a 600 KB array is at least half a region, so it's humongous. It goes straight into its own old region, wastes the rest of that region, and humongous allocations can start concurrent cycles. Use smaller or reused buffers, or raise G1HeapRegionSize so these arrays stop being humongous.
+  answer: |
+    G1 treats objects of **at least half a region** as **humongous**. A 2 GB heap has 1 MB regions, so any array of 512 KB or more qualifies:
+
+    - It is allocated directly in contiguous **old** regions, never in Eden.
+    - The rest of its last region stays empty. A 600 KB array wastes about 424 KB per region.
+    - Humongous allocations can trigger collections and concurrent marking. The cause in the log says so: `(G1 Humongous Allocation)`.
+
+    On JDK 21 with `-Xmx64m`, 600 KB arrays filled the heap after only 35 MB of data, while 500 KB arrays (below half a region) reached 59 MB.
+
+    Fixes:
+    1. **Avoid big temporary arrays**: stream the data, or reuse a pooled buffer.
+    2. **Chunk** large buffers into pieces below half a region.
+    3. **Raise the region size**: `-XX:G1HeapRegionSize=4m` makes 600 KB arrays normal objects again (threshold becomes 2 MB).
+
+    G1 can reclaim short-lived humongous objects early, during young pauses, but they still cost space and trigger collections.
+  followUps:
+    - Why does a byte[1048576] take two regions with 1 MB regions?
+    - What does raising the region size cost?
+  mistakes:
+    - Thinking large arrays are allocated in Eden like other objects.
+    - Raising -Xmx without noticing the waste per object.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/garbage-first-g1-garbage-collector1.html
+  tags: [g1, humongous, gc-log]
+
+- id: anonymous-class-capture
+  level: advanced
+  type: output
+  question: "What does this print when compiled with JDK 21's javac, and what changes with `javac --release 17`?"
+  code: |
+    import java.lang.ref.WeakReference;
+
+    public class Outer {
+        private final byte[] data = new byte[50_000_000];
+
+        Runnable task() {
+            return new Runnable() {
+                public void run() { System.out.println("tick"); }
+            };
+        }
+
+        public static void main(String[] args) {
+            Outer outer = new Outer();
+            Runnable task = outer.task();
+            WeakReference<Outer> ref = new WeakReference<>(outer);
+            outer = null;
+            System.gc();
+            System.out.println("outer still alive: " + (ref.get() != null));
+            task.run();
+        }
+    }
+  codeLang: java
+  short: "With JDK 21's javac it prints outer still alive: false, then tick. Since JDK 18 javac omits the hidden this$0 field when an inner class never uses its outer instance (JDK-8271623). With --release 17 the class gets final Outer this$0, so the 50 MB Outer stays alive: true."
+  answer: |
+    ```text
+    outer still alive: false      ← javac 21 (any target from 18)
+    outer still alive: true       ← javac --release 17
+    tick
+    ```
+
+    An anonymous class or inner (non-static) member class traditionally gets a hidden field, `this$0`, pointing at the enclosing instance, whether it uses it or not. That made "a long-lived callback keeps its huge outer object alive" a classic leak.
+
+    JDK-8271623 (fixed in javac 18) stopped emitting `this$0` when the inner class never refers to the outer instance. So:
+
+    - `javac` 21: no `this$0`, the `Outer` and its 50 MB array are freed even though `task` is alive.
+    - `javac --release 17`: `javap -p 'Outer$1'` shows `final Outer this$0;` and the outer object stays reachable.
+
+    It still leaks, on every version, if the inner class **uses** the outer instance (reads `data`, calls an instance method). It also leaks if the class is **`Serializable`**: javac keeps `this$0` there for serialization compatibility. Lambdas never had the field; they capture `this` only when they use it.
+
+    Rule: make nested classes `static` unless they really need the outer instance. Then the question never arises.
+  followUps:
+    - Does a lambda that calls an instance method capture this?
+    - How would you see the captured field in a heap dump?
+  mistakes:
+    - Assuming every anonymous class keeps its outer instance alive on modern javac.
+    - Assuming the fix applies when the class does use outer fields.
+  docs: https://bugs.openjdk.org/browse/JDK-8271623
+  tags: [inner-classes, memory-leak, javac]
+
+- id: reachability-fence
+  level: advanced
+  type: internals
+  question: Can an object be garbage collected while one of its own instance methods is still running? What problem does `Reference.reachabilityFence` solve?
+  short: Yes. Reachability is about future use, and the JIT may treat this as dead once the method no longer reads it. If a Cleaner frees native memory when the object becomes unreachable, cleanup can run while the method still uses that native memory. reachabilityFence(this) at the end keeps the object strongly reachable up to that point.
+  answer: |
+    JLS §12.6.1 allows optimizations that make objects unreachable earlier than the source suggests. A compiled method keeps a reference live only as long as it is still needed; after its last use of `this`, `this` is no longer a root.
+
+    Dangerous combination:
+
+    ```java
+    public void write(byte[] bytes) {
+        long addr = this.address;        // last use of this
+        copyToNative(addr, bytes);       // object may already be unreachable here
+    }
+    ```
+
+    If a `Cleaner` (or finalizer) frees the native memory at `address` when the object becomes unreachable, a GC during `copyToNative` can run the cleanup **while the copy is in progress**: a use-after-free in Java.
+
+    The fix:
+
+    ```java
+    public void write(byte[] bytes) {
+        try {
+            copyToNative(this.address, bytes);
+        } finally {
+            Reference.reachabilityFence(this);
+        }
+    }
+    ```
+
+    The Javadoc says it "ensures that the object referenced by the given reference remains strongly reachable" regardless of prior actions, at least until the fence. It's only needed in code where object lifetime controls an outside resource: Cleaner-based or finalizer-based classes.
+  followUps:
+    - Why doesn't a synchronized(this) block or a field read after the call fully solve this?
+    - Which JDK classes use reachabilityFence?
+  mistakes:
+    - Believing this is always reachable until the method returns.
+    - Using reachabilityFence in ordinary code that manages no external resource.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/ref/Reference.html#reachabilityFence(java.lang.Object)
+  tags: [reachability, cleaner, jit]
+
+- id: zgc-load-barrier
+  level: advanced
+  type: internals
+  question: ZGC moves objects while application threads keep running. How can a thread safely read a field of an object that is being relocated?
+  short: Through load barriers and colored pointers. Every reference ZGC hands out carries metadata bits. When code loads a reference from the heap, a small barrier checks those bits; if the reference is stale, the barrier takes a slow path that finds or makes the object's new copy and fixes the reference before the thread uses it.
+  answer: |
+    G1 and Parallel move objects only while application threads are stopped, so they can update every reference before anyone looks. ZGC relocates **concurrently**, so it must handle a thread that reads a reference to an object whose new copy may already exist.
+
+    1. **Colored pointers.** ZGC keeps metadata in bits of each 64-bit reference that say which GC phase the pointer is "good" for.
+    2. **Load barrier.** The JIT and interpreter add a check after every load of a reference from the heap (`Object o = obj.field`). The fast path is a test of those bits.
+    3. **Slow path.** If the pointer is stale: if the object is in a region being relocated, the thread looks up its forwarding entry, or **copies the object itself**, then writes the good pointer back into the field ("self-healing") so the next load is fast.
+
+    Consequences:
+    - Pauses don't depend on heap size or live set, only on roots, so they stay under a millisecond.
+    - Every reference load pays a small cost, and GC threads run alongside yours: ZGC usually costs more CPU than G1 for the same workload.
+    - Generational ZGC (JEP 439) adds store barriers too, to track old-to-young references.
+  followUps:
+    - Why does Generational ZGC need store barriers as well?
+    - What does ZGC need instead of large pauses when allocation outpaces collection?
+  mistakes:
+    - Thinking ZGC stops threads to update references.
+    - Thinking colored pointers require compressed oops.
+  docs: https://openjdk.org/jeps/439
+  tags: [zgc, barriers, concurrent-compaction]
+
+- id: zgc-allocation-stall
+  level: advanced
+  type: debug
+  question: A latency-critical service moved to ZGC to get sub-millisecond pauses, yet p99 latency still has spikes of 30–40 ms. The GC log shows the lines below. Explain and fix.
+  code: |
+    [0.098s][info][gc] Allocation Stall (main) 36.834ms
+    [0.104s][info][gc] Allocation Stall (main) 2.148ms
+    [0.105s][info][gc] GC(3) Minor Collection (Allocation Stall)
+  codeLang: text
+  short: The pauses are fine; the heap is too tight. Threads allocated faster than ZGC could free memory concurrently, so they were stopped until a cycle freed space (an allocation stall). Give ZGC more headroom with a larger -Xmx, reduce the allocation rate, or give it more CPU for concurrent GC threads.
+  answer: |
+    ZGC doesn't stop the world to collect, but it still needs free memory to hand out **while** it collects. If the application allocates faster than the concurrent cycle frees memory, the allocating thread **waits**. That's an allocation stall, logged per thread:
+
+    ```text
+    Allocation Stall (main) 36.834ms
+    ```
+
+    The pause log looks great, but individual requests stall for tens of milliseconds, which shows up in p99.
+
+    These lines come from a JDK 21 run with `-XX:+UseZGC -XX:+ZGenerational -Xmx64m` and a program that fills the heap.
+
+    Fixes, in order:
+    1. **More heap headroom.** ZGC trades memory for latency. Size `-Xmx` well above the live set so cycles finish before memory runs out.
+    2. **Lower the allocation rate**: reuse buffers, avoid needless boxing and copies.
+    3. **Use Generational ZGC** on JDK 21 (`-XX:+ZGenerational`); it collects short-lived objects much more cheaply.
+    4. **More CPU** for concurrent GC threads (`-XX:ConcGCThreads`), if the machine has spare cores.
+
+    Monitor stalls: they matter as much as pause times with ZGC.
+  followUps:
+    - Why does Generational ZGC reduce stalls for typical services?
+    - What does SoftMaxHeapSize do?
+  mistakes:
+    - Reading only pause times and declaring the GC healthy.
+    - Lowering -Xmx after moving to ZGC "because pauses are short anyway".
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/z-garbage-collector2.html
+  tags: [zgc, allocation-stall, latency]
+
+- id: time-to-safepoint
+  level: advanced
+  type: debug
+  question: G1 pauses in the GC log are 5–10 ms, but clients see 800 ms freezes at the same moments. `-Xlog:safepoint` shows the line below. What is happening and how do you investigate?
+  code: |
+    [info][safepoint] Safepoint "G1CollectForAllocation", Time since last: 3521902114 ns, Reaching safepoint: 812455103 ns, Cleanup: 1042 ns, At safepoint: 7920416 ns, Leaving safepoint: 1000 ns, Total: 820377561 ns
+  codeLang: text
+  short: The GC took about 8 ms (At safepoint), but getting all threads to stop took 812 ms (Reaching safepoint). Threads that already stopped wait for the slowest one, so the whole app freezes. Look for a thread that can't reach a safepoint poll quickly, such as one stalled on page faults, swapping or memory-mapped I/O, or a starved CPU, and use -XX:+SafepointTimeout to name it.
+  answer: |
+    A safepoint pause has phases, and the GC log's pause time covers only part of it:
+
+    | Field | Meaning |
+    |---|---|
+    | `Reaching safepoint` | time from the request until **every** thread has stopped (time to safepoint) |
+    | `At safepoint` | the actual VM operation, here the G1 pause |
+    | `Total` | what the application experiences |
+
+    Here the GC did ~8 ms of work, but threads took **812 ms** to all stop. Threads that stop early sit idle waiting for the last one, so the whole JVM looks frozen.
+
+    Common causes:
+    - A thread stuck in the OS: page faults on a **memory-mapped file**, the heap partly **swapped out**, or slow disk.
+    - **CPU starvation**: container CPU throttling or an overloaded host, so a running thread isn't scheduled to reach its poll.
+    - Rarely on modern JDKs, a long loop without a safepoint poll. C2 already keeps polls in counted loops (`UseCountedLoopSafepoints` is on, strip-mined every `LoopStripMiningIter` = 1000 iterations).
+
+    Investigate with `-XX:+SafepointTimeout -XX:SafepointTimeoutDelay=100` (default delay 10000 ms). The JVM then logs `SafepointSynchronize::begin: Timeout detected:` followed by `Threads which did not reach the safepoint:` and their names. Also check swap usage and CPU throttling metrics.
+  followUps:
+    - Why does one slow thread stop all others?
+    - Which non-GC operations also need safepoints?
+  mistakes:
+    - Trusting the GC pause time as the full stop-the-world time.
+    - Tuning the collector when the time is spent reaching the safepoint.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html
+  tags: [safepoints, latency, gc-log]
+
+- id: humongous-power-of-two
+  level: advanced
+  type: output
+  question: "Run with `java -Xmx64m Humo 1048576` and then `java -Xmx64m Humo 1048000` (G1, 1 MB regions). Why does the slightly smaller array hold almost twice as much data?"
+  code: |
+    import java.util.*;
+
+    public class Humo {
+        public static void main(String[] args) {
+            int size = Integer.parseInt(args[0]);
+            List<byte[]> hog = new ArrayList<>();
+            try {
+                while (true) hog.add(new byte[size]);
+            } catch (OutOfMemoryError e) {
+                long mb = (long) hog.size() * size >> 20;
+                hog = null;
+                System.out.println("size=" + size + " held " + mb + " MB");
+            }
+        }
+    }
+  codeLang: java
+  short: size=1048576 held 31 MB and size=1048000 held 61 MB. Both arrays are humongous with 1 MB regions, but a byte[1048576] is 1 MB of data plus a 16-byte header, so it needs two regions and wastes almost a whole one. The 1048000-byte array plus header fits in one region.
+  answer: |
+    Output on JDK 21:
+
+    ```text
+    size=1048576 held 31 MB
+    size=1048000 held 61 MB
+    ```
+
+    With `-Xmx64m` G1 uses 1 MB regions, so every array of 512 KB or more is **humongous** and gets its own contiguous set of regions.
+
+    - `new byte[1048576]`: exactly 1 MB of data **plus the array header** (16 bytes with compressed class pointers). It doesn't fit in one 1 MB region, so it takes **two**, and the second is almost empty. Half the heap is waste.
+    - `new byte[1048000]`: data plus header is under 1 MB, so it takes one region with ~560 bytes to spare.
+
+    Under Parallel and Serial, which have no regions, the same 1 MB arrays fill 56 and 60 MB.
+
+    The lesson: "power of two" buffer sizes are the worst case for G1 humongous objects. If you need large buffers, size them a little below a region multiple, keep them well under half a region, or raise `-XX:G1HeapRegionSize`.
+  followUps:
+    - What size threshold makes an object humongous with 4 MB regions?
+    - Why does the header matter so much here?
+  mistakes:
+    - Assuming the array takes exactly its length in bytes.
+    - Assuming humongous waste only affects huge arrays.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/garbage-first-garbage-collector-tuning.html
+  tags: [g1, humongous, object-layout]
+
+- id: disable-explicit-gc-direct-buffers
+  level: advanced
+  type: debug
+  question: After adding `-XX:+DisableExplicitGC` "to stop rogue System.gc() calls", a Netty-style service that allocates direct buffers fails with the error below even though the Java heap is mostly empty. Why?
+  code: |
+    java.lang.OutOfMemoryError: Cannot reserve 1048576 bytes of direct buffer memory (allocated: 67108864, limit: 67108864)
+  codeLang: text
+  short: Direct buffers live outside the heap and are freed only when their small ByteBuffer objects are collected. When the direct-memory limit is reached, the JDK calls System.gc() to collect dead buffers and retries. With DisableExplicitGC that call does nothing, so dead buffers are never released in time and allocation fails.
+  answer: |
+    A `ByteBuffer.allocateDirect` buffer has two parts: a tiny object on the heap and native memory outside it, released by a Cleaner when the object becomes unreachable. The heap object is small, so the heap may not fill up enough to trigger GC, and dead buffers can pile up in native memory.
+
+    The JDK handles this in `java.nio.Bits.reserveMemory`: when the `MaxDirectMemorySize` limit is reached, it calls **`System.gc()`**, then waits and retries (up to `MAX_SLEEPS` = 9 times), before throwing.
+
+    `-XX:+DisableExplicitGC` turns that call into a no-op. On JDK 21, a loop allocating 1000 short-lived 1 MB direct buffers with `-XX:MaxDirectMemorySize=64m`:
+
+    - default: completes
+    - with `-XX:+DisableExplicitGC`: fails with exactly the error above
+
+    Fix:
+    - Remove `-XX:+DisableExplicitGC`. If explicit full GCs are the concern, use **`-XX:+ExplicitGCInvokesConcurrent`** with G1 instead: `System.gc()` then starts a concurrent cycle rather than a full pause.
+    - Pool and reuse direct buffers instead of allocating them per request.
+  followUps:
+    - How would you find who calls System.gc() in a running JVM?
+    - How do you see direct memory use? (Native Memory Tracking, BufferPoolMXBean)
+  mistakes:
+    - Disabling explicit GC without checking for direct buffer use.
+    - Raising -Xmx to fix a direct memory error.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html
+  tags: [direct-buffers, system-gc, oom]
+
+- id: gc-thread-ergonomics
+  level: advanced
+  type: internals
+  question: How many GC worker threads does G1 use on 2, 8, 16 and 32 CPUs, and how many concurrent marking threads? Why does this matter in containers?
+  short: ParallelGCThreads equals the CPU count up to 8, then 8 plus 5/8 of the CPUs above 8, giving 2, 8, 13 and 23. ConcGCThreads is about a quarter of that, (ParallelGCThreads + 2) / 4, giving 1, 2, 3 and 6. The JVM counts the CPUs the container allows, so a CPU limit directly changes how fast GC runs.
+  answer: |
+    Checked with `-XX:ActiveProcessorCount=N -XX:+PrintFlagsFinal`:
+
+    | CPUs | `ParallelGCThreads` | `ConcGCThreads` |
+    |---|---|---|
+    | 2 | 2 | 1 |
+    | 4 | 4 | 1 |
+    | 8 | 8 | 2 |
+    | 16 | 13 | 3 |
+    | 32 | 23 | 6 |
+
+    - **ParallelGCThreads** (stop-the-world work): all CPUs up to 8, then 8 + 5/8 × (CPUs − 8).
+    - **ConcGCThreads** (concurrent marking, alongside the app): (ParallelGCThreads + 2) / 4.
+
+    Why it matters:
+    - The JVM uses the **container CPU limit** (or `-XX:ActiveProcessorCount`). A pod limited to 2 CPUs gets 2 parallel GC threads and **1** marking thread, so marking on a large heap is slow and may not finish before the heap fills.
+    - If you pin `ParallelGCThreads` above the CPU quota, GC threads get throttled and pauses get longer.
+    - On a shared host with many JVMs, each JVM sizing for all host CPUs oversubscribes the machine.
+
+    Usually leave the defaults and give latency-sensitive services enough CPUs.
+  followUps:
+    - What happens to concurrent marking when ConcGCThreads is 1 on a 16 GB heap?
+    - When would you set ActiveProcessorCount explicitly?
+  mistakes:
+    - Assuming GC thread count equals the host's CPU count inside a container.
+    - Raising GC thread counts above the CPU quota.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html
+  tags: [gc-threads, containers, ergonomics]
+
+- id: always-pretouch
+  level: advanced
+  type: scenario
+  question: "A low-latency service sets `-Xms16g -Xmx16g -XX:+AlwaysPreTouch`. Startup gets slower and the process's resident memory is large from the first second. Why would anyone want that?"
+  short: Without pre-touch, the OS maps heap pages lazily, so the first GCs and allocations that touch new pages pay page-fault costs during pauses. AlwaysPreTouch touches every heap page at startup, moving that cost out of runtime. With -Xms equal to -Xmx the heap also never grows or shrinks. You pay with slower startup and full memory use from the start.
+  answer: |
+    When the JVM reserves and commits heap, the OS usually doesn't back it with physical memory until a page is first written. The first time G1 copies objects into a fresh region, every new page causes a page fault, which shows up as longer pauses (often as high **system** time in the GC log).
+
+    The G1 tuning guide recommends exactly this when system time is high: set `-Xms` and `-Xmx` to the same value and pre-touch with `-XX:+AlwaysPreTouch` "to move this work to the VM startup phase".
+
+    Effects:
+    - **Startup**: the JVM writes to every heap page before `main` runs, which takes noticeably longer for a large heap.
+    - **Memory**: resident memory is high from the start. In a JDK 21 test with `-Xms1g -Xmx1g`, resident size one second after start went from about 42 MB to about 384 MB with pre-touch on macOS; the exact figure depends on the OS.
+    - **Runtime**: no page faults on first use, no heap growth or shrink, more predictable pauses.
+
+    Use it for long-running, latency-sensitive services with a fixed heap. Avoid it for short jobs, many small JVMs on one host, or where fast startup matters (autoscaling).
+  followUps:
+    - How does Transparent Huge Pages interact with GC pauses?
+    - Why might Kubernetes kill a pod sooner with pre-touch?
+  mistakes:
+    - Thinking -Xms alone makes the OS back all memory immediately.
+    - Using AlwaysPreTouch for fast-scaling, short-lived instances.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/garbage-first-garbage-collector-tuning.html
+  tags: [g1, tuning, startup, memory]
+
+- id: zgenerational-upgrade
+  level: advanced
+  type: scenario
+  question: "A service runs on JDK 21 with `-XX:+UseZGC -XX:+ZGenerational`. You upgrade to JDK 25. What happens to these flags, and what else can change for your monitoring?"
+  short: On JDK 25 ZGC is always generational. -XX:+ZGenerational is obsolete and prints a warning but still starts generational ZGC (JEP 490); remove it before a future release refuses it. Log lines and MXBean names are those of Generational ZGC, so dashboards built for the old names need checking.
+  answer: |
+    Timeline:
+    - **JDK 21**: `-XX:+UseZGC` = single-generation ZGC; adding `-XX:+ZGenerational` enables Generational ZGC (JEP 439).
+    - **JDK 23**: generational becomes the default mode (JEP 474).
+    - **JDK 24**: non-generational ZGC removed (JEP 490).
+
+    JEP 490 spells out the flags from JDK 24:
+
+    | Flags | Result |
+    |---|---|
+    | `-XX:+UseZGC` | Generational ZGC |
+    | `-XX:+UseZGC -XX:+ZGenerational` | Generational ZGC, plus an obsolete-option warning |
+    | `-XX:+UseZGC -XX:-ZGenerational` | **still** Generational ZGC, plus a warning |
+
+    The option will later expire, and then the JVM refuses to start, so remove it now.
+
+    Monitoring: JEP 490 warns that log output and management data differ. On JDK 21, plain ZGC exposes the beans `ZGC Cycles` and `ZGC Pauses`, while Generational ZGC exposes `ZGC Minor Cycles`, `ZGC Minor Pauses`, `ZGC Major Cycles` and `ZGC Major Pauses`. Teams that ran plain ZGC on 21 will see their bean names change on upgrade.
+  followUps:
+    - How would you catch obsolete flags before an upgrade?
+    - What new tuning does Generational ZGC need compared with single-generation ZGC?
+  mistakes:
+    - Assuming -XX:-ZGenerational keeps the old ZGC on JDK 24+.
+    - Ignoring obsolete-option warnings until the JVM refuses to start.
+  docs: https://openjdk.org/jeps/490
+  tags: [zgc, upgrade, monitoring]
+
+- id: g1-return-memory
+  level: advanced
+  type: scenario
+  question: After a nightly spike, a G1 service's container memory stays at 6 GB for the rest of the day even though live data is 1 GB. The service is mostly idle at night. Why doesn't G1 give memory back, and what can you do?
+  short: G1 shrinks the committed heap only at a full GC or during a concurrent cycle, and an idle app triggers neither. JEP 346 added -XX:G1PeriodicGCInterval (default 0, off) so an idle JVM runs a periodic collection and returns unused memory. Also check -Xms, which is a floor the heap never shrinks below.
+  answer: |
+    From JEP 346: "G1 only returns memory from the Java heap at either a full GC or during a concurrent cycle". G1 avoids full GCs, and concurrent cycles start from heap occupancy and allocation, so a quiet service may never trigger one and keeps its peak committed heap.
+
+    Options:
+    1. **`-XX:G1PeriodicGCInterval=<ms>`** (JDK 12+, default `0` = disabled): if no GC has happened for that long, G1 runs a periodic collection and can uncommit memory. `G1PeriodicGCSystemLoadThreshold` (default 0, ignored) can skip it when the host is busy.
+    2. **Check `-Xms`**: the heap never shrinks below the initial size. `-Xms6g` makes this behaviour intended.
+    3. `MinHeapFreeRatio` (40) and `MaxHeapFreeRatio` (70) decide how much free heap G1 keeps after a collection. Lowering `MaxHeapFreeRatio` lets it shrink more.
+
+    Trade-off: returning memory means the next spike has to commit and page in memory again. Services that pre-touch a fixed heap for latency deliberately don't do this. Returning memory pays off where containers are billed or packed by actual memory.
+  followUps:
+    - Why does -Xms equal to -Xmx disable this entirely?
+    - Does ZGC return memory? (ZUncommit, ZUncommitDelay)
+  mistakes:
+    - Expecting the JVM to release memory as soon as objects die.
+    - Enabling periodic GC on a latency-critical service with a fixed heap.
+  docs: https://openjdk.org/jeps/346
+  tags: [g1, memory-footprint, containers]
+
+- id: gc-notification-listener
+  level: advanced
+  type: code
+  question: Write code that logs every GC event from inside the JVM with collector name, action, cause and duration. What does it print for a G1 app that allocates 1 MB arrays and then calls System.gc()?
+  short: Register a NotificationListener on each GarbageCollectorMXBean (they implement NotificationEmitter), filter on GARBAGE_COLLECTION_NOTIFICATION, and decode the user data with GarbageCollectionNotificationInfo.from. On JDK 21 you see G1 Young Generation, end of minor GC, G1 Humongous Allocation for the arrays and G1 Old Generation, end of major GC, System.gc() for the explicit call.
+  answer: |
+    ```java
+    import com.sun.management.GarbageCollectionNotificationInfo;
+    import java.lang.management.*;
+    import javax.management.*;
+    import javax.management.openmbean.CompositeData;
+
+    public final class GcWatch {
+        public static void install() {
+            for (GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+                ((NotificationEmitter) gc).addNotificationListener((n, handback) -> {
+                    if (!n.getType().equals(GarbageCollectionNotificationInfo.GARBAGE_COLLECTION_NOTIFICATION)) return;
+                    var info = GarbageCollectionNotificationInfo.from((CompositeData) n.getUserData());
+                    System.out.printf("%s | %s | %s | %d ms%n",
+                            info.getGcName(), info.getGcAction(), info.getGcCause(),
+                            info.getGcInfo().getDuration());
+                }, null, null);
+            }
+        }
+    }
+    ```
+
+    Running it with `-Xmx64m`, allocating 200 arrays of 1 MB and then calling `System.gc()` (counts grouped):
+
+    ```text
+    7× G1 Young Generation | end of minor GC | G1 Humongous Allocation | 0–1 ms
+    1× G1 Old Generation   | end of major GC | System.gc()             | 1 ms
+    ```
+
+    Notes:
+    - `GarbageCollectionNotificationInfo` is in the **`jdk.management`** module (`com.sun.management`), supported in HotSpot builds.
+    - Notifications are delivered on a JMX thread after the collection; keep the listener fast and non-blocking.
+    - `getGcInfo()` also has memory usage before and after per pool, useful for spotting promotion and leaks.
+    - Cause strings match the GC log: `G1 Evacuation Pause`, `G1 Humongous Allocation`, `System.gc()`.
+  followUps:
+    - Why are 1 MB arrays reported as humongous allocations here?
+    - How would you export this to Prometheus without blocking the notification thread?
+  mistakes:
+    - Polling getCollectionCount in a tight loop instead of using notifications.
+    - Doing slow I/O inside the listener.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/jdk.management/com/sun/management/GarbageCollectionNotificationInfo.html
+  tags: [monitoring, mxbean, jmx]
+
+- id: premature-promotion
+  level: advanced
+  type: internals
+  question: "How does the JVM decide when to promote a surviving object to the old generation, and what does this `-Xlog:gc+age=trace` output tell you?"
+  code: |
+    [debug][gc,age] GC(0) Desired survivor size 1572864 bytes, new threshold 15 (max threshold 15)
+    [trace][gc,age] GC(0) Age table with threshold 15 (max threshold 15)
+    [trace][gc,age] GC(0) - age   1:    3129816 bytes,    3129816 total
+  codeLang: text
+  short: Each young GC that an object survives raises its age. It is promoted when its age reaches the tenuring threshold, which the JVM adapts each GC so survivors fit in TargetSurvivorRatio (50%) of the survivor space, capped by MaxTenuringThreshold (15). Here 3 MB of age-1 objects already exceed the 1.5 MB desired survivor size, so they overflow into the old generation early.
+  answer: |
+    Mechanics:
+    - Every young collection an object survives increments its **age**, stored in the object header.
+    - At each young GC the JVM computes a **tenuring threshold**: the largest age such that objects of that age and younger fit in the desired survivor size (`TargetSurvivorRatio` = 50% of survivor space). It never exceeds `MaxTenuringThreshold` (default 15; initial threshold 7).
+    - Objects at or above the threshold are promoted. If survivors don't fit at all, the excess goes straight to the old generation.
+
+    Reading the log:
+    - `Desired survivor size 1572864 bytes`: about 1.5 MB of survivor space should be used.
+    - `age 1: 3129816 bytes`: 3 MB survived their first GC, already twice the target. The threshold stays 15 here, but the survivors physically don't fit, so much of this data overflows into old regions.
+
+    Why it matters: **premature promotion** puts medium-lived objects (request data, caches being built) into the old generation, where they die later and need marking and mixed or full collections. Symptoms: old generation growing steadily between marking cycles even though nothing leaks.
+
+    In G1, don't fix this by setting the young size by hand. Give the heap more room so G1 can size the young generation and survivor space itself, or reduce how long objects live.
+  followUps:
+    - Why does G1 discourage setting SurvivorRatio or -Xmn?
+    - How would premature promotion show up in heap-after-GC numbers?
+  mistakes:
+    - Thinking objects are always promoted after exactly 15 collections.
+    - Confusing premature promotion with a memory leak.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html
+  tags: [tenuring, young-generation, gc-log]
+
+- id: epsilon-gc
+  level: advanced
+  type: scenario
+  question: What is Epsilon GC, and give two legitimate uses and one trap.
+  short: Epsilon (JEP 318, JDK 11) handles allocation but never reclaims memory; when the heap is full the JVM exits with OutOfMemoryError. It's useful for measuring a workload's allocation and GC-free performance, and for very short jobs whose total allocation fits in the heap. The trap is that it fails as soon as total allocation, not live data, exceeds -Xmx.
+  answer: |
+    Epsilon is a "no-op" collector: it allocates with a simple pointer bump and **never frees anything**. Enable it with:
+
+    ```bash
+    java -XX:+UnlockExperimentalVMOptions -XX:+UseEpsilonGC -Xmx2g …
+    ```
+
+    Legitimate uses (from JEP 318):
+    1. **Performance testing**: measure a workload without any GC overhead or barriers, as a baseline for comparing collectors, or to check that code is truly allocation-free.
+    2. **Very short-lived jobs**: a command-line tool that allocates less than its heap and exits. Collecting would be wasted work.
+    3. **Memory pressure testing**: find out how much a test allocates in total.
+
+    The trap: Epsilon fails when **total allocation** exceeds the heap, even if live data is tiny. In a JDK 21 test the same run printed `Terminating due to java.lang.OutOfMemoryError: Java heap space` once and finished another time, depending on how much was allocated. A program that's fine under every other collector can die under Epsilon.
+
+    Never use it for services.
+  followUps:
+    - How would you use Epsilon to prove a hot path doesn't allocate?
+    - Why might a benchmark under Epsilon still be slower than under G1?
+  mistakes:
+    - Thinking Epsilon is a fast collector for production.
+    - Sizing the Epsilon heap by live data instead of total allocation.
+  docs: https://openjdk.org/jeps/318
+  tags: [epsilon, benchmarking, collectors]
+
+- id: remark-frees-memory
+  level: advanced
+  type: internals
+  question: "In a G1 log, why does `Pause Remark 127M->80M(190M)` free 47 MB when Remark doesn't copy any objects?"
+  short: Remark finishes concurrent marking, so G1 now knows exactly which old regions contain no live objects at all. It reclaims those completely empty regions immediately, which needs no copying. Regions with some live data have to wait for mixed collections.
+  answer: |
+    From the G1 documentation, the Remark pause "finalizes the marking itself, performs reference processing and class unloading, reclaims completely empty regions and cleans up internal data structures".
+
+    Why that frees memory without copying:
+    - Concurrent marking has just determined, for every old region, how many live bytes it holds.
+    - A region with **zero** live bytes needs no evacuation: G1 can simply return it to the free list. That's what `127M->80M` shows: 47 MB of entirely dead old (and humongous) regions released.
+    - Regions with some live data stay until **mixed** collections evacuate their survivors, chosen by most garbage first.
+
+    This is also how G1 frees dead humongous objects found by marking, and how memory from a big dead data structure (say, a large cache that was cleared) comes back quickly after a cycle.
+
+    Implication for reading logs: a big drop at Remark is normal and healthy. A cycle where Remark frees little and mixed collections free little means most old data is live: look at heap sizing or a leak.
+  followUps:
+    - Why does reference processing happen at Remark?
+    - What decides which regions are collected in mixed pauses?
+  mistakes:
+    - Thinking only evacuation pauses can reduce heap usage.
+    - Treating a large Remark drop as a problem.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/garbage-first-g1-garbage-collector1.html
+  tags: [g1, remark, gc-log]
