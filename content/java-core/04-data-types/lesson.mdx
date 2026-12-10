@@ -1,0 +1,341 @@
+## TL;DR
+
+- Java has **eight primitive types** (`byte`, `short`, `int`, `long`, `float`, `double`, `char`, `boolean`). They hold values directly. Everything else is a **reference** to an object.
+- Integer arithmetic **wraps around silently**: `Integer.MAX_VALUE + 1` is `Integer.MIN_VALUE`. Use `Math.addExact` and friends when overflow must not happen.
+- `float` and `double` are **binary** IEEE 754 numbers: `0.1 + 0.2` is `0.30000000000000004`. Never use them for money. Use `BigDecimal` (built from a `String`) or a `long` count of cents.
+- **Autoboxing** hides object creation and `null`. `==` on wrappers compares identity, which "works" only for cached values (-128 to 127), and unboxing a `null` throws `NullPointerException`.
+
+## The idea
+
+A Java variable holds one of two things:
+
+- a **primitive value**: the number or character itself, stored in the variable, the array slot or the field, or
+- a **reference** to an object on the heap (or `null`).
+
+| Type | Size | Range | Default | Wrapper |
+|---|---|---|---|---|
+| `byte` | 8 bits | -128 to 127 | `0` | `Byte` |
+| `short` | 16 bits | -32,768 to 32,767 | `0` | `Short` |
+| `int` | 32 bits | about ±2.1 billion (`2147483647`) | `0` | `Integer` |
+| `long` | 64 bits | about ±9.2 × 10¹⁸ | `0L` | `Long` |
+| `float` | 32 bits | about ±3.4 × 10³⁸, ~7 decimal digits | `0.0f` | `Float` |
+| `double` | 64 bits | about ±1.8 × 10³⁰⁸, ~15–16 digits | `0.0` | `Double` |
+| `char` | 16 bits | `'\u0000'` to `'￿'` (0 to 65,535, unsigned) | `'\u0000'` | `Character` |
+| `boolean` | not specified | `true` or `false` | `false` | `Boolean` |
+
+The sizes and ranges are fixed by the JLS on every platform, which is a big difference from C. Defaults apply to fields and array elements; local variables have no default and must be assigned before use.
+
+Every primitive has a **wrapper class** so it can live where only objects are allowed: in collections, generics and `null`-able fields. The compiler converts between the two automatically (**boxing** and **unboxing**), and that convenience is where most of the traps in this topic come from.
+
+## Under the hood
+
+### 1. Integers are two's complement, and overflow wraps
+
+`byte`, `short`, `int` and `long` are signed **two's complement** numbers. When a result doesn't fit, the extra high bits are simply dropped. No exception, no warning:
+
+```java
+Integer.MAX_VALUE + 1        // -2147483648
+Math.abs(Integer.MIN_VALUE)  // -2147483648: +2147483648 doesn't fit in an int
+Integer.MIN_VALUE / -1       // -2147483648: the JLS says no exception is thrown
+24 * 60 * 60 * 1000 * 1000   // 500654080: "microseconds per day" overflowed int
+24L * 60 * 60 * 1000 * 1000  // 86400000000: one L makes the whole chain long
+```
+
+The last pair is the classic bug: every operand is an `int`, so the multiplication happens in `int` and overflows **before** the result is assigned to a `long`. Making the first operand `long` fixes it.
+
+When overflow must be an error, use the exact methods. They throw `ArithmeticException` instead of wrapping:
+
+| Method | On overflow |
+|---|---|
+| `Math.addExact`, `subtractExact`, `multiplyExact` | `integer overflow` |
+| `Math.toIntExact(long)` | `integer overflow` |
+| `Math.absExact(Integer.MIN_VALUE)` | `Overflow to represent absolute value of Integer.MIN_VALUE` |
+
+Integer division by zero is the one integer case that does throw: `ArithmeticException: / by zero`.
+
+### 2. Promotion and the hidden cast
+
+Before arithmetic, Java **promotes** the operands (binary numeric promotion):
+
+- if either operand is `double`, both become `double`; else if either is `float`, both become `float`; else if either is `long`, both become `long`;
+- otherwise **both become `int`**, even if they were `byte`, `short` or `char`.
+
+So `byte + byte` is an `int`, and this doesn't compile:
+
+```java
+short s = 1;
+s = s + 1;   // error: incompatible types: possible lossy conversion from int to short
+s += 1;      // compiles
+```
+
+The compound version compiles because `E1 op= E2` means `E1 = (T) ((E1) op (E2))`: **the cast is built in**. That also means it can silently truncate:
+
+```java
+byte b = 10;
+b += 500;    // b is now -2
+```
+
+One more special rule: a **constant** `int` expression can be assigned to `byte`, `short` or `char` if the value fits. `byte b = 100;` and `final int x = 10; byte b = x;` compile; `int x = 10; byte b = x;` doesn't.
+
+### 3. Conversions between primitives
+
+```mermaid
+flowchart LR
+  B[byte] --> S[short] --> I[int] --> L[long] --> F[float] --> D[double]
+  C[char] --> I
+```
+
+Following the arrows is a **widening** conversion: automatic and never fails. But "widening" doesn't always mean "exact": `int` to `float` and `long` to `float` or `double` can lose precision, because a `float` has only 24 bits of precision.
+
+```java
+(float) 16777217              // 1.6777216E7: the last digit is gone
+(int) (float) 123456789       // 123456792
+```
+
+Going against the arrows is **narrowing** and needs a cast:
+
+| Cast | Result | Why |
+|---|---|---|
+| `(byte) 200` | `-56` | keeps the low 8 bits |
+| `(short) 70000` | `4464` | keeps the low 16 bits |
+| `(int) -3.9` | `-3` | rounds toward zero |
+| `(int) 3.99e10` | `2147483647` | floating to integer **saturates** |
+| `(long) 1e30` | `9223372036854775807` | saturates |
+| `(int) Double.NaN` | `0` | NaN becomes zero |
+| `(int) (char) -1` | `65535` | `char` is unsigned |
+
+### 4. Floating point: binary, not decimal
+
+`float` and `double` follow IEEE 754. They store a binary fraction, and most decimal fractions (0.1, 0.2) have no exact binary form, just as 1/3 has no exact decimal form:
+
+```java
+0.1 + 0.2              // 0.30000000000000004
+0.1 + 0.2 == 0.3       // false
+// adding 0.1 ten times gives 0.9999999999999999
+```
+
+Never compare floating-point results with `==`. Compare with a tolerance, or use `BigDecimal` when the values are decimal by nature (money, quantities).
+
+Special values instead of exceptions:
+
+| Expression | Result |
+|---|---|
+| `1.0 / 0` | `Infinity` |
+| `0.0 / 0`, `Math.sqrt(-1)` | `NaN` |
+| `NaN == NaN` | `false` (use `Double.isNaN`) |
+| `0.0 == -0.0` | `true`, but `Double.valueOf(0.0).equals(-0.0)` is `false` |
+| `Double.MIN_VALUE` | `4.9E-324`: the smallest **positive** double, not the most negative |
+
+Rounding and division have their own rules:
+
+| Expression | Result |
+|---|---|
+| `-7 / 2` | `-3` (integer division truncates toward zero) |
+| `-7 % 2` | `-1` (the remainder takes the sign of the dividend) |
+| `Math.floorDiv(-7, 2)` / `Math.floorMod(-7, 2)` | `-4` / `1` |
+| `Math.round(2.5)` / `Math.round(-2.5)` | `3` / `-2` (ties round toward positive infinity) |
+
+`strictfp` is obsolete: since Java 17 every floating-point expression is evaluated strictly (JEP 306), and javac warns if you write it.
+
+### 5. `char` is a number
+
+A `char` is an **unsigned 16-bit UTF-16 code unit**, so it takes part in arithmetic:
+
+```java
+'a' + 1          // 98 (an int)
+(char) ('a' + 1) // 'b'
+'a' + 'b'        // 195
+"" + 'a' + 'b'   // "ab": string concatenation starts at the first String
+```
+
+One `char` is not always one character: an emoji like 😀 needs two `char`s (a surrogate pair), so `"😀".length()` is 2. Strings are covered in the next topic.
+
+### 6. Wrappers and autoboxing
+
+The compiler turns `Integer x = 5;` into `Integer x = Integer.valueOf(5);` (boxing) and `int y = x;` into `int y = x.intValue();` (unboxing).
+
+**The cache.** `Integer.valueOf` always returns cached objects for -128 to 127; the JLS requires that boxing those values gives the same object. Outside that range you usually get a new object:
+
+```java
+Integer a = 127, b = 127;   a == b   // true: same cached object
+Integer c = 128, d = 128;   c == d   // false: two different objects
+```
+
+| Wrapper | Cached values |
+|---|---|
+| `Integer` | -128 to 127; the upper bound can be raised with `-XX:AutoBoxCacheMax=N` |
+| `Long`, `Short`, `Byte` | -128 to 127 (fixed) |
+| `Character` | 0 to 127 |
+| `Boolean` | `TRUE` and `FALSE` |
+| `Float`, `Double` | none |
+
+So `==` on wrappers is a bug that passes tests with small numbers and fails in production with large ones. Use `equals`, or unbox first.
+
+**`equals` checks the type too.** `Long.valueOf(1).equals(1)` is `false` because `1` boxes to an `Integer`. The same trap hits maps: a `Map<Long, String>` holding key `1L` returns `null` for `map.get(1)`.
+
+**Unboxing `null` throws.**
+
+```java
+Map<String, Integer> counts = new HashMap<>();
+int c = counts.get("missing");
+// NullPointerException: Cannot invoke "java.lang.Integer.intValue()"
+//   because the return value of "java.util.Map.get(Object)" is null
+```
+
+Since Java 14 (JEP 358) these "helpful" messages name exactly what was `null`; local variable names appear when the class was compiled with `-g`.
+
+**The ternary trap.** If one branch of `?:` is a primitive `int` and the other an `Integer`, the whole expression is `int`. So `Integer r = flag ? 1 : maybeNull;` unboxes `maybeNull` and throws when it's `null`, even though the target is an `Integer`.
+
+**Overloads.** `List<Integer>.remove(1)` calls `remove(int index)`, not `remove(Object)`. Write `list.remove(Integer.valueOf(1))` to remove the value.
+
+**Wrappers are value-based.** Their constructors (`new Integer(5)`) are deprecated for removal since Java 16 (JEP 390; deprecated since 9), and javac warns if you `synchronized` on one, because their identity isn't reliable. Use `valueOf` or autoboxing.
+
+Boxing also costs memory and time: an `Integer` takes 16 bytes plus a reference, against 4 bytes for an `int` (see the JVM Memory topic). Keep hot loops and large arrays primitive.
+
+### 7. Bits, unsigned values and literals
+
+Java has no unsigned integer types (except `char`), but it has unsigned **operations**:
+
+```java
+-1 >>> 28                      // 15: >>> shifts in zeros
+-16 >> 2                       // -4: >> keeps the sign
+1 << 32                        // 1: an int shift uses only the low 5 bits of the distance
+(byte) -1 & 0xFF               // 255: read a byte as unsigned
+Byte.toUnsignedInt((byte) -1)  // 255, the same thing by name
+Integer.toUnsignedString(-1)   // "4294967295"
+```
+
+A trap: `byte b = -1; b >>>= 4;` leaves `b` at `-1`, because `b` is promoted to the `int` `-1` before the shift and the result is cast back to `byte`.
+
+Literals:
+
+| Literal | Value |
+|---|---|
+| `1_000_000` | underscores for readability (Java 7) |
+| `0b1010` | binary, 10 (Java 7) |
+| `0x7fff_ffff` | hex |
+| `010` | **octal 8**, not ten |
+| `3_000_000_000L` | needs `L`: without it, `integer number too large` |
+| `1.5f` | needs `f`: `float f = 1.5;` is a lossy conversion from `double` |
+
+`Integer.parseInt` is strict: `""`, `" 1"`, `"1_000"` and `"0x10"` all throw `NumberFormatException`. `"+5"` is fine. `Integer.decode("010")` returns 8 because it reads octal.
+
+### 8. `BigDecimal` and `BigInteger`
+
+`BigDecimal` is an arbitrary-precision **decimal** number: an unscaled `BigInteger` plus a **scale** (the number of digits after the point). It's the right type for money and other exact decimal values.
+
+**How you create it matters:**
+
+```java
+new BigDecimal(0.1)      // 0.1000000000000000055511151231257827021181583404541015625
+BigDecimal.valueOf(0.1)  // 0.1 (goes through Double.toString)
+new BigDecimal("0.1")    // 0.1: the best choice for literals and input
+```
+
+**`equals` compares scale; `compareTo` doesn't:**
+
+```java
+new BigDecimal("2.0").equals(new BigDecimal("2.00"))     // false: scale 1 vs 2
+new BigDecimal("2.0").compareTo(new BigDecimal("2.00"))  // 0
+```
+
+So a `HashSet` holds both as different elements, while a `TreeSet` (which uses `compareTo`) keeps only one. Normalise the scale (`setScale(2)`) before using `BigDecimal` as a map key, or compare with `compareTo`.
+
+**Division needs a rule:**
+
+```java
+BigDecimal.ONE.divide(BigDecimal.valueOf(3));
+// ArithmeticException: Non-terminating decimal expansion; no exact representable decimal result.
+BigDecimal.ONE.divide(BigDecimal.valueOf(3), 2, RoundingMode.HALF_EVEN);  // 0.33
+```
+
+`setScale` without a rounding mode throws `Rounding necessary` if digits would be lost.
+
+| Value | `HALF_UP` | `HALF_EVEN` (banker's rounding) |
+|---|---|---|
+| 2.5 | 3 | 2 |
+| 3.5 | 4 | 4 |
+| -2.5 | -3 | -2 |
+
+`HALF_EVEN` avoids a systematic upward bias when you round many values, which is why it's common in finance.
+
+`BigInteger` handles integers of any size: `BigInteger.TWO.pow(100)` is `1267650600228229401496703205376`. Both classes are immutable, so `total.add(x)` returns a new value and leaves `total` unchanged.
+
+## Code
+
+Money as `BigDecimal` with a fixed scale:
+
+```java
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+
+public record Money(BigDecimal amount) {
+    public Money {
+        amount = amount.setScale(2, RoundingMode.HALF_EVEN);  // one scale everywhere, so equals works
+    }
+
+    public static Money of(String value) { return new Money(new BigDecimal(value)); }
+
+    public Money plus(Money other)  { return new Money(amount.add(other.amount)); }
+    public Money times(int qty)     { return new Money(amount.multiply(BigDecimal.valueOf(qty))); }
+
+    public Money percent(String rate) {
+        return new Money(amount.multiply(new BigDecimal(rate)).divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_EVEN));
+    }
+}
+
+// Money.of("19.99").times(3).percent("18")  →  10.79
+```
+
+Overflow-safe arithmetic and parsing at a system boundary:
+
+```java
+static int parseQuantity(String raw) {
+    try {
+        long q = Long.parseLong(raw.strip());
+        if (q < 1 || q > 10_000) throw new IllegalArgumentException("quantity out of range: " + q);
+        return Math.toIntExact(q);
+    } catch (NumberFormatException e) {
+        throw new IllegalArgumentException("not a number: " + raw, e);
+    }
+}
+
+long totalPaise = Math.multiplyExact(pricePaise, quantity);  // throws instead of wrapping
+```
+
+A comparator that can't overflow:
+
+```java
+Comparator<Integer> wrong = (a, b) -> a - b;   // wrong.compare(Integer.MIN_VALUE, 1) is positive
+Comparator<Integer> right = Integer::compare;  // or Comparator.naturalOrder()
+```
+
+## Gotchas
+
+- **`==` on wrappers** compares identity. It works for -128 to 127 and breaks above, so tests with small numbers pass.
+- **Unboxing `null`** throws `NullPointerException`, including through `Map.get`, ternaries and `switch` on a wrapper.
+- **Mixed-type equality**: `Long.equals(Integer)` and `Objects.equals(1, 1L)` are `false`.
+- **Overflow is silent**: compute in `long` (put the `L` on the first operand) or use `Math.*Exact`.
+- **`Math.abs` can return a negative number** (for `MIN_VALUE`).
+- **Floating-point money**: `0.1 + 0.2 != 0.3`. Use `BigDecimal` from strings, or `long` minor units.
+- **`new BigDecimal(double)`** captures the binary error. The Javadoc itself calls the result "somewhat unpredictable".
+- **`BigDecimal.equals`** cares about scale; use `compareTo` or one fixed scale.
+- **Compound assignment** hides a narrowing cast: `b += 500` on a `byte` compiles and wraps.
+- **Octal literals**: `010` is 8.
+- **`Boolean.getBoolean("true")`** reads a *system property* named "true" and returns `false`. To parse text, use `Boolean.parseBoolean`.
+
+## What changed
+
+- **Java 5:** autoboxing and unboxing; `valueOf` caches for wrappers.
+- **Java 7:** binary literals (`0b`) and underscores in numeric literals; `Integer.compare`.
+- **Java 8:** unsigned helpers (`Integer.toUnsignedString`, `parseUnsignedInt`, `divideUnsigned`, `Byte.toUnsignedInt`), `Math.addExact` and the other exact methods, `floorDiv` and `floorMod`.
+- **Java 9:** wrapper constructors such as `new Integer(int)` deprecated.
+- **Java 14:** helpful `NullPointerException` messages (JEP 358).
+- **Java 15:** `Math.absExact`.
+- **Java 16:** wrappers designated value-based, constructors deprecated **for removal**, warnings when synchronizing on them (JEP 390).
+- **Java 17:** floating point always strict; `strictfp` is redundant (JEP 306).
+- **Java 18:** `Math.ceilDiv` and related methods.
+- **Java 19:** `Integer.compress` and `expand` for bit manipulation.
+- **Java 21:** `Math.clamp`.
+- **Java 23–27:** primitive types in patterns, `instanceof` and `switch`, still in preview (JEPs 455, 488, 507, 530, 532).
+- **Next:** value objects (JEP 401, a preview integrated for Java 28) are the first step towards classes without identity. That future is why the wrappers are already value-based.
