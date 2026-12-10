@@ -1,0 +1,1723 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Every output and number below was checked on JDK 21 (64-bit HotSpot, default flags) unless the answer says otherwise.
+
+- id: stack-vs-heap
+  level: medium
+  type: concept
+  question: In `void register() { User u = new User("asha"); }`, what goes on the stack and what goes on the heap?
+  short: The reference u lives in register()'s stack frame. The User object and its String live on the heap. When the method returns the frame is gone, and the object becomes garbage if nothing else points to it.
+  answer: |
+    - **Stack**: each thread has its own stack of frames. `register()` gets a frame that holds its local variables, so the **reference** `u` (a small pointer) is stored there.
+    - **Heap**: `new` always creates the object on the shared heap. The `User` object, its fields, and the `String "asha"` (a pooled literal) are all heap objects.
+
+    When `register()` returns, its frame is popped and `u` disappears instantly, with no GC involved. The `User` object stays on the heap until the garbage collector finds that nothing reachable points to it.
+
+    One nuance: after JIT compilation, **escape analysis** may avoid allocating an object that never leaves the method. That's an optimization, not something the language promises; conceptually every object is on the heap.
+  followUps:
+    - Where is an int field of User stored?
+    - Why is stack memory cheaper to manage than heap memory?
+  mistakes:
+    - Saying "primitives go on the stack, objects go on the heap". A primitive field lives inside its object, on the heap.
+    - Thinking the object is freed when the method returns.
+  docs: https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-2.html#jvms-2.5
+  tags: [stack, heap]
+
+- id: runtime-data-areas
+  level: medium
+  type: concept
+  question: Name the JVM's run-time data areas. Which are per thread and which are shared, and what error does each throw when it runs out?
+  short: "Per thread: PC register, JVM stack, native method stack. Shared: heap and method area (metaspace in HotSpot). Stacks throw StackOverflowError; heap and metaspace throw OutOfMemoryError."
+  answer: |
+    | Area | Scope | Holds | When full |
+    |---|---|---|---|
+    | PC register | per thread | address of the current bytecode instruction | never fills |
+    | JVM stack | per thread | frames: local variables, operand stack | `StackOverflowError` (or `OutOfMemoryError` if a stack can't be created) |
+    | Native method stack | per thread | frames of native (C/C++) code | same as above |
+    | Heap | shared | all objects and arrays | `OutOfMemoryError: Java heap space` |
+    | Method area | shared | class structures, method code, run-time constant pool | `OutOfMemoryError: Metaspace` in HotSpot |
+
+    The **run-time constant pool** is part of the method area: one per class, built from the class file's constant pool.
+
+    HotSpot also has areas the spec doesn't name, such as the **code cache** for JIT-compiled code and memory for GC bookkeeping.
+  followUps:
+    - Why does the PC register have an undefined value while a native method runs?
+    - Where does HotSpot put JIT-compiled code?
+  mistakes:
+    - Listing the string pool as a separate area. In HotSpot it's a table pointing at heap objects.
+  docs: https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-2.html#jvms-2.5
+  tags: [jvm, memory-areas]
+
+- id: where-is-this-int
+  level: medium
+  type: concept
+  question: An `int` can be a local variable, an instance field, a static field, or an element of an `int[]`. Where is it stored in each case?
+  short: "Local: in the method's stack frame. Instance field: inside the object on the heap. Static field: inside the class's java.lang.Class object on the heap (HotSpot, JDK 7+). Array element: inside the array object on the heap."
+  answer: |
+    Where a value lives depends on **where it is declared**, not on its type:
+
+    - **Local variable or parameter**: a slot in the local variable array of the current stack frame. (The JIT may keep it in a CPU register.)
+    - **Instance field**: part of the object's memory, on the heap.
+    - **Static field**: HotSpot stores statics at the end of the class's `java.lang.Class` mirror object, which is on the heap. Before JDK 7 they were in PermGen.
+    - **Array element**: arrays are objects, so all elements are inside the array object on the heap.
+
+    That's why an instance field is shared by every thread that can reach the object, while a local `int` is private to one call.
+  followUps:
+    - Why are local variables thread-safe but fields are not?
+    - Where would an int captured by a lambda be stored?
+  mistakes:
+    - Assuming all primitives live on the stack.
+    - Saying static fields live in metaspace on modern JDKs.
+  docs: https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-2.html#jvms-2.6.1
+  tags: [stack, heap, fields]
+
+- id: default-values-fields-vs-locals
+  level: medium
+  type: output
+  question: What happens when you compile and run this?
+  short: It doesn't compile. javac reports "variable local might not have been initialized". Fields get default values (0, null) because heap memory is zeroed; local variables do not.
+  answer: |
+    `javac` stops with:
+
+    ```text
+    Defaults.java:8: error: variable local might not have been initialized
+            System.out.println(local);
+                               ^
+    ```
+
+    - **Fields** always start with a default value (`0`, `false`, `'\u0000'`, `null`). The JVM zeroes an object's memory when it allocates it, so this is free.
+    - **Local variables** have no default. The compiler's *definite assignment* rules require a value before every read, because a stack slot may still hold garbage from an earlier call.
+
+    If you delete the last two lines, it prints `0 null`.
+  code: |
+    public class Defaults {
+        int count;
+        String name;
+
+        public static void main(String[] args) {
+            Defaults d = new Defaults();
+            System.out.println(d.count + " " + d.name);
+            int local;
+            System.out.println(local);
+        }
+    }
+  codeLang: java
+  followUps:
+    - Does a final field also get a default value before the constructor sets it? Can you observe it?
+    - Do array elements get default values?
+  mistakes:
+    - Expecting it to print 0 for the local variable.
+    - Thinking this is a runtime error.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-4.html#jls-4.12.5
+  tags: [defaults, stack, heap]
+
+- id: stackoverflow-recursion
+  level: medium
+  type: debug
+  question: |
+    This method crashes with `java.lang.StackOverflowError` on a large tree, but works in tests. What is wrong and how do you fix it?
+  short: Each recursive call adds a stack frame, and a deep (or degenerate, list-like) tree needs more frames than the thread's stack holds. Rewrite it with an explicit stack or queue on the heap.
+  answer: |
+    Every call to `countNodes` pushes a frame. A balanced tree of a million nodes is only ~20 levels deep, but a **degenerate tree** (every node has only a right child, for example from inserting sorted keys into an unbalanced BST) is a million levels deep. The thread's stack (`-Xss`, 1–2 MB by default) holds only thousands to tens of thousands of frames.
+
+    Fixes, in order of preference:
+    1. **Make it iterative** with an explicit `ArrayDeque`. The deque lives on the heap, which is much bigger:
+
+    ```java
+    static int countNodes(Node root) {
+        if (root == null) return 0;
+        Deque<Node> todo = new ArrayDeque<>();
+        todo.push(root);
+        int count = 0;
+        while (!todo.isEmpty()) {
+            Node n = todo.pop();
+            count++;
+            if (n.left != null) todo.push(n.left);
+            if (n.right != null) todo.push(n.right);
+        }
+        return count;
+    }
+    ```
+
+    2. Keep the data structure balanced, so depth stays logarithmic.
+    3. As a last resort, run the work on a thread created with a bigger stack: `new Thread(null, task, "deep", 64L * 1024 * 1024)`. Raising `-Xss` for the whole JVM costs memory for every thread.
+
+    Don't catch `StackOverflowError` and continue: the thread may have been interrupted in the middle of something.
+  code: |
+    static int countNodes(Node node) {
+        if (node == null) return 0;
+        return 1 + countNodes(node.left) + countNodes(node.right);
+    }
+  codeLang: java
+  followUps:
+    - Does Java do tail-call elimination?
+    - Why is the Thread constructor's stackSize argument only a hint?
+  mistakes:
+    - Fixing it by setting -Xss very high for the whole JVM.
+    - Assuming recursion depth equals log2(n) for every tree.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/StackOverflowError.html
+  tags: [stack, recursion]
+
+- id: thread-stack-size
+  level: medium
+  type: concept
+  question: What does `-Xss` control, and why can 5,000 platform threads cause memory problems when 5,000 virtual threads don't?
+  short: -Xss sets each platform thread's stack size (1 MB on Linux x64, 2 MB on macOS ARM by default). Platform threads each reserve that much native memory up front. Virtual threads keep their small stacks on the heap and grow only as needed.
+  answer: |
+    `-Xss` (same as `-XX:ThreadStackSize`) is the **stack size of each platform thread**. Check your platform's default with:
+
+    ```bash
+    java -XX:+PrintFlagsFinal -version | grep ThreadStackSize
+    ```
+
+    Each platform thread is an OS thread with its own native stack. The full size is **reserved** in virtual memory when the thread starts; physical memory is committed only for the pages that get touched. Still, 5,000 threads means 5–10 GB of reserved address space, thousands of OS threads to schedule, and real memory for each stack's used part. You can also hit OS limits and get `OutOfMemoryError: unable to create native thread`.
+
+    **Virtual threads** (Java 21) are scheduled by the JVM onto a few carrier threads. When one blocks, its frames are copied into a small object on the heap (a few hundred bytes to a few KB for typical stacks) and the carrier is free for another virtual thread.
+  followUps:
+    - What happens if you set -Xss too small?
+    - Is a virtual thread's stack limited by -Xss?
+  mistakes:
+    - Thinking -Xss sets the total memory of all stacks.
+    - Assuming the whole -Xss is physically used by every thread.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html
+  tags: [stack, threads, virtual-threads]
+
+- id: xms-xmx
+  level: medium
+  type: concept
+  question: What do `-Xms` and `-Xmx` do, and should you set them to the same value in production?
+  short: -Xms is the initial heap size, -Xmx the maximum. For servers, setting them equal (often with -XX:+AlwaysPreTouch) avoids resize pauses and surprises; the trade-off is the memory is committed up front.
+  answer: |
+    - `-Xms`: heap size committed at start-up. Default is 1/64 of available RAM.
+    - `-Xmx`: the most the heap may grow to. Default is 1/4 of available RAM. Going past it throws `OutOfMemoryError: Java heap space`.
+
+    Between the two, the JVM grows and shrinks the heap depending on GC pressure.
+
+    **Equal values on a server** are a common, sensible choice:
+    - The JVM doesn't spend time growing the heap under load, and GC sizing heuristics have a stable target.
+    - You find out at start-up, not at 3 AM, whether the machine really has that memory.
+    - Add `-XX:+AlwaysPreTouch` to touch every page at start-up, so the OS really backs them. Start-up is slower but there are no page-fault stalls later.
+
+    The cost: memory is held even when idle. For many small services on shared hosts, or desktop apps, a lower `-Xms` is friendlier. In containers prefer percentages: `-XX:InitialRAMPercentage` and `-XX:MaxRAMPercentage`.
+  followUps:
+    - Can the JVM give heap memory back to the OS?
+    - What is the difference between reserved and committed memory?
+  mistakes:
+    - Believing -Xmx limits the whole process's memory.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html
+  tags: [heap, tuning]
+
+- id: heap-generations
+  level: medium
+  type: concept
+  question: Why do most JVM garbage collectors split the heap into a young and an old generation?
+  short: Most objects die young. Collecting a small young area often is cheap because you only copy the few survivors; long-lived objects move to the old generation, which is collected rarely.
+  answer: |
+    The **weak generational hypothesis**: most objects become garbage very soon after they are created (request objects, iterators, temporary strings), while a few live for a long time (caches, singletons, connection pools).
+
+    So the heap is split:
+    - **Young generation**: Eden (where new objects go) and two survivor spaces. A **minor GC** copies only the live objects out of Eden. If 98% is dead, it copies 2% and the rest is free in one step. Cost depends on the **live** objects, not the garbage.
+    - **Old generation**: objects that survived several minor GCs (their *age* passes the tenuring threshold) are **promoted** here. It's collected less often.
+
+    To make minor GCs work without scanning the whole old generation, the JVM tracks old-to-young references with a **card table** / remembered sets, updated by a write barrier on every reference store.
+
+    Not every collector is generational in the same way: G1 uses young and old *regions*, and ZGC became generational in Java 21 (`-XX:+ZGenerational`).
+  followUps:
+    - What is promotion, and what is premature promotion?
+    - What is a write barrier and why is it needed?
+  mistakes:
+    - Thinking objects are moved between generations at random or by size only.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/garbage-collector-implementation1.html
+  tags: [heap, gc, generations]
+
+- id: metaspace-vs-permgen
+  level: medium
+  type: concept
+  question: What is metaspace, how is it different from PermGen, and what should you set in production?
+  short: Metaspace (Java 8+) stores class metadata in native memory and grows as needed; PermGen was a fixed-size part of the heap. Set -XX:MaxMetaspaceSize, because the default is unlimited.
+  answer: |
+    Every loaded class needs metadata: method bytecode, the constant pool, field and method descriptions.
+
+    - **Until Java 7**: it lived in **PermGen**, a fixed-size area inside the Java heap (`-XX:MaxPermSize`). Apps that loaded many classes hit `OutOfMemoryError: PermGen space`.
+    - **Java 8+** (JEP 122): PermGen was removed. Class metadata lives in **metaspace**, allocated from **native memory**, and it grows as needed. Interned strings and static fields had already moved to the heap in Java 7.
+
+    In production:
+    - Set `-XX:MaxMetaspaceSize` (for example `256m`). The default is **unlimited**, so a class-loader leak grows until the container is killed, instead of failing with a clear error.
+    - `-XX:MetaspaceSize` is not the initial size: it's the high-water mark that triggers the first GC to try class unloading.
+    - Watch it with `jcmd <pid> VM.metaspace`.
+  followUps:
+    - When is metaspace memory freed?
+    - What is the compressed class space?
+  mistakes:
+    - Saying metaspace is part of the heap.
+    - Thinking -XX:MetaspaceSize is the initial size.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/other-considerations.html
+  tags: [metaspace, permgen]
+
+- id: string-pool-equality
+  level: medium
+  type: output
+  question: What does this print?
+  short: "true, false, true, true. Literals are pooled, new String always makes a new object, and intern() returns the pooled one."
+  answer: |
+    ```text
+    true
+    false
+    true
+    true
+    ```
+
+    1. `a == b`: both literals refer to the **same pooled** `String` (JLS §3.10.5). `true`.
+    2. `a == c`: `new String(...)` always creates a new object on the heap, even if the content is pooled. `false`.
+    3. `a == d`: `intern()` returns the pooled instance with the same content, which is `a`. `true`.
+    4. `a.equals(c)`: same characters. `true`.
+
+    Use `equals` to compare strings. `==` compares references.
+  code: |
+    public class Pool {
+        public static void main(String[] args) {
+            String a = "java";
+            String b = "java";
+            String c = new String("java");
+            String d = c.intern();
+            System.out.println(a == b);
+            System.out.println(a == c);
+            System.out.println(a == d);
+            System.out.println(a.equals(c));
+        }
+    }
+  codeLang: java
+  followUps:
+    - How many String objects does `new String("java")` create?
+    - Where is the string pool in Java 8+?
+  mistakes:
+    - Thinking new String("java") returns the pooled instance.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-3.html#jls-3.10.5
+  tags: [strings, string-pool]
+
+- id: oom-heap-space
+  level: medium
+  type: debug
+  question: |
+    A report endpoint works in staging but in production the service dies with `java.lang.OutOfMemoryError: Java heap space`. What is the likely cause, and how do you confirm and fix it?
+  short: It loads every row into one list. Production has far more rows than staging. Confirm with a heap dump; fix by streaming or paging the data instead of holding it all.
+  answer: |
+    `findAll()` materializes the whole table as entity objects in one `List`, plus the persistence context keeps its own references. Memory grows with the table, so it passes `-Xmx` once production data is big enough.
+
+    **Confirm**:
+    - Run with `-XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/dumps` (set this on every service), then open the `.hprof` in Eclipse MAT. The dominator tree will show one huge `ArrayList` of `Order` objects held by the request thread.
+    - Or, while it's growing: `jcmd <pid> GC.class_histogram | head`.
+
+    **Fix**: never hold an unbounded result in memory.
+
+    ```java
+    @Transactional(readOnly = true)
+    public void export(Writer out) {
+        try (Stream<Order> orders = repository.streamAll()) { // streams rows with a JDBC fetch size
+            orders.forEach(o -> writeCsvLine(out, o));
+        }
+    }
+    ```
+
+    Or page with keyset pagination (`WHERE id > :lastId ORDER BY id LIMIT 1000`), and clear the persistence context between pages. Raising `-Xmx` only moves the limit.
+  code: |
+    @GetMapping("/reports/orders.csv")
+    public String export() {
+        List<Order> all = repository.findAll();   // every row in the table
+        StringBuilder csv = new StringBuilder();
+        for (Order o : all) {
+            csv.append(o.getId()).append(',').append(o.getTotal()).append('\n');
+        }
+        return csv.toString();
+    }
+  codeLang: java
+  followUps:
+    - What is the difference between a memory leak and a memory spike?
+    - Why does the StringBuilder make it even worse?
+  mistakes:
+    - Fixing it only by raising -Xmx.
+    - Not configuring automatic heap dumps before the incident.
+  docs: https://docs.oracle.com/en/java/javase/21/troubleshoot/troubleshooting-memory-leaks.html
+  tags: [oom, heap, spring]
+
+- id: container-default-heap
+  level: medium
+  type: scenario
+  question: Your service runs in a container with a 2 GB memory limit and no JVM flags. What is its maximum heap, and how should you configure it?
+  short: About 512 MB, because the default MaxRAMPercentage is 25% of the container limit. Set -XX:MaxRAMPercentage to roughly 70–75 so the heap gets most of the memory while leaving room for non-heap memory.
+  answer: |
+    Since Java 10 (and 8u191) the JVM reads the **container's** memory limit (cgroups) instead of the host's RAM. The default max heap is `MaxRAMPercentage` = **25%** of it: 512 MB of 2 GB. On small limits (a few hundred MB) the JVM gives the heap a larger share, because 25% would be too little to run anything.
+
+    You can check what the JVM chose:
+
+    ```bash
+    java -XX:+PrintFlagsFinal -version | grep -E 'MaxHeapSize|MaxRAMPercentage'
+    # or in a running app:
+    jcmd <pid> VM.flags
+    ```
+
+    Configure it with percentages so the same image works with any limit:
+
+    ```bash
+    JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75"
+    ```
+
+    Don't go to 100%: thread stacks, metaspace, the code cache, direct buffers and GC structures also need memory. If the whole process passes the limit, the container is killed (exit code 137) without any Java error.
+  followUps:
+    - Why is -XX:MaxRAMPercentage better than -Xmx in a container image?
+    - What does exit code 137 mean?
+  mistakes:
+    - Assuming the JVM sees the host's RAM in a container (true only for very old Java 8).
+    - Setting the heap equal to the container limit.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html
+  tags: [containers, heap, docker]
+
+- id: runtime-memory-api
+  level: medium
+  type: code
+  question: Write a helper that logs the current heap usage from inside the application. What do maxMemory, totalMemory and freeMemory mean?
+  short: "maxMemory is the -Xmx limit, totalMemory the heap currently committed, freeMemory the unused part of that. Used = totalMemory − freeMemory."
+  answer: |
+    - `maxMemory()`: the most the heap can grow to (`-Xmx`).
+    - `totalMemory()`: the heap the JVM has **committed** right now. It grows toward `maxMemory()`.
+    - `freeMemory()`: the unused part of `totalMemory()`.
+
+    So **used = total − free**, and **headroom = max − used**.
+
+    The numbers are approximate (they include garbage not yet collected) and cover only the heap: no metaspace, stacks or direct buffers. For proper monitoring use `MemoryMXBean` / `MemoryPoolMXBean`, or Micrometer's `jvm.memory.used` metrics, which report each pool separately, including non-heap.
+  code: |
+    import java.lang.management.ManagementFactory;
+
+    public final class HeapLog {
+        private static final long MB = 1024 * 1024;
+
+        public static String snapshot() {
+            Runtime rt = Runtime.getRuntime();
+            long used = rt.totalMemory() - rt.freeMemory();
+            var nonHeap = ManagementFactory.getMemoryMXBean().getNonHeapMemoryUsage();
+            return "heap used=%d MB committed=%d MB max=%d MB, non-heap used=%d MB".formatted(
+                    used / MB, rt.totalMemory() / MB, rt.maxMemory() / MB, nonHeap.getUsed() / MB);
+        }
+
+        public static void main(String[] args) {
+            System.out.println(snapshot());
+        }
+    }
+  codeLang: java
+  followUps:
+    - Why does used memory look like a saw-tooth over time?
+    - Should you call System.gc() before measuring?
+  mistakes:
+    - Treating freeMemory() as memory free on the machine.
+    - Thinking totalMemory() is the total of all JVM memory.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Runtime.html
+  tags: [heap, monitoring]
+
+- id: static-cache-leak
+  level: medium
+  type: debug
+  question: Heap usage of this service climbs slowly for days until it runs out of memory. Java has a garbage collector, so how is this a leak, and how do you fix it?
+  short: The static map keeps every entry reachable forever, so the GC can never free them. A GC frees only unreachable objects. Bound the cache with a size or time limit (for example Caffeine) or don't cache per-request keys at all.
+  answer: |
+    A **memory leak in Java** is memory that is still **reachable** but will never be used again. The GC only frees objects that nothing reachable points to.
+
+    `CACHE` is a static field, so it's reachable as long as the class is loaded, which is the whole life of the app. Every new `sessionId` adds an entry, and nothing ever removes one. The map grows with traffic until `OutOfMemoryError: Java heap space`.
+
+    Fix: use a bounded cache with eviction.
+
+    ```java
+    private static final Cache<String, Profile> CACHE = Caffeine.newBuilder()
+            .maximumSize(10_000)
+            .expireAfterAccess(Duration.ofMinutes(15))
+            .build();
+
+    Profile profile(String sessionId) {
+        return CACHE.get(sessionId, this::loadProfile);
+    }
+    ```
+
+    Other common reachable-forever leaks: listeners that are registered and never removed, `ThreadLocal` values in pooled threads, and objects used as `HashMap` keys with a changing `hashCode`.
+
+    To find it: two heap dumps some hours apart, then compare them in Eclipse MAT. The thing that keeps growing is the leak.
+  code: |
+    public class ProfileService {
+        private static final Map<String, Profile> CACHE = new ConcurrentHashMap<>();
+
+        Profile profile(String sessionId) {
+            return CACHE.computeIfAbsent(sessionId, this::loadProfile);
+        }
+    }
+  codeLang: java
+  followUps:
+    - Would WeakHashMap fix this? What are its pitfalls?
+    - How do you tell a leak from a heap that is simply too small?
+  mistakes:
+    - Saying Java can't have memory leaks because of the GC.
+    - Calling System.gc() to fix it.
+  docs: https://docs.oracle.com/en/java/javase/21/troubleshoot/troubleshooting-memory-leaks.html
+  tags: [leak, heap, caching]
+
+- id: static-fields-where
+  level: medium
+  type: internals
+  question: Where does HotSpot store the values of static fields, and when can they be garbage collected?
+  short: In the class's java.lang.Class object on the heap (since JDK 7; earlier in PermGen). They live as long as the class is loaded, and are freed only when the class and its class loader are unloaded.
+  answer: |
+    The JVM spec doesn't say where statics go. In HotSpot:
+
+    - **Up to JDK 6**: in PermGen, with the class metadata.
+    - **JDK 7+**: at the end of the class's `java.lang.Class` **mirror object**, which is a normal heap object. The metadata (metaspace) points to the mirror.
+
+    A static field is a **GC root** for as long as its class is loaded. Whatever it references stays alive.
+
+    A class is unloaded only when its **class loader** becomes unreachable, along with all classes it loaded and all their instances and `Class` objects. Classes loaded by the application class loader are therefore never unloaded in a normal app: their statics live until the JVM exits. In app servers or plugin systems with their own class loaders, statics can be freed when a whole application is undeployed.
+  followUps:
+    - Why can a static field cause a class loader leak after a redeploy?
+    - Are static final constants stored the same way?
+  mistakes:
+    - Saying statics live in metaspace on modern JDKs.
+    - Thinking a static field can be collected while the class is still in use.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/other-considerations.html
+  tags: [static, heap, classloading]
+
+- id: object-header-size
+  level: hard
+  type: internals
+  question: How much memory does `new Object()` take on a 64-bit JDK 21 with default settings, and what is in the header?
+  short: "16 bytes: an 8-byte mark word plus a 4-byte compressed class pointer = 12 bytes, padded to 16 because objects are 8-byte aligned."
+  answer: |
+    Every HotSpot object starts with a header:
+
+    | Part | Size (64-bit, defaults) | Content |
+    |---|---|---|
+    | Mark word | 8 bytes | identity hash code (once computed), GC age (4 bits), lock state |
+    | Class pointer | 4 bytes | compressed pointer to the class metadata in metaspace |
+    | Array length | 4 bytes | arrays only |
+
+    So the header is **12 bytes** (16 for arrays). `new Object()` has no fields, but objects are aligned to 8 bytes (`ObjectAlignmentInBytes`), so it takes **16 bytes**.
+
+    Fields start at offset 12. That's why `Integer` (one `int` at offset 12) is also exactly 16 bytes, and `Long` is 24 bytes (an 8-byte field must start at an 8-byte offset, so it goes at 16).
+
+    Other configurations:
+    - `-XX:-UseCompressedClassPointers`: 16-byte header; `new Object()` is still 16 bytes, but `Integer` grows to 24.
+    - Java 25 with `-XX:+UseCompactObjectHeaders` (JEP 519): an **8-byte** header that packs the class pointer into the mark word.
+
+    You can inspect layouts with OpenJDK's JOL tool: `ClassLayout.parseClass(Integer.class).toPrintable()`.
+  followUps:
+    - Why is the GC age limited to 15?
+    - How big is an empty int[]?
+  mistakes:
+    - Answering 8 bytes, or "it depends on the fields" for an object with no fields.
+  docs: https://openjdk.org/jeps/519
+  tags: [object-layout, header]
+
+- id: field-layout
+  level: hard
+  type: internals
+  question: |
+    How big is an instance of `class A { byte b; long l; int i; Object r; boolean z; }` on a 64-bit JDK 21 with default settings, and in what order are the fields laid out?
+  short: "32 bytes. The JVM reorders fields: i at 12 (fills the gap after the header), l at 16, b at 24, z at 25, r at 28. 12 + 4 + 8 + 1 + 1 + 2 (gap) + 4 = 32."
+  answer: |
+    Measured on JDK 21 with `Unsafe.objectFieldOffset`:
+
+    | Offset | Field | Size |
+    |---|---|---|
+    | 0 | header | 12 |
+    | 12 | `int i` | 4 |
+    | 16 | `long l` | 8 |
+    | 24 | `byte b` | 1 |
+    | 25 | `boolean z` | 1 |
+    | 26 | (padding) | 2 |
+    | 28 | `Object r` (compressed reference) | 4 |
+    | 32 | end | |
+
+    Rules HotSpot follows:
+    - Declaration order is **not** kept. Fields are grouped by size, larger first, and small fields fill gaps.
+    - Every field is aligned to its own size (a `long` at a multiple of 8).
+    - The 4-byte gap after the 12-byte header is filled by a 4-byte field if there is one.
+    - The total is rounded up to 8 bytes.
+    - Since JDK 15, subclass fields can also fill gaps left at the end of the superclass's fields.
+
+    With `-XX:-UseCompressedOops`, `r` becomes 8 bytes, moves to offset 32, and the object grows to 40 bytes.
+  followUps:
+    - Why might reordering your field declarations not change the size?
+    - When does field order matter for performance?
+  mistakes:
+    - Adding up the field sizes in declaration order with padding after each.
+    - Assuming references are always 8 bytes on 64-bit.
+  docs: https://openjdk.org/jeps/450
+  tags: [object-layout, fields]
+
+- id: compressed-oops
+  level: hard
+  type: internals
+  question: A team raises a service's heap from `-Xmx31g` to `-Xmx32g` and it can now hold fewer objects. Explain.
+  short: With up to ~32 GB of heap the JVM uses compressed oops (32-bit references shifted by 3). At -Xmx32g compressed oops turn off, every reference doubles to 8 bytes, and the reference-heavy object graph grows more than the extra 1 GB.
+  answer: |
+    A reference (oop, "ordinary object pointer") is a 64-bit address, but HotSpot can store it as a **32-bit offset**. Because objects are 8-byte aligned, the low 3 bits of every address are zero, so the JVM stores `address >> 3` and decodes with a shift (and a base). 2³² × 8 bytes = **32 GB** of addressable heap.
+
+    Checked on JDK 21:
+
+    ```bash
+    java -Xmx31g -XX:+PrintFlagsFinal -version | grep UseCompressedOops   # true
+    java -Xmx32g -XX:+PrintFlagsFinal -version | grep UseCompressedOops   # false
+    ```
+
+    Without compressed oops every reference field and every `Object[]` slot is 8 bytes instead of 4. A typical Java heap is full of references (collections, entities, strings), so total usage often grows by 20–40%, more than the 1 GB gained. CPU caches also hold fewer objects.
+
+    Options: stay at about 31 GB; or use `-XX:ObjectAlignmentInBytes=16` to keep compressed oops up to 64 GB (at the cost of more padding); or split the data across processes.
+  followUps:
+    - What is zero-based compressed oops?
+    - Are class pointers compressed the same way?
+  mistakes:
+    - Assuming a bigger -Xmx can only help.
+    - Thinking compressed oops lose precision or limit the number of objects.
+  docs: https://docs.oracle.com/javase/8/docs/technotes/guides/vm/performance-enhancements-7.html#compressedOop
+  tags: [compressed-oops, heap, object-layout]
+
+- id: boxed-list-memory
+  level: hard
+  type: scenario
+  question: A service keeps 10 million user IDs in a `List<Integer>`. Estimate its memory, compare it with an `int[]`, and suggest something better.
+  short: "About 200 MB for the boxed list (a 4-byte reference plus a 16-byte Integer per value) versus 40 MB for an int[]. Use a primitive array or a primitive collection, or a BitSet/roaring bitmap if the IDs are dense."
+  answer: |
+    Per element on a 64-bit JVM with compressed oops:
+
+    | | `ArrayList<Integer>` | `int[]` |
+    |---|---|---|
+    | Slot in the backing array | 4-byte reference | 4-byte value |
+    | Boxed object | 16-byte `Integer` | none |
+    | Per value | **~20 bytes** | **4 bytes** |
+    | 10 million values | **~200 MB** (more with spare `ArrayList` capacity) | **~40 MB** |
+
+    `Integer.valueOf` caches only −128..127, so real IDs are separate objects. Besides memory, boxing adds GC work and pointer chasing: each read follows a reference to a different place in memory.
+
+    Better options:
+    - `int[]`, sorted if you need `contains` (binary search).
+    - Primitive collections (for example fastutil `IntArrayList` / `IntOpenHashSet`, or Eclipse Collections).
+    - If IDs are dense integers, a `BitSet` (1 bit per possible ID) or a compressed bitmap such as RoaringBitmap.
+    - Or don't keep them in the JVM at all: query the database or Redis.
+  followUps:
+    - How would a HashSet<Integer> compare?
+    - What will Project Valhalla change here?
+  mistakes:
+    - Estimating 4 bytes per element for List<Integer>.
+    - Forgetting the backing array's spare capacity after growth.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Integer.html#valueOf(int)
+  tags: [memory-footprint, boxing, collections]
+
+- id: tlab
+  level: hard
+  type: internals
+  question: What is a TLAB, and why is allocating a small object in Java usually just a few instructions?
+  short: A Thread-Local Allocation Buffer is a private chunk of Eden owned by one thread. Allocating means bumping a pointer inside it, with no lock and no search. Only when the TLAB is full does the thread take the slower path to get a new one.
+  answer: |
+    Eden is shared by all threads. If every `new` had to synchronize on it, allocation would be slow. Instead each thread gets a **TLAB**, a chunk of Eden only it uses.
+
+    The fast path is a **bump-the-pointer** allocation:
+
+    ```text
+    obj = tlab.top
+    if (obj + size <= tlab.end) {
+        tlab.top = obj + size       // no lock, no free-list search
+        write header, zero fields
+    } else {
+        slow path: retire this TLAB, get a new one (atomic CAS on Eden),
+                   or allocate directly in Eden / the old generation for big objects
+    }
+    ```
+
+    The JIT inlines this path into compiled code, so a typical small allocation costs about as much as a few field writes.
+
+    Details:
+    - TLAB sizes adapt per thread based on its allocation rate (`-XX:+UseTLAB` is on by default).
+    - Objects too big for a TLAB are allocated outside it (in G1, very large ones become *humongous* objects).
+    - The unused tail of a retired TLAB is filled with a dummy object so the heap stays parseable.
+
+    Fast allocation doesn't make garbage free: a high allocation rate means more frequent GCs.
+  followUps:
+    - Why does the JVM still need to zero the memory?
+    - Which JFR events show allocations inside and outside TLABs?
+  mistakes:
+    - Thinking every new takes a global lock.
+    - Concluding that allocation rate doesn't matter.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html
+  tags: [allocation, tlab, heap]
+
+- id: escape-analysis
+  level: hard
+  type: internals
+  question: |
+    After warm-up, calling `sum(10_000_000)` allocates 0 KB. With `-XX:-DoEscapeAnalysis` it allocates 234,375 KB. What is happening?
+  short: C2's escape analysis sees that each Point never leaves sum(), so it scalar-replaces it, keeping x and y in registers and never allocating. Turning it off allocates 10 million 24-byte Points.
+  answer: |
+    The C2 JIT compiler runs **escape analysis** on a method after inlining. For each allocation it asks: can this object be seen outside this method (returned, stored in a field or array, passed to a method that wasn't inlined, used by another thread)?
+
+    In `sum`, `p` is only read locally, and the record's accessors are inlined. So C2 applies **scalar replacement**: it replaces the object with its two fields as local values (CPU registers). No allocation, no header, no GC pressure.
+
+    With `-XX:-DoEscapeAnalysis` every iteration really allocates a `Point`: 12-byte header + 2 × 4-byte ints = 20, padded to 24 bytes. 10,000,000 × 24 bytes = 240,000,000 bytes = 234,375 KB, exactly what was measured.
+
+    Other things escape analysis enables: **lock elision** (removing `synchronized` on an object no other thread can see).
+
+    Limits: it only happens in C2-compiled code, depends on inlining, and fails if the object escapes on any path. Don't design APIs that rely on it.
+  code: |
+    import java.lang.management.ManagementFactory;
+
+    public class Escape {
+        record Point(int x, int y) {}
+
+        static long sum(int n) {
+            long total = 0;
+            for (int i = 0; i < n; i++) {
+                Point p = new Point(i, i + 1);   // never leaves this method
+                total += p.x() + p.y();
+            }
+            return total;
+        }
+
+        public static void main(String[] args) {
+            var threads = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+            long id = Thread.currentThread().threadId();
+            for (int i = 0; i < 20_000; i++) sum(1_000);   // warm up: let C2 compile sum()
+
+            long before = threads.getThreadAllocatedBytes(id);
+            long result = sum(10_000_000);
+            long after = threads.getThreadAllocatedBytes(id);
+            System.out.println("result " + result);
+            System.out.println("allocated " + (after - before) / 1024 + " KB");
+        }
+    }
+  codeLang: java
+  followUps:
+    - Does escape analysis allocate objects on the stack?
+    - Why can adding a log statement that prints p change the result?
+  mistakes:
+    - Saying HotSpot allocates the object on the stack. It removes the object; its fields become locals.
+    - Expecting the same result without warm-up.
+  docs: https://docs.oracle.com/javase/8/docs/technotes/guides/vm/performance-enhancements-7.html#escapeAnalysis
+  tags: [escape-analysis, jit, allocation]
+
+- id: string-folding
+  level: hard
+  type: output
+  question: What does this print?
+  short: "true, true, false, true. Constant expressions are folded and pooled at compile time (a final String initialized with a literal is a constant); concatenation with a normal variable creates a new String at runtime."
+  answer: |
+    ```text
+    true
+    true
+    false
+    true
+    ```
+
+    1. `"hello " + "world"` is a **constant expression** (JLS §15.29). `javac` folds it into the literal `"hello world"`, which is interned, so it's the same object as `s`.
+    2. `h1` is a `final` local initialized with a constant, so it's a **constant variable**. `h1 + "world"` is also a constant expression, folded and pooled.
+    3. `h2` is not final, so `h2 + "world"` runs at runtime and creates a **new** `String`. `false`.
+    4. `intern()` returns the pooled `"hello world"`. `true`.
+
+    You can see the folding with `javap -c`: lines 1 and 2 load the same constant with `ldc`, line 3 uses `invokedynamic makeConcatWithConstants`.
+  code: |
+    public class Fold {
+        public static void main(String[] args) {
+            String s = "hello world";
+            final String h1 = "hello ";
+            String h2 = "hello ";
+            System.out.println(s == "hello " + "world");
+            System.out.println(s == h1 + "world");
+            System.out.println(s == h2 + "world");
+            System.out.println(s == (h2 + "world").intern());
+        }
+    }
+  codeLang: java
+  followUps:
+    - What changes if h1 is `final String h1 = getPrefix();`?
+    - Is a final field initialized with a literal also a constant variable?
+  mistakes:
+    - Thinking final only matters for reassignment and has no effect here.
+    - Expecting runtime concatenation to be interned automatically.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-15.html#jls-15.29
+  tags: [strings, string-pool, constants]
+
+- id: metaspace-oom
+  level: hard
+  type: debug
+  question: |
+    After many hot redeploys (or in a plugin system), the app dies with `java.lang.OutOfMemoryError: Metaspace`. The heap looks fine. What leaks, and how do you find the cause?
+  short: Class loaders leak. Each redeploy loads a fresh copy of every class; if anything long-lived still references the old loader (or one of its classes or objects), none of those classes can be unloaded and metaspace fills up.
+  answer: |
+    Class metadata is freed only when its **class loader** is garbage collected, and a loader is collected only when nothing reachable references the loader, any class it loaded, or any instance of those classes.
+
+    Typical references that pin an old loader:
+    - A thread started by the old app that never stopped (its context class loader points to the old loader).
+    - A `ThreadLocal` value of an old-app class in a pooled thread.
+    - A JDBC driver, logging framework or `java.beans` cache registered in a parent loader holding an old-app class.
+    - Shutdown hooks, timers, static caches in shared libraries.
+
+    The code below reproduces it: each loop creates a new loader and keeps something from it alive. With `-XX:MaxMetaspaceSize=32m` it fails with `OutOfMemoryError: Metaspace`. Note that even the `catch` block can fail, because printing needs to load and link classes too.
+
+    **Find it**:
+    - `jcmd <pid> VM.metaspace` shows metaspace per loader; many loaders of the same type means a leak.
+    - In a heap dump (Eclipse MAT), list the class loader instances, find an old one, then "Path to GC roots" (excluding weak references) to see what holds it.
+
+    **Prevent it**: set `-XX:MaxMetaspaceSize` so it fails fast, clean up threads, `ThreadLocal`s and registrations on shutdown, and prefer restarting the process over hot redeploy in production.
+  code: |
+    import java.lang.reflect.Proxy;
+    import java.net.URL;
+    import java.net.URLClassLoader;
+    import java.util.ArrayList;
+    import java.util.List;
+
+    // Run with: java -XX:MaxMetaspaceSize=32m Meta
+    public class Meta {
+        public interface Api { void call(); }
+
+        public static void main(String[] args) throws Exception {
+            List<Object> keep = new ArrayList<>();
+            URL here = Meta.class.getProtectionDomain().getCodeSource().getLocation();
+            for (int i = 0; ; i++) {
+                // A new loader each time loads a fresh copy of the classes, like a leaked redeploy.
+                ClassLoader loader = new URLClassLoader(new URL[]{here}, null);
+                Class<?> api = loader.loadClass("Meta$Api");
+                keep.add(Proxy.newProxyInstance(loader, new Class<?>[]{api}, (p, m, a) -> null));
+            }
+        }
+    }
+  codeLang: java
+  followUps:
+    - Why does a single leaked object pin every class of the old application?
+    - What other code generates classes at runtime and can fill metaspace?
+  mistakes:
+    - Raising MaxMetaspaceSize as the fix.
+    - Looking for the problem in the Java heap's biggest objects only.
+  docs: https://docs.oracle.com/en/java/javase/21/troubleshoot/troubleshooting-memory-leaks.html
+  tags: [metaspace, classloader, leak]
+
+- id: direct-buffer-oom
+  level: hard
+  type: debug
+  question: |
+    A Netty-based service fails with `OutOfMemoryError: Cannot reserve 1048576 bytes of direct buffer memory (allocated: 67108864, limit: 67108864)`, yet the heap is half empty. Explain and fix.
+  short: Direct ByteBuffers live outside the heap and have their own limit, MaxDirectMemorySize, which defaults to the max heap size. The app allocates direct buffers faster than they are released (often unreleased pooled buffers). Fix the leak, then size the limit explicitly.
+  answer: |
+    `ByteBuffer.allocateDirect` reserves **native memory**. The JVM tracks it against `-XX:MaxDirectMemorySize`. Its default (`0`) means **the same as the maximum heap size**. The message above is from JDK 21 with `-Xmx64m`: the limit was 64 MB.
+
+    A direct buffer's native memory is freed when its small heap object is garbage collected (through a `Cleaner`), or when a library like Netty frees it explicitly. Problems:
+    - **Leaks**: Netty's pooled `ByteBuf`s are reference-counted. Forgetting `release()` keeps the native memory forever. Run with `-Dio.netty.leakDetection.level=paranoid` in a test environment to find the place.
+    - **Late GC**: the heap is calm, so GC rarely runs and old direct buffers aren't cleaned up. The JVM does trigger a GC before failing, but if the buffers are still reachable, it can't help.
+
+    Fix:
+    1. Release buffers (`try/finally` with `ReferenceCountUtil.release(msg)`), reuse buffers instead of allocating per request.
+    2. Set `-XX:MaxDirectMemorySize` explicitly and include it in the container's memory budget.
+    3. Monitor it: `BufferPoolMXBean` (`java.nio:type=BufferPool,name=direct`), or Native Memory Tracking (category "Other").
+  code: |
+    // Run with -Xmx64m: fails after 64 buffers, although the heap is almost empty.
+    import java.nio.ByteBuffer;
+    import java.util.ArrayList;
+    import java.util.List;
+
+    public class Direct {
+        public static void main(String[] args) {
+            List<ByteBuffer> keep = new ArrayList<>();
+            while (true) keep.add(ByteBuffer.allocateDirect(1024 * 1024));
+        }
+    }
+  codeLang: java
+  followUps:
+    - Why are direct buffers used for I/O at all?
+    - Why is allocating a direct buffer more expensive than a heap buffer?
+  mistakes:
+    - Raising -Xmx to fix it (that does raise the default direct limit, but hides the leak).
+    - Assuming direct memory is part of the heap.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/ByteBuffer.html
+  tags: [direct-memory, nio, netty, oom]
+
+- id: native-thread-oom
+  level: hard
+  type: debug
+  question: |
+    Under load a service throws `java.lang.OutOfMemoryError: unable to create native thread: possibly out of memory or process/resource limits reached`. The heap is fine. What are the causes, and what do you check?
+  short: The OS refused to create another thread. Causes are a thread limit (ulimit -u, the container's pids limit), not enough memory for another stack, or more commonly a thread leak, such as creating an executor or thread per request.
+  answer: |
+    Each platform thread is an OS thread with a native stack. This error comes from the JVM when the OS call to create a thread fails. It has nothing to do with the heap.
+
+    Causes:
+    1. **Thread leak** (most common): `Executors.newFixedThreadPool(...)` created per request and never shut down, `new Thread()` per task, or a library client created per call that starts its own threads.
+    2. **Process limits**: `ulimit -u` (max user processes, which counts threads on Linux), or the container's **pids limit** (`pids.max` in cgroups, Kubernetes `podPidsLimit`).
+    3. **Memory**: not enough memory (or address space) for another stack (`-Xss`), especially with a big heap in a small container.
+
+    What to check:
+
+    ```bash
+    jcmd <pid> Thread.print | grep -c '^"'      # how many Java threads
+    jcmd <pid> Thread.print | grep '^"' | sed 's/ #.*//' | sort | uniq -c | sort -rn | head
+    cat /sys/fs/cgroup/pids.max                 # container thread limit (cgroup v2)
+    ulimit -u
+    ```
+
+    Thread names repeated hundreds of times (`pool-734-thread-1`) point straight to a leaked executor.
+
+    Fix the leak: one shared, bounded executor (or virtual threads for blocking work), and `close()`/`shutdown()` anything you create.
+  code: |
+    // Called on every request
+    public Report build(List<Long> ids) throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(8);  // never shut down
+        List<Future<Part>> parts = ids.stream().map(id -> pool.submit(() -> load(id))).toList();
+        return Report.of(parts);
+    }
+  codeLang: java
+  followUps:
+    - Why does reducing -Xss sometimes make this error go away?
+    - Would virtual threads help here?
+  mistakes:
+    - Raising -Xmx, which leaves less memory for stacks.
+    - Treating it as a heap problem.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/OutOfMemoryError.html
+  tags: [threads, oom, native-memory]
+
+- id: container-oomkilled
+  level: hard
+  type: scenario
+  question: A pod with a 1 GiB limit runs `java -Xmx1g -jar app.jar`. It restarts every few hours with reason OOMKilled (exit code 137) and no Java error in the logs. Explain and fix.
+  short: The kernel killed the process because the whole process (heap + metaspace + thread stacks + code cache + direct buffers + GC data) went past 1 GiB. The heap alone was allowed to use all of it. Lower the heap to about 70–75% of the limit and measure the rest with Native Memory Tracking.
+  answer: |
+    `-Xmx` limits only the **heap**. The JVM also uses native memory for:
+
+    | Area | Typical size |
+    |---|---|
+    | Metaspace (classes; Spring apps load many) | 80–200 MB |
+    | Thread stacks | 1 MB reserved per thread, part of it used |
+    | Code cache (JIT output) | up to 240 MB reserved, tens of MB used |
+    | GC data structures (G1 remembered sets, mark bitmaps) | a few % of the heap |
+    | Direct buffers (Netty, NIO) | up to `MaxDirectMemorySize` |
+    | malloc by the JVM and native libraries | varies |
+
+    When the cgroup's memory usage reaches the limit, the **Linux OOM killer** kills the process with `SIGKILL` (exit code 128 + 9 = 137). The JVM gets no chance to log anything or write a heap dump.
+
+    Fix:
+    1. Give the heap a share, not everything: `-XX:MaxRAMPercentage=70` (with no `-Xmx`).
+    2. Cap the other areas: `-XX:MaxMetaspaceSize`, `-XX:MaxDirectMemorySize`, bounded thread pools.
+    3. Measure the real non-heap footprint with Native Memory Tracking under load, and size the limit from it:
+
+    ```bash
+    java -XX:NativeMemoryTracking=summary -XX:MaxRAMPercentage=70 -jar app.jar
+    jcmd 1 VM.native_memory summary scale=MB
+    ```
+  followUps:
+    - How would you tell a heap OOM from an OOMKill in Kubernetes?
+    - Why does NMT's total not always match the RSS shown by the OS?
+  mistakes:
+    - Setting -Xmx equal to the container limit.
+    - Looking for a heap dump that was never written.
+  docs: https://docs.oracle.com/en/java/javase/21/vm/native-memory-tracking.html
+  tags: [containers, native-memory, kubernetes]
+
+- id: native-memory-tracking
+  level: hard
+  type: code
+  question: How do you see how much non-heap memory a running JVM uses, broken down by area, and how do you find which area is growing?
+  short: Start the JVM with -XX:NativeMemoryTracking=summary, then run jcmd <pid> VM.native_memory summary. Take a baseline and use summary.diff later to see what grew.
+  answer: |
+    **Native Memory Tracking (NMT)** makes the JVM record its own native allocations by category. It has to be enabled at start-up (it costs a few % of performance, more with `detail`).
+
+    ```bash
+    java -XX:NativeMemoryTracking=summary -jar app.jar
+
+    jcmd <pid> VM.native_memory summary scale=MB    # current breakdown
+    jcmd <pid> VM.native_memory baseline            # remember this point
+    # ... let it run under load ...
+    jcmd <pid> VM.native_memory summary.diff scale=MB
+    ```
+
+    The summary lists categories such as `Java Heap`, `Class` (metaspace), `Thread` (stacks), `Code` (code cache), `GC`, `Compiler`, `Symbol`, `Internal`, and `Other` (which includes direct buffers), each with **reserved** and **committed** sizes. Committed is what matters for real memory.
+
+    A diff that grows in `Class` points to a class loader leak, `Thread` to a thread leak, `Other` to direct buffers.
+
+    NMT only sees memory the JVM allocates. Memory that native libraries allocate themselves (through their own `malloc`) and glibc's allocator overhead don't appear in it, which is one reason the OS's RSS can be higher than NMT's total.
+  code: |
+    $ jcmd 73218 VM.native_memory summary scale=MB
+    Total: reserved=1703MB, committed=241MB
+    -                 Java Heap (reserved=264MB, committed=130MB)
+    -                     Class (reserved=1024MB, committed=0MB)
+    -                    Thread (reserved=36MB, committed=36MB)
+    -                      Code (reserved=242MB, committed=7MB)
+    -                        GC (reserved=53MB, committed=51MB)
+    ...
+  codeLang: text
+  followUps:
+    - Why is reserved memory so much larger than committed memory?
+    - What would you use to track memory allocated by a native library?
+  mistakes:
+    - Trying to enable NMT on an already-running JVM.
+    - Reading the reserved numbers as real usage.
+  docs: https://docs.oracle.com/en/java/javase/21/vm/native-memory-tracking.html
+  tags: [nmt, native-memory, diagnostics]
+
+- id: heap-dump-analysis
+  level: hard
+  type: scenario
+  question: You have a 6 GB heap dump from a service that ran out of memory. How do you find the cause? Explain shallow size, retained size and the dominator tree.
+  short: Open it in Eclipse MAT, look at the dominator tree sorted by retained size, then follow the path to GC roots of the biggest retained object. Shallow size is the object itself; retained size is everything that would be freed if it were gone.
+  answer: |
+    Getting the dump: `-XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/dumps` writes it automatically, or `jcmd <pid> GC.heap_dump /dumps/app.hprof` on demand (this pauses the app).
+
+    Key ideas:
+    - **Shallow size**: the memory of the object alone. An `ArrayList` is 24 bytes shallow.
+    - **Retained size**: memory that would be freed if this object were collected: the object plus everything reachable **only** through it. That same `ArrayList` might retain 3 GB.
+    - **Dominator**: object X dominates Y if every path from the GC roots to Y goes through X. The **dominator tree** turns the object graph into a tree where each node's retained size is the sum of its subtree.
+
+    Steps in Eclipse MAT:
+    1. Run the **Leak Suspects** report for a first guess.
+    2. Open the **dominator tree** and sort by retained heap. The top entries usually explain most of the heap.
+    3. For a suspicious object, use **Path to GC Roots → exclude weak/soft references** to see who holds it: a static field, a thread's stack, a `ThreadLocal`, a cache.
+    4. For a slow leak, compare two dumps taken hours apart.
+
+    For a 6 GB dump, MAT itself needs a big heap: raise `-Xmx` in `MemoryAnalyzer.ini`, or run its parser on a server.
+  followUps:
+    - Why can't a heap dump show memory used by direct buffers' contents?
+    - What is the risk of taking a heap dump in production?
+  mistakes:
+    - Sorting by shallow size, which shows only byte[] and String at the top.
+    - Analysing the biggest object without asking who keeps it alive.
+  docs: https://docs.oracle.com/en/java/javase/21/troubleshoot/diagnostic-tools.html
+  tags: [heap-dump, mat, leak]
+
+- id: frame-slots
+  level: hard
+  type: internals
+  question: For the method below, what are the `stack` and `locals` values that `javap -v` reports, and why?
+  short: "stack=4, locals=6. Locals: a (1 slot), b (2, a long), c (2, a double), d (1). The operand stack peaks at 4 slots when two longs are on it at once."
+  answer: |
+    `javap -v` output on JDK 21:
+
+    ```text
+    static long calc(int, long, double);
+      stack=4, locals=6, args_size=3
+    ```
+
+    - **locals=6**: a static method has no `this`. Parameters come first: `a` takes slot 0, `b` (a `long`) slots 1–2, `c` (a `double`) slots 3–4, then the local `d` slot 5. `long` and `double` always take **two** slots.
+    - **stack=4**: the operand stack holds at most two `long` values at a time (for example `b` and `(long) d` before `ladd`), and each takes two slots.
+    - **args_size=3**: three parameters (counted as parameters, not slots).
+
+    `javac` computes these maximums, and the JVM uses them to size each frame when the method is called. For an instance method, slot 0 is `this`: `long inst(int a)` has `locals=2`.
+  code: |
+    public class Frame {
+        static long calc(int a, long b, double c) {
+            int d = a * 2;
+            return b + d + (long) c;
+        }
+    }
+  codeLang: java
+  followUps:
+    - Can the JIT-compiled version of this method use a different frame size?
+    - Why can't a local variable slot be read before it's assigned?
+  mistakes:
+    - Counting one slot for long and double.
+    - Forgetting `this` in instance methods.
+  docs: https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-2.html#jvms-2.6.1
+  tags: [stack, bytecode, javap]
+
+- id: stack-depth-varies
+  level: hard
+  type: output
+  question: |
+    This program prints `depth 45312`, `depth 46638` and `depth 47255` on three runs of the same JDK 21. With `-Xss256k` it prints `depth 1479`. Why isn't the depth a fixed number?
+  short: The stack has a fixed byte size, but frame sizes change. The method starts in the interpreter (big frames), then gets JIT-compiled (small frames) at a slightly different moment on each run. A smaller -Xss also leaves proportionally less room after the JVM's reserved guard zones.
+  answer: |
+    `StackOverflowError` happens when the next frame doesn't fit in the thread's stack (default 2 MB on this macOS ARM machine, 1 MB on Linux x64). How many frames fit depends on their **size**:
+
+    - In the **interpreter**, a frame is fairly big (locals, operand stack, bookkeeping).
+    - After **C1/C2 compilation** a frame can be much smaller, and inlining can merge several calls into one frame.
+    - The JIT compiles `down()` in the background, so how many frames were pushed in interpreted mode before the compiled version takes over differs from run to run. So does whether the main thread's stack had other frames on it.
+
+    With `-Xss256k` the depth drops far more than 8×, for two reasons:
+    - The stack overflows after only ~1,500 calls, before the compiled version of `down()` takes over, so almost every frame is a big interpreted one.
+    - Part of every stack is reserved for **guard and shadow zones** (pages that let the JVM detect the overflow and throw the error safely). That fixed part is a much bigger share of a small stack.
+
+    Lesson: never rely on recursion depth near the limit. If depth depends on input size, make the algorithm iterative.
+  code: |
+    public class Deep {
+        static int depth;
+        static void down() { depth++; down(); }
+
+        public static void main(String[] args) {
+            try {
+                down();
+            } catch (StackOverflowError e) {
+                System.out.println("depth " + depth);
+            }
+        }
+    }
+  codeLang: java
+  followUps:
+    - Is it safe to catch StackOverflowError?
+    - Why might adding a local variable to down() reduce the depth?
+  mistakes:
+    - Expecting a deterministic depth like "exactly 10,000".
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html
+  tags: [stack, jit, recursion]
+
+- id: threadlocal-leak
+  level: hard
+  type: debug
+  question: |
+    In a Spring Boot app, this filter stores the current user in a `ThreadLocal`. Users sometimes see another user's data, and memory slowly grows. What is wrong?
+  short: Tomcat reuses pooled threads, and the value is never removed. The next request on that thread sees the previous user, and every pool thread keeps its last value (and anything it references) alive. Always remove() in a finally block.
+  answer: |
+    A `ThreadLocal` value is stored in a map **inside the `Thread` object**. Request threads come from a pool and live as long as the server, so:
+
+    1. **Data leak between requests**: if a request fails before `set()`, or skips the filter, it reads the value left by the previous request on that thread. That's a security bug.
+    2. **Memory retention**: each pool thread keeps its last value forever. With large values (a user with loaded permissions, a big buffer), that adds up. In app servers with redeploys it also pins the old class loader (see the metaspace question).
+
+    The map's keys are weak references to the `ThreadLocal` object, but the **values are strong**, so they are not collected while the thread lives.
+
+    Fix: always clean up in `finally`.
+
+    ```java
+    try {
+        CURRENT.set(userFrom(request));
+        chain.doFilter(request, response);
+    } finally {
+        CURRENT.remove();
+    }
+    ```
+
+    Better still, use the framework's context (Spring Security's `SecurityContextHolder` handles this) or Java's `ScopedValue` (preview in Java 21), which is bound to a scope and can't leak.
+  code: |
+    public class UserFilter implements Filter {
+        static final ThreadLocal<User> CURRENT = new ThreadLocal<>();
+
+        @Override
+        public void doFilter(ServletRequest request, ServletResponse response, FilterChain chain)
+                throws IOException, ServletException {
+            CURRENT.set(userFrom(request));
+            chain.doFilter(request, response);
+        }
+    }
+  codeLang: java
+  followUps:
+    - Why are ThreadLocalMap keys weak but values strong?
+    - What happens with ThreadLocal and virtual threads?
+  mistakes:
+    - Setting the value to null instead of calling remove() and thinking that's equivalent for the map entry.
+    - Assuming each request gets a fresh thread.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/ThreadLocal.html
+  tags: [threadlocal, leak, threads]
+
+- id: array-size-limit
+  level: hard
+  type: output
+  question: What does this print when run with `java -Xmx256m Big`?
+  short: "\"Requested array size exceeds VM limit\", then \"Java heap space\". Integer.MAX_VALUE elements is above the JVM's array length limit; MAX_VALUE − 8 is allowed, but 8 GB doesn't fit in a 256 MB heap."
+  answer: |
+    ```text
+    Requested array size exceeds VM limit
+    Java heap space
+    ```
+
+    1. Array lengths are `int`, but HotSpot can't allocate exactly `Integer.MAX_VALUE` elements: the header plus data must fit the JVM's internal size limit. So the request fails before even checking the heap: `OutOfMemoryError: Requested array size exceeds VM limit`.
+    2. `Integer.MAX_VALUE - 8` elements is within the VM limit (that's why the JDK's own collections cap at about `MAX_VALUE - 8`). But it needs about 8 GB for an `int[]`, so with a 256 MB heap it fails with `Java heap space`.
+
+    Both are `OutOfMemoryError`s, but the message tells you which: the first is a bug in the size calculation (often an overflowed or unchecked length), the second is a real lack of memory.
+  code: |
+    public class Big {
+        public static void main(String[] args) {
+            try {
+                int[] a = new int[Integer.MAX_VALUE];
+            } catch (OutOfMemoryError e) {
+                System.out.println(e.getMessage());
+            }
+            try {
+                int[] a = new int[Integer.MAX_VALUE - 8];
+            } catch (OutOfMemoryError e) {
+                System.out.println(e.getMessage());
+            }
+        }
+    }
+  codeLang: java
+  followUps:
+    - What happens with new int[-1]?
+    - How would you hold more than 2 billion elements?
+  mistakes:
+    - Expecting NegativeArraySizeException or IllegalArgumentException.
+    - Thinking both lines print the same message.
+  docs: https://docs.oracle.com/en/java/javase/21/troubleshoot/troubleshooting-memory-leaks.html
+  tags: [arrays, oom]
+
+- id: code-cache-full
+  level: hard
+  type: internals
+  question: |
+    A long-running service suddenly gets slower, and the log once showed `CodeCache is full. Compiler has been disabled.` What is the code cache and what happened?
+  short: The code cache is native memory where the JIT stores compiled methods. When it fills, the JIT stops compiling, so new hot code runs in the slow interpreter. Increase ReservedCodeCacheSize and check for code that keeps generating classes or methods.
+  answer: |
+    Compiled machine code from C1 and C2 (plus JVM stubs) lives in the **code cache**, a native memory area. Since JDK 9 it's **segmented** into non-method, profiled (C1) and non-profiled (C2) heaps. With tiered compilation the default `ReservedCodeCacheSize` is **240 MB**.
+
+    When it's full:
+    - The JVM prints `CodeCache is full. Compiler has been disabled.`
+    - Already-compiled code keeps running, but **newly hot methods stay interpreted**, often 10–50× slower. The JVM can unload compiled code that's no longer used (since JDK 20 the GC does this; the old sweeper thread is gone), but often not fast enough to recover.
+
+    Typical causes: very large apps with lots of hot code, or code that keeps generating new classes (dynamic proxies, scripting engines, lambdas in generated code), each needing its own compiled code.
+
+    What to do:
+
+    ```bash
+    jcmd <pid> Compiler.codecache            # size, used, free per segment
+    java -XX:ReservedCodeCacheSize=512m ...  # raise if it's genuinely too small
+    ```
+
+    Watch the "CodeHeap" memory pools in JMX/Micrometer to catch it before it fills.
+  followUps:
+    - Why does the code cache matter more with tiered compilation?
+    - Is code cache part of the heap?
+  mistakes:
+    - Thinking the application stops working; it gets slower instead.
+    - Confusing the code cache with the CPU cache.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html
+  tags: [code-cache, jit, native-memory]
+
+- id: heap-vs-rss
+  level: hard
+  type: scenario
+  question: A service runs with `-Xmx1g`, but `top` shows a resident size (RSS) of 1.6 GB. Is something leaking?
+  short: Not necessarily. RSS counts the whole process. On top of up to 1 GB of heap there is metaspace, thread stacks, the code cache, GC structures, direct buffers and malloc overhead. Measure each with NMT and only call it a leak if one part keeps growing.
+  answer: |
+    RSS is the physical memory the process is using. For a JVM:
+
+    ```text
+    RSS ≈ committed heap
+        + metaspace + compressed class space
+        + thread stacks (touched pages)
+        + code cache
+        + GC data (G1: remembered sets, bitmaps)
+        + direct / mapped buffers
+        + JVM internals and malloc by native libraries
+        + allocator overhead and fragmentation
+    ```
+
+    600 MB of non-heap memory is normal for a Spring Boot service with a few hundred threads.
+
+    How to investigate:
+    1. Enable NMT, take a `baseline`, and look at `summary.diff` over hours. A category that grows without stopping is a leak; one that stays flat is just the footprint.
+    2. If RSS grows but NMT's total doesn't, look outside the JVM's view: native libraries (compression, crypto, image processing), or glibc malloc arenas (see the native-heap question).
+    3. Memory-mapped files (`FileChannel.map`) also count in RSS, and the kernel can drop those pages under pressure.
+
+    Also note the heap itself counts only once its pages are touched; with `-Xms` = `-Xmx` and `AlwaysPreTouch`, the full heap is in RSS from the start.
+  followUps:
+    - Why can RSS stay high after the heap shrinks?
+    - How do you budget container memory for a JVM?
+  mistakes:
+    - Treating any RSS above -Xmx as a leak.
+    - Using the heap dump to explain RSS.
+  docs: https://docs.oracle.com/en/java/javase/21/vm/native-memory-tracking.html
+  tags: [rss, native-memory, monitoring]
+
+- id: lambda-identity
+  level: hard
+  type: output
+  question: What does this print on JDK 21?
+  short: "true, false, false, true. A non-capturing lambda evaluates to one cached instance per call site; a capturing lambda creates a new object each time; two different call sites are different classes. Lambda classes are hidden classes."
+  answer: |
+    ```text
+    true
+    false
+    false
+    true
+    ```
+
+    Each lambda expression compiles to an `invokedynamic` call site. The first time it runs, `LambdaMetafactory` spins up a **hidden class** (stored in metaspace) that implements the interface.
+
+    1. `constant() == constant()`: the lambda captures nothing, so the call site returns **the same instance** every time. `true`.
+    2. `greeting("a") == greeting("a")`: it captures `name`, so each evaluation creates a **new object** on the heap that stores the captured value in a field. `false`.
+    3. `r1 == r2`: two different lambda expressions are two call sites, two classes. `false`.
+    4. `isHidden()`: lambda classes are hidden classes (JDK 15+), which can be unloaded independently and aren't findable by name. `true`.
+
+    The JLS deliberately does not promise either identity behaviour, so never write code that depends on `==` between lambdas. But it explains why non-capturing lambdas are free to use in hot loops while capturing ones may allocate (unless escape analysis removes it).
+  code: |
+    import java.util.function.Supplier;
+
+    public class Lam {
+        static Supplier<String> constant() { return () -> "hi"; }
+        static Supplier<String> greeting(String name) { return () -> "hi " + name; }
+
+        public static void main(String[] args) {
+            System.out.println(constant() == constant());
+            System.out.println(greeting("a") == greeting("a"));
+            Runnable r1 = () -> {};
+            Runnable r2 = () -> {};
+            System.out.println(r1 == r2);
+            System.out.println(constant().getClass().isHidden());
+        }
+    }
+  codeLang: java
+  followUps:
+    - Where is a captured local variable stored?
+    - Why must captured locals be effectively final?
+  mistakes:
+    - Assuming every lambda evaluation allocates.
+    - Relying on lambda identity in equals() or as map keys.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/invoke/LambdaMetafactory.html
+  tags: [lambdas, metaspace, allocation]
+
+- id: compact-object-headers
+  level: advanced
+  type: internals
+  question: What are compact object headers in Java 24–25, how do they work, and when would you turn them on?
+  short: They shrink the object header from 12 to 8 bytes by packing a smaller class pointer into the mark word. Small objects get 10–20% smaller and heaps typically shrink. Experimental in JDK 24, a product feature in JDK 25 with -XX:+UseCompactObjectHeaders (not yet the default).
+  answer: |
+    Today's header (64-bit, compressed class pointers) is 12 bytes: an 8-byte mark word + a 4-byte class pointer. Most Java objects are small (often 16–32 bytes), so the header is a big share of the heap.
+
+    **Compact object headers** (JEP 450 in JDK 24, JEP 519 made them a product feature in JDK 25):
+    - The class pointer shrinks from 32 to **22 bits** (a new encoding) and is stored **inside the mark word**.
+    - The header becomes **8 bytes**. Whether an object shrinks depends on alignment: one with 16 bytes of fields drops from 32 to 24 bytes, while one with a single `int` stays at 16.
+    - Early adopters report 10–20% less live data. In one JEP 519 measurement SPECjbb2015 used 22% less heap and 8% less CPU time.
+
+    Trade-offs and limits:
+    - It needs the newer lightweight locking scheme, because the old stack-locking design temporarily replaced the mark word.
+    - The 22-bit class pointer limits how many classes can be loaded (about four million), which no known application reaches.
+    - Turn it on with `-XX:+UseCompactObjectHeaders` on JDK 25 (`-XX:+UnlockExperimentalVMOptions` also needed on 24), measure heap and latency, then keep it.
+  followUps:
+    - Why did the old locking scheme conflict with putting the class pointer in the mark word?
+    - Which object sizes gain nothing from the smaller header?
+  mistakes:
+    - Thinking it is on by default in JDK 25.
+    - Expecting every object to shrink by 4 bytes; alignment decides.
+  docs: https://openjdk.org/jeps/519
+  tags: [object-layout, header, jdk25]
+
+- id: microbenchmark-zero-allocation
+  level: advanced
+  type: scenario
+  question: A colleague's benchmark "proves" that wrapping values in small objects costs nothing, because it shows zero allocations. Why might the benchmark be wrong about production, and how do you measure properly?
+  short: In the benchmark, C2 inlines everything and escape analysis removes the objects. In production the same code may not be inlined (bigger call graphs, megamorphic calls), so the objects escape and are allocated. Measure with JMH -prof gc on realistic code, and confirm in production with JFR allocation profiling.
+  answer: |
+    Escape analysis depends on **inlining**: C2 can only prove an object doesn't escape if it can see every place it's used. In a tiny benchmark:
+    - The method is small and hot, so everything inlines.
+    - Call sites are **monomorphic** (one implementation), so virtual calls inline too.
+    - The result can even be dead code that the JIT removes entirely.
+
+    In the real application:
+    - The same code sits deeper in a big call tree and passes inlining limits (`MaxInlineSize` = 35 bytecodes for normal methods, `FreqInlineSize` = 325 for hot ones on JDK 21).
+    - Interfaces have several implementations (megamorphic), so calls aren't inlined.
+    - The object is stored in a collection, logged, or passed to a lambda: it escapes.
+
+    Measure properly:
+    1. **JMH** with the GC profiler: `-prof gc` reports `gc.alloc.rate.norm` (bytes allocated per operation). Return results or use `Blackhole` so nothing is dead code.
+    2. Run a variant with `-XX:-DoEscapeAnalysis` to see the cost without the optimization.
+    3. In production, use **JFR** (`jdk.ObjectAllocationSample`) or async-profiler in allocation mode to see where allocations really happen.
+
+    Design for the realistic case: allocation is cheap but not free, and the main cost is GC pressure at high rates.
+  followUps:
+    - What is a megamorphic call site?
+    - How does JMH's Blackhole prevent dead-code elimination?
+  mistakes:
+    - Using System.nanoTime loops instead of JMH.
+    - Assuming optimizations seen in a microbenchmark always happen in the full app.
+  docs: https://docs.oracle.com/javase/8/docs/technotes/guides/vm/performance-enhancements-7.html#escapeAnalysis
+  tags: [escape-analysis, benchmarking, jmh]
+
+- id: escape-analysis-limits
+  level: advanced
+  type: internals
+  question: List the situations where HotSpot's escape analysis cannot remove an allocation, even in hot C2-compiled code.
+  short: The object escapes (returned, stored in a field, static or array, published to another thread), is passed to a call that isn't inlined, merges with another object at a control-flow join, or is an array that's too big or has a non-constant length. The analysis also only runs in C2.
+  answer: |
+    C2 classifies each allocation as **NoEscape** (can be scalar-replaced), **ArgEscape** (passed to a call but not stored globally; locks may be removed but the object is still allocated), or **GlobalEscape**.
+
+    Allocations stay when:
+    1. **Escaping to the heap**: returned, assigned to a field or static, put into an array or collection.
+    2. **Non-inlined calls**: passing the object to a method C2 didn't inline (too big, megamorphic, native, recursive) makes it at least ArgEscape.
+    3. **Control-flow merges**: `Point p = cond ? new Point(1, 2) : new Point(3, 4);` then using `p` after the join. C2 historically couldn't scalar-replace objects that merge at a phi node. Newer JDKs improve this case.
+    4. **Arrays**: only arrays with a constant length up to `EliminateAllocationArraySizeLimit` (64 elements on JDK 21) can be scalar-replaced, and indexes must be constants after optimization.
+    5. **Identity operations**: `synchronized` across escapes, `System.identityHashCode`, or reflection on the object.
+    6. **Cold code**: the interpreter and C1 don't do it; OSR-compiled loops may behave differently.
+    7. **Deoptimization**: if the compiled code is thrown away, the interpreter re-materializes the objects (the JVM records how to rebuild them).
+
+    The practical rule: write clear code first, then check with an allocation profiler. Don't twist code to please escape analysis without measuring.
+  followUps:
+    - Why does deoptimization need to rebuild scalar-replaced objects?
+    - What is lock elision and when is it safe?
+  mistakes:
+    - Believing HotSpot does stack allocation.
+    - Assuming any local object is optimized away.
+  docs: https://docs.oracle.com/javase/8/docs/technotes/guides/vm/performance-enhancements-7.html#escapeAnalysis
+  tags: [escape-analysis, jit]
+
+- id: false-sharing-contended
+  level: advanced
+  type: internals
+  question: Two threads each update their own `volatile long` field in the same object, yet scaling is poor. Explain false sharing and how `@Contended` fixes it.
+  short: Both fields sit in one 64-byte cache line, so every write by one core invalidates the line in the other core's cache. @Contended pads a field onto its own lines, but in application code it only works with -XX:-RestrictContended. Verified on JDK 21 the fields moved from offsets 16/24 to 144/280.
+  answer: |
+    CPUs move memory in **cache lines** (usually 64 bytes). If two hot fields share a line and different cores write them, the cache-coherence protocol keeps bouncing the line between cores. Neither thread touches the other's data, but they slow each other down: **false sharing**.
+
+    Measured field offsets on JDK 21:
+
+    | Class | Default | With `-XX:-RestrictContended` |
+    |---|---|---|
+    | `Counters { volatile long a, b; }` | a@16, b@24 (same line) | a@16, b@24 |
+    | `Padded { @Contended volatile long a, b; }` | a@16, b@24 (annotation ignored) | **a@144, b@280** |
+
+    `@Contended` (JEP 142, `jdk.internal.vm.annotation.Contended`) adds `ContendedPaddingWidth` (128 bytes) of padding around the field. Outside the JDK it is **ignored** unless you run with `-XX:-RestrictContended`, and compiling needs `--add-exports java.base/jdk.internal.vm.annotation=ALL-UNNAMED`.
+
+    The JDK uses it internally in `LongAdder`'s cells, `ConcurrentHashMap`'s counter cells, `Thread`'s random fields and `ForkJoinPool`.
+
+    In application code, prefer:
+    - `LongAdder` instead of one shared `AtomicLong` counter.
+    - Per-thread state merged at the end.
+    - Manual padding with unused `long` fields only as a last resort (the JVM may reorder fields).
+  code: |
+    import jdk.internal.vm.annotation.Contended;
+
+    // javac --add-exports java.base/jdk.internal.vm.annotation=ALL-UNNAMED Pad.java
+    // java -XX:-RestrictContended Pad
+    public class Pad {
+        static class Padded {
+            @Contended volatile long a;   // written by thread 1
+            @Contended volatile long b;   // written by thread 2
+        }
+    }
+  codeLang: java
+  followUps:
+    - Why is the padding 128 bytes and not 64?
+    - How do you detect false sharing in a profiler?
+  mistakes:
+    - Adding @Contended and expecting it to work without -XX:-RestrictContended.
+    - Padding with dummy fields and assuming declaration order is kept.
+  docs: https://openjdk.org/jeps/142
+  tags: [false-sharing, concurrency, object-layout]
+
+- id: compressed-class-space
+  level: advanced
+  type: internals
+  question: |
+    A service that generates many classes fails with `java.lang.OutOfMemoryError: Compressed class space` while `MaxMetaspaceSize` is far from reached. Explain.
+  short: Metaspace has two parts. Klass structures (the class descriptors that 32-bit class pointers point to) must live in the compressed class space, a separate reserved range of 1 GB by default. That range filled up first; the rest of the metadata lives in non-class metaspace.
+  answer: |
+    Every object header has a **compressed class pointer** (32 bits). For that to work, every `Klass` structure (the JVM's description of a class) must live within one contiguous address range: the **compressed class space**, reserved at start-up with size `CompressedClassSpaceSize` (default **1 GB**).
+
+    So metaspace is split:
+    - **Class space**: only `Klass` structures (vtables, itables, field layout info). Fixed maximum.
+    - **Non-class metaspace**: everything else: methods, bytecode, constant pools, annotations. Grows up to `MaxMetaspaceSize`.
+
+    An app that loads a huge number of classes (scripting engines, dynamic proxies, code generators, a class-loader leak) can fill the class space before the overall metaspace limit. Reproduced on JDK 21 by shrinking it: `-XX:CompressedClassSpaceSize=8m` with a class-generating loop fails with `OutOfMemoryError: Compressed class space`.
+
+    What to do:
+    1. Check for a class loader leak first (`jcmd <pid> VM.metaspace` shows class space and non-class usage and per-loader numbers).
+    2. If the class count is genuinely that high, raise `-XX:CompressedClassSpaceSize` (up to about 3 GB; in JDK 21 it must also fit `MaxMetaspaceSize`).
+    3. `-XX:-UseCompressedClassPointers` removes the limit but makes every object header 4 bytes bigger.
+  followUps:
+    - Why must all Klass structures be in one address range?
+    - How does the class space relate to the CDS archive?
+  mistakes:
+    - Raising MaxMetaspaceSize, which does not change the class space size.
+    - Confusing compressed class pointers with compressed oops.
+  docs: https://docs.oracle.com/en/java/javase/21/gctuning/other-considerations.html
+  tags: [metaspace, class-space, oom]
+
+- id: metaspace-reclaim
+  level: advanced
+  type: internals
+  question: How does HotSpot allocate and free metaspace, and what changed with elastic metaspace in JDK 16?
+  short: Each class loader gets its own metaspace arena, bump-allocating from chunks. Metadata is freed in bulk when the loader is unloaded. Elastic metaspace (JEP 387) uses a buddy allocator and commits memory in small granules, so freed chunks can be merged and returned to the OS.
+  answer: |
+    **Allocation**: every class loader has a **metaspace arena**. When it loads a class, it allocates the metadata by bumping a pointer in its current **chunk**; when the chunk is full it gets another from a global pool. Class metadata isn't freed one class at a time (apart from rare cases like a failed load): it lives as long as its loader.
+
+    **Freeing**: when a GC finds a class loader unreachable (with all its classes and their instances), the classes are **unloaded** and the loader's whole arena goes back to the pool. Many small loaders (one per lambda form, reflection accessor or hidden class in older designs) used to fragment memory badly.
+
+    **Elastic metaspace (JEP 387, JDK 16)**:
+    - Chunks use a **buddy allocator** (power-of-two sizes that merge with free neighbours).
+    - Memory is arranged in uniformly sized **granules** that are committed only when used and **uncommitted** after unloading, so RSS really shrinks.
+    - Less waste for many small loaders.
+
+    **When does unloading happen?** Metaspace use reaching the current high-water mark (starting at `MetaspaceSize`, about 21 MB) triggers a GC that can unload classes, and the mark is adjusted afterwards. With G1, class unloading happens during concurrent marking cycles and full GCs.
+
+    Inspect it with `jcmd <pid> VM.metaspace`, which shows usage per loader type, chunk statistics, and waste.
+  followUps:
+    - Why are classes loaded by the application class loader never unloaded?
+    - How do hidden classes (lambdas) affect unloading?
+  mistakes:
+    - Thinking classes can be unloaded individually in normal operation.
+    - Expecting RSS to drop right after unloading on JDK 8–15.
+  docs: https://openjdk.org/jeps/387
+  tags: [metaspace, classloading, internals]
+
+- id: string-dedup-vs-intern
+  level: advanced
+  type: scenario
+  question: A heap dump shows 40% of the heap is duplicate strings (status codes, country names, JSON keys). Should you call `intern()` on them? Compare the options.
+  short: Usually no. intern() adds a lookup on every call, grows a global table, and is easy to misuse. Prefer deduplicating at the source (enums, a bounded map), or turn on -XX:+UseStringDeduplication, which shares the backing byte[] arrays during GC with no code changes.
+  answer: |
+    Options, from most to least targeted:
+
+    1. **Fix the model**: values from a small fixed set should be **enums** or constants. Zero duplicates, and type safety.
+    2. **Deduplicate at the source** with your own canonicalizing map, bounded to known values. Jackson already canonicalizes JSON property names by default.
+    3. **`String.intern()`**: works, but:
+       - Every call is a lookup in the JVM's global `StringTable` (65,536 buckets by default on JDK 21, `-XX:StringTableSize`).
+       - Interning unbounded input (user IDs, free text) makes the table and the heap grow, and those strings stay alive until nothing references them.
+       - It changes object identity, which other code might accidentally rely on.
+    4. **`-XX:+UseStringDeduplication`**: during GC, the JVM finds `String` objects with equal content and makes them share **one `byte[]`**. No code changes. Originally G1-only (JEP 192); since JDK 18 the other collectors support it too (verified on JDK 21 with Serial, Parallel, ZGC and G1). The `String` objects themselves stay separate (`==` is still `false`), so the saving is the arrays, and the work runs in the background only on strings that survive some GCs.
+
+    Measure before and after: `jcmd <pid> GC.class_histogram` for `byte[]` and `String`, and `-Xlog:stringdedup*=debug` for deduplication statistics.
+  followUps:
+    - Why are compact strings (Latin-1 byte[]) already a big win?
+    - Can intern() cause a memory leak on modern JDKs?
+  mistakes:
+    - Interning every string read from the network.
+    - Expecting string deduplication to make == return true.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html
+  tags: [strings, string-pool, memory-footprint]
+
+- id: virtual-thread-stacks
+  level: advanced
+  type: internals
+  question: Where does a virtual thread's stack live, what happens to it when the thread blocks, and how can pinning break the memory benefits?
+  short: While running, its frames are on the carrier thread's native stack. When it blocks, the frames are copied into stack-chunk objects on the heap and the carrier is released. Pinned threads (synchronized in JDK 21–23, native frames) hold the carrier instead, so you lose the scalability.
+  answer: |
+    A virtual thread is a Java object (`VirtualThread`) plus a **continuation**.
+
+    - **Running**: it is mounted on a **carrier** (a platform thread from a `ForkJoinPool`) and its frames are on the carrier's native stack.
+    - **Blocking** (I/O, `sleep`, `LockSupport.park`, `BlockingQueue.take`): the continuation **yields**. The frames above the continuation entry are copied into one or more **stack chunk** objects on the **heap**, and the carrier picks up another virtual thread.
+    - **Resuming**: frames are copied back lazily, as the method returns into them.
+
+    Memory: a typical blocked virtual thread costs a few hundred bytes to a few KB of heap, sized to its real stack depth, instead of a 1–2 MB reserved native stack. That's how a million concurrent blocking tasks fit. Stack chunks are ordinary heap objects, so deep stacks increase GC work.
+
+    **Pinning**: if the virtual thread can't be unmounted, it blocks the carrier:
+    - In JDK 21–23, blocking inside a `synchronized` block or method pins it. JDK 24 removed this (JEP 491).
+    - Native frames on the stack (JNI, some FFM upcalls) always pin.
+
+    With pinning, the number of truly concurrent blocking tasks drops to the carrier count. Detect it with the JFR event `jdk.VirtualThreadPinned` or `-Djdk.tracePinnedThreads=full` on JDK 21.
+  followUps:
+    - Is -Xss relevant to virtual threads?
+    - Why should you not pool virtual threads?
+  mistakes:
+    - Thinking a virtual thread's stack is fixed size.
+    - Assuming synchronized is fine with virtual threads on JDK 21.
+  docs: https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html
+  tags: [virtual-threads, stack, heap]
+
+- id: off-heap-ffm
+  level: advanced
+  type: code
+  question: Allocate an array of one million ints outside the Java heap, fill it, sum it, and free it deterministically, using the Foreign Function & Memory API. Why is this better than `Unsafe.allocateMemory`?
+  short: Use an Arena and a MemorySegment. Closing the arena frees the memory at once, and every access is bounds-checked and tied to the arena's lifetime, so a use after free throws instead of crashing the JVM.
+  answer: |
+    The **FFM API** (`java.lang.foreign`) is final since **Java 22** (JEP 454). On Java 21 it is a preview: compile with `--release 21 --enable-preview`. The code below ran on JDK 21 with preview enabled and printed `bytes 4000000, sum 499999500000`.
+
+    - `Arena.ofConfined()` owns native memory for one thread. `close()` (here via try-with-resources) frees it **immediately**: no waiting for the GC, unlike direct `ByteBuffer`s.
+    - `MemorySegment` accesses are **bounds-checked** and **lifetime-checked**: after the arena closes, any access throws `IllegalStateException`.
+    - Other arena kinds: `ofShared()` (any thread, close is coordinated), `ofAuto()` (freed by the GC), `global()` (never freed).
+
+    Compared with `sun.misc.Unsafe.allocateMemory`: Unsafe has no bounds or lifetime checks, so a bug corrupts memory or crashes the JVM, and its memory-access methods are being deprecated for removal (JEP 471). Compared with direct buffers: segments can be larger than 2 GB and are freed deterministically.
+
+    When to use off-heap memory at all: very large caches that would hurt GC, memory shared with native code, or memory-mapped files. Remember that it counts toward the container's memory limit but not `-Xmx`.
+  code: |
+    import java.lang.foreign.Arena;
+    import java.lang.foreign.MemorySegment;
+    import java.lang.foreign.ValueLayout;
+
+    public class OffHeap {
+        public static void main(String[] args) {
+            int n = 1_000_000;
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment ints = arena.allocate(ValueLayout.JAVA_INT.byteSize() * n);
+                for (int i = 0; i < n; i++) {
+                    ints.setAtIndex(ValueLayout.JAVA_INT, i, i);
+                }
+                long sum = 0;
+                for (int i = 0; i < n; i++) {
+                    sum += ints.getAtIndex(ValueLayout.JAVA_INT, i);
+                }
+                System.out.println("bytes " + ints.byteSize() + ", sum " + sum);
+            } // memory is freed here, not by the GC
+        }
+    }
+  codeLang: java
+  followUps:
+    - What happens if another thread uses a confined segment?
+    - How does NMT report this memory?
+  mistakes:
+    - Forgetting that off-heap memory is outside -Xmx but inside the container limit.
+    - Using Unsafe in new code.
+  docs: https://docs.oracle.com/en/java/javase/22/docs/api/java.base/java/lang/foreign/Arena.html
+  tags: [off-heap, ffm, native-memory]
+
+- id: allocation-profiling
+  level: advanced
+  type: scenario
+  question: Young GCs run every 200 ms in production and p99 latency suffers. How do you find which code allocates the most, without restarting with special flags?
+  short: Start a JFR recording on the running JVM with jcmd, then look at allocation samples by site or class (jfr view allocation-by-site on JDK 21). Fix the top allocation sites; often it's logging, boxing, copying collections, or building strings.
+  answer: |
+    Frequent young GCs mean a high **allocation rate**. Find the allocating code:
+
+    ```bash
+    # Start a recording on the live JVM (low overhead, safe in production)
+    jcmd <pid> JFR.start name=alloc settings=profile duration=120s filename=/tmp/alloc.jfr
+
+    # After it finishes (JDK 21 has built-in views)
+    jfr view allocation-by-site /tmp/alloc.jfr
+    jfr view allocation-by-class /tmp/alloc.jfr
+    jfr print --events jdk.ObjectAllocationSample /tmp/alloc.jfr | head -50
+    ```
+
+    `jdk.ObjectAllocationSample` (JDK 16+) samples allocations, weighted by size, with stack traces, at a throttled rate, so it's cheap. Open the file in JDK Mission Control for flame graphs. async-profiler in allocation mode is a good alternative.
+
+    Common findings and fixes:
+    - Debug logging that builds strings when the level is off: use `log.debug("x={}", x)` parameters.
+    - Boxing in hot paths (`Map<Long, ...>`, streams of `Integer`): primitive collections or `IntStream`.
+    - Copying collections defensively in loops, `String.format` in hot code, regex `Pattern.compile` per call.
+    - Large temporary buffers per request: reuse or stream.
+
+    Check the result with the GC log (`-Xlog:gc`) or the JFR `jdk.GarbageCollection` events: fewer young GCs and lower pause totals.
+  followUps:
+    - What does the "profile" settings file change compared with "default"?
+    - Why might reducing allocation not reduce pause times?
+  mistakes:
+    - Only increasing the young generation size without finding the source.
+    - Using a heap dump to find allocation hot spots (it shows what's alive, not what was allocated).
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/jfr.html
+  tags: [jfr, allocation, profiling]
+
+- id: native-heap-growth
+  level: advanced
+  type: scenario
+  question: |
+    On Linux, a service's RSS keeps growing for days while the heap, metaspace and NMT totals are flat. What could it be?
+  short: Memory the JVM doesn't track. Usually glibc malloc arenas and fragmentation (many threads each get their own arena and memory isn't returned), or a native library leaking. Try MALLOC_ARENA_MAX, JDK 21's native heap trimming, or jemalloc, and profile native allocations.
+  answer: |
+    NMT only counts memory the JVM allocates for itself. RSS growth outside NMT's numbers usually comes from:
+
+    1. **glibc malloc arenas**: glibc creates up to 8 × CPU cores arenas so threads don't contend on one lock. Each keeps freed memory for reuse instead of returning it to the OS, and fragmentation makes it worse. Many threads × many arenas = a slowly growing RSS that looks like a leak.
+    2. **Native libraries** that allocate with their own `malloc`: compression (zlib through `Inflater`/`Deflater` not `end()`ed), image processing, crypto providers, JNI drivers.
+    3. **Memory-mapped files** that keep growing.
+
+    Things to try:
+    - `MALLOC_ARENA_MAX=2` (environment variable) to cap the arenas. Common in container images.
+    - JDK 21: `jcmd <pid> System.trim_native_heap` (Linux only) to ask glibc to release free memory, or `-XX:TrimNativeHeapInterval=<ms>` to do it periodically. If RSS drops a lot, it was retained free memory, not a leak.
+    - Switch the allocator: run with `LD_PRELOAD` pointing to jemalloc, which returns memory more eagerly and can profile allocations.
+    - Close native resources: `Inflater`/`Deflater.end()`, `ZipFile.close()`, streams from `Files.lines` in try-with-resources.
+
+    To prove a native leak: jemalloc's profiling or `heaptrack` show the native call stacks that allocate.
+  followUps:
+    - Why does NMT's "malloc" number differ from glibc's actual usage?
+    - Why do containers with many CPUs show this more?
+  mistakes:
+    - Concluding there's no leak because the heap is flat.
+    - Expecting a heap dump to show native allocations.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/jcmd.html
+  tags: [native-memory, linux, rss]
+
+- id: object-alignment-16
+  level: advanced
+  type: internals
+  question: How can a JVM keep compressed oops with a 48 GB heap, and what does it cost?
+  short: Set -XX:ObjectAlignmentInBytes=16. References are still 32-bit but are shifted by 4 instead of 3, reaching 2^32 × 16 = 64 GB. The cost is more padding, since every object size rounds up to 16 bytes.
+  answer: |
+    Compressed oops store `address >> shift`. With the default 8-byte alignment the shift is 3, so 32-bit values reach 32 GB. With **16-byte alignment** the low 4 bits are always zero, the shift is 4, and 32-bit references reach **64 GB**.
+
+    Verified on JDK 21:
+
+    ```bash
+    java -Xmx40g -XX:ObjectAlignmentInBytes=16 -XX:+PrintFlagsFinal -version | grep UseCompressedOops
+    #   bool UseCompressedOops = true
+    ```
+
+    Cost: every object is rounded up to a multiple of 16 instead of 8. A 24-byte object (a `Long`, a two-int record) becomes 32 bytes. Whether you win depends on the mix:
+    - Reference-heavy heaps (maps, graphs of small objects) often win, because 4-byte references save more than the padding costs.
+    - Heaps dominated by large primitive arrays gain little, and small objects lose.
+
+    Measure live-set size and GC behaviour with both settings. Alternatives are staying under 32 GB per JVM or splitting the workload.
+  followUps:
+    - What alignment values are allowed?
+    - Does this also affect compressed class pointers?
+  mistakes:
+    - Believing compressed oops are impossible above 32 GB.
+    - Assuming 16-byte alignment is free.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html
+  tags: [compressed-oops, object-layout, tuning]
+
+- id: heap-dump-in-production
+  level: advanced
+  type: scenario
+  question: An on-call engineer wants to run `jcmd <pid> GC.heap_dump` on a production pod with a 24 GB heap, and send the file to a vendor. What are the risks, and what would you do instead?
+  short: The dump stops the application for a long time (it forces a full GC and writes the whole live heap), needs disk space close to the heap size, and contains secrets and personal data. Take it from one instance out of the load balancer, compress it, keep it inside your security boundary, and prefer class histograms or JFR first.
+  answer: |
+    Risks:
+    1. **Pause**: by default `GC.heap_dump` triggers a **full GC** first (to dump only live objects) and keeps the application stopped while writing. For 24 GB this can be tens of seconds to minutes. Health checks fail, the orchestrator may kill the pod, and in-flight requests time out.
+    2. **Disk**: the `.hprof` is about the size of the live heap. Writing 15 GB to a small container filesystem can fill it and crash the pod or the node. Use `-gz=1` for compression and a volume with space.
+    3. **Data**: a heap dump contains every live string and byte array: passwords, tokens, session cookies, API keys, personal data from requests. Sending it to a vendor can be a data breach. Treat it like a production database backup.
+
+    Safer process:
+    - Try cheaper tools first: `jcmd <pid> GC.class_histogram` (still stops the app, but briefly), JFR's Old Object Sample (`jfr print --events OldObjectSample` with `path-to-gc-roots=true`), metrics.
+    - Take the dump on **one instance removed from the load balancer**.
+    - Write to a dedicated volume, compress (`-gz=1`), restrict access, delete after analysis.
+    - Analyse it in-house; share only the findings (class names, dominator tree screenshots), not the dump.
+    - Have `-XX:+HeapDumpOnOutOfMemoryError` with a `HeapDumpPath` on a proper volume, so the dump at crash time needs no human.
+  followUps:
+    - What does the -all option of GC.heap_dump change?
+    - How would you redact a heap dump?
+  mistakes:
+    - Dumping a live instance that is still serving traffic.
+    - Treating heap dumps as harmless debug files.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/jcmd.html
+  tags: [heap-dump, production, security]
+
+- id: mark-word
+  level: advanced
+  type: internals
+  question: What does the 64-bit mark word hold on JDK 21, and how do identity hash codes, GC age and locking share it?
+  short: In the unlocked state it holds the identity hash (31 bits, filled lazily), the GC age (4 bits, which is why tenuring stops at 15) and 2 lock bits. When an object is locked, the word is replaced by a pointer to a lock record or monitor, and the original is kept there.
+  answer: |
+    Unlocked layout on 64-bit JDK 21 (low bits on the right):
+
+    ```text
+    unused:25 | identity hash:31 | unused:1 | age:4 | unused:1 | lock:2
+    ```
+
+    - **Identity hash**: empty until `Object.hashCode()` (not overridden) or `System.identityHashCode` is first called, then generated and stored so it never changes.
+    - **Age**: number of young GCs survived. **4 bits = maximum 15**, which is why `MaxTenuringThreshold` accepts 0–16 on JDK 21 (16 means "never promote by age"; 17 is rejected at start-up).
+    - **Lock bits**: unlocked, locked, or inflated monitor.
+
+    **Locking** (default `LockingMode=1`, stack locking, on JDK 21):
+    - Uncontended `synchronized`: the JVM copies the mark word into a **lock record** in the thread's stack frame and CASes the mark word to point at it.
+    - Contention, `wait()`, or a hash request while locked: the lock is **inflated** to a full `ObjectMonitor`, and the mark word points to it. The original mark word (with the hash) is kept in the monitor.
+
+    History: biased locking stored the owner thread ID here; it was disabled by default in JDK 15 (JEP 374) and removed in JDK 18. Later JDKs moved to a lightweight locking scheme that leaves the mark word mostly in place, which compact object headers (JDK 25) require.
+  followUps:
+    - Why can't a biased-locked object keep its identity hash?
+    - What does inflation cost?
+  mistakes:
+    - Thinking hashCode is the memory address.
+    - Saying biased locking is still active in JDK 21.
+  docs: https://openjdk.org/jeps/450
+  tags: [object-layout, header, locking]
+
+- id: data-locality-valhalla
+  level: advanced
+  type: concept
+  question: Why is summing the x values in a `Point[]` slower than in an `int[]` with the same numbers, and what does Project Valhalla change?
+  short: A Point[] is an array of references; each Point is a separate heap object, so the CPU chases pointers and wastes cache space on headers. An int[] is contiguous data. Valhalla's value objects let the JVM flatten such objects into the array.
+  answer: |
+    Memory layout today:
+
+    ```text
+    int[] xs      : [hdr][x0][x1][x2][x3]...                 one contiguous block
+    Point[] points: [hdr][ref0][ref1][ref2]...                references only
+                       ref0 -> [hdr 12B][x][y]  (somewhere on the heap)
+                       ref1 -> [hdr 12B][x][y]  (maybe far away)
+    ```
+
+    Summing `points[i].x`:
+    - Every element needs an extra **dependent load** through the reference.
+    - Each 64-byte cache line holds about 2–3 `Point`s (24 bytes each with header and padding) instead of 16 `int`s.
+    - Objects allocated at different times may be scattered, so hardware prefetching helps less. (Compacting GCs often place them next to each other, which helps.)
+
+    Workarounds today: parallel primitive arrays (`int[] xs, ys`, "struct of arrays"), or off-heap segments with a layout.
+
+    **Project Valhalla** adds **value classes**: classes without identity (no `==` by address, no `synchronized`, no identity hash). Without identity, the JVM may store them **flattened**: `Point[]` becomes `[x0][y0][x1][y1]...`, with the readability of objects and the layout of primitives. JEP 401 (value objects) is targeted to JDK 28 as a preview feature, so this is not yet usable in production code.
+  followUps:
+    - What is the trade-off between "array of structs" and "struct of arrays"?
+    - Why does a value class have to give up identity to be flattened?
+  mistakes:
+    - Thinking records are already flattened (they are normal identity objects).
+    - Assuming Point[] stores the points' fields inline.
+  docs: https://openjdk.org/jeps/401
+  tags: [object-layout, performance, valhalla]

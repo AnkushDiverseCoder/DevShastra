@@ -1,0 +1,260 @@
+## TL;DR
+
+- Every **thread** gets its own **stack**: one frame per method call, holding local variables and references. Frames disappear when the method returns.
+- Every **object** lives on the shared **heap**. The heap is split into a young and an old generation, and the garbage collector cleans it.
+- **Class metadata** lives in **metaspace**, which is native memory outside the heap. String literals live in the **string pool**, which is on the heap.
+- A Java process uses much more memory than `-Xmx`: thread stacks, metaspace, the JIT's code cache, direct buffers and GC structures all live outside the heap.
+
+## The idea
+
+When you write `User u = new User("asha");` inside a method, two things happen in two different places:
+
+- The **reference** `u` (a small pointer) is a local variable, so it sits in the current method's **stack frame**.
+- The **`User` object** itself, with its fields, is created on the **heap**.
+
+```mermaid
+flowchart LR
+  subgraph T1["Thread main: stack"]
+    F2["frame: register()<br/>u = ref"]
+    F1["frame: main()<br/>args = ref"]
+  end
+  subgraph H["Heap (shared by all threads)"]
+    O1["User object<br/>name = ref"]
+    O2["String 'asha'"]
+  end
+  F2 --> O1
+  O1 --> O2
+```
+
+The JVM specification calls these the **run-time data areas**. Some belong to one thread, some are shared:
+
+| Area | Per thread or shared | What it holds | Error when it runs out |
+|---|---|---|---|
+| **PC register** | Per thread | Which bytecode instruction runs next | (never) |
+| **JVM stack** | Per thread | Frames: local variables, operand stack | `StackOverflowError` |
+| **Native method stack** | Per thread | Frames of C/C++ code (JNI, the JVM itself) | `StackOverflowError` |
+| **Heap** | Shared | All objects and arrays | `OutOfMemoryError: Java heap space` |
+| **Method area** (HotSpot: **metaspace**) | Shared | Classes, methods, bytecode, the runtime constant pool | `OutOfMemoryError: Metaspace` |
+
+<Callout type="tip">
+The rule is simple: **objects always go on the heap, and local variables always go on the stack**. A local variable of an object type holds only a reference. A field of an object, even an `int`, lives inside that object on the heap.
+</Callout>
+
+## Under the hood
+
+### 1. The stack: one frame per call
+
+Each method call pushes a **frame**. A frame has:
+
+- a **local variable array**: `this` (for instance methods), the parameters, then the locals. `long` and `double` take two slots.
+- an **operand stack**: the scratch space bytecode works on (`iload`, `iadd`, …).
+- a link to the class's **runtime constant pool**, so instructions can refer to classes and methods.
+
+`javac` computes the exact size of both and writes it into the class file. You can see it with `javap -v`:
+
+```java
+static long calc(int a, long b, double c) {
+    int d = a * 2;
+    return b + d + (long) c;
+}
+```
+
+```text
+stack=4, locals=6, args_size=3     // a(1) + b(2) + c(2) + d(1) = 6 slots
+```
+
+The stack size per thread is fixed when the thread starts: `-Xss` (or `-XX:ThreadStackSize`). The default depends on the platform, for example 1 MB on Linux x64 and 2 MB on macOS ARM. Deep or endless recursion fills it and throws **`StackOverflowError`**.
+
+<Callout type="info">
+**Virtual threads** (Java 21) don't get a fixed native stack. Their frames are copied into small objects on the heap when they block, which is why you can run millions of them.
+</Callout>
+
+### 2. The heap: where objects live
+
+All objects and arrays are created on the heap. Its size is set by:
+
+| Flag | Meaning | Default |
+|---|---|---|
+| `-Xms` | Initial heap size | 1/64 of RAM (`InitialRAMPercentage` = 1.5625) |
+| `-Xmx` | Maximum heap size | 1/4 of RAM (`MaxRAMPercentage` = 25) |
+| `-XX:MaxRAMPercentage` | Max heap as a % of RAM, better for containers | 25 |
+
+Since Java 10 the JVM reads the **container's** memory limit, not the host's. So in a 2 GB container the default max heap is only **512 MB**.
+
+Most collectors split the heap into **generations**, because most objects die young (the *weak generational hypothesis*):
+
+```mermaid
+flowchart LR
+  subgraph Y["Young generation"]
+    E["Eden<br/>new objects"]
+    S0["Survivor 0"]
+    S1["Survivor 1"]
+  end
+  O["Old generation<br/>long-lived objects"]
+  E -->|survives a minor GC| S0
+  S0 <-->|copied back and forth| S1
+  S1 -->|old enough| O
+```
+
+- New objects go into **Eden**.
+- A **minor GC** copies the few survivors into a survivor space. Copying only the live objects is cheap when almost everything is dead.
+- Objects that survive enough collections (up to `MaxTenuringThreshold`, default 15) are **promoted** to the old generation.
+
+How each collector does this (G1 regions, ZGC) is the next topic.
+
+**Allocation is fast.** Each thread gets a private chunk of Eden called a **TLAB** (thread-local allocation buffer). Allocating is just moving a pointer forward, with no locking. That's why `new` is usually cheaper than people expect.
+
+### 3. What an object looks like in memory
+
+On a 64-bit HotSpot JVM with default settings, every object starts with a **header**:
+
+| Part | Size | Holds |
+|---|---|---|
+| **Mark word** | 8 bytes | Identity hash code, lock state, GC age |
+| **Class pointer** | 4 bytes (compressed) | Which class this object is |
+| Array length | 4 bytes | Only for arrays |
+
+Then come the fields. The JVM **reorders** them (bigger ones first, filling gaps), and the total size is rounded up to a multiple of **8 bytes**.
+
+These are real numbers from JDK 21:
+
+| Object | Size | Why |
+|---|---|---|
+| `new Object()` | 16 bytes | 12-byte header, padded to 16 |
+| `Integer` | 16 bytes | 12 header + 4 for the `int` |
+| `Long` | 24 bytes | 12 header, `long` starts at 16, ends at 24 |
+| `int[0]` | 16 bytes | 12 header + 4 length |
+| `int[3]` | 32 bytes | 16 + 12 = 28, padded to 32 |
+
+So an `ArrayList<Integer>` of a million numbers costs about 20 MB (a 4-byte reference plus a 16-byte `Integer` each), while an `int[]` of a million costs 4 MB.
+
+**Compressed oops.** References are 64-bit pointers, but the JVM stores them as 32-bit offsets and shifts them by 3 (because objects are 8-byte aligned). That reaches 2³² × 8 = **32 GB** of heap. Set `-Xmx32g` or more and compressed oops turn off, every reference doubles to 8 bytes, and you can end up storing *fewer* objects than with `-Xmx31g`.
+
+### 4. Metaspace: where classes live
+
+Each loaded class has metadata: its methods, bytecode, constant pool, field layout. Since Java 8 this lives in **metaspace**, in **native memory** (outside the heap). Before Java 8 it was in a fixed-size heap area called **PermGen**, which caused the infamous `OutOfMemoryError: PermGen space`.
+
+- `MaxMetaspaceSize` is **unlimited** by default. Set it in production so a leak fails fast instead of eating the machine.
+- Metaspace is freed when the **class loader** that loaded the classes is garbage collected. A leaked class loader (common with app-server redeploys, or generating proxies and scripts at runtime) leaks all its classes.
+- The 32-bit class pointers point into a part of metaspace called the **compressed class space**, 1 GB by default (`CompressedClassSpaceSize`).
+
+Static fields are **not** in metaspace. Since JDK 7, HotSpot stores them in the class's `java.lang.Class` object, which is on the heap.
+
+### 5. The string pool
+
+String literals are **interned**: every `"java"` in your code refers to the same `String` object. The pool (HotSpot's `StringTable`) has been **on the heap since Java 7**, so pooled strings are garbage collected like any other object.
+
+```java
+String a = "java";
+String b = "java";
+String c = new String("java");
+
+a == b            // true: same pooled object
+a == c            // false: new always creates a new object
+a == c.intern()   // true: intern() returns the pooled copy
+```
+
+### 6. Escape analysis: objects that never reach the heap
+
+The C2 JIT checks whether an object **escapes** the method that creates it (is it returned, stored in a field, or passed to code that isn't inlined?). If not, C2 can:
+
+- **Scalar-replace** it: keep its fields in CPU registers and never allocate the object at all.
+- **Remove locks** on it, because no other thread can see it.
+
+```java
+record Point(int x, int y) {}
+
+static long sum(int n) {
+    long total = 0;
+    for (int i = 0; i < n; i++) {
+        Point p = new Point(i, i + 1);   // never leaves this method
+        total += p.x() + p.y();
+    }
+    return total;
+}
+```
+
+Measured on JDK 21 after warm-up, `sum(10_000_000)` allocated **0 KB**. With `-XX:-DoEscapeAnalysis` it allocated **234,375 KB**: 10 million 24-byte `Point` objects.
+
+<Callout type="warn">
+Escape analysis is an optimization, not a guarantee. It needs C2, so it doesn't happen in the interpreter or in cold code, and it gives up if the method is too big to inline or the object goes somewhere it can't follow.
+</Callout>
+
+### 7. Memory outside the heap
+
+The operating system sees the **whole process**, not just the heap:
+
+```mermaid
+flowchart LR
+  P["Process memory (RSS)"]
+  P --> H["Heap<br/>-Xmx"]
+  P --> M["Metaspace<br/>MaxMetaspaceSize"]
+  P --> T["Thread stacks<br/>threads × -Xss"]
+  P --> C["Code cache<br/>JIT output"]
+  P --> D["Direct buffers<br/>MaxDirectMemorySize"]
+  P --> G["GC data, symbols,<br/>malloc by native libs"]
+```
+
+Native Memory Tracking shows the JVM's own view of all of it:
+
+```bash
+java -XX:NativeMemoryTracking=summary -jar app.jar
+jcmd <pid> VM.native_memory summary scale=MB
+```
+
+`ByteBuffer.allocateDirect` memory is outside the heap too. Its limit, `MaxDirectMemorySize`, defaults to the max heap size, so a 1 GB heap can use up to another 1 GB of direct buffers.
+
+<Callout type="warn">
+In a container, never set `-Xmx` equal to the container limit. The non-heap parts need room, and when the whole process passes the limit the kernel kills it (**OOMKilled**, exit code 137) with no Java error at all. Start with the heap at about 70–75% of the limit and measure.
+</Callout>
+
+## Code
+
+Print the heap from inside the program:
+
+```java
+Runtime rt = Runtime.getRuntime();
+long mb = 1024 * 1024;
+System.out.println("max   " + rt.maxMemory() / mb + " MB");    // -Xmx
+System.out.println("total " + rt.totalMemory() / mb + " MB");  // heap committed right now (grows up to max)
+System.out.println("used  " + (rt.totalMemory() - rt.freeMemory()) / mb + " MB");
+```
+
+Look at a running JVM from outside:
+
+```bash
+jcmd <pid> GC.heap_info                    # heap regions and usage
+jcmd <pid> GC.class_histogram | head -20   # which classes use the most heap
+jcmd <pid> VM.metaspace                    # metaspace by class loader
+jcmd <pid> GC.heap_dump /tmp/app.hprof     # full heap dump for Eclipse MAT
+```
+
+Production flags worth having:
+
+```bash
+java -XX:MaxRAMPercentage=70 \
+     -XX:MaxMetaspaceSize=256m \
+     -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/dumps \
+     -XX:+ExitOnOutOfMemoryError \
+     -jar app.jar
+```
+
+## Gotchas
+
+- **`StackOverflowError` depth is not a fixed number.** It depends on `-Xss`, the frame size, and whether the method is interpreted or compiled. The same program can die at different depths on different runs.
+- **Fields get default values, locals don't.** Heap memory is zeroed when an object is allocated, so an `int` field starts at `0`. A local variable must be assigned before use or `javac` refuses to compile.
+- **`-Xmx` is not your memory limit.** Size containers for the whole process.
+- **A `static` collection that only grows is a memory leak**, even with a garbage collector. The GC frees only what is unreachable.
+- **`ThreadLocal` in a thread pool keeps its value as long as the pool thread lives.** Always `remove()` in a `finally` block.
+- **Heap dumps contain everything**: passwords, tokens, personal data. Treat them like a database backup.
+
+## What changed
+
+- **Java 7:** the string pool and static fields moved from PermGen to the heap.
+- **Java 8:** PermGen removed, replaced by metaspace in native memory (JEP 122).
+- **Java 10:** the JVM respects container memory limits; `MaxRAMPercentage` added.
+- **Java 15:** a new field layout fills gaps between fields, including gaps left by a superclass.
+- **Java 16:** elastic metaspace returns unused metaspace to the OS sooner (JEP 387).
+- **Java 21:** virtual threads keep their stacks on the heap (JEP 444).
+- **Java 22:** the Foreign Function & Memory API is final: safe off-heap memory with `Arena` and `MemorySegment` (JEP 454).
+- **Java 24–25:** compact object headers shrink the header from 12 to 8 bytes (experimental in 24, product in 25 with `-XX:+UseCompactObjectHeaders`, JEPs 450 and 519).
