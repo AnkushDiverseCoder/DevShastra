@@ -1,4 +1,4 @@
-# Draft: 12 of 50 questions (target 15 Medium / 20 Hard / 15 Advanced).
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
 
 - id: jdk-jre-jvm
   level: medium
@@ -58,11 +58,12 @@
     Fixes:
     1. Upgrade the runtime (for example the Docker base image) to Java 21.
     2. Or build for the older target: `javac --release 17` (in Maven, `<maven.compiler.release>17</maven.compiler.release>`). `--release` also stops you from using Java 21 APIs that don't exist on 17, which `-source`/`-target` alone does not.
-  code: |
+
+    ```xml
     <properties>
       <maven.compiler.release>17</maven.compiler.release>
     </properties>
-  codeLang: xml
+    ```
   followUps:
     - Why is -source 17 -target 17 not enough when compiling on JDK 21?
   mistakes:
@@ -188,13 +189,14 @@
     - **NoClassDefFoundError** (error): the JVM needed a class while linking or running code that was compiled against it, and it isn't available.
 
     The surprising case: the first time `X` is initialized, its static initializer throws. The JVM reports `ExceptionInInitializerError` and marks `X` as **erroneous**. Every later use of `X` fails with `NoClassDefFoundError: Could not initialize class X`, even though the file is right there. The real cause is in the earlier `ExceptionInInitializerError`, so always look for the first error in the logs.
-  code: |
+
+    ```java
     class Config {
         static final int PORT = Integer.parseInt(System.getenv("PORT")); // NPE if PORT unset
     }
     // 1st use: ExceptionInInitializerError (cause: NumberFormatException/NullPointerException)
     // 2nd use: NoClassDefFoundError: Could not initialize class Config
-  codeLang: java
+    ```
   followUps:
     - Why is it dangerous to catch Throwable around code that triggers class initialization?
   mistakes:
@@ -312,3 +314,1163 @@
     - Looking only for synchronized blocks when hunting deadlocks.
   docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-12.html#jls-12.4.2
   tags: [classloading, concurrency, debugging]
+
+# ---------- Medium ----------
+
+- id: read-bytecode
+  level: medium
+  type: internals
+  question: "Read the bytecode of this method and explain each instruction. What are `stack=2, locals=3` in the javap -v output?"
+  short: "Arguments a and b sit in local slots 0 and 1, c in slot 2. Each instruction pushes or pops the operand stack, which never holds more than 2 values, so stack=2 and locals=3."
+  answer: |
+    The JVM is a **stack machine**. Each method call gets a frame with two areas:
+    - **Local variables**: numbered slots. For a static method the parameters start at slot 0; for an instance method slot 0 is `this`. `long` and `double` take two slots.
+    - **Operand stack**: instructions push values onto it and pop their inputs from it.
+
+    ```text
+    iload_0     // push a                     stack: a
+    iload_1     // push b                     stack: a, b
+    imul        // pop 2, push a*b            stack: a*b
+    istore_2    // pop into slot 2 (c)        stack: (empty)
+    iload_2     // push c                     stack: c
+    iconst_1    // push the constant 1        stack: c, 1
+    iadd        // pop 2, push c+1            stack: c+1
+    ireturn     // return the top int
+    ```
+
+    `javac` works out the maximum stack depth (2 here) and the number of local slots (3: a, b, c) and stores them in the method's `Code` attribute, so the JVM knows how big to make the frame. The `i` prefix means int; there are matching `l`, `f`, `d` and `a` (reference) versions.
+  code: |
+    static int calc(int a, int b) {
+        int c = a * b;
+        return c + 1;
+    }
+    // javac Calc.java && javap -c -v Calc
+  codeLang: java
+  followUps:
+    - Which slots would the parameters use if calc were an instance method taking (long a, int b)?
+    - Why doesn't the JIT care that bytecode is a stack machine, when real CPUs use registers?
+  mistakes:
+    - Thinking slot 0 is always the first parameter. In instance methods it is `this`.
+    - Thinking bytecode is what finally runs on the CPU in a warm application. Hot code runs as JIT-compiled machine code.
+  docs: https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-2.html#jvms-2.6
+  tags: [bytecode, javap]
+
+- id: interpret-first
+  level: medium
+  type: concept
+  question: Is Java compiled or interpreted? Why doesn't the JVM simply compile every method to machine code at start-up?
+  short: "Both. javac compiles to bytecode; the JVM interprets it first and JIT-compiles only hot methods. Interpreting first gives fast start-up and a runtime profile the JIT uses to optimize better than an up-front compiler can."
+  answer: |
+    Java is compiled **twice**: `javac` compiles source to bytecode ahead of time, and the JVM compiles hot bytecode to machine code at run time (JIT). In between, cold code is interpreted.
+
+    Why not compile everything at start-up?
+    - **Start-up time.** Most code in a large application runs rarely or never. Compiling all of it would delay start-up for no benefit.
+    - **Better optimization from real data.** While interpreting, the JVM records which branches are taken, which types appear at each call and how often loops run. C2 uses this profile to inline the actual receiver type, drop branches that never happen and lay out hot paths, then falls back (deoptimizes) if the guess turns out wrong. An ahead-of-time compiler must assume every case is possible.
+    - **Dynamic loading.** Classes can be loaded or generated at any time (plugins, proxies, lambdas), so "all the code" is not known up front.
+
+    The trade-off is warm-up: the first requests are slower. When start-up matters more than peak speed, there are options such as the CDS/AOT cache or GraalVM Native Image.
+  followUps:
+    - What is a profile-guided optimization that an ahead-of-time compiler cannot do safely?
+    - When would you pick GraalVM Native Image over the JIT?
+  mistakes:
+    - Answering "interpreted, so it's slow". Warm Java code is native code.
+    - Answering "compiled, like C". That ignores the interpreter and the JIT.
+  docs: https://docs.oracle.com/en/java/javase/21/vm/java-virtual-machine-technology-overview.html
+  tags: [jit, interpreter]
+
+- id: jvm-implementations
+  level: medium
+  type: concept
+  question: Oracle JDK, Eclipse Temurin, Amazon Corretto, OpenJ9, GraalVM. Are these different JVMs? Which one should a team pick?
+  short: "Most are builds of the same OpenJDK code with the HotSpot JVM. OpenJ9 is a different JVM; GraalVM is HotSpot with the Graal compiler plus Native Image. Pick a supported OpenJDK build on an LTS version unless you need something specific."
+  answer: |
+    The **JVM specification** defines what a JVM must do (class files, bytecode behaviour, loading rules), not how. So several implementations exist:
+
+    | Name | What it is |
+    |---|---|
+    | Oracle JDK, Temurin, Corretto, Zulu, Microsoft Build of OpenJDK, Red Hat build | **Distributions** of OpenJDK, all using the **HotSpot** JVM. They differ in licence, support and patch timing, not in how code runs. |
+    | Eclipse OpenJ9 (IBM Semeru) | A **different JVM** with the OpenJDK class library. Often lower memory use; different GC options and flags. |
+    | GraalVM | HotSpot with the **Graal** JIT compiler, plus **Native Image** to compile ahead of time into a standalone executable. |
+
+    Builds that pass the Java SE TCK (compatibility test suite) run the same bytecode correctly. For most teams: an OpenJDK distribution with long-term support (for example Temurin or Corretto on Java 21 or 25), used the same way in development, CI and production.
+
+    JVM flags are the main difference to watch: `-XX:` options are implementation specific, so HotSpot tuning flags don't all work on OpenJ9.
+  followUps:
+    - What does an LTS release mean for Java, and which versions are LTS?
+    - Why might you see different memory usage for the same app on HotSpot and OpenJ9?
+  mistakes:
+    - Thinking Temurin and Oracle JDK run code differently. They are the same codebase.
+  docs: https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-2.html
+  tags: [jvm, hotspot, distributions]
+
+- id: verifier
+  level: medium
+  type: concept
+  question: What does the bytecode verifier check, and why does the JVM verify classes that javac already compiled?
+  short: "It proves the bytecode can't break the JVM: correct types on the stack and in locals, no stack overflow or underflow, valid branch targets, variables set before use. The JVM can't trust that bytecode came from a correct javac."
+  answer: |
+    Class files can come from anywhere: other compilers (Kotlin, Scala), bytecode generators, agents that rewrite classes, a tampered JAR, or an old JAR compiled against a different version of a library. The JVM must stay safe no matter what it loads.
+
+    During linking, the verifier checks each method, for example:
+    - every instruction gets operands of the right type (`iadd` really gets two ints, a reference is never used as an int);
+    - the operand stack never overflows or underflows and stays within `max_stack`;
+    - jumps land on the start of a valid instruction inside the method;
+    - local variables are written before they are read, and objects are constructed before use.
+
+    Since class file version 50 the compiler stores a **StackMapTable** (the expected types at each branch target), so the verifier checks types in one fast pass instead of inferring them. Access rules (can this class call that private method?) are checked later, at resolution.
+
+    Verification is why compiled code can skip many runtime safety checks. Turning it off (`-Xverify:none`, deprecated since JDK 13) trades safety for a little start-up time and is not a good idea.
+  followUps:
+    - Which classes are not verified by default, and why?
+    - What error do you get when verification fails?
+  mistakes:
+    - Thinking verification is about security permissions or signatures. It is about type safety of bytecode.
+  docs: https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-4.html#jvms-4.10
+  tags: [bytecode, verification, linking]
+
+- id: load-vs-init
+  level: medium
+  type: output
+  question: What does this program print? At which line is Config loaded, and at which line is it initialized?
+  short: "start, array made, got Config, Config init, hello. Creating the array or using Config.class loads Config but doesn't initialize it; the first static method call does."
+  answer: |
+    Output:
+    ```text
+    start
+    array made
+    got Config
+    Config init
+    hello
+    ```
+
+    **Loading** (finding and parsing the class file) and **initialization** (running static initializers) are separate steps.
+    - `new Config[10]` creates an array type. `Config` must be loaded to do that, but it is not initialized.
+    - `Config.class` and `getSimpleName()` only use the `Class` object. Still no initialization.
+    - `Config.hello()` is a static method call, one of the triggers for initialization, so the static block runs just before it.
+
+    Run with `java -Xlog:class+load Main` and you will see Config loaded well before "Config init" appears.
+  code: |
+    class Config {
+        static { System.out.println("Config init"); }
+        static void hello() { System.out.println("hello"); }
+    }
+
+    public class Main {
+        public static void main(String[] args) {
+            System.out.println("start");
+            Config[] all = new Config[10];
+            System.out.println("array made");
+            Class<?> c = Config.class;
+            System.out.println("got " + c.getSimpleName());
+            Config.hello();
+        }
+    }
+  codeLang: java
+  followUps:
+    - Would `Class.forName("Config")` print "Config init"? What about `ClassLoader.getSystemClassLoader().loadClass("Config")`?
+    - Would `if (obj instanceof Config)` initialize Config?
+  mistakes:
+    - Treating "loaded" and "initialized" as the same thing.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-12.html#jls-12.4.1
+  tags: [classloading, initialization]
+
+- id: java-jar-ignores-classpath
+  level: medium
+  type: debug
+  question: "`java -cp \"lib/*\" -jar app.jar` fails with ClassNotFoundException for a class that is definitely in lib/. Why, and what are the fixes?"
+  short: "With -jar, the JAR is the only source of user classes; -cp and CLASSPATH are ignored. List the libraries in the manifest's Class-Path, build a fat JAR, or use -cp with the main class name."
+  answer: |
+    When you use `-jar`, the `java` launcher takes the main class from the JAR's manifest (`Main-Class`) and uses **only** that JAR, plus anything listed in its manifest `Class-Path` attribute, as the class path. `-cp`, `-classpath` and the `CLASSPATH` variable are silently ignored.
+
+    Fixes, pick one:
+    1. Put the libraries in the manifest: `Class-Path: lib/a.jar lib/b.jar` (space separated, relative to the JAR's location). Build tools can write this for you.
+    2. Don't use `-jar`: `java -cp "app.jar:lib/*" com.example.Main` (`;` instead of `:` on Windows).
+    3. Build one self-contained JAR (Spring Boot's executable JAR, or the Maven Shade plugin).
+
+    You can see the class path the JVM actually used with `jcmd <pid> VM.system_properties` (look for `java.class.path`).
+
+    ```text
+    # META-INF/MANIFEST.MF
+    Manifest-Version: 1.0
+    Main-Class: com.example.Main
+    Class-Path: lib/jackson-core.jar lib/jackson-databind.jar
+    ```
+  followUps:
+    - How does a Spring Boot executable JAR load the JARs nested inside BOOT-INF/lib?
+    - Does a wildcard like lib/* include JARs in subfolders?
+  mistakes:
+    - Adding more -cp entries and expecting them to work alongside -jar.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html
+  tags: [classpath, jar, launcher]
+
+- id: no-such-method-error
+  level: medium
+  type: debug
+  question: "Everything compiles, but at run time you get `java.lang.NoSuchMethodError: 'void com.lib.Client.send(java.lang.String, int)'`. What is the usual cause and how do you find it?"
+  short: "Your code was compiled against one version of a library and runs with another that lacks that method. Find which version is on the class path (dependency tree, -Xlog:class+load) and force one compatible version."
+  answer: |
+    The compiler checked your call against the library version it saw at **build** time. The JVM links the call at **run** time, by name and exact descriptor, against whatever class was actually loaded. If that is an older or newer version without that exact method, linking fails with `NoSuchMethodError`. The same family includes `NoSuchFieldError`, `AbstractMethodError` and `IncompatibleClassChangeError`.
+
+    Typical cause: two dependencies need different versions of the same library, and the build picked one. Maven uses "nearest wins", so a transitive version can silently replace the one you expected.
+
+    How to find it:
+    1. `mvn dependency:tree -Dverbose -Dincludes=com.lib` (or `gradle dependencyInsight --dependency com.lib`) shows which versions were requested and which won.
+    2. At run time, `java -Xlog:class+load=info ...` prints the JAR each class came from.
+    3. Look inside fat JARs and shaded JARs; they can contain a second copy of the library.
+
+    Fix: pin one compatible version (Maven `<dependencyManagement>`, or a BOM such as Spring Boot's), and add the Maven Enforcer `dependencyConvergence` rule so it can't happen again.
+
+    ```bash
+    mvn dependency:tree -Dverbose -Dincludes=com.lib
+    java -Xlog:class+load=info -jar app.jar | grep com.lib.Client
+    ```
+  followUps:
+    - Why is changing a method's return type a binary-incompatible change even if callers ignore the result?
+  mistakes:
+    - Cleaning and rebuilding the project, which changes nothing at run time.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-13.html
+  tags: [linking, dependencies, maven]
+
+- id: constant-inlining-stale
+  level: medium
+  type: debug
+  question: A shared library changed `public static final int MAX_RETRIES = 3;` to `5`. You deployed the new library JAR, but your service still retries 3 times. Why?
+  short: "MAX_RETRIES is a compile-time constant, so javac copied the value 3 into your service's own class files. Recompile the service, or expose the value in a way that isn't a constant."
+  answer: |
+    A `static final` field of a primitive or `String` type, initialized with a constant expression, is a **constant variable**. The compiler doesn't emit a field read for it; it copies the value into every class that uses it. Your service's bytecode contains `iconst_3`, not a reference to the library.
+
+    So replacing only the library JAR changes nothing until your service is **recompiled** against the new version. The JLS calls this out under binary compatibility: changing a constant's value doesn't break linking, but old clients keep the old value.
+
+    For values that may change between releases, don't publish them as constants:
+    ```java
+    public static int maxRetries() { return 5; }          // a method call is linked at run time
+    public static final int MAX_RETRIES = Integer.valueOf(5); // not a constant expression, so not inlined
+    ```
+    Better still, make such values configuration rather than code.
+  followUps:
+    - Is `static final Integer X = 5;` inlined? Is `static final String S = "a" + "b";`?
+    - Does reading an inlined constant initialize the class that declares it?
+  mistakes:
+    - Assuming any `static final` field is inlined. Only constant variables are.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-13.html#jls-13.4.9
+  tags: [constants, binary-compatibility]
+
+- id: jvm-options-where
+  level: medium
+  type: scenario
+  question: Your service runs in Docker and Kubernetes. Where can JVM options be set, and how do you check which values the running JVM actually uses?
+  short: "On the java command line, in JDK_JAVA_OPTIONS (read by the java launcher) or JAVA_TOOL_OPTIONS (read by the JVM itself). Check with jcmd <pid> VM.flags and VM.command_line, or java -XX:+PrintFlagsFinal -version."
+  answer: |
+    Three places, all common in containers:
+
+    | Where | Read by | Notes |
+    |---|---|---|
+    | The command line (`ENTRYPOINT ["java", "-Xss512k", "-jar", "app.jar"]`) | `java` | Clear, but changing it means a new image |
+    | `JDK_JAVA_OPTIONS` env var | the `java` launcher only (JDK 9+) | Prints `NOTE: Picked up JDK_JAVA_OPTIONS` |
+    | `JAVA_TOOL_OPTIONS` env var | the JVM itself, also for tools like `jcmd`, and for JVMs started in other ways | Prints `Picked up JAVA_TOOL_OPTIONS` |
+
+    Environment variables are handy in Kubernetes because you change them in the deployment without rebuilding the image. Options on the command line are processed after the environment variables, so the command line wins when both set the same flag.
+
+    Check what is really in effect:
+    ```bash
+    jcmd <pid> VM.command_line        # every option and where it came from
+    jcmd <pid> VM.flags                # non-default flag values
+    java -XX:+PrintFlagsFinal -version | grep -E 'MaxHeapSize|UseG1GC'
+    ```
+    `PrintFlagsFinal` also shows the origin of each value (`default`, `ergonomic`, `command line`), which tells you when the JVM chose something for you, such as the heap size based on the container's memory limit.
+  followUps:
+    - What heap size does the JVM pick in a container with a 2 GB limit if you set nothing?
+    - Why can putting JVM options in JAVA_TOOL_OPTIONS surprise you when you run jcmd inside the same container?
+  mistakes:
+    - Setting -Xmx in an env var the launcher never reads, such as JAVA_OPTS (that is only a convention of some start scripts).
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html
+  tags: [jvm-options, docker, kubernetes]
+
+- id: source-launcher
+  level: medium
+  type: concept
+  question: What happens when you run `java Hello.java` without javac? When is that useful, and when not?
+  short: "The source launcher (Java 11+) compiles the file in memory and runs it; no .class files are written. Since Java 22 it also compiles other source files the program uses. Good for scripts and learning, not for production services."
+  answer: |
+    Since Java 11 (JEP 330), if the argument ends in `.java`, the `java` launcher compiles the source **in memory** and runs the main class. Nothing is written to disk, so the file is recompiled on every run.
+
+    - **Java 11:** a single file; the first top-level class must contain `main`.
+    - **Java 22 (JEP 458):** a program can span several source files; classes in other `.java` files are found and compiled on demand, and you can add JARs with `--class-path`.
+    - **Shebang scripts:** on Unix, a file with no `.java` extension can start with `#!/usr/bin/java --source 21` and be run directly.
+
+    Good for: learning, small utilities and scripts, trying an idea quickly.
+    Not for: services and libraries, which need a real build (dependency management, tests, packaging) and shouldn't pay the compile cost on every start.
+  code: |
+    #!/usr/bin/java --source 21
+    // file: greet (no .java extension), then: chmod +x greet && ./greet Asha
+    public class Greet {
+        public static void main(String[] args) {
+            System.out.println("Hello, " + (args.length > 0 ? args[0] : "world"));
+        }
+    }
+  codeLang: java
+  followUps:
+    - Why must a shebang script file not end in .java?
+  mistakes:
+    - Thinking `java Hello.java` interprets source code directly. It still compiles to bytecode, just in memory.
+  docs: https://openjdk.org/jeps/458
+  tags: [launcher, scripting]
+
+- id: instance-main
+  level: medium
+  type: concept
+  question: In Java 25 a complete program can be `void main() { IO.println("Hi"); }`. What changed, and what does the launcher do with it?
+  short: "JEP 512 made compact source files and instance main methods final. The compiler wraps the file in an implicit class; the launcher creates an instance and calls main(), which may be non-static, non-public and without String[] args."
+  answer: |
+    Java 25 finalized **compact source files and instance main methods** (JEP 512), so beginners don't need `public class`, `static` and `String[] args` before writing their first line.
+
+    - **Compact source file:** methods and fields written at the top level of a file belong to an **implicitly declared class**. The file automatically imports all packages exported by the `java.base` module, so `List`, `Map` and friends need no imports.
+    - **`java.lang.IO`:** simple console helpers such as `IO.println` and `IO.readln`.
+    - **Instance main methods:** the launcher picks a `main(String[])` method if there is one, otherwise `main()`. It need not be `public`. If it isn't `static`, the launcher creates an instance with the class's no-argument constructor and calls `main` on it.
+
+    The classic `public static void main(String[] args)` still works unchanged. Compact source files are meant for small programs and learning; real applications still use named classes in packages.
+  code: |
+    // Hello.java  (run with: java Hello.java)
+    void main() {
+        String name = IO.readln("Your name: ");
+        IO.println("Hello, " + name);
+    }
+  codeLang: java
+  followUps:
+    - Can another class refer to the implicitly declared class by name?
+  mistakes:
+    - Thinking the old main signature is deprecated. It isn't.
+  docs: https://openjdk.org/jeps/512
+  tags: [java25, launcher]
+
+# ---------- Hard ----------
+
+- id: invoke-instructions
+  level: hard
+  type: internals
+  question: Bytecode has five invoke instructions. Which Java calls compile to each, and why does invokedynamic exist?
+  short: "invokestatic for static methods, invokespecial for constructors and super calls, invokevirtual for class methods, invokeinterface for interface methods, and invokedynamic for call sites linked at run time by a bootstrap method (lambdas, string concatenation, records, pattern switch)."
+  answer: |
+    | Instruction | Used for | How the target is found |
+    |---|---|---|
+    | `invokestatic` | static methods | fixed at link time |
+    | `invokespecial` | constructors (`<init>`), `super.m()` | fixed; no virtual dispatch |
+    | `invokevirtual` | instance methods of a class | by the receiver's runtime class (vtable) |
+    | `invokeinterface` | methods called through an interface type | by the receiver's class (itable search) |
+    | `invokedynamic` | lambdas, string `+` (Java 9+), record `toString`/`equals`/`hashCode`, pattern `switch` | a **bootstrap method** decides, on first execution |
+
+    Private instance methods used `invokespecial` before Java 11. Since nestmates (Java 11), `javac` emits `invokevirtual` (or `invokeinterface`) for them; the JVM still knows they can't be overridden.
+
+    **Why invokedynamic?** The other four have their linking rules fixed in the JVM. `invokedynamic` hands linking to Java code: the first time the instruction runs, the JVM calls a bootstrap method (for lambdas, `LambdaMetafactory.metafactory`) that returns a `CallSite` holding a method handle. Later executions go straight to that target, and the JIT can inline through it. This lets the library choose or improve the strategy without changing `javac` or the class file format; for example, string concatenation got faster in later JDKs without recompiling anyone's code.
+  code: |
+    Runnable r = () -> System.out.println("hi");   // invokedynamic  #0:run
+    String s = "id=" + id;                          // invokedynamic  makeConcatWithConstants
+    list.add(s);                                    // invokeinterface java/util/List.add
+    sb.append(s);                                   // invokevirtual  java/lang/StringBuilder.append
+    Math.max(a, b);                                 // invokestatic   java/lang/Math.max
+    new ArrayList<>();                              // new + invokespecial ArrayList.<init>
+  codeLang: java
+  followUps:
+    - Why is invokeinterface historically slower to dispatch than invokevirtual, and does it matter after JIT compilation?
+    - What does the bootstrap method for a lambda return, and when does it run?
+  mistakes:
+    - Saying lambdas compile to anonymous inner classes. They compile to a private method plus an invokedynamic call site.
+  docs: https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-2.html#jvms-2.11.8
+  tags: [bytecode, invokedynamic, dispatch]
+
+- id: constant-pool
+  level: hard
+  type: internals
+  question: "javap -v shows `invokevirtual #7` and `#7 = Methodref #8.#9 // java/io/PrintStream.println:(Ljava/lang/String;)V`. What is the constant pool, what is a descriptor, and when does #7 become a real method?"
+  short: "The constant pool is a per-class table of constants and symbolic references. The descriptor encodes parameter and return types. The reference is resolved to an actual method lazily, the first time that instruction runs, and the result is cached."
+  answer: |
+    Bytecode doesn't contain addresses. Instructions point to entries in the class's **constant pool**, a table of literals (numbers, strings) and **symbolic references**: class names, field and method names with their types.
+
+    Here `#7` is a method reference made of a class (`java/io/PrintStream`) and a name-and-type (`println` + `(Ljava/lang/String;)V`).
+
+    **Descriptors** encode types compactly: `I` int, `J` long, `Z` boolean, `D` double, `V` void, `Ljava/lang/String;` a class, `[I` an int array. So `(Ljava/lang/String;)V` means "takes a String, returns void". The return type is part of the descriptor, which is why changing a method's return type breaks old callers with `NoSuchMethodError`.
+
+    **Resolution** turns the symbolic reference into a direct one: load `PrintStream` if needed, find `println` with exactly that descriptor, check access. HotSpot does this **lazily**, the first time the instruction executes, then caches the result, so the reference costs nothing afterwards. Errors such as `NoSuchMethodError` or `IllegalAccessError` therefore appear when the line first runs, not when the class loads.
+  code: |
+    javap -v Hello.class | sed -n '/Constant pool/,/^{/p'
+  codeLang: bash
+  followUps:
+    - Why can a class with a call to a missing method load and run fine until that line executes?
+    - What is the descriptor of `long[] f(int, Object)`?
+  mistakes:
+    - Thinking method names are looked up as strings on every call.
+  docs: https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-5.html#jvms-5.4.3
+  tags: [bytecode, constant-pool, linking]
+
+- id: exception-table
+  level: hard
+  type: internals
+  question: There is no "try" instruction in bytecode. How are try/catch and finally compiled, and what does that mean for the cost of a try block?
+  short: "Each method has an exception table of (start, end, handler, type) ranges. Entering a try block costs nothing; only throwing does. finally is compiled by copying its code onto every exit path."
+  answer: |
+    `javac` writes the protected code normally and adds rows to the method's **exception table**: "if an exception of type T is thrown between instruction offsets *start* and *end*, jump to *handler*". When something is thrown, the JVM searches this table for the current method, then unwinds to the caller and searches there.
+
+    Consequences:
+    - **Entering a try block is free.** There is no setup instruction on the normal path. The cost is in throwing: creating the exception, filling in the stack trace (the expensive part) and unwinding.
+    - **finally is duplicated.** The old `jsr`/`ret` subroutine instructions are not allowed in class files from Java 7 on, so `javac` copies the `finally` code after the try block, after each catch block, and into a catch-all handler (`any`) that runs it and rethrows. A big finally block makes the method bigger.
+    - try-with-resources compiles to the same tables plus calls to `close()` and `addSuppressed()`.
+  code: |
+    static int read() {
+        try {
+            return work();
+        } catch (IOException e) {
+            return -1;
+        } finally {
+            cleanup();
+        }
+    }
+    // javap -c (JDK 21) shows cleanup() three times and this table:
+    //   from  to  target  type
+    //     0    4      9   Class java/io/IOException
+    //     0    4     17   any
+    //     9   12     17   any
+  codeLang: java
+  followUps:
+    - Why is using exceptions for normal control flow slow, if a try block costs nothing?
+    - What does a finally block that contains `return` do to an exception thrown in the try?
+  mistakes:
+    - Avoiding try blocks in hot loops "for performance". The block isn't the cost; throwing is.
+  docs: https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-3.html#jvms-3.13
+  tags: [bytecode, exceptions]
+
+- id: string-switch-bytecode
+  level: hard
+  type: internals
+  question: How does `switch` on a String compile, given that the JVM's switch instructions only work with int? What happens with a null String?
+  short: "javac switches on s.hashCode() with lookupswitch, confirms the match with equals() to handle hash collisions, then switches again on a case index. Calling hashCode() on null throws NullPointerException."
+  answer: |
+    The JVM has two switch instructions, both on `int`:
+    - `tableswitch`: a jump table indexed by value, for dense keys (1, 2, 3, 4). Constant time.
+    - `lookupswitch`: sorted key/target pairs, searched (for example binary search), for sparse keys.
+
+    For a `String` switch, `javac` generates two steps:
+    1. `lookupswitch` on `s.hashCode()`. Inside each hash bucket, call `s.equals("literal")`, because different strings can share a hash (`"Aa"` and `"BB"` both hash to 2112). On a match, store a case index.
+    2. `tableswitch` on that index to run the right case body.
+
+    The string's `hashCode()` is cached after the first call and the case strings' hashes are computed at compile time, so this is fast.
+
+    A `null` string throws `NullPointerException` when `hashCode()` is called. Since Java 21 you can handle it explicitly with `case null`.
+  code: |
+    switch (cmd) {
+        case "start" -> start();
+        case "stop"  -> stop();
+        default      -> unknown(cmd);
+    }
+    // roughly becomes:
+    int idx = -1;
+    switch (cmd.hashCode()) {
+        case 109757538 -> { if (cmd.equals("start")) idx = 0; }
+        case 3540994   -> { if (cmd.equals("stop"))  idx = 1; }
+    }
+    switch (idx) { case 0 -> start(); case 1 -> stop(); default -> unknown(cmd); }
+  codeLang: java
+  followUps:
+    - How is a switch on an enum compiled, and why does it involve a synthetic $SwitchMap array?
+  mistakes:
+    - Saying a String switch compares every case with equals() one by one.
+  docs: https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-3.html#jvms-3.10
+  tags: [bytecode, switch, strings]
+
+- id: forname-vs-loadclass
+  level: hard
+  type: concept
+  question: What is the difference between `Class.forName(name)` and `classLoader.loadClass(name)`? Why did old JDBC code call `Class.forName("com.mysql.cj.jdbc.Driver")`, and is it still needed?
+  short: "forName(name) loads and initializes the class with the caller's loader; loadClass only loads it. Old JDBC drivers registered themselves in a static initializer, so forName was needed to run it. Since JDBC 4, DriverManager finds drivers with ServiceLoader."
+  answer: |
+    | Call | Loads | Initializes (runs static blocks) | Loader used |
+    |---|---|---|---|
+    | `Class.forName(name)` | yes | **yes** | the caller's class loader |
+    | `Class.forName(name, false, loader)` | yes | no | the one you pass |
+    | `loader.loadClass(name)` | yes | no (not even linked necessarily) | that loader, with parent delegation |
+
+    JDBC drivers register themselves inside a static initializer: `static { DriverManager.registerDriver(new Driver()); }`. Loading the class isn't enough; it must be **initialized**, which is exactly what `Class.forName` does. That's why old code had that strange line.
+
+    Since JDBC 4.0 (Java 6), a driver JAR lists its driver class in `META-INF/services/java.sql.Driver`, and `DriverManager` loads drivers via `ServiceLoader`. The `Class.forName` line is no longer needed with modern drivers, and connection pools such as HikariCP take the driver class or URL from configuration anyway.
+
+    Which to use: `forName` with a specific loader when you want static initialization; `loadClass` (or `forName(name, false, loader)`) when you only want the `Class` object, for example to inspect it without side effects.
+  followUps:
+    - Which loader does Class.forName(name) use when called from a library loaded by a parent loader, and why can that fail?
+  mistakes:
+    - Saying both methods are the same.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Class.html#forName(java.lang.String,boolean,java.lang.ClassLoader)
+  tags: [classloading, jdbc, serviceloader]
+
+- id: holder-idiom
+  level: hard
+  type: concept
+  question: How does the initialization-on-demand holder idiom give a lazy, thread-safe singleton without synchronized or volatile? What is its weak spot?
+  short: "The instance lives in a static nested class that is initialized only on first access. The JVM's class initialization lock makes that thread-safe and later reads need no lock. If the constructor throws, the class is marked erroneous and every later call fails with NoClassDefFoundError."
+  answer: |
+    The idiom relies on two JVM guarantees:
+    1. **Lazy initialization:** a class is initialized on first active use. `Holder` isn't touched until `getInstance()` reads `Holder.INSTANCE`.
+    2. **Thread-safe initialization:** JLS §12.4.2 says initialization runs under a per-class lock; other threads wait until it finishes and then see the fully initialized fields.
+
+    After that, `getInstance()` is a plain static field read, with no lock and no `volatile`. The JIT can even treat the value as a constant.
+
+    **Weak spot:** if the constructor throws, `Holder` is marked **erroneous**. The first caller gets `ExceptionInInitializerError` and every later caller gets `NoClassDefFoundError: Could not initialize class ...Holder`. There's no retry. Use this idiom for objects whose creation can't fail, or do risky work (network, files) somewhere you can retry.
+
+    Alternatives: an `enum` with one constant (also handles serialization) or double-checked locking with a `volatile` field (allows retry). In application code, usually let your DI container (Spring) manage singletons instead.
+  code: |
+    public final class Registry {
+        private Registry() { /* load data */ }
+
+        private static final class Holder {
+            static final Registry INSTANCE = new Registry();
+        }
+
+        public static Registry getInstance() {
+            return Holder.INSTANCE;   // Holder is initialized here, once
+        }
+    }
+  codeLang: java
+  followUps:
+    - Why does double-checked locking need volatile, but the holder idiom doesn't?
+  mistakes:
+    - Thinking accessing another static member of Registry creates the instance. It doesn't; only Holder's initialization does.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-12.html#jls-12.4.2
+  tags: [initialization, singleton, concurrency]
+
+- id: context-classloader
+  level: hard
+  type: scenario
+  question: In a Spring Boot fat JAR, code inside `CompletableFuture.supplyAsync(...)` fails with ClassNotFoundException from ServiceLoader, but the same code works on the request thread. Explain the thread context class loader and the fix.
+  short: "ServiceLoader.load(type) uses the thread's context class loader. Request threads have Spring Boot's loader, which can see BOOT-INF/lib; common ForkJoinPool threads have the system loader, which can't. Pass your own executor or load with an explicit class loader."
+  answer: |
+    Parent delegation only looks **upwards**. A class loaded by a parent loader (JDK classes, or a library higher up) can't see classes loaded by a child. But JDK code such as `ServiceLoader`, JDBC `DriverManager` and JNDI must find implementations that live in the application.
+
+    The workaround is the **thread context class loader (TCCL)**: every thread carries a reference to "the loader for application code", and these APIs use it. `ServiceLoader.load(Foo.class)` is shorthand for `ServiceLoader.load(Foo.class, Thread.currentThread().getContextClassLoader())`.
+
+    In a Spring Boot executable JAR, libraries are nested in `BOOT-INF/lib` and only Spring Boot's own loader can read them. Threads Spring creates (the web server's request threads) have that loader as their TCCL. Threads of the **common ForkJoinPool**, which `supplyAsync` and parallel streams use by default, may have the system class loader instead, which can't see nested JARs. Same code, different thread, different result.
+
+    Fixes:
+    - Pass an executor managed by your application (for example Spring's `TaskExecutor`) to `supplyAsync(task, executor)`. This is better anyway: the common pool is shared and small.
+    - Or pass the loader explicitly: `ServiceLoader.load(Foo.class, Foo.class.getClassLoader())`.
+    - Or set the TCCL around the call, and restore it in `finally`.
+  code: |
+    CompletableFuture.supplyAsync(() -> parse(json), appExecutor);   // not the common pool
+
+    // or, explicit loader:
+    ServiceLoader<Codec> codecs = ServiceLoader.load(Codec.class, Codec.class.getClassLoader());
+  codeLang: java
+  followUps:
+    - Why do app servers set a different TCCL for each web application?
+  mistakes:
+    - Fixing it by copying JARs into the system class path.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/ServiceLoader.html
+  tags: [classloading, spring-boot, concurrency]
+
+- id: plugin-classloaders
+  level: hard
+  type: scenario
+  question: Design a plugin system where each plugin may bundle different versions of the same library (say, two Jackson versions) and plugins can be unloaded without restarting. How do the class loaders work?
+  short: "One class loader per plugin. Load the shared plugin API only from the parent; load each plugin's own libraries child-first. Unload by dropping every reference to the plugin and closing its loader so the GC can collect the classes."
+  answer: |
+    **Layout**
+    - The host loads a small **plugin API** (interfaces like `Plugin`) with the application loader.
+    - Each plugin gets its own `URLClassLoader` (or a subclass) over its JARs, with the application loader as parent.
+    - The host finds plugins with `ServiceLoader.load(Plugin.class, pluginLoader)` and talks to them only through API types.
+
+    **Delegation rules for the plugin loader**
+    - `java.*` and the plugin API: always **parent first**. If a plugin loaded its own copy of `Plugin`, the host's cast would fail with `ClassCastException`, because type identity is name + loader.
+    - Everything else: **child first** (look in the plugin's JARs before asking the parent), so each plugin gets its own Jackson version.
+
+    **Unloading**
+    A class can only be unloaded when its loader, all classes it defined and all their instances are unreachable. So:
+    - remove the plugin from every registry, listener list and cache in the host;
+    - stop its threads and timers, and clear `ThreadLocal`s it set on host threads;
+    - call `close()` on the `URLClassLoader` to release the JAR files.
+    The GC then reclaims the classes and their metaspace. A single leaked reference keeps the whole plugin in memory.
+
+    Since Java 9, `ModuleLayer` offers the same isolation with module boundaries enforced, at the cost of making plugins modules.
+  code: |
+    class PluginLoader extends URLClassLoader {
+        PluginLoader(URL[] jars, ClassLoader parent) { super(jars, parent); }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if (name.startsWith("java.") || name.startsWith("com.host.api.")) {
+                return super.loadClass(name, resolve);           // parent first
+            }
+            synchronized (getClassLoadingLock(name)) {
+                Class<?> c = findLoadedClass(name);
+                if (c == null) {
+                    try { c = findClass(name); }                 // child first
+                    catch (ClassNotFoundException e) { return super.loadClass(name, resolve); }
+                }
+                if (resolve) resolveClass(c);
+                return c;
+            }
+        }
+    }
+  codeLang: java
+  followUps:
+    - What goes wrong if a plugin passes one of its own Jackson objects to the host?
+    - How would you check that an unloaded plugin really got collected?
+  mistakes:
+    - Loading the plugin API from the plugin's loader as well, which breaks every cast.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/ClassLoader.html
+  tags: [classloading, plugins, architecture]
+
+- id: metaspace-leak-redeploy
+  level: hard
+  type: debug
+  question: "An app server runs fine, but after a few hot redeploys it dies with `java.lang.OutOfMemoryError: Metaspace`. What is leaking and how do you find it?"
+  short: "Old versions of the application's class loader are still reachable, so none of their classes can be unloaded. Common pins are threads the app started, ThreadLocals on server threads, JDBC drivers and static caches in shared libraries. Find them in a heap dump via the path from the old loader to a GC root."
+  answer: |
+    Class metadata lives in **metaspace**. It is freed only when a class is unloaded, which requires its whole class loader to become unreachable. Each redeploy creates a new loader for the application. If anything still references the old loader, or any class or object it created, every class of the old version stays in metaspace. After a few redeploys, metaspace is full.
+
+    Common pins:
+    - a thread the app started and never stopped (its context class loader, and the `Runnable`, point into the old app);
+    - a `ThreadLocal` value set on a **server** thread that outlives the app;
+    - a JDBC driver registered with `DriverManager`, which lives in a parent loader;
+    - static caches, listeners or shutdown hooks in libraries loaded by a parent loader that hold app objects;
+    - logging or MBean registrations that weren't removed.
+
+    Tomcat often logs hints: "appears to have started a thread named [...] but has failed to stop it".
+
+    **Finding it**
+    1. `jcmd <pid> VM.classloader_stats` or `jcmd <pid> VM.metaspace` shows several loaders of the same kind.
+    2. Take a heap dump (`jcmd <pid> GC.heap_dump app.hprof`) and open it in Eclipse MAT. Find the old loader instances and run "Path to GC Roots", excluding weak references. The first app-owned reference on that path is the leak.
+
+    **Fixing it:** stop threads and executors on shutdown, call `ThreadLocal.remove()`, deregister drivers and listeners. Set `-XX:MaxMetaspaceSize` so a leak fails quickly instead of eating all the machine's memory. In containers, prefer restarting the process over hot redeploys.
+  followUps:
+    - Why didn't this happen before Java 8, and what did the error say then?
+  mistakes:
+    - Raising MaxMetaspaceSize as the fix. That only delays the crash.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-12.html#jls-12.7
+  tags: [classloading, metaspace, memory-leak]
+
+- id: huge-method
+  level: hard
+  type: internals
+  question: A generated 12,000-line method stays slow no matter how long the service runs, but after splitting it into smaller methods it becomes much faster. Why?
+  short: "HotSpot doesn't JIT-compile methods with more than 8,000 bytes of bytecode by default (DontCompileHugeMethods), so the huge method stays interpreted. Small methods also inline better: hot methods up to 325 bytes and others up to 35 bytes are inlining candidates."
+  answer: |
+    HotSpot has size limits that matter for performance:
+
+    - **Huge methods are never compiled.** With the default `-XX:+DontCompileHugeMethods`, a method over 8,000 bytes of bytecode is left in the interpreter forever. Generated code (parsers, mappers, big `switch` statements, template engines) can hit this easily. `-XX:+PrintCompilation` simply never lists the method.
+    - **Inlining limits.** C2 inlines callees whose bytecode is at most `MaxInlineSize` (35 bytes) or, for frequently called methods, `FreqInlineSize` (325 bytes on x86-64), up to a depth limit. Inlining is the most important JIT optimization, because it lets the compiler optimize across method boundaries.
+
+    Splitting the method lets each part be compiled and the hot parts be inlined into their callers. Small, focused methods are not slower in Java; the JIT inlines them.
+
+    You can disable the huge-method rule with `-XX:-DontCompileHugeMethods`, but compiling a giant method is slow and uses a lot of code cache. Fixing the code generator is better.
+  code: |
+    java -XX:+PrintCompilation -jar app.jar | grep GeneratedMapper
+    # diagnostics for inlining decisions:
+    java -XX:+UnlockDiagnosticVMOptions -XX:+PrintInlining -jar app.jar
+  codeLang: bash
+  followUps:
+    - What does "callee is too large" mean in PrintInlining output?
+  mistakes:
+    - Believing that more method calls always mean slower code in Java.
+  docs: https://wiki.openjdk.org/display/HotSpot/PerformanceTechniques
+  tags: [jit, inlining, performance]
+
+- id: code-cache-full
+  level: hard
+  type: debug
+  question: "After days of uptime a service gets slower, and the log has `CodeCache is full. Compiler has been disabled.` What happened and what do you do?"
+  short: "The code cache, which holds JIT-compiled code, filled up, so the JIT stopped compiling and new hot code runs in the interpreter. Check usage with jcmd Compiler.codecache, raise ReservedCodeCacheSize if the app is just large, and look for runaway generated code."
+  answer: |
+    Compiled machine code is stored in the **code cache**, a fixed-size native memory area. With tiered compilation the default reserved size is 240 MB, split since JDK 9 into segments for JVM-internal code, profiled (C1) code and fully optimized (C2) code.
+
+    When it fills up, the JVM prints this warning and **stops JIT-compiling**. Code that was already compiled keeps running fast, but anything that becomes hot later, including recompilations after deoptimization, stays in the interpreter. Throughput degrades slowly, which makes it hard to spot.
+
+    Usual causes:
+    - a genuinely big application (many frameworks, lots of code) on default sizes;
+    - endless **generated classes** (proxies, scripting engines, expression languages compiled per request) that are compiled and kept alive;
+    - frequent deoptimize/recompile cycles.
+
+    What to do:
+    1. Measure: `jcmd <pid> Compiler.codecache` shows the size and use of each segment; `-XX:+PrintCodeCache` prints usage at exit.
+    2. If the app is just large, raise the limit, for example `-XX:ReservedCodeCacheSize=512m`.
+    3. If usage keeps growing, find what keeps generating classes (`jcmd <pid> VM.classloader_stats`, class counts in a heap dump) and cache those generated classes instead.
+    4. Add the code cache to monitoring (it's in the JVM's `MemoryPoolMXBean`s, so Micrometer/Actuator can graph it).
+  followUps:
+    - Is the code cache part of the heap? Does -Xmx limit it?
+  mistakes:
+    - Treating the warning as harmless because the service didn't crash.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html
+  tags: [jit, code-cache, production]
+
+- id: megamorphic-calls
+  level: hard
+  type: internals
+  question: "`shape.area()` is fast when the list holds two kinds of Shape, but slows down noticeably when it holds four kinds. Explain monomorphic, bimorphic and megamorphic call sites."
+  short: "The JIT profiles receiver types at each call site. With one or two types it inlines the methods behind a cheap type check. With more, the site is megamorphic: it uses a virtual table call and can't inline, which also blocks further optimization."
+  answer: |
+    During interpretation the JVM records which receiver classes reach each virtual call. C2 then compiles the call based on that profile:
+
+    - **Monomorphic** (one type seen): check "is it a Circle?", then run `Circle.area()` **inlined**. Nearly free.
+    - **Bimorphic** (two types): two checks, both bodies inlined.
+    - **Megamorphic** (three or more): HotSpot normally gives up on inlining and does a real dispatch through the vtable or itable. The call itself costs a few nanoseconds, but losing inlining is worse: the compiler can no longer optimize across the call (constant folding, escape analysis, loop optimizations).
+
+    If one type dominates (by default about 90% of calls), C2 can still inline that one with a guard and use a slow path for the rest.
+
+    In practice this rarely matters for business code, but it shows up in tight loops, in shared utility methods called from many places with different types (the profile gets "polluted"), and in benchmarks that test one type at a time and then see different results in production.
+  code: |
+    double total = 0;
+    for (Shape s : shapes) {
+        total += s.area();   // 1-2 receiver types here: inlined. 3+: virtual call.
+    }
+  codeLang: java
+  followUps:
+    - How could a microbenchmark that tests one Shape type at a time mislead you?
+    - Do sealed interfaces help the JIT here?
+  mistakes:
+    - Concluding that interfaces or polymorphism are slow in general.
+  docs: https://wiki.openjdk.org/display/HotSpot/PerformanceTechniques
+  tags: [jit, inlining, polymorphism]
+
+- id: java-agents
+  level: hard
+  type: concept
+  question: How do APM tools such as OpenTelemetry's Java agent add timing to your methods without any change to your code?
+  short: "They are Java agents. With -javaagent, the JVM calls the agent's premain before main and hands it an Instrumentation object. The agent registers a ClassFileTransformer that rewrites bytecode of matching classes as they load, adding timing and tracing calls."
+  answer: |
+    A **Java agent** is a JAR whose manifest names a `Premain-Class`. Started with `java -javaagent:agent.jar -jar app.jar`, the JVM runs:
+
+    1. `premain(String args, Instrumentation inst)` **before** your `main`.
+    2. The agent calls `inst.addTransformer(...)`. From then on, every class's bytes pass through its `ClassFileTransformer` before the class is defined.
+    3. For classes it cares about (servlet handlers, JDBC statements, HTTP clients), it rewrites the bytecode with a library such as ASM or Byte Buddy, inserting "start span" and "end span" calls around method bodies. Other classes pass through unchanged.
+
+    `Instrumentation` can also **retransform** classes that were already loaded, within limits: it can change method bodies but not add fields or methods.
+
+    Agents can also be attached to a running JVM through the Attach API (manifest `Agent-Class`, method `agentmain`). Since JDK 21 the JVM prints a warning when an agent is loaded dynamically, and a future release will block it by default unless you pass `-XX:+EnableDynamicAgentLoading`; prefer `-javaagent` at start-up.
+
+    Costs: slower start-up (more class transformation), extra work on instrumented calls, and the risk of bugs in rewritten bytecode (see `VerifyError`).
+  code: |
+    public final class TimingAgent {
+        public static void premain(String args, Instrumentation inst) {
+            inst.addTransformer((loader, name, cls, domain, bytes) -> {
+                if (name == null || !name.startsWith("com/app/")) return null; // null = unchanged
+                return addTiming(bytes);   // rewrite with ASM / Byte Buddy / ClassFile API
+            });
+        }
+    }
+    // META-INF/MANIFEST.MF:  Premain-Class: TimingAgent
+  codeLang: java
+  followUps:
+    - Why is it a security concern that agents can be attached to a running JVM?
+  mistakes:
+    - Thinking APM tools use reflection or proxies on every call.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.instrument/java/lang/instrument/package-summary.html
+  tags: [agents, instrumentation, observability]
+
+- id: verify-error-agent
+  level: hard
+  type: debug
+  question: "After upgrading the JDK, the service fails at start-up with `java.lang.VerifyError: Expecting a stackmap frame at branch target 18`. The stack trace mentions a class enhanced by an agent. What is wrong?"
+  short: "A bytecode-rewriting tool (agent, AOP weaver, mocking library) produced code without a correct StackMapTable, usually because its bundled ASM/Byte Buddy is too old for the new class file version. Upgrade the tool; don't disable verification."
+  answer: |
+    Since Java 7, the verifier requires a **StackMapTable** in every method with branches. It lists the expected stack and local types at each jump target. `javac` writes it, but tools that **rewrite** bytecode must recompute it after inserting code.
+
+    The error means some rewritten method has a missing or wrong frame. Typical causes:
+    - the agent, AOP weaver, coverage tool or mocking library bundles an old ASM or Byte Buddy that doesn't support the new JDK's class file version, so it fails or skips frame computation;
+    - a hand-written transformer used ASM without `COMPUTE_FRAMES`.
+
+    That's why it appeared after the JDK upgrade: the tool must understand the classes the new compiler and JDK produce.
+
+    Fix: upgrade the tool (the APM agent, JaCoCo, Mockito/Byte Buddy, AspectJ) to a version that supports your JDK. Old advice to run with `-noverify` / `-Xverify:none` hides the problem, risks crashing the JVM, and those options are deprecated.
+  followUps:
+    - Which tools in a typical Spring project rewrite bytecode at build time or run time?
+  mistakes:
+    - Blaming the application code that the error names. The bytecode was broken by the tool.
+  docs: https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-4.html#jvms-4.7.4
+  tags: [bytecode, verification, agents, upgrades]
+
+- id: jvm-does-not-exit
+  level: hard
+  type: debug
+  question: A command-line batch job prints "Done" at the end of main, but the process never exits. Why, and how do you fix it properly?
+  short: "The JVM exits only when all non-daemon threads have finished (or System.exit is called). An executor, timer or client library left a non-daemon thread running. Find it with a thread dump and shut it down."
+  answer: |
+    Returning from `main` doesn't end the program. The JVM exits when **the last non-daemon thread** ends, or when something calls `System.exit`/`Runtime.exit`. Threads created by `Executors.newFixedThreadPool`, `java.util.Timer` (by default) and many client libraries are non-daemon, so one forgotten pool keeps the process alive forever.
+
+    **Find it:** `jcmd <pid> Thread.print` (or `jstack <pid>`). Look for threads not marked `daemon`, such as `pool-1-thread-1` waiting in `LinkedBlockingQueue.take`.
+
+    **Fix it properly:**
+    - shut executors down: since Java 19 `ExecutorService` is `AutoCloseable`, so use try-with-resources, which waits for submitted tasks and then shuts down;
+    - close clients and timers (`timer.cancel()`, `client.close()`);
+    - mark truly background helper threads as daemon (`thread.setDaemon(true)`), knowing they are killed abruptly at exit.
+
+    ```java
+    public static void main(String[] args) {
+        try (ExecutorService pool = Executors.newFixedThreadPool(4)) {
+            for (Path file : inputs()) pool.submit(() -> process(file));
+        }   // close(): waits for the tasks, then shuts the pool down
+        System.out.println("Done");
+    }   // no non-daemon threads left, so the JVM exits
+    ```
+
+    `System.exit(0)` at the end of `main` also "works", but it hides the leak and kills tasks that may still be running.
+  code: |
+    public static void main(String[] args) {
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        for (Path file : inputs()) {
+            pool.submit(() -> process(file));
+        }
+        System.out.println("Done");
+    }
+  codeLang: java
+  followUps:
+    - Do shutdown hooks run when the last non-daemon thread ends? When System.exit is called? On kill -9?
+  mistakes:
+    - Making every thread a daemon, so work is cut off in the middle when main returns.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-12.html#jls-12.8
+  tags: [threads, lifecycle, jvm-exit]
+
+# ---------- Advanced ----------
+
+- id: java-launch-walkthrough
+  level: advanced
+  type: internals
+  question: Walk through what happens between typing `java -jar app.jar` and the first line of main running.
+  short: "The launcher parses options and loads libjvm, creates the JVM (ergonomics, heap and GC, CDS archive, core classes, module system, system class loader), reads Main-Class from the manifest, loads and initializes it, checks main, and calls it on a new main thread. When main returns it waits for non-daemon threads."
+  answer: |
+    1. **Launcher (`java`, native code).** Reads `JDK_JAVA_OPTIONS`, expands `@argfiles`, parses options, finds and loads `libjvm`. It runs the rest on a **new thread** (so it can choose that thread's stack size); this becomes Java's `main` thread.
+    2. **Create the JVM (`JNI_CreateJavaVM`).**
+       - Parse `-XX` options and `JAVA_TOOL_OPTIONS`, then **ergonomics**: detect CPUs and memory (container limits included) and pick the GC, heap sizes and thread counts.
+       - Reserve the heap, start the GC and the JIT compiler threads, and map the **CDS archive** so core classes come pre-parsed.
+       - Load and initialize core classes (`Object`, `String`, `Class`, `Thread`, `System`), then run `System`'s initialization phases: properties, standard streams, the **module system** boot layer, and finally the **system class loader**.
+    3. **Find the main class.** For `-jar`, read `Main-Class` (and `Class-Path`) from the manifest. Load the class with the system loader: verification, linking, then **initialization**, so the main class's static initializers run before `main`.
+    4. **Check and call main.** The launcher checks that a valid `main` exists (Java 25 also accepts instance and no-argument `main`) and calls it through JNI.
+    5. **Exit.** When `main` returns, the launcher calls `DestroyJavaVM`, which waits for all **non-daemon** threads, runs shutdown hooks and exits with the status.
+
+    You can watch parts of this with `-Xlog:startuptime`, `-Xlog:class+load` and `-Xlog:gc+init`.
+  followUps:
+    - Which of these steps does a CDS or AOT cache speed up?
+    - Why does the launcher run main on a new thread instead of the process's first thread?
+  mistakes:
+    - Starting the story at "the JVM interprets main". Most start-up time is spent before main.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/jni/invocation.html
+  tags: [launcher, startup, jvm]
+
+- id: startup-cds-aot
+  level: advanced
+  type: scenario
+  question: A Spring Boot service takes 8 seconds to start, which hurts autoscaling. Which JVM-level options reduce start-up and warm-up time, and what does each cost?
+  short: "AppCDS or, on JDK 24+, the AOT cache stores parsed and linked classes (and on 25+ method profiles) from a training run. GraalVM Native Image starts in milliseconds but has a closed world and slow builds. Also cut work done at start-up and give the JVM enough CPU."
+  answer: |
+    Measure first: much start-up time is often the application's own work (scanning, connecting, warming caches). Then the JVM options:
+
+    | Option | What it saves | Cost |
+    |---|---|---|
+    | **AppCDS** (JDK 10+; `-XX:ArchiveClassesAtExit`, auto-created with `-XX:+AutoCreateSharedArchive` on JDK 19+) | parsing and verifying your classes | archive must match the same JDK and class path |
+    | **AOT cache** (JDK 24, JEP 483; one-step `-XX:AOTCacheOutput` in JDK 25, JEP 514) | also loading and linking; JDK 25 stores method profiles too (JEP 515), so the JIT warms up sooner | a training run in the build; same JDK and class path required |
+    | **GraalVM Native Image** | almost all start-up and warm-up; low memory | closed world (reflection, proxies and resources need metadata), long builds, different debugging, peak throughput may be lower without profile-guided optimization |
+    | **CRaC** (some distributions, not mainline OpenJDK) | restores a checkpoint of a warmed-up process | open files and connections must be handled, secrets may end up in the snapshot |
+
+    Also check: enough CPU at start-up (CPU limits slow the JIT and class loading), lazy initialization where it is safe, and no `-XX:TieredStopAtLevel=1` in production (fast start, slower peak).
+  code: |
+    # JDK 25: training run writes the cache, then use it
+    java -XX:AOTCacheOutput=app.aot -Dspring.context.exit=onRefresh -jar app.jar
+    java -XX:AOTCache=app.aot -jar app.jar
+  codeLang: bash
+  followUps:
+    - Why must the training run use the same JDK build and class path as production?
+    - Which of these options still give you the full JIT at peak load?
+  mistakes:
+    - Reaching for Native Image without checking what the app itself does during start-up.
+  docs: https://openjdk.org/jeps/514
+  tags: [startup, cds, aot, spring-boot]
+
+- id: native-image-tradeoffs
+  level: advanced
+  type: concept
+  question: GraalVM Native Image turns a Java app into a native executable. What is the "closed-world assumption", and what breaks or changes because of it?
+  short: "At build time, static analysis finds all reachable code and compiles only that. Anything discovered dynamically (reflection, proxies, resources, JNI, serialization) must be declared in metadata, or it fails at run time. No class loading at run time, initialization can happen at build time, and peak performance and debugging differ."
+  answer: |
+    Native Image does a **points-to analysis** starting from `main` and compiles everything reachable, ahead of time, into one binary with a small runtime (GC, threads). The **closed-world assumption** is that no other code will ever appear.
+
+    What that changes:
+    - **Reflection, dynamic proxies, resources, JNI and serialization** can't be discovered by analysis. They need reachability metadata (JSON config files), which frameworks like Spring Boot 3, Quarkus and Micronaut generate. Missing entries show up as errors at run time, often only on a rarely used path, so test the native binary itself.
+    - **No new classes at run time:** no loading plugins or generated bytecode, no Java agents.
+    - **Class initialization at build time** is possible for faster start-up, but anything computed then (a timestamp, a random seed, an environment value) is frozen into the image.
+    - **Performance:** start-up in milliseconds and much lower memory. Peak throughput can be lower than a warmed-up JIT because there's no runtime profile, unless you use profile-guided optimization.
+    - **Operations:** builds take minutes and lots of memory, the binary is per OS and CPU, and debugging and profiling tools differ.
+
+    Good fit: CLIs, serverless functions, scale-to-zero services. Long-running, high-throughput services often do better on the JVM.
+  followUps:
+    - Why are frameworks that do work at build time (Quarkus, Micronaut, Spring AOT) a better fit for Native Image?
+  mistakes:
+    - Thinking Native Image is "the JIT output saved to disk".
+  docs: https://www.graalvm.org/latest/reference-manual/native-image/basics/
+  tags: [graalvm, native-image, aot]
+
+- id: warmup-cpu-limits
+  level: advanced
+  type: scenario
+  question: After every deployment, p99 latency is bad for about three minutes. Pods have a CPU limit of 1 core. What is likely happening, and how do you confirm and fix it?
+  short: "JIT warm-up competes with request handling for one throttled CPU: compiler threads, class loading and GC all need CPU while traffic arrives. Confirm with JFR compilation events and CPU throttling metrics; fix with warm-up before readiness, more CPU at start-up, and the AOT cache."
+  answer: |
+    Right after start, the JVM is doing a lot besides serving requests: loading and initializing classes, interpreting cold code, running **C1 and C2 compiler threads**, and filling caches. With a 1-core limit, the kernel's CFS quota **throttles** the whole process when it uses its share, so requests wait behind compilations and GC.
+
+    The JVM also sizes itself from the CPUs it sees: with one CPU it starts fewer compiler and GC threads, so warm-up takes longer.
+
+    **Confirm**
+    - Container metrics: `container_cpu_cfs_throttled_periods_total` rising after deploys.
+    - JFR (`-XX:StartFlightRecording`): `jdk.Compilation` events and compiler thread CPU during the slow window.
+    - `-XX:+PrintCompilation` activity that settles exactly when latency recovers.
+
+    **Fix (combine)**
+    - Warm up before taking traffic: a readiness probe that passes only after a scripted warm-up (calling the main endpoints), or slow-start in the load balancer.
+    - Give more CPU, especially at start-up: a higher limit or no CPU limit with sensible requests (in-place resize of pod resources can raise CPU only during start-up).
+    - Use the AOT cache (JDK 24+), which in JDK 25 also stores method profiles, so the JIT compiles the right code sooner.
+    - Roll out gradually so only a few cold pods serve traffic at once.
+  followUps:
+    - Why can lowering the CPU limit make the service slower even if average CPU usage is low?
+  mistakes:
+    - Blaming GC without checking compilation and throttling.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/jfr.html
+  tags: [jit, kubernetes, latency, warmup]
+
+- id: safepoints
+  level: advanced
+  type: internals
+  question: GC logs show a 5 ms pause, but the application stalls for 300 ms. What is a safepoint, and what is time-to-safepoint?
+  short: "Some JVM operations need every Java thread stopped at a known point (a safepoint). Threads stop only when they reach a safepoint poll. If one thread runs a long time without polling, all other threads wait. That wait, time-to-safepoint, isn't in the GC pause time."
+  answer: |
+    A **safepoint** is a point where a thread's state is fully known to the JVM: where its object references are and which code it's running. Stop-the-world GC phases, deoptimization, class redefinition and some diagnostics need **all** Java threads at a safepoint.
+
+    The JVM can't interrupt a thread at an arbitrary machine instruction. It sets a flag, and compiled code checks it at **polls**: at method returns and in loop back-edges. Each thread stops at its next poll.
+
+    **Time-to-safepoint (TTSP)** is the time from "please stop" until the last thread arrives. Threads that are already stopped (blocked in I/O or locks count as safe) wait for the slowest one. Historically C2 removed polls from "counted" `int` loops for speed, so a long array loop could delay everyone; since JDK 10, **loop strip mining** keeps polls in long loops at low cost. Other causes: huge array copies or other long-running intrinsics, and the process being swapped or CPU-throttled.
+
+    The GC log's pause time starts after all threads have arrived, so TTSP doesn't show up there.
+
+    **Diagnose:** `-Xlog:safepoint` prints each safepoint with "Reaching safepoint" (TTSP) and "At safepoint" times. JFR has `jdk.SafepointBegin` and related events. Since JDK 10, **thread-local handshakes** (JEP 312) let the JVM stop single threads for some operations instead of all of them.
+  code: |
+    java -Xlog:safepoint -jar app.jar
+    # [info][safepoint] Safepoint "G1CollectForAllocation", Time since last: 1530000 ns,
+    #   Reaching safepoint: 295000000 ns, At safepoint: 5100000 ns, Total: 300100000 ns
+  codeLang: bash
+  followUps:
+    - Why does a thread blocked on a socket read not delay a safepoint?
+    - Do ZGC and Shenandoah need safepoints at all?
+  mistakes:
+    - Trusting GC pause times as the full stall time.
+  docs: https://openjdk.org/jeps/312
+  tags: [jvm, safepoints, latency, gc]
+
+- id: jit-hoisting-visibility
+  level: advanced
+  type: output
+  question: This program works when run in a debugger or for a short time, but in production the worker loop sometimes never stops. Why, and what is the fix?
+  short: "running isn't volatile, so the JIT may read it once and hoist the read out of the loop; the loop never sees the update. It is allowed by the Java Memory Model. Make the field volatile or use AtomicBoolean."
+  answer: |
+    Nothing in the code creates a **happens-before** relationship between the write in `stop()` and the read in the loop. The Java Memory Model therefore allows the worker to never see the new value.
+
+    In practice the **JIT** causes it. In the interpreter, `running` is read from memory on every iteration, so it "works". Once C2 compiles the loop (often via on-stack replacement), it sees that nothing in the loop writes `running` and nothing synchronizes, so it can load the field **once** before the loop:
+    ```java
+    if (running) { while (true) { count++; } }
+    ```
+    The loop then runs forever, even though another thread changed the field long ago.
+
+    Fix: declare the field `volatile` (or use `AtomicBoolean`). A volatile read can't be hoisted, and a volatile write happens-before every later read of that field.
+
+    Adding a `System.out.println` or `Thread.sleep` inside the loop often makes the bug disappear, because the compiler can no longer prove the field unchanged across those calls. That hides the bug; it doesn't fix it.
+  code: |
+    class Worker {
+        private boolean running = true;     // bug: should be volatile
+        long count;
+
+        void run() {
+            while (running) { count++; }
+            System.out.println("stopped at " + count);
+        }
+
+        void stop() { running = false; }    // called from another thread
+    }
+  codeLang: java
+  followUps:
+    - Would making `count` volatile also fix the loop? Why or why not?
+    - Is it guaranteed that the bug shows up? Why is that worse?
+  mistakes:
+    - Saying "it's a CPU cache problem". Hardware caches are coherent; the read was removed by the compiler.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.4
+  tags: [jit, memory-model, concurrency]
+
+- id: intrinsics
+  level: advanced
+  type: internals
+  question: Why is `System.arraycopy` or `Arrays.equals` faster than a hand-written loop doing the same thing? What are JVM intrinsics?
+  short: "HotSpot recognizes certain JDK methods and replaces them with hand-tuned machine code (using SIMD, special CPU instructions) instead of compiling their Java bodies. Your own loop gets the normal JIT treatment. Prefer the JDK method."
+  answer: |
+    An **intrinsic** is a JDK method the JIT doesn't compile from its bytecode. It substitutes code written specifically for the CPU. In the JDK source such methods are marked `@IntrinsicCandidate` (an internal annotation).
+
+    Examples:
+    - `System.arraycopy`, `Arrays.copyOf`, `Arrays.fill`: vectorized memory copy and fill.
+    - `Arrays.equals`, `Arrays.mismatch`, `String.equals`, `String.indexOf`: compare many bytes at once with SIMD instructions.
+    - `Math.sqrt`, `Math.fma`, `Integer.bitCount`, `Long.numberOfTrailingZeros`: single CPU instructions.
+    - `CRC32`, AES and SHA in `javax.crypto`: dedicated CPU instructions (AES-NI, SHA extensions).
+    - `Thread.currentThread()`, `Object.getClass()`: a register or memory read.
+
+    A hand-written loop is compiled like any other code. C2's auto-vectorizer helps sometimes, but rarely matches the intrinsic. So: use the JDK method, and when benchmarking, compare against it with JMH.
+
+    To see them: `-XX:+UnlockDiagnosticVMOptions -XX:+PrintIntrinsics`. The list depends on the JDK version and CPU features.
+  followUps:
+    - Why might your benchmark show different results on a laptop and on a cloud VM?
+  mistakes:
+    - Rewriting JDK utilities "for speed" without measuring.
+  docs: https://wiki.openjdk.org/display/HotSpot/PerformanceTechniques
+  tags: [jit, intrinsics, performance]
+
+- id: npe-without-stacktrace
+  level: advanced
+  type: debug
+  question: "Production logs fill with `java.lang.NullPointerException` and no stack trace at all, not even a message. How can that happen, and how do you find the source?"
+  short: "When the same built-in exception is thrown many times from compiled code, C2 replaces it with a preallocated exception without a stack trace (OmitStackTraceInFastThrow). Search for the first occurrences, which still have traces, or run with -XX:-OmitStackTraceInFastThrow."
+  answer: |
+    Compiled code avoids explicit null checks where it can: it simply dereferences, and if the reference was null the CPU raises a fault that the JVM turns into a `NullPointerException` (an **implicit null check**). This makes the normal path free.
+
+    If such an exception is thrown **frequently** from the same place in compiled code, C2 recompiles that place to throw a **preallocated** exception instead of creating a new one. That avoids the costly stack trace capture but leaves the exception with no stack trace and no message. This is on by default (`-XX:+OmitStackTraceInFastThrow`) and applies to `NullPointerException`, `ArithmeticException`, `ArrayIndexOutOfBoundsException`, `ArrayStoreException` and `ClassCastException`.
+
+    How to find the source:
+    1. Search the logs **back to the first occurrences** after start-up; those were thrown before the optimization and have full traces (and the helpful NPE message, such as `Cannot invoke "String.length()" because "name" is null`).
+    2. Or restart with `-XX:-OmitStackTraceInFastThrow`, accepting a bit more cost per exception.
+
+    The real problem is an exception thrown thousands of times; fix the null instead of logging it.
+  followUps:
+    - What are helpful NullPointerException messages (JEP 358), and when are they computed?
+  mistakes:
+    - Concluding the logging framework is dropping stack traces.
+  docs: https://openjdk.org/jeps/358
+  tags: [jit, exceptions, production, debugging]
+
+- id: hidden-classes
+  level: advanced
+  type: internals
+  question: A heap dump shows classes like `com.app.Service$$Lambda/0x00007f3c8c00a000` that exist in no JAR. Where do they come from, and how are they different from normal classes?
+  short: "They are hidden classes (Java 15+), created at run time with Lookup.defineHiddenClass, here by LambdaMetafactory for lambdas. They can't be found by name or linked to from other classes, and can be unloaded on their own once unreachable."
+  answer: |
+    Frameworks and the JDK itself generate classes at run time: lambda implementations, method handle adapters, proxies. Since Java 15 (JEP 371), the JDK creates many of them as **hidden classes** with `MethodHandles.Lookup.defineHiddenClass`.
+
+    A hidden class:
+    - has a name with a `/` and a suffix, so it can't be found with `Class.forName` or referenced from other bytecode; you can only use it through the `Class` object or a `Lookup` you got back;
+    - is a nestmate of, and shares access with, the class whose `Lookup` defined it (that's how a lambda reaches a private method in your class);
+    - can be **unloaded independently** once unreachable, even if its defining loader stays alive (unless created with the `STRONG` option). This is important for frameworks that generate many short-lived classes.
+
+    For a lambda, `javac` compiles the body into a private method of your class. The first time the `invokedynamic` runs, `LambdaMetafactory` spins a hidden class that implements the functional interface and calls that method.
+
+    Hidden classes replaced the internal `Unsafe.defineAnonymousClass`, which was removed in Java 17. Bytecode-generating libraries (Byte Buddy, cglib) may use hidden classes or normal class loaders depending on version.
+  followUps:
+    - Does a non-capturing lambda create a new object on every evaluation?
+  mistakes:
+    - Assuming every lambda produces a .class file in the JAR.
+  docs: https://openjdk.org/jeps/371
+  tags: [classloading, lambdas, hidden-classes]
+
+- id: classloader-deadlock
+  level: advanced
+  type: debug
+  question: Two custom class loaders delegate to each other for different packages (an OSGi-like setup). Under load the app hangs during class loading. Why, and what changed in Java 7 to address it?
+  short: "Older loaders lock the whole loader during loadClass. Thread 1 holds loader A and waits for B; thread 2 holds B and waits for A. A deadlock. Parallel-capable loaders (Java 7+) lock per class name instead; custom loaders must call registerAsParallelCapable."
+  answer: |
+    Before Java 7, `ClassLoader.loadClass` was effectively `synchronized` on the loader. With delegation that isn't a strict tree:
+    - Thread 1 loads a class through **A**, holding A's lock; A delegates to **B** for a dependency and needs B's lock.
+    - Thread 2 loads a class through **B**, holding B's lock; B delegates to **A** and needs A's lock.
+
+    A classic lock-ordering deadlock, inside class loading. The thread dump shows both threads `BLOCKED` in `loadClass`, each waiting on the other loader's monitor.
+
+    **Java 7** introduced **parallel-capable** class loaders. A loader that calls `ClassLoader.registerAsParallelCapable()` in its static initializer gets a lock **per class name** (`getClassLoadingLock(name)`) instead of one lock per loader, which removes this deadlock and lets threads load different classes in parallel. The built-in loaders and `URLClassLoader` are parallel capable.
+
+    For a custom loader:
+    - call `registerAsParallelCapable()` in a static initializer (it only works if the superclass is parallel capable too);
+    - synchronize on `getClassLoadingLock(name)`, not on `this`, in any `loadClass` override;
+    - keep delegation acyclic where you can.
+
+    ```java
+    public class ModuleLoader extends ClassLoader {
+        static { registerAsParallelCapable(); }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            synchronized (getClassLoadingLock(name)) {   // per-name lock
+                // findLoadedClass, delegate, findClass ...
+                return super.loadClass(name, resolve);
+            }
+        }
+    }
+    ```
+  followUps:
+    - Why must the parallel-capable superclass rule hold for registration to work?
+  mistakes:
+    - Overriding loadClass with `synchronized` on the method, which brings the deadlock back.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/ClassLoader.html#registerAsParallelCapable()
+  tags: [classloading, deadlock, concurrency]
+
+- id: classfile-api
+  level: advanced
+  type: concept
+  question: Why did Java 24 add a ClassFile API to the JDK when libraries like ASM already existed?
+  short: "Libraries such as ASM must be updated after each six-monthly JDK release to understand the new class file version, so frameworks broke on new JDKs. The JDK's own API (JEP 484) always matches its JDK, and the JDK now uses it internally instead of a bundled ASM."
+  answer: |
+    Many tools read and write bytecode: frameworks generating proxies, AOP weavers, agents, mocking libraries, the JDK itself (lambdas, reflection). For years most used **ASM**, and the JDK bundled its own internal copy.
+
+    The problem is timing. The class file format changes with every JDK release (a new version number at least, sometimes new attributes or constant pool entries). A library must be released **after** the JDK to support it, and every framework must then upgrade. That's why upgrading the JDK so often meant "wait for Spring, Mockito, Byte Buddy, JaCoCo to catch up", with errors like "Unsupported class file major version 65" or `VerifyError`.
+
+    The **ClassFile API** (`java.lang.classfile`, previews in JDK 22 and 23, final in **JDK 24** via JEP 484):
+    - ships with the JDK, so it always supports exactly that JDK's format;
+    - uses immutable models and builders, and can generate stack maps for you;
+    - is used inside the JDK, which removed its internal ASM copy.
+
+    Tools can move to it over time; ASM is still widely used and maintained.
+  code: |
+    byte[] bytes = ClassFile.of().build(ClassDesc.of("Hello"), cls -> cls
+        .withMethodBody("main", MethodTypeDesc.ofDescriptor("([Ljava/lang/String;)V"),
+            ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC, code -> code
+                .getstatic(ClassDesc.of("java.lang.System"), "out", ClassDesc.of("java.io.PrintStream"))
+                .ldc("Hello from generated bytecode")
+                .invokevirtual(ClassDesc.of("java.io.PrintStream"), "println",
+                        MethodTypeDesc.ofDescriptor("(Ljava/lang/String;)V"))
+                .return_()));
+  codeLang: java
+  followUps:
+    - "What does `Unsupported class file major version 69` from a build plugin tell you?"
+  mistakes:
+    - Thinking the ClassFile API is for application business code. It is for tools and frameworks.
+  docs: https://openjdk.org/jeps/484
+  tags: [bytecode, classfile-api, tooling]
+
+- id: graceful-shutdown-containers
+  level: advanced
+  type: scenario
+  question: On every Kubernetes rollout some requests fail, and the Spring Boot shutdown logs never appear. The Dockerfile has `CMD java -jar app.jar`. What is going on?
+  short: "Shell-form CMD runs /bin/sh -c as PID 1, and the shell doesn't forward SIGTERM to Java. Java never starts shutting down, Kubernetes sends SIGKILL after the grace period, and shutdown hooks never run. Use exec form, then make shutdown graceful."
+  answer: |
+    `CMD java -jar app.jar` (shell form) starts `/bin/sh -c "java -jar app.jar"`. The shell is PID 1 and Java is its child. On rollout Kubernetes sends **SIGTERM to PID 1**, and many shells don't pass it on. Java keeps running until the grace period ends (30 s by default), then everything gets **SIGKILL**: no shutdown hooks, no graceful shutdown, in-flight requests cut off, exit code 137.
+
+    **Fix the signal path**
+    - Exec form: `ENTRYPOINT ["java", "-jar", "app.jar"]`, so Java is PID 1 and gets the signal.
+    - If you need a script, end it with `exec java ...`.
+
+    **Then make shutdown graceful.** On SIGTERM the JVM runs its shutdown hooks; Spring Boot's hook closes the context.
+    - `server.shutdown=graceful` stops accepting new requests and waits for active ones (with `spring.lifecycle.timeout-per-shutdown-phase`).
+    - Endpoints and load balancers may still send traffic for a moment after SIGTERM; a short `preStop` sleep gives them time to remove the pod.
+    - Keep the total under `terminationGracePeriodSeconds`.
+
+    A normal stop then exits with 143 (128 + SIGTERM) after clean shutdown logs.
+  code: |
+    # Dockerfile
+    ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "-jar", "/app/app.jar"]
+
+    # application.yml
+    server:
+      shutdown: graceful
+    spring:
+      lifecycle:
+        timeout-per-shutdown-phase: 20s
+  codeLang: yaml
+  followUps:
+    - Why add a preStop sleep if the app already shuts down gracefully?
+    - What happens to shutdown hooks if the JVM receives SIGKILL? Or if a hook itself hangs?
+  mistakes:
+    - Raising terminationGracePeriodSeconds, which just makes every rollout slower.
+  docs: https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination
+  tags: [docker, kubernetes, shutdown, spring-boot]
