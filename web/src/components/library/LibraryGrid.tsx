@@ -13,7 +13,7 @@ export function LibraryGrid({ count }: { count: Map<string, number> }) {
     { href: "/map", label: "Prerequisite map", blurb: "Which topic to read before which, across all sections.", Icon: GitFork },
   ];
   return (
-    <ul className="section-grid stagger mt-8">
+    <ul className="section-grid stagger">
       {ENTRY_KINDS.map((k) => {
         const n = count.get(k) ?? 0;
         return (

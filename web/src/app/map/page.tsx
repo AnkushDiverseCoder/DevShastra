@@ -1,8 +1,10 @@
+import { GitFork } from "lucide-react";
 import type { Metadata } from "next";
 import Link from "next/link";
 
 import { Mermaid } from "@/components/mdx/Mermaid";
 import { StatusDot } from "@/components/progress/Progress";
+import { Breadcrumbs, EmptyState, PageHeader, Stat, StatStrip } from "@/components/ui";
 import { getPrerequisiteMap } from "@/lib/api";
 import type { MapNode } from "@/lib/types";
 
@@ -40,23 +42,34 @@ export default async function MapPage() {
   const sections = new Map<string, MapNode[]>();
   for (const n of nodes) sections.set(n.sectionSlug, [...(sections.get(n.sectionSlug) ?? []), n]);
 
+  const linked = new Set(edges.flatMap((e) => [e.from, e.to])).size;
+
   return (
-    <div className="container-ds py-10">
-      <nav className="breadcrumbs" aria-label="Breadcrumb">
-        <Link href="/">Home</Link> <span aria-hidden>›</span> <Link href="/library">Library</Link>{" "}
-        <span aria-hidden>›</span> <span>Prerequisite map</span>
-      </nav>
-      <h1 className="page-title mt-4">Prerequisite map</h1>
-      <p className="page-lead">
-        What to read before what. An arrow from A to B means: read A first. The dot shows your progress (saved in
-        this browser).
-      </p>
+    <>
+      <PageHeader
+        eyebrow={<Breadcrumbs items={[{ label: "Library", href: "/library" }, { label: "Prerequisite map" }]} />}
+        icon={
+          <span className="section-icon large reveal">
+            <GitFork size={26} aria-hidden />
+          </span>
+        }
+        title="Prerequisite map"
+        lead="What to read before what. An arrow from A to B means: read A first. The dot shows your progress (saved in this browser)."
+      />
+      {nodes.length > 0 ? (
+        <StatStrip label="Map in numbers">
+          <Stat label="Topics" value={nodes.length} foot={`in ${sections.size} ${sections.size === 1 ? "section" : "sections"}`} />
+          <Stat label="Links" value={edges.length} foot="read-this-first arrows" />
+          <Stat label="Connected" value={linked} rest={` / ${nodes.length}`} foot="topics with a prerequisite link" />
+        </StatStrip>
+      ) : null}
+      <div className="container-ds page-body">
       {nodes.length === 0 ? (
-        <p className="mt-8 text-muted">The map fills in as topics are published.</p>
+        <EmptyState icon={<GitFork size={26} className="text-[var(--primary)]" aria-hidden />} title="The map fills in as topics are published" />
       ) : (
         <>
           {edges.length > 0 ? (
-            <div className="panel mt-8 overflow-x-auto">
+            <div className="panel overflow-x-auto">
               <Mermaid chart={chart(nodes, edges)} />
             </div>
           ) : null}
@@ -88,6 +101,7 @@ export default async function MapPage() {
           </div>
         </>
       )}
-    </div>
+      </div>
+    </>
   );
 }

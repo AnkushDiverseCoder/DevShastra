@@ -1,4 +1,4 @@
-import { ArrowUpRight, ExternalLink, Printer } from "lucide-react";
+import { ArrowUpRight, ExternalLink, NotebookPen, Printer } from "lucide-react";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
@@ -7,10 +7,11 @@ import { Suspense } from "react";
 import { PrintButton } from "@/components/PrintButton";
 import { SectionIcon } from "@/components/SectionIcon";
 import { Skeleton } from "@/components/Skeleton";
-import { getEntry, getLibrary, getSitemap, PLACEHOLDER } from "@/lib/api";
+import { Breadcrumbs, EmptyState, PageHeader, Stat, StatStrip, UnderlineTabs } from "@/components/ui";
+import { getEntry, getLibrary, getLibraryKinds, getSitemap, PLACEHOLDER } from "@/lib/api";
 import { LIBRARIES } from "@/lib/labels";
 import { renderMdx } from "@/lib/mdx";
-import type { EntryKind, EntrySummary } from "@/lib/types";
+import { ENTRY_KINDS, type EntryKind, type EntrySummary } from "@/lib/types";
 
 /**
  * Shared pages for the four libraries (/compare, /errors, /internals, /breakdowns).
@@ -21,37 +22,52 @@ export function libraryMetadata(kind: EntryKind): Metadata {
   return { title: LIBRARIES[kind].label, description: LIBRARIES[kind].blurb };
 }
 
+/** Underline tabs that switch between the four libraries. */
+async function LibraryTabs({ active }: { active: EntryKind }) {
+  const kinds = await getLibraryKinds();
+  const count = new Map(kinds.map((k) => [k.kind, k.count]));
+  return (
+    <UnderlineTabs
+      label="Libraries"
+      active={`/${active}`}
+      tabs={ENTRY_KINDS.map((k) => ({ href: `/${k}`, label: LIBRARIES[k].label, count: count.get(k) ?? 0 }))}
+    />
+  );
+}
+
 export async function LibraryListPage({ kind }: { kind: EntryKind }) {
   const meta = LIBRARIES[kind];
   const list = await getLibrary(kind);
   const entries = list?.entries ?? [];
   return (
-    <div className="container-ds py-10">
-      <nav className="breadcrumbs" aria-label="Breadcrumb">
-        <Link href="/">Home</Link> <span aria-hidden>›</span> <Link href="/library">Library</Link>{" "}
-        <span aria-hidden>›</span> <span>{meta.label}</span>
-      </nav>
-      <header className="mt-4 flex items-start gap-4">
-        <span className="section-icon large">
-          <SectionIcon name={meta.icon} size={28} />
-        </span>
-        <div>
-          <h1 className="page-title">{meta.label}</h1>
-          <p className="page-lead">{meta.blurb}</p>
-        </div>
-      </header>
-      {entries.length === 0 ? (
-        <p className="mt-8 text-muted">{meta.empty}</p>
-      ) : (
-        <ul className="mt-8 grid gap-4 sm:grid-cols-2">
-          {entries.map((e) => (
-            <li key={e.slug}>
-              <EntryCard entry={e} />
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
+    <>
+      <PageHeader
+        eyebrow={<Breadcrumbs items={[{ label: "Library", href: "/library" }, { label: meta.label }]} />}
+        icon={
+          <span className="section-icon large reveal">
+            <SectionIcon name={meta.icon} size={26} />
+          </span>
+        }
+        title={meta.label}
+        lead={meta.blurb}
+        tabs={<LibraryTabs active={kind} />}
+      />
+      <div className="container-ds page-body">
+        {entries.length === 0 ? (
+          <EmptyState icon={<NotebookPen size={26} className="text-[var(--primary)]" aria-hidden />} title="Entries are being written">
+            {meta.empty}
+          </EmptyState>
+        ) : (
+          <ul className="grid gap-4 stagger sm:grid-cols-2">
+            {entries.map((e) => (
+              <li key={e.slug}>
+                <EntryCard entry={e} />
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </>
   );
 }
 
@@ -129,38 +145,53 @@ async function EntryView({ kind, params }: { kind: EntryKind; params: SlugParams
   const body = await renderMdx(entry.bodyMdx);
   const meta = LIBRARIES[kind];
 
+  const updated = new Date(entry.updatedAt).toLocaleDateString("en-IN", { dateStyle: "medium" });
+
   return (
-    <div className="container-ds py-10">
-      <nav className="breadcrumbs" aria-label="Breadcrumb">
-        <Link href="/">Home</Link> <span aria-hidden>›</span> <Link href="/library">Library</Link>{" "}
-        <span aria-hidden>›</span> <Link href={`/${kind}`}>{meta.label}</Link> <span aria-hidden>›</span>{" "}
-        <span>{entry.title}</span>
-      </nav>
-      <div className="topic-layout mt-6">
-        <article className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="badge badge-type">{meta.label}</span>
-            {entry.status === "DRAFT" ? <span className="badge badge-draft">Draft</span> : null}
-            {entry.tags.map((t) => (
-              <span key={t} className="chip">
-                #{t}
-              </span>
-            ))}
-          </div>
-          <h1 className="page-title mt-3">{entry.title}</h1>
-          <p className="page-lead">{entry.summary}</p>
-          <p className="mt-3 text-sm text-muted">
-            Updated {new Date(entry.updatedAt).toLocaleDateString("en-IN", { dateStyle: "medium" })}
-          </p>
-          <div className="prose-ds mt-8">{body}</div>
-        </article>
-        <aside className="topic-aside no-print" aria-label="Entry tools">
-          <div className="aside-block">
-            <h2 className="aside-title">Tools</h2>
-            <PrintButton>
-              <Printer size={15} aria-hidden /> Save as PDF
+    <>
+      <PageHeader
+        eyebrow={
+          <Breadcrumbs
+            items={[{ label: "Library", href: "/library" }, { label: meta.label, href: `/${kind}` }, { label: entry.title }]}
+          />
+        }
+        title={entry.title}
+        badge={entry.status === "DRAFT" ? <span className="badge badge-draft">Draft</span> : undefined}
+        lead={entry.summary}
+        actions={
+          <div className="flex items-center gap-2 no-print">
+            <PrintButton className="icon-btn">
+              <Printer size={18} aria-hidden />
+              <span className="sr-only">Save as PDF</span>
             </PrintButton>
           </div>
+        }
+      />
+
+      <StatStrip label="Entry details">
+        <Stat label="Type" value={meta.label} foot="fixed format for every entry" />
+        <Stat label="Official docs" value={entry.docs.length} foot="linked on the right" />
+        {entry.relatedTopics.length > 0 ? (
+          <Stat label="Related topics" value={entry.relatedTopics.length} foot="read these for the full picture" />
+        ) : null}
+        <Stat label="Updated" value={updated} />
+      </StatStrip>
+
+      <div className="container-ds page-body">
+      <div className="topic-layout">
+        <article className="min-w-0">
+          {entry.tags.length > 0 ? (
+            <div className="mb-6 flex flex-wrap items-center gap-1.5">
+              {entry.tags.map((t) => (
+                <span key={t} className="chip">
+                  #{t}
+                </span>
+              ))}
+            </div>
+          ) : null}
+          <div className="prose-ds">{body}</div>
+        </article>
+        <aside className="topic-aside no-print" aria-label="Entry tools">
           <div className="aside-block">
             <h2 className="aside-title">Official docs</h2>
             {entry.docs.map((d) => (
@@ -181,6 +212,7 @@ async function EntryView({ kind, params }: { kind: EntryKind; params: SlugParams
           ) : null}
         </aside>
       </div>
-    </div>
+      </div>
+    </>
   );
 }

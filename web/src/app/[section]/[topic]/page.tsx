@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowRight, ChevronRight, Download, ExternalLink, FileText, Printer } from "lucide-react";
+import { ArrowLeft, ArrowRight, Download, ExternalLink, FileText, Printer } from "lucide-react";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
@@ -9,7 +9,7 @@ import { StatusPicker } from "@/components/progress/Progress";
 import { Questions } from "@/components/questions/Questions";
 import { RelatedEntries } from "@/components/library/Library";
 import { Skeleton } from "@/components/Skeleton";
-import { ButtonLink, IconLink, PageHeader, SegmentBar, Stat, StatStrip, UnderlineTabs } from "@/components/ui";
+import { Breadcrumbs, ButtonLink, IconLink, PageHeader, SegmentBar, Stat, StatStrip, UnderlineTabs } from "@/components/ui";
 import { getQuestions, getSitemap, getTopic, PLACEHOLDER } from "@/lib/api";
 import { renderMdx } from "@/lib/mdx";
 
@@ -56,11 +56,7 @@ async function TopicView({ params }: Pick<Props, "params">) {
     <>
       <PageHeader
         eyebrow={
-          <nav className="breadcrumbs" aria-label="Breadcrumb">
-            <Link href="/">Dashboard</Link> <ChevronRight size={14} aria-hidden />
-            <Link href={`/${topic.sectionSlug}`}>{topic.sectionTitle}</Link> <ChevronRight size={14} aria-hidden />
-            <span>{topic.title}</span>
-          </nav>
+          <Breadcrumbs items={[{ label: topic.sectionTitle, href: `/${topic.sectionSlug}` }, { label: topic.title }]} />
         }
         title={topic.title}
         badge={topic.status === "DRAFT" ? <span className="badge badge-draft">Draft</span> : undefined}

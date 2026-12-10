@@ -1,4 +1,4 @@
-import { BookOpen, ChevronRight, NotebookPen } from "lucide-react";
+import { BookOpen, NotebookPen } from "lucide-react";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
@@ -8,7 +8,7 @@ import { ProgressBar, ProgressValue, StatusBadge } from "@/components/progress/P
 import { RelatedEntries } from "@/components/library/Library";
 import { SectionIcon } from "@/components/SectionIcon";
 import { Skeleton } from "@/components/Skeleton";
-import { ButtonLink, EmptyState, PageHeader, Stat, StatStrip, UnderlineTabs } from "@/components/ui";
+import { Breadcrumbs, ButtonLink, EmptyState, PageHeader, Stat, StatStrip, UnderlineTabs } from "@/components/ui";
 import { getSection, getSections, PLACEHOLDER } from "@/lib/api";
 
 export async function generateStaticParams() {
@@ -45,9 +45,7 @@ async function SectionView({ params }: Pick<PageProps<"/[section]">, "params">) 
     <>
       <PageHeader
         eyebrow={
-          <nav className="breadcrumbs" aria-label="Breadcrumb">
-            <Link href="/">Dashboard</Link> <ChevronRight size={14} aria-hidden /> <span>Section {section.position}</span>
-          </nav>
+          <Breadcrumbs items={[{ label: `Section ${section.position}` }]} />
         }
         icon={
           <span className="section-icon large reveal">

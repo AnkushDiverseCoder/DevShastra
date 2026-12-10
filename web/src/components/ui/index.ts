@@ -1,5 +1,6 @@
 export { AlertRow } from "./AlertRow";
 export { Badge, LevelBadge, StatusPill } from "./Badge";
+export { Breadcrumbs, type Crumb } from "./Breadcrumbs";
 export { Button, ButtonLink } from "./Button";
 export { Card, CardHeader } from "./Card";
 export { cn } from "./cn";

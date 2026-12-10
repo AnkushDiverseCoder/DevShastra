@@ -1,11 +1,11 @@
 import { ArrowLeft, Printer } from "lucide-react";
 import type { Metadata } from "next";
-import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
 
 import { PrintButton } from "@/components/PrintButton";
 import { Skeleton } from "@/components/Skeleton";
+import { Breadcrumbs, ButtonLink, PageHeader } from "@/components/ui";
 import { getCheatsheet, getSitemap, PLACEHOLDER } from "@/lib/api";
 import { SITE } from "@/lib/labels";
 import { renderMdx } from "@/lib/mdx";
@@ -40,17 +40,38 @@ async function CheatsheetView({ params }: Pick<Props, "params">) {
   if (!sheet) notFound();
   const body = await renderMdx(sheet.cheatsheetMdx);
 
+  const topicHref = `/${sheet.sectionSlug}/${sheet.slug}`;
+
   return (
-    <div className="container-ds cheatsheet-page py-8">
-      <div className="no-print mb-6 flex flex-wrap items-center justify-between gap-3">
-        <Link href={`/${sheet.sectionSlug}/${sheet.slug}`} className="btn-ghost">
-          <ArrowLeft size={14} aria-hidden /> Back to the topic
-        </Link>
-        <PrintButton className="btn-secondary">
-          <Printer size={14} aria-hidden /> Save as PDF
-        </PrintButton>
+    <>
+      <div className="no-print">
+        <PageHeader
+          eyebrow={
+            <Breadcrumbs
+              items={[
+                { label: sheet.sectionTitle, href: `/${sheet.sectionSlug}` },
+                { label: sheet.title, href: topicHref },
+                { label: "Cheat sheet" },
+              ]}
+            />
+          }
+          title={`${sheet.title} cheat sheet`}
+          lead="The whole topic on one page, for revision before an interview. Save it as a PDF to print or keep offline."
+          actions={
+            <>
+              <ButtonLink href={topicHref} variant="secondary" icon={<ArrowLeft size={17} aria-hidden />}>
+                Back to the topic
+              </ButtonLink>
+              <PrintButton className="btn-dark">
+                <Printer size={17} aria-hidden /> Save as PDF
+              </PrintButton>
+            </>
+          }
+        />
       </div>
-      <header className="sheet-header">
+    <div className="container-ds cheatsheet-page page-body">
+      {/* Shown only when printing: the branded header of the PDF. */}
+      <header className="sheet-header print-only">
         <p className="sheet-kicker">
           {sheet.sectionTitle} · Cheat sheet
         </p>
@@ -74,5 +95,6 @@ async function CheatsheetView({ params }: Pick<Props, "params">) {
         </footer>
       ) : null}
     </div>
+    </>
   );
 }

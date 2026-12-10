@@ -5,6 +5,7 @@ import { notFound } from "next/navigation";
 import { Suspense } from "react";
 
 import { Skeleton } from "@/components/Skeleton";
+import { Breadcrumbs, PageHeader, Stat, StatStrip } from "@/components/ui";
 import { getProject, getSitemap, PLACEHOLDER } from "@/lib/api";
 import { renderMdx } from "@/lib/mdx";
 
@@ -40,47 +41,70 @@ async function ProjectView({ params }: Pick<Props, "params">) {
   if (!project) notFound();
   const readme = await renderMdx(project.readmeMdx);
 
+  const isTemplate = project.kind === "TEMPLATE";
+  const LEVEL: Record<string, string> = { MEDIUM: "Medium", HARD: "Hard", ADVANCED: "Advanced" };
+
   return (
-    <div className="container-ds py-10">
-      <nav className="breadcrumbs" aria-label="Breadcrumb">
-        <Link href="/">Home</Link> <span aria-hidden>›</span> {project.kind === "TEMPLATE" ? (
-          <Link href="/templates">Starter templates</Link>
-        ) : (
-          <Link href="/projects">Projects</Link>
-        )}{" "}
-        <span aria-hidden>›</span> <span>{project.title}</span>
-      </nav>
-      <div className="topic-layout mt-6">
+    <>
+      <PageHeader
+        eyebrow={
+          <Breadcrumbs
+            items={[
+              ...(isTemplate
+                ? [{ label: "Library", href: "/library" }, { label: "Starter templates", href: "/templates" }]
+                : [{ label: "Projects", href: "/projects" }]),
+              { label: project.title },
+            ]}
+          />
+        }
+        title={project.title}
+        badge={project.status === "DRAFT" ? <span className="badge badge-draft">Draft</span> : undefined}
+        lead={project.summary}
+        actions={
+          project.codeSizeBytes > 0 ? (
+            <a href={`/api/download/project/${project.slug}`} className="btn-dark no-print" download>
+              <Download size={17} aria-hidden /> Download ZIP
+            </a>
+          ) : null
+        }
+      />
+
+      <StatStrip label="Project details">
+        <Stat label="Level" value={LEVEL[project.level] ?? project.level} foot={isTemplate ? "starting point" : "build it yourself first"} />
+        <Stat
+          label="Source code"
+          value={project.codeSizeBytes > 0 ? formatSize(project.codeSizeBytes) : "Soon"}
+          foot={project.codeSizeBytes > 0 ? "ZIP, MIT licence" : "being prepared"}
+        />
+        <Stat label="Stack" value={project.stack.length} foot={project.stack.slice(0, 3).join(" · ")} />
+        {project.relatedTopics.length > 0 ? (
+          <Stat label="Related topics" value={project.relatedTopics.length} foot="read these first" />
+        ) : null}
+      </StatStrip>
+
+      <div className="container-ds page-body">
+      <div className="topic-layout">
         <article className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className={`badge badge-${project.level.toLowerCase()}`}>{project.level.toLowerCase()}</span>
-            {project.status === "DRAFT" ? <span className="badge badge-draft">Draft</span> : null}
-            {project.tags.map((t) => (
-              <span key={t} className="chip">
-                #{t}
-              </span>
-            ))}
-          </div>
-          <h1 className="page-title mt-3">{project.title}</h1>
-          <p className="page-lead">{project.summary}</p>
+          {project.tags.length > 0 ? (
+            <div className="mb-5 flex flex-wrap items-center gap-1.5">
+              {project.tags.map((t) => (
+                <span key={t} className="chip">
+                  #{t}
+                </span>
+              ))}
+            </div>
+          ) : null}
           {project.scaleTarget ? (
-            <p className="scale-target mt-4">
-              <Gauge size={16} aria-hidden /> <span>{project.scaleTarget}</span>
+            <p className="scale-target mb-8">
+              <Gauge size={16} aria-hidden />{" "}
+              <span>
+                <strong>Design target:</strong> {project.scaleTarget}
+              </span>
             </p>
           ) : null}
-          <div className="prose-ds mt-8">{readme}</div>
+          <div className="prose-ds">{readme}</div>
         </article>
         <aside className="topic-aside" aria-label="Project tools">
-          <div className="aside-block">
-            <h2 className="aside-title">Source code</h2>
-            {project.codeSizeBytes > 0 ? (
-              <a href={`/api/download/project/${project.slug}`} className="btn-primary w-full justify-center" download>
-                <Download size={16} aria-hidden /> Download ZIP ({formatSize(project.codeSizeBytes)})
-              </a>
-            ) : (
-              <p className="text-sm text-muted">Code is being prepared.</p>
-            )}
-          </div>
           <div className="aside-block">
             <h2 className="aside-title">Stack</h2>
             <div className="flex flex-wrap gap-1.5">
@@ -103,6 +127,7 @@ async function ProjectView({ params }: Pick<Props, "params">) {
           ) : null}
         </aside>
       </div>
-    </div>
+      </div>
+    </>
   );
 }

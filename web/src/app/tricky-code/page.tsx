@@ -1,7 +1,9 @@
+import { Code2 } from "lucide-react";
 import type { Metadata } from "next";
 import Link from "next/link";
 
 import { QuestionCard } from "@/components/questions/Questions";
+import { Breadcrumbs, EmptyState, PageHeader, Stat, StatStrip, UnderlineTabs } from "@/components/ui";
 import { getTrickyCode } from "@/lib/api";
 import type { TrickyQuestion } from "@/lib/types";
 
@@ -17,24 +19,41 @@ export default async function TrickyCodePage() {
     const key = `${q.sectionSlug}/${q.topicSlug}`;
     groups.set(key, [...(groups.get(key) ?? []), q]);
   }
+  const sectionsCount = new Set(all.map((q) => q.sectionSlug)).size;
+  const tabs = [...groups.entries()].map(([key, items]) => ({
+    href: `#t-${key.replace("/", "-")}`,
+    label: items[0].topicTitle,
+    count: items.length,
+  }));
+
   return (
-    <div className="container-ds py-10">
-      <nav className="breadcrumbs" aria-label="Breadcrumb">
-        <Link href="/">Home</Link> <span aria-hidden>›</span> <Link href="/library">Library</Link>{" "}
-        <span aria-hidden>›</span> <span>Tricky code</span>
-      </nav>
-      <h1 className="page-title mt-4">Tricky code</h1>
-      <p className="page-lead">
-        Read the code, decide what it prints, then open the answer. Every output question from every topic, grouped
-        by topic. {all.length > 0 ? `${all.length} puzzles so far.` : null}
-      </p>
+    <>
+      <PageHeader
+        eyebrow={<Breadcrumbs items={[{ label: "Library", href: "/library" }, { label: "Tricky code" }]} />}
+        icon={
+          <span className="section-icon large reveal">
+            <Code2 size={26} aria-hidden />
+          </span>
+        }
+        title="Tricky code"
+        lead="Read the code, decide what it prints, then open the answer. Every output question from every topic, grouped by topic."
+        tabs={tabs.length > 1 ? <UnderlineTabs label="Topics" tabs={tabs} active={tabs[0].href} /> : undefined}
+      />
+      {all.length > 0 ? (
+        <StatStrip label="Puzzles in numbers">
+          <Stat label="Puzzles" value={all.length} foot="each with a full explanation" />
+          <Stat label="Topics" value={groups.size} foot={`from ${sectionsCount} ${sectionsCount === 1 ? "section" : "sections"}`} />
+          <Stat label="Sources" value="Official" foot="every answer links to the docs" />
+        </StatStrip>
+      ) : null}
+      <div className="container-ds page-body">
       {all.length === 0 ? (
-        <p className="mt-8 text-muted">Puzzles appear here as topics are published.</p>
+        <EmptyState icon={<Code2 size={26} className="text-[var(--primary)]" aria-hidden />} title="Puzzles appear here as topics are published" />
       ) : (
-        [...groups.entries()].map(([key, items]) => (
-          <section key={key} className="mt-12 min-w-0" aria-labelledby={`t-${key.replace("/", "-")}`}>
+        [...groups.entries()].map(([key, items], gi) => (
+          <section key={key} className={`min-w-0 ${gi > 0 ? "mt-12" : ""}`} aria-labelledby={`t-${key.replace("/", "-")}`}>
             <p className="section-number">{items[0].sectionTitle}</p>
-            <h2 id={`t-${key.replace("/", "-")}`} className="section-heading">
+            <h2 id={`t-${key.replace("/", "-")}`} className="section-heading scroll-mt-28">
               <Link href={`/${key}`}>{items[0].topicTitle}</Link>
             </h2>
             <div className="q-list">
@@ -45,6 +64,7 @@ export default async function TrickyCodePage() {
           </section>
         ))
       )}
-    </div>
+      </div>
+    </>
   );
 }

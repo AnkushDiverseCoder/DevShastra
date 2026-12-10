@@ -1,7 +1,8 @@
+import { LayoutTemplate, NotebookPen } from "lucide-react";
 import type { Metadata } from "next";
-import Link from "next/link";
 
 import { ProjectGrid } from "@/components/ProjectGrid";
+import { Breadcrumbs, EmptyState, PageHeader, Stat, StatStrip } from "@/components/ui";
 import { getProjects } from "@/lib/api";
 
 export const metadata: Metadata = {
@@ -12,24 +13,35 @@ export const metadata: Metadata = {
 
 export default async function TemplatesPage() {
   const templates = (await getProjects()).filter((p) => p.kind === "TEMPLATE");
+  const withCode = templates.filter((p) => p.hasCode).length;
   return (
-    <div className="container-ds py-10">
-      <nav className="breadcrumbs" aria-label="Breadcrumb">
-        <Link href="/">Home</Link> <span aria-hidden>›</span> <Link href="/library">Library</Link>{" "}
-        <span aria-hidden>›</span> <span>Starter templates</span>
-      </nav>
-      <h1 className="page-title mt-4">Starter templates</h1>
-      <p className="page-lead">
-        Skeletons to start a real app from: project layout, config per environment, security, logging, health checks,
-        Docker and CI already set up. Download, rename, build your feature.
-      </p>
-      {templates.length === 0 ? (
-        <p className="mt-8 text-muted">
-          Templates are being prepared: Spring Boot + Next.js, Next.js with API routes, and Next.js + Express.
-        </p>
-      ) : (
-        <ProjectGrid projects={templates} />
-      )}
-    </div>
+    <>
+      <PageHeader
+        eyebrow={<Breadcrumbs items={[{ label: "Library", href: "/library" }, { label: "Starter templates" }]} />}
+        icon={
+          <span className="section-icon large reveal">
+            <LayoutTemplate size={26} aria-hidden />
+          </span>
+        }
+        title="Starter templates"
+        lead="Skeletons to start a real app from: project layout, config per environment, security, logging, health checks, Docker and CI already set up. Download, rename, build your feature."
+      />
+      {templates.length > 0 ? (
+        <StatStrip label="Templates in numbers">
+          <Stat label="Templates" value={templates.length} foot="pick the stack you need" />
+          <Stat label="Ready to download" value={withCode} rest={` / ${templates.length}`} foot="ZIP with the full source" />
+          <Stat label="Licence" value="MIT" foot="use them in any project" />
+        </StatStrip>
+      ) : null}
+      <div className="container-ds page-body">
+        {templates.length === 0 ? (
+          <EmptyState icon={<NotebookPen size={26} className="text-[var(--primary)]" aria-hidden />} title="Templates are being prepared">
+            Spring Boot + Next.js, Next.js with API routes, and Next.js + Express.
+          </EmptyState>
+        ) : (
+          <ProjectGrid projects={templates} />
+        )}
+      </div>
+    </>
   );
 }

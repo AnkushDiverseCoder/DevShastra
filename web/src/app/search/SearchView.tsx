@@ -56,7 +56,7 @@ export function SearchView() {
   }, [query, router]);
 
   return (
-    <div className="mt-6">
+    <div>
       <input
         type="search"
         autoFocus

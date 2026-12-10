@@ -5,7 +5,7 @@ import type { ProjectSummary } from "@/lib/types";
 
 export function ProjectGrid({ projects }: { projects: ProjectSummary[] }) {
   return (
-      <ul className="stagger mt-8 grid gap-4 sm:grid-cols-2">
+      <ul className="stagger grid gap-4 sm:grid-cols-2">
         {projects.map((p) => (
           <li key={p.slug}>
             <Link href={`/projects/${p.slug}`} className="project-card shine h-full" prefetch>
