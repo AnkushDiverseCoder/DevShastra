@@ -36,6 +36,7 @@ DEVSHASTRA_ADMIN_PASSWORD=<at least 12 characters>
 DEVSHASTRA_JWT_SECRET=<openssl rand -base64 48>
 REVALIDATE_SECRET=<openssl rand -base64 48>
 WEB_INTERNAL_URL=http://localhost:3000
+SITE_URL=http://localhost:3000
 SHOW_DRAFTS=true
 ```
 
@@ -57,7 +58,7 @@ cd api && ./mvnw spring-boot:run
 cd web && npm install && npm run dev
 ```
 
-Open http://localhost:3000, and http://localhost:3000/admin for the admin console.
+Open http://localhost:3000, and http://localhost:3000/admin for the admin console. Use `localhost`, not `127.0.0.1`: browsers only allow passkeys on HTTPS sites and on `localhost`.
 
 With Docker instead: copy `.env.example` to `.env`, fill it in, and run `docker compose up --build`.
 

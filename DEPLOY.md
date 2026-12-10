@@ -52,8 +52,11 @@ DEVSHASTRA_ADMIN_PASSWORD=<admin password>
 DEVSHASTRA_JWT_SECRET=<secret>
 REVALIDATE_SECRET=<secret shared with web>
 WEB_INTERNAL_URL=http://<web app name>:3000
+SITE_URL=https://<your domain>
 SHOW_DRAFTS=false
 ```
+
+`SITE_URL` must be the exact public address (scheme and host, no path). Admin passkeys are tied to that host name: if the domain changes later, passkeys saved for the old one stop working and you add new ones (the password still works).
 
 `<web app name>` is the **App Name** Dokploy shows on the web application's General tab (for example `devshastra-web-x1y2z3`). Create the web application first if you want to copy it, or fill it in afterwards and redeploy the API.
 
@@ -92,6 +95,7 @@ The image is built without the API (Dokploy builds cannot reach it), so on start
 
 - `https://<your domain>/` shows the 12 sections.
 - `https://<your domain>/admin` → sign in with the admin username and password.
+- Admin → **Passkeys** → *Add passkey*. Next time, use *Sign in with a passkey*. A Windows Hello PIN, Google Password Manager, iCloud Keychain, a phone or a security key all work; no camera or fingerprint reader is needed.
 - Edit a section's tagline, save, and reload the home page: the change is there.
 
 ## Day-to-day

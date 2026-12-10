@@ -17,7 +17,7 @@ public record DevShastraProperties(Content content, @Name("public") Public publi
     public record Admin(String username, String password, String jwtSecret, Duration tokenTtl) {
     }
 
-    public record Web(String internalUrl, String revalidateSecret) {
+    public record Web(String internalUrl, String revalidateSecret, String siteUrl) {
     }
 
     public DevShastraProperties {

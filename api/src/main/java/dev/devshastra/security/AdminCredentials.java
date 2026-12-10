@@ -39,6 +39,16 @@ public class AdminCredentials {
         }
     }
 
+    /** The configured admin username. */
+    public String username() {
+        return username;
+    }
+
+    /** False when no admin password is configured: the admin console is then disabled entirely. */
+    public boolean isEnabled() {
+        return passwordHash != null;
+    }
+
     public boolean matches(String user, String password) {
         if (passwordHash == null) {
             return false;

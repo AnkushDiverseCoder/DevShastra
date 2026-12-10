@@ -1,11 +1,12 @@
 "use client";
 
-import { FolderKanban, Gauge, Layers, Library, LogOut, Package, Wrench } from "lucide-react";
+import { FolderKanban, Gauge, KeyRound, Layers, Library, LogOut, Package, Wrench } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { type FormEvent, type ReactNode, useEffect, useState, useSyncExternalStore } from "react";
 
 import { api, ApiError, loadSession, type Session, saveSession } from "./client";
+import { passkeyErrorMessage, passkeysSupported, signInWithPasskey } from "./passkeys";
 import { ToastProvider } from "./ui";
 
 function subscribe(cb: () => void) {
@@ -32,6 +33,7 @@ const NAV = [
   { href: "/admin/library", label: "Library", icon: Library },
   { href: "/admin/projects", label: "Projects & templates", icon: Package },
   { href: "/admin/content", label: "Import / export", icon: Wrench },
+  { href: "/admin/passkeys", label: "Passkeys", icon: KeyRound },
 ];
 
 export function AdminShell({ children }: { children: ReactNode }) {
@@ -82,12 +84,35 @@ export function AdminShell({ children }: { children: ReactNode }) {
 
 function Login() {
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<"password" | "passkey" | null>(null);
+  const canPasskey = useSyncExternalStore(
+    () => () => {},
+    passkeysSupported,
+    () => false,
+  );
+
+  async function passkey() {
+    setBusy("passkey");
+    setError(null);
+    try {
+      saveSession(await signInWithPasskey());
+    } catch (err) {
+      setError(
+        err instanceof ApiError && err.status === 429
+          ? "Too many failed attempts. Wait 15 minutes and try again."
+          : err instanceof ApiError && err.status === 401
+            ? "That passkey was not accepted. It may have been removed, or it belongs to another site."
+            : passkeyErrorMessage(err, "sign in"),
+      );
+    } finally {
+      setBusy(null);
+    }
+  }
 
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const form = new FormData(e.currentTarget);
-    setBusy(true);
+    setBusy("password");
     setError(null);
     try {
       const s = await api<Session>("/auth/login", {
@@ -105,7 +130,7 @@ function Login() {
               : "Sign-in failed.",
       );
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   }
 
@@ -126,9 +151,28 @@ function Login() {
             {error}
           </p>
         ) : null}
-        <button className="btn-primary w-full justify-center" disabled={busy}>
-          {busy ? "Signing in…" : "Sign in"}
+        <button className="btn-primary w-full justify-center" disabled={busy !== null}>
+          {busy === "password" ? "Signing in…" : "Sign in"}
         </button>
+        {canPasskey ? (
+          <>
+            <div className="login-or" aria-hidden>
+              <span>or</span>
+            </div>
+            <button
+              type="button"
+              className="btn-ghost w-full justify-center border border-[var(--border)]"
+              onClick={passkey}
+              disabled={busy !== null}
+            >
+              <KeyRound size={16} aria-hidden /> {busy === "passkey" ? "Waiting for your passkey…" : "Sign in with a passkey"}
+            </button>
+            <p className="text-xs text-muted">
+              Works with a Windows Hello PIN, Google Password Manager, iCloud Keychain, your phone, or a security key.
+              No camera or fingerprint reader needed. Add one under Passkeys after signing in.
+            </p>
+          </>
+        ) : null}
       </form>
     </div>
   );

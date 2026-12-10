@@ -56,7 +56,7 @@ export async function api<T = unknown>(
     cache: "no-store",
   });
 
-  if (res.status === 401 && !path.startsWith("/auth/login")) {
+  if (res.status === 401 && !path.startsWith("/auth/")) {
     saveSession(null);
     throw new ApiError(401, "Your session ended. Sign in again.");
   }
