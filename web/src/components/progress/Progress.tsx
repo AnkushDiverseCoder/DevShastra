@@ -3,41 +3,66 @@
 import { CheckCircle2, Circle, CircleDot, Download, Upload } from "lucide-react";
 import { useRef, useState } from "react";
 
+import { StatusPill } from "@/components/ui/Badge";
+import { Meter } from "@/components/ui/Meter";
+
 import { countCompleted, exportProgress, importProgress, setStatus, type Status, useProgress } from "./store";
 
-/** A progress bar for a set of topic keys ("section/topic"). */
-export function ProgressBar({ keys, label }: { keys: string[]; label?: string }) {
+/** Progress for a set of topic keys ("section/topic"), drawn as a tick meter. */
+export function ProgressBar({ keys, label, ticks = 40 }: { keys: string[]; label?: string; ticks?: number }) {
   const progress = useProgress();
-  const { completed, inProgress } = countCompleted(progress, keys);
+  const { completed } = countCompleted(progress, keys);
   const total = keys.length;
-  const done = total === 0 ? 0 : Math.round((completed / total) * 100);
-  const started = total === 0 ? 0 : Math.round(((completed + inProgress) / total) * 100);
   return (
-    <div className="progress" aria-label={label ?? "Progress"}>
+    <div className="progress">
       <div className="progress-head">
         <span>{label ?? "Your progress"}</span>
         <span className="tabular-nums">
-          {progress ? `${completed}/${total} completed` : `0/${total} completed`}
+          <strong>{completed}</strong> / {total} completed
         </span>
       </div>
-      <div
-        className="progress-track"
-        role="progressbar"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={done}
-      >
-        <div className="progress-started" style={{ width: `${started}%` }} />
-        <div className="progress-done" style={{ width: `${done}%` }} />
+      <Meter value={completed} max={Math.max(total, 1)} ticks={ticks} label={label ?? "Your progress"} />
+    </div>
+  );
+}
+
+/** Compact meter for table rows: completed share of the given topics, with the percentage. */
+export function ProgressMeter({ keys, label, ticks = 22 }: { keys: string[]; label: string; ticks?: number }) {
+  const progress = useProgress();
+  const { completed } = countCompleted(progress, keys);
+  const pct = keys.length === 0 ? 0 : Math.round((completed / keys.length) * 100);
+  return (
+    <div className="flex items-center gap-3">
+      <span className="w-11 flex-none text-sm text-muted tabular-nums">({pct}%)</span>
+      <div className="min-w-[7rem] flex-1">
+        <Meter value={completed} max={Math.max(keys.length, 1)} ticks={ticks} label={label} />
       </div>
     </div>
   );
 }
 
+/** Big two-tone number: completed topics out of the total, e.g. "3 / 30". */
+export function ProgressValue({ keys }: { keys: string[] }) {
+  const progress = useProgress();
+  const { completed, inProgress } = countCompleted(progress, keys);
+  return (
+    <>
+      <p className="stat-value">
+        {completed}
+        <span className="rest"> / {keys.length}</span>
+      </p>
+      <p className="stat-foot">
+        <span>topics completed</span>
+        {inProgress > 0 ? <span className="trend">{inProgress} in progress</span> : null}
+      </p>
+    </>
+  );
+}
+
 const OPTIONS: Array<{ value: Status | "not-started"; label: string }> = [
-  { value: "not-started", label: "Not started" },
-  { value: "in-progress", label: "In progress" },
-  { value: "completed", label: "Completed" },
+  { value: "not-started", label: "To do" },
+  { value: "in-progress", label: "Reading" },
+  { value: "completed", label: "Done" },
 ];
 
 /** Lets the reader mark a topic. */
@@ -124,4 +149,13 @@ export function ProgressTransfer() {
       {message ? <span className="text-muted">{message}</span> : null}
     </div>
   );
+}
+
+/** Status as a tinted pill for tables: "● Completed", "● In progress", "● Not started". */
+export function StatusBadge({ topicKey }: { topicKey: string }) {
+  const progress = useProgress();
+  const status = progress?.[topicKey];
+  if (status === "completed") return <StatusPill>Completed</StatusPill>;
+  if (status === "in-progress") return <StatusPill tone="amber" live>In progress</StatusPill>;
+  return <StatusPill tone="muted">Not started</StatusPill>;
 }

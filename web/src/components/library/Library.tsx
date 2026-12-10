@@ -1,4 +1,4 @@
-import { ExternalLink, Printer } from "lucide-react";
+import { ArrowUpRight, ExternalLink, Printer } from "lucide-react";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
@@ -57,7 +57,7 @@ export async function LibraryListPage({ kind }: { kind: EntryKind }) {
 
 export function EntryCard({ entry, showKind = false }: { entry: EntrySummary; showKind?: boolean }) {
   return (
-    <Link href={`/${entry.kind}/${entry.slug}`} className="project-card h-full" prefetch>
+    <Link href={`/${entry.kind}/${entry.slug}`} className="project-card shine h-full" prefetch>
       {showKind || entry.status === "DRAFT" ? (
         <span className="flex flex-wrap items-center gap-2">
           {showKind ? <span className="badge badge-type">{LIBRARIES[entry.kind].label}</span> : null}
@@ -66,15 +66,16 @@ export function EntryCard({ entry, showKind = false }: { entry: EntrySummary; sh
       ) : null}
       <span className="project-title">{entry.title}</span>
       <span className="text-sm text-muted">{entry.summary}</span>
-      {entry.tags.length > 0 ? (
-        <span className="mt-auto flex flex-wrap gap-1.5 pt-3">
+      <span className="card-foot">
+        <span className="flex flex-wrap gap-1.5">
           {entry.tags.map((t) => (
             <span key={t} className="chip">
               #{t}
             </span>
           ))}
         </span>
-      ) : null}
+        <span className="go" aria-hidden><ArrowUpRight size={16} /></span>
+      </span>
     </Link>
   );
 }

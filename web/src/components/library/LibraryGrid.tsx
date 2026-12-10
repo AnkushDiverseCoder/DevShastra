@@ -1,4 +1,4 @@
-import { Code2, GitFork, LayoutTemplate, PlayCircle } from "lucide-react";
+import { ArrowUpRight, Code2, GitFork, LayoutTemplate, PlayCircle } from "lucide-react";
 import Link from "next/link";
 
 import { SectionIcon } from "@/components/SectionIcon";
@@ -13,7 +13,7 @@ export function LibraryGrid({ count }: { count: Map<string, number> }) {
     { href: "/map", label: "Prerequisite map", blurb: "Which topic to read before which, across all sections.", Icon: GitFork },
   ];
   return (
-    <ul className="section-grid mt-8">
+    <ul className="section-grid stagger mt-8">
       {ENTRY_KINDS.map((k) => {
         const n = count.get(k) ?? 0;
         return (
@@ -26,14 +26,15 @@ export function LibraryGrid({ count }: { count: Map<string, number> }) {
                 <h3 className="section-title">{LIBRARIES[k].label}</h3>
               </div>
               <p className="section-tagline">{LIBRARIES[k].blurb}</p>
-              <div className="mt-auto pt-4">
+              <div className="card-foot">
                 {n > 0 ? (
-                  <span className="text-sm text-muted">
+                  <span>
                     {n} {n === 1 ? "entry" : "entries"}
                   </span>
                 ) : (
                   <span className="badge badge-soon">Coming soon</span>
                 )}
+                <span className="go" aria-hidden><ArrowUpRight size={16} /></span>
               </div>
             </Link>
           </li>
@@ -49,6 +50,10 @@ export function LibraryGrid({ count }: { count: Map<string, number> }) {
               <h3 className="section-title">{label}</h3>
             </div>
             <p className="section-tagline">{blurb}</p>
+            <div className="card-foot">
+              <span>Open</span>
+              <span className="go" aria-hidden><ArrowUpRight size={16} /></span>
+            </div>
           </Link>
         </li>
       ))}

@@ -40,7 +40,10 @@ export async function QuestionCard({ q, number }: { q: Question; number: number 
       {/* Code shown with the question for output, debug and code questions; with the answer otherwise. */}
       {code && (q.type === "OUTPUT" || q.type === "DEBUG") ? <div className="prose-ds">{code}</div> : null}
       <details className="q-answer">
-        <summary>Show answer</summary>
+        <summary>
+          <span className="when-closed">Show answer</span>
+          <span className="when-open">Hide answer</span>
+        </summary>
         <div className="q-short prose-ds">{short}</div>
         <div className="prose-ds">{answer}</div>
         {code && q.type !== "OUTPUT" && q.type !== "DEBUG" ? <div className="prose-ds">{code}</div> : null}

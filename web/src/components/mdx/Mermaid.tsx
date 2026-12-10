@@ -24,11 +24,39 @@ export function Mermaid({ chart }: { chart: string }) {
     async function draw() {
       try {
         const mermaid = (await import("mermaid")).default;
+        // Colours come from the site's theme tokens, so diagrams match light and dark mode.
+        const css = getComputedStyle(document.documentElement);
+        const v = (name: string) => css.getPropertyValue(name).trim();
         mermaid.initialize({
           startOnLoad: false,
           securityLevel: "strict",
-          theme: isDark() ? "dark" : "neutral",
+          theme: "base",
+          darkMode: isDark(),
           fontFamily: "inherit",
+          themeVariables: {
+            fontSize: "15px",
+            background: v("--bg-elev"),
+            primaryColor: v("--primary-soft"),
+            primaryBorderColor: v("--primary-2"),
+            primaryTextColor: v("--fg"),
+            secondaryColor: v("--green-soft"),
+            secondaryBorderColor: v("--green"),
+            tertiaryColor: v("--band"),
+            tertiaryBorderColor: v("--border-strong"),
+            lineColor: v("--muted"),
+            textColor: v("--fg"),
+            edgeLabelBackground: v("--bg-elev"),
+            clusterBkg: v("--band"),
+            clusterBorder: v("--border-strong"),
+            actorBkg: v("--primary-soft"),
+            actorBorder: v("--primary-2"),
+            actorTextColor: v("--fg"),
+            signalColor: v("--muted"),
+            signalTextColor: v("--fg"),
+            noteBkgColor: v("--amber-soft"),
+            noteBorderColor: v("--amber"),
+            noteTextColor: v("--fg"),
+          },
         });
         const { svg } = await mermaid.render(`${id}-${isDark() ? "d" : "l"}`, chart);
         if (!cancelled && el) el.innerHTML = svg;

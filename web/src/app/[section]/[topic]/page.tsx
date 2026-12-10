@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowRight, Download, ExternalLink, FileText, Printer } from "lucide-react";
+import { ArrowLeft, ArrowRight, ChevronRight, Download, ExternalLink, FileText, Printer } from "lucide-react";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
@@ -9,6 +9,7 @@ import { StatusPicker } from "@/components/progress/Progress";
 import { Questions } from "@/components/questions/Questions";
 import { RelatedEntries } from "@/components/library/Library";
 import { Skeleton } from "@/components/Skeleton";
+import { ButtonLink, IconLink, PageHeader, SegmentBar, Stat, StatStrip, UnderlineTabs } from "@/components/ui";
 import { getQuestions, getSitemap, getTopic, PLACEHOLDER } from "@/lib/api";
 import { renderMdx } from "@/lib/mdx";
 
@@ -44,37 +45,73 @@ async function TopicView({ params }: Pick<Props, "params">) {
   const key = `${topic.sectionSlug}/${topic.slug}`;
   const c = topic.questionCounts;
 
+  const tabs = [
+    { href: "#lesson", label: "Lesson" },
+    { href: "#questions", label: "Questions", count: c.total },
+    ...(topic.projects.length > 0 ? [{ href: "#projects-title", label: "Mini projects", count: topic.projects.length }] : []),
+    ...(topic.library.length > 0 ? [{ href: "#library-title", label: "See also", count: topic.library.length }] : []),
+  ];
+
   return (
-    <div className="container-ds py-10">
-      <nav className="breadcrumbs" aria-label="Breadcrumb">
-        <Link href="/">Home</Link> <span aria-hidden>›</span>{" "}
-        <Link href={`/${topic.sectionSlug}`}>{topic.sectionTitle}</Link> <span aria-hidden>›</span>{" "}
-        <span>{topic.title}</span>
-      </nav>
+    <>
+      <PageHeader
+        eyebrow={
+          <nav className="breadcrumbs" aria-label="Breadcrumb">
+            <Link href="/">Dashboard</Link> <ChevronRight size={14} aria-hidden />
+            <Link href={`/${topic.sectionSlug}`}>{topic.sectionTitle}</Link> <ChevronRight size={14} aria-hidden />
+            <span>{topic.title}</span>
+          </nav>
+        }
+        title={topic.title}
+        badge={topic.status === "DRAFT" ? <span className="badge badge-draft">Draft</span> : undefined}
+        lead={topic.summary.replace(/`/g, "")}
+        actions={
+          <div className="flex items-center gap-2 no-print">
+            {topic.hasCheatsheet ? (
+              <ButtonLink href={`/${key}/cheatsheet`} variant="secondary" icon={<FileText size={17} aria-hidden />} prefetch>
+                Cheat sheet
+              </ButtonLink>
+            ) : null}
+            <IconLink href={`/api/download/topic/${key}`} label="Download all code (ZIP)" download>
+              <Download size={18} aria-hidden />
+            </IconLink>
+            <PrintButton className="icon-btn">
+              <Printer size={18} aria-hidden />
+              <span className="sr-only">Save as PDF</span>
+            </PrintButton>
+          </div>
+        }
+        tabs={<UnderlineTabs label="On this page" tabs={tabs} active="#lesson" />}
+      />
 
-      <div className="topic-layout mt-6">
+      <StatStrip label="Topic in numbers">
+        <Stat label="Reading time" value={topic.readMinutes} rest=" min" foot="then the questions" />
+        <Stat label="Questions" value={c.total} foot={`${c.medium} medium · ${c.hard} hard · ${c.advanced} advanced`} />
+        <Stat label="Official docs" value={topic.docs.length} foot="every answer links to one" />
+        <div className="stat stat-wide no-print">
+          <p className="stat-label">Your status</p>
+          <div className="mt-3">
+            <StatusPicker topicKey={key} compact={false} />
+          </div>
+        </div>
+      </StatStrip>
+
+      <div className="container-ds page-body">
+      <div className="topic-layout">
         <article className="min-w-0">
-          <header>
-            <h1 className="page-title">
-              {topic.title}
-              {topic.status === "DRAFT" ? <span className="badge badge-draft ml-3 align-middle">Draft</span> : null}
-            </h1>
-            <p className="page-lead">{topic.summary.replace(/`/g, "")}</p>
-            <p className="mt-3 text-sm text-muted">
-              {topic.readMinutes} min read · {c.total} questions ({c.medium} medium · {c.hard} hard · {c.advanced}{" "}
-              advanced)
-            </p>
-            <div className="mt-5 no-print">
-              <StatusPicker topicKey={key} />
+          <div className="prose-ds" id="lesson">
+            {lesson}
+          </div>
+
+          <section className="mt-16" aria-labelledby="questions-title" id="questions">
+            <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
+              <div>
+                <h2 id="questions-title" className="section-heading mb-1 text-[1.45rem]">
+                  Interview questions
+                </h2>
+                <p className="text-sm text-muted">Try each one before you open the answer.</p>
+              </div>
             </div>
-          </header>
-
-          <div className="prose-ds mt-8">{lesson}</div>
-
-          <section className="mt-14" aria-labelledby="questions-title">
-            <h2 id="questions-title" className="section-heading">
-              Interview questions
-            </h2>
             <Questions questions={questions} />
           </section>
 
@@ -123,25 +160,40 @@ async function TopicView({ params }: Pick<Props, "params">) {
         </article>
 
         <aside className="topic-aside no-print" aria-label="Topic tools">
+          {c.total > 0 ? (
+            <div className="aside-block">
+              <h2 className="aside-title">Question mix</h2>
+              <div className="px-1 pb-1 seg-compact">
+                <SegmentBar
+                  label="Questions by difficulty"
+                  parts={[
+                    { label: "Medium", value: c.medium },
+                    { label: "Hard", value: c.hard },
+                    { label: "Advanced", value: c.advanced },
+                  ]}
+                />
+              </div>
+            </div>
+          ) : null}
           <div className="aside-block">
             <h2 className="aside-title">Tools</h2>
             {topic.hasCheatsheet ? (
               <Link href={`/${key}/cheatsheet`} className="aside-link" prefetch>
-                <FileText size={15} aria-hidden /> Cheat sheet
+                <FileText size={16} aria-hidden /> Cheat sheet
               </Link>
             ) : null}
             <a href={`/api/download/topic/${key}`} className="aside-link" download>
-              <Download size={15} aria-hidden /> Download all code (ZIP)
+              <Download size={16} aria-hidden /> Download all code (ZIP)
             </a>
             <PrintButton>
-              <Printer size={15} aria-hidden /> Save as PDF
+              <Printer size={16} aria-hidden /> Save as PDF
             </PrintButton>
           </div>
           <div className="aside-block">
             <h2 className="aside-title">Official docs</h2>
             {topic.docs.map((d) => (
               <a key={d.url} href={d.url} target="_blank" rel="noopener noreferrer" className="aside-link">
-                <ExternalLink size={15} aria-hidden /> {d.title}
+                <ExternalLink size={16} aria-hidden /> <span className="min-w-0">{d.title}</span>
               </a>
             ))}
           </div>
@@ -157,6 +209,7 @@ async function TopicView({ params }: Pick<Props, "params">) {
           ) : null}
         </aside>
       </div>
-    </div>
+      </div>
+    </>
   );
 }

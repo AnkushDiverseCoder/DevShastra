@@ -24,16 +24,16 @@ export function HeaderSearch() {
   return (
     <form
       role="search"
-      className="header-search"
+      className="search-field"
       onSubmit={(e) => {
         e.preventDefault();
         const q = input.current?.value.trim();
         if (q) router.push(`/search?q=${encodeURIComponent(q)}`);
       }}
     >
-      <Search size={15} aria-hidden />
-      <input ref={input} type="search" name="q" placeholder="Search…" aria-label="Search" autoComplete="off" />
-      <kbd className="hidden md:inline">Ctrl K</kbd>
+      <Search size={17} aria-hidden />
+      <input ref={input} type="search" name="q" placeholder="Search topics, errors…" aria-label="Search" autoComplete="off" />
+      <kbd className="search-kbd">/</kbd>
     </form>
   );
 }
