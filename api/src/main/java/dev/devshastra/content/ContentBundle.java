@@ -7,9 +7,11 @@ import dev.devshastra.catalog.EntryKind;
 import dev.devshastra.catalog.ProjectKind;
 import dev.devshastra.catalog.Level;
 import dev.devshastra.catalog.QuestionType;
+import dev.devshastra.learn.TrackBundle.TrackData;
 
 /** Content parsed and validated from the content folder, ready to store. */
-public record ContentBundle(List<SectionData> sections, List<ProjectData> projects, List<EntryData> entries) {
+public record ContentBundle(List<SectionData> sections, List<ProjectData> projects, List<EntryData> entries,
+        List<TrackData> tracks) {
 
     public record SectionData(String slug, String title, String tagline, String icon, List<TopicData> topics) {
     }
@@ -40,6 +42,11 @@ public record ContentBundle(List<SectionData> sections, List<ProjectData> projec
 
     public int topicCount() {
         return sections.stream().mapToInt(s -> s.topics().size()).sum();
+    }
+
+    public int practiceItemCount() {
+        return tracks.stream().flatMap(t -> t.levels().stream()).flatMap(l -> l.sets().stream())
+                .mapToInt(s -> s.items().size()).sum();
     }
 
     public int questionCount() {

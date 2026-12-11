@@ -33,6 +33,7 @@ import dev.devshastra.content.ContentBundle.ProjectData;
 import dev.devshastra.content.ContentBundle.QuestionData;
 import dev.devshastra.content.ContentBundle.SectionData;
 import dev.devshastra.content.ContentBundle.TopicData;
+import dev.devshastra.learn.TrackStore;
 
 /**
  * Replaces all content in the database with the content folder, in one transaction. Readers
@@ -44,7 +45,8 @@ public class ContentImporter {
 
     private static final Logger log = LoggerFactory.getLogger(ContentImporter.class);
 
-    public record ImportReport(int sections, int topics, int questions, int projects, int entries, long durationMs) {
+    public record ImportReport(int sections, int topics, int questions, int projects, int entries, int tracks,
+            int practiceItems, long durationMs) {
     }
 
     private final ContentLoader loader;
@@ -59,10 +61,13 @@ public class ContentImporter {
     private final ApplicationEventPublisher events;
     private final Path contentDir;
     private final ReentrantLock lock = new ReentrantLock();
+    private final TrackStore trackStore;
 
     public ContentImporter(ContentLoader loader, SectionRepository sections, TopicRepository topics,
             QuestionRepository questions, ProjectRepository projects, ProjectCodeRepository projectCode,
-            EntryRepository entries, JdbcClient jdbc, TransactionTemplate tx, ApplicationEventPublisher events, DevShastraProperties props) {
+            EntryRepository entries, JdbcClient jdbc, TransactionTemplate tx, ApplicationEventPublisher events, DevShastraProperties props,
+            TrackStore trackStore) {
+        this.trackStore = trackStore;
         this.loader = loader;
         this.sections = sections;
         this.topics = topics;
@@ -91,11 +96,13 @@ public class ContentImporter {
             tx.executeWithoutResult(status -> {
                 deleteAll();
                 store(bundle);
+                trackStore.replaceAll(bundle.tracks());
                 events.publishEvent(ContentChanged.everything());
             });
             long ms = (System.nanoTime() - start) / 1_000_000;
             ImportReport report = new ImportReport(bundle.sections().size(), bundle.topicCount(),
-                    bundle.questionCount(), bundle.projects().size(), bundle.entries().size(), ms);
+                    bundle.questionCount(), bundle.projects().size(), bundle.entries().size(), bundle.tracks().size(),
+                    bundle.practiceItemCount(), ms);
             log.info("Imported content folder {}: {}", contentDir.toAbsolutePath(), report);
             return report;
         } finally {

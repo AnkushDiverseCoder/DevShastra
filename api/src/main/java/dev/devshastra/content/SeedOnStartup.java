@@ -4,6 +4,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
+import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 
 import dev.devshastra.config.DevShastraProperties;
@@ -14,6 +15,7 @@ import dev.devshastra.config.DevShastraProperties;
  * automatically.
  */
 @Component
+@Order(10)
 public class SeedOnStartup implements ApplicationRunner {
 
     private static final Logger log = LoggerFactory.getLogger(SeedOnStartup.class);

@@ -38,6 +38,8 @@ import dev.devshastra.content.ContentFiles.ProjectFile;
 import dev.devshastra.content.ContentFiles.QuestionFile;
 import dev.devshastra.content.ContentFiles.SectionFile;
 import dev.devshastra.content.ContentFiles.TopicMetaFile;
+import dev.devshastra.learn.TrackBundle.TrackData;
+import dev.devshastra.learn.TrackLoader;
 import tools.jackson.core.JacksonException;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.DeserializationFeature;
@@ -55,6 +57,12 @@ public class ContentLoader {
     private final YAMLMapper yaml = YAMLMapper.builder()
             .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
             .build();
+
+    private final TrackLoader trackLoader;
+
+    public ContentLoader(TrackLoader trackLoader) {
+        this.trackLoader = trackLoader;
+    }
 
     public ContentBundle load(Path root) {
         List<String> errors = new ArrayList<>();
@@ -95,11 +103,14 @@ public class ContentLoader {
         List<ProjectData> projects = loadProjects(root.resolve("projects"), errors);
         List<EntryData> entries = loadEntries(root.resolve("library"), errors);
         checkReferences(sections, projects, entries, errors);
+        Set<String> topicKeys = new HashSet<>();
+        sections.forEach(s -> s.topics().forEach(t -> topicKeys.add(s.slug() + "/" + t.slug())));
+        List<TrackData> tracks = trackLoader.load(root, topicKeys, errors);
 
         if (!errors.isEmpty()) {
             throw new ContentValidationException(errors);
         }
-        return new ContentBundle(sections, projects, entries);
+        return new ContentBundle(sections, projects, entries, tracks);
     }
 
     private List<TopicData> loadTopics(Path sectionDir, String sectionSlug, List<String> errors) {
@@ -363,7 +374,7 @@ public class ContentLoader {
     private void checkUnlistedFolders(Path root, Set<String> sectionSlugs, List<String> errors) {
         for (Path dir : listDirs(root)) {
             String name = dir.getFileName().toString();
-            if (!name.equals("projects") && !name.equals("library") && !name.startsWith(".")
+            if (!name.equals("projects") && !name.equals("library") && !name.equals("tracks") && !name.startsWith(".")
                     && !sectionSlugs.contains(name)) {
                 errors.add(name + "/: folder is not listed in sections.yaml");
             }

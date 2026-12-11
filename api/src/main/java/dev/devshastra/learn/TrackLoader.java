@@ -1,0 +1,472 @@
+package dev.devshastra.learn;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
+
+import org.springframework.stereotype.Component;
+
+import dev.devshastra.catalog.QualityRules;
+import dev.devshastra.common.Slugs;
+import dev.devshastra.learn.TrackBundle.DocData;
+import dev.devshastra.learn.TrackBundle.LessonData;
+import dev.devshastra.learn.TrackBundle.LevelData;
+import dev.devshastra.learn.TrackBundle.SetData;
+import dev.devshastra.learn.TrackBundle.TrackData;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.dataformat.yaml.YAMLMapper;
+
+/**
+ * Reads portal tracks. Layout:
+ *
+ * <pre>
+ * content/tracks.yaml                                  list of tracks (order = order on the site)
+ * content/tracks/&lt;track&gt;/track.yaml                  roadmap and the four level descriptions
+ * content/tracks/&lt;track&gt;/&lt;level&gt;/lessons/NN-slug.mdx   lesson: YAML front-matter, then MDX
+ * content/tracks/&lt;track&gt;/&lt;level&gt;/practice/NN-slug.yaml practice set
+ * content/tracks/&lt;track&gt;/&lt;level&gt;/mistakes.mdx         optional "common mistakes" page
+ * </pre>
+ *
+ * Track, level and order come from the path. Every problem is added to {@code errors}.
+ */
+@Component
+public class TrackLoader {
+
+    static final Pattern NUMBERED = Pattern.compile("^(\\d{2,3})-([a-z0-9]+(?:-[a-z0-9]+)*)\\.(mdx|yaml)$");
+    static final Set<String> REVIEW = Set.of("verified", "needs-human-review");
+    static final String LESSON_KEY = "^[a-z0-9-]+/(basic|intermediate|advanced|interview)/[a-z0-9-]+$";
+
+    record TrackFile(String slug, String title, String tagline, String icon, Integer passMark, List<String> library) {
+    }
+
+    record LevelFile(String title, String summary, List<String> outcomes) {
+    }
+
+    record TrackDetailFile(String roadmap, Map<String, LevelFile> levels) {
+    }
+
+    record DocFile(String title, String url) {
+    }
+
+    record LessonFront(String id, String title, String summary, Integer estimated_minutes, String review,
+            List<String> prerequisites, List<String> tags, String topic, List<DocFile> docs) {
+    }
+
+    record SetFile(String title, String summary, List<PracticeItem> items) {
+    }
+
+    private final YAMLMapper yaml = YAMLMapper.builder()
+            .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+            .build();
+
+    /**
+     * @param topicKeys library topic keys ("section/topic") that lessons may point to
+     */
+    public List<TrackData> load(Path root, Set<String> topicKeys, List<String> errors) {
+        Path list = root.resolve("tracks.yaml");
+        if (!Files.exists(list)) {
+            return List.of();
+        }
+        List<TrackFile> files = readYaml(list, new TypeReference<>() { }, errors);
+        if (files == null) {
+            return List.of();
+        }
+        List<TrackData> tracks = new ArrayList<>();
+        Set<String> slugs = new HashSet<>();
+        Set<String> itemIds = new HashSet<>();
+        int position = 0;
+        for (TrackFile t : files) {
+            String where = "tracks.yaml › " + t.slug();
+            if (!Slugs.isSlug(t.slug())) {
+                errors.add(where + ": slug must be lowercase words joined by hyphens");
+                continue;
+            }
+            if (!slugs.add(t.slug())) {
+                errors.add(where + ": duplicate track slug");
+                continue;
+            }
+            if (blank(t.title())) {
+                errors.add(where + ": title is required");
+            }
+            int passMark = t.passMark() == null ? 70 : t.passMark();
+            if (passMark < 1 || passMark > 100) {
+                errors.add(where + ": passMark must be between 1 and 100");
+            }
+            TrackData track = loadTrack(root.resolve("tracks").resolve(t.slug()), t, ++position, passMark, topicKeys,
+                    itemIds, errors);
+            if (track != null) {
+                tracks.add(track);
+            }
+        }
+        Path tracksDir = root.resolve("tracks");
+        if (Files.isDirectory(tracksDir)) {
+            for (Path dir : listDirs(tracksDir)) {
+                if (!slugs.contains(dir.getFileName().toString())) {
+                    errors.add("tracks/" + dir.getFileName() + "/: folder is not listed in tracks.yaml");
+                }
+            }
+        }
+        checkPrerequisites(tracks, errors);
+        return tracks;
+    }
+
+    private TrackData loadTrack(Path dir, TrackFile t, int position, int passMark, Set<String> topicKeys,
+            Set<String> itemIds, List<String> errors) {
+        String where = "tracks/" + t.slug();
+        TrackDetailFile detail = readYaml(dir.resolve("track.yaml"), new TypeReference<>() { }, errors);
+        if (detail == null) {
+            return null;
+        }
+        if (blank(detail.roadmap())) {
+            errors.add(where + "/track.yaml: roadmap is required");
+        }
+        Map<Level, LevelFile> levelFiles = new EnumMap<>(Level.class);
+        for (Map.Entry<String, LevelFile> e : (detail.levels() == null ? Map.<String, LevelFile>of() : detail.levels())
+                .entrySet()) {
+            Level level = Level.parse(e.getKey()).orElse(null);
+            if (level == null) {
+                errors.add(where + "/track.yaml: unknown level '" + e.getKey() + "'; use basic, intermediate, advanced or interview");
+            } else {
+                levelFiles.put(level, e.getValue());
+            }
+        }
+        for (Path sub : listDirs(dir)) {
+            if (Level.parse(sub.getFileName().toString()).isEmpty()) {
+                errors.add(where + "/" + sub.getFileName() + "/: folder must be a level (basic, intermediate, advanced, interview)");
+            }
+        }
+        List<LevelData> levels = new ArrayList<>();
+        for (Level level : Level.values()) {
+            LevelFile lf = levelFiles.get(level);
+            String at = where + "/track.yaml › levels." + level.id();
+            if (lf == null || blank(lf.title()) || blank(lf.summary())) {
+                errors.add(at + ": every level needs a title and a summary");
+                continue;
+            }
+            Path levelDir = dir.resolve(level.id());
+            String lw = where + "/" + level.id();
+            List<LessonData> lessons = loadLessons(levelDir.resolve("lessons"), t.slug(), level, lw, topicKeys, errors);
+            List<SetData> sets = loadSets(levelDir.resolve("practice"), lw, itemIds, errors);
+            String mistakes = readText(levelDir.resolve("mistakes.mdx"));
+            levels.add(new LevelData(level, lf.title().strip(), lf.summary().strip(), list(lf.outcomes()), mistakes,
+                    lessons, sets));
+        }
+        return new TrackData(t.slug(), position, nz(t.title()).strip(), nz(t.tagline()).strip(),
+                blank(t.icon()) ? "book" : t.icon().strip(), passMark, nz(detail.roadmap()).strip(), list(t.library()),
+                levels);
+    }
+
+    private List<LessonData> loadLessons(Path dir, String track, Level level, String where, Set<String> topicKeys,
+            List<String> errors) {
+        List<LessonData> lessons = new ArrayList<>();
+        Set<String> slugs = new HashSet<>();
+        for (Path file : listFiles(dir)) {
+            String name = file.getFileName().toString();
+            String at = where + "/lessons/" + name;
+            Matcher m = NUMBERED.matcher(name);
+            if (!m.matches() || !m.group(3).equals("mdx")) {
+                errors.add(at + ": lesson files must be named like 01-lesson-slug.mdx");
+                continue;
+            }
+            String slug = m.group(2);
+            if (!slugs.add(slug)) {
+                errors.add(at + ": duplicate lesson slug '" + slug + "'");
+                continue;
+            }
+            String text = readText(file);
+            String[] parts = splitFrontMatter(text);
+            if (parts == null) {
+                errors.add(at + ": must start with YAML front-matter between --- lines");
+                continue;
+            }
+            LessonFront front;
+            try {
+                front = yaml.readValue(parts[0], LessonFront.class);
+            } catch (JacksonException e) {
+                errors.add(at + ": front-matter: " + e.getOriginalMessage());
+                continue;
+            }
+            if (front == null) {
+                errors.add(at + ": front-matter is empty");
+                continue;
+            }
+            String key = track + "/" + level.id() + "/" + slug;
+            if (!blank(front.id()) && !front.id().strip().equals(key)) {
+                errors.add(at + ": id must be '" + key + "' (track/level/slug from the path)");
+            }
+            if (blank(front.title())) {
+                errors.add(at + ": title is required");
+            }
+            if (blank(front.summary())) {
+                errors.add(at + ": summary is required");
+            }
+            int minutes = front.estimated_minutes() == null ? 0 : front.estimated_minutes();
+            if (minutes < 1 || minutes > 120) {
+                errors.add(at + ": estimated_minutes must be between 1 and 120");
+            }
+            if (front.review() == null || !REVIEW.contains(front.review())) {
+                errors.add(at + ": review must be 'verified' or 'needs-human-review'");
+            }
+            List<DocData> docs = docs(front.docs(), at, errors);
+            if (docs.isEmpty()) {
+                errors.add(at + ": at least one official docs link is required");
+            }
+            for (String p : list(front.prerequisites())) {
+                if (p == null || !p.matches(LESSON_KEY)) {
+                    errors.add(at + ": prerequisite '" + p + "' must look like track/level/lesson-slug");
+                }
+            }
+            String topic = blank(front.topic()) ? null : front.topic().strip();
+            if (topic != null && !topicKeys.contains(topic)) {
+                errors.add(at + ": library topic '" + topic + "' does not exist");
+            }
+            String body = parts[1].strip();
+            if (body.isEmpty()) {
+                errors.add(at + ": the lesson body is empty");
+            }
+            lessons.add(new LessonData(slug, Integer.parseInt(m.group(1)), nz(front.title()).strip(),
+                    nz(front.summary()).strip(), minutes, front.review(), list(front.prerequisites()),
+                    list(front.tags()), topic, docs, body));
+        }
+        return lessons;
+    }
+
+    private List<SetData> loadSets(Path dir, String where, Set<String> itemIds, List<String> errors) {
+        List<SetData> sets = new ArrayList<>();
+        Set<String> slugs = new HashSet<>();
+        for (Path file : listFiles(dir)) {
+            String name = file.getFileName().toString();
+            String at = where + "/practice/" + name;
+            Matcher m = NUMBERED.matcher(name);
+            if (!m.matches() || !m.group(3).equals("yaml")) {
+                errors.add(at + ": practice files must be named like 01-set-slug.yaml");
+                continue;
+            }
+            if (!slugs.add(m.group(2))) {
+                errors.add(at + ": duplicate practice set slug");
+                continue;
+            }
+            SetFile set = readYaml(file, new TypeReference<>() { }, errors);
+            if (set == null) {
+                continue;
+            }
+            if (blank(set.title())) {
+                errors.add(at + ": title is required");
+            }
+            List<PracticeItem> items = new ArrayList<>();
+            for (PracticeItem item : list(set.items())) {
+                if (checkItem(item, at, itemIds, errors)) {
+                    items.add(item);
+                }
+            }
+            if (items.isEmpty()) {
+                errors.add(at + ": a practice set needs at least one item");
+            }
+            sets.add(new SetData(m.group(2), Integer.parseInt(m.group(1)), nz(set.title()).strip(),
+                    nz(set.summary()).strip(), items));
+        }
+        return sets;
+    }
+
+    /** Validates one item. Returns true when it is usable. */
+    static boolean checkItem(PracticeItem item, String where, Set<String> itemIds, List<String> errors) {
+        String at = where + " › " + (item == null ? "?" : item.id());
+        int before = errors.size();
+        if (item == null || !Slugs.isSlug(item.id())) {
+            errors.add(at + ": id must be lowercase words joined by hyphens");
+            return false;
+        }
+        if (!itemIds.add(item.id())) {
+            errors.add(at + ": item id is already used (ids are unique across all tracks)");
+        }
+        ItemType type = ItemType.parse(item.type()).orElse(null);
+        if (type == null) {
+            errors.add(at + ": type must be one of mcq, multi_select, output_prediction, fill_blank, flashcard");
+            return false;
+        }
+        if (blank(item.prompt())) {
+            errors.add(at + ": prompt is required");
+        }
+        if (!QualityRules.isDocsUrl(item.docs())) {
+            errors.add(at + ": docs must be an https link to official documentation");
+        }
+        if (item.review() == null || !REVIEW.contains(item.review())) {
+            errors.add(at + ": review must be 'verified' or 'needs-human-review'");
+        }
+        if (type != ItemType.FLASHCARD && blank(item.explanation())) {
+            errors.add(at + ": explanation is required");
+        }
+        if (!blank(item.code()) && blank(item.codeLang())) {
+            errors.add(at + ": codeLang is required when code is given");
+        }
+        int options = item.options() == null ? 0 : item.options().size();
+        switch (type) {
+            case MCQ -> {
+                if (options < 2 || options > 6) {
+                    errors.add(at + ": mcq needs 2 to 6 options");
+                } else if (item.answer() == null || item.answer() < 0 || item.answer() >= options) {
+                    errors.add(at + ": answer must be the 0-based index of the correct option");
+                }
+                if (options > 0 && new HashSet<>(item.options()).size() != options) {
+                    errors.add(at + ": options must be different from each other");
+                }
+            }
+            case MULTI_SELECT -> {
+                if (options < 3 || options > 8) {
+                    errors.add(at + ": multi_select needs 3 to 8 options");
+                } else if (item.answers() == null || item.answers().isEmpty()
+                        || item.answers().stream().anyMatch(a -> a == null || a < 0 || a >= options)
+                        || new HashSet<>(item.answers()).size() != item.answers().size()) {
+                    errors.add(at + ": answers must be distinct 0-based indexes of the correct options");
+                }
+            }
+            case OUTPUT_PREDICTION -> {
+                if (blank(item.code())) {
+                    errors.add(at + ": output_prediction needs code");
+                }
+                if (item.expected() == null) {
+                    errors.add(at + ": output_prediction needs expected (the exact output)");
+                }
+            }
+            case FILL_BLANK -> {
+                int count = PracticeItem.countBlanks(item.prompt());
+                List<List<String>> blanks = item.blanks() == null ? List.of() : item.blanks();
+                if (count == 0) {
+                    errors.add(at + ": fill_blank prompt needs at least one ___");
+                } else if (blanks.size() != count) {
+                    errors.add(at + ": blanks must list accepted answers for each of the " + count + " ___");
+                } else if (blanks.stream().anyMatch(b -> b == null || b.isEmpty() || b.stream().anyMatch(TrackLoader::blank))) {
+                    errors.add(at + ": every blank needs at least one non-empty accepted answer");
+                }
+            }
+            case FLASHCARD -> {
+                if (blank(item.back())) {
+                    errors.add(at + ": flashcard needs back");
+                }
+            }
+        }
+        return errors.size() == before;
+    }
+
+    private void checkPrerequisites(List<TrackData> tracks, List<String> errors) {
+        Map<String, LessonData> keys = new HashMap<>();
+        for (TrackData t : tracks) {
+            for (LevelData l : t.levels()) {
+                for (LessonData lesson : l.lessons()) {
+                    keys.put(t.slug() + "/" + l.level().id() + "/" + lesson.slug(), lesson);
+                }
+            }
+        }
+        for (Map.Entry<String, LessonData> e : keys.entrySet()) {
+            for (String p : e.getValue().prerequisites()) {
+                if (p != null && p.matches(LESSON_KEY) && !keys.containsKey(p)) {
+                    errors.add("tracks/" + e.getKey() + ": prerequisite '" + p + "' does not exist");
+                }
+                if (e.getKey().equals(p)) {
+                    errors.add("tracks/" + e.getKey() + ": a lesson cannot be its own prerequisite");
+                }
+            }
+        }
+    }
+
+    /** Returns [front-matter, body], or null when the file does not start with front-matter. */
+    static String[] splitFrontMatter(String text) {
+        String s = text.replace("\r\n", "\n");
+        if (!s.startsWith("---\n")) {
+            return null;
+        }
+        int end = s.indexOf("\n---\n", 3);
+        if (end < 0) {
+            if (s.endsWith("\n---")) {
+                return new String[] {s.substring(4, s.length() - 4), ""};
+            }
+            return null;
+        }
+        return new String[] {s.substring(4, end), s.substring(end + 5)};
+    }
+
+    private static List<DocData> docs(List<DocFile> files, String at, List<String> errors) {
+        Map<String, DocData> out = new LinkedHashMap<>();
+        for (DocFile d : list(files)) {
+            if (d == null || blank(d.title()) || !QualityRules.isDocsUrl(d.url())) {
+                errors.add(at + ": every doc needs a title and an https url");
+            } else {
+                out.putIfAbsent(d.url().strip(), new DocData(d.title().strip(), d.url().strip()));
+            }
+        }
+        return List.copyOf(out.values());
+    }
+
+    private <T> T readYaml(Path file, TypeReference<T> type, List<String> errors) {
+        if (!Files.isRegularFile(file)) {
+            errors.add(file + " is missing");
+            return null;
+        }
+        try {
+            return yaml.readValue(file.toFile(), type);
+        } catch (JacksonException e) {
+            errors.add(file + ": " + e.getOriginalMessage());
+            return null;
+        }
+    }
+
+    private static String readText(Path file) {
+        if (!Files.isRegularFile(file)) {
+            return "";
+        }
+        try {
+            return Files.readString(file, StandardCharsets.UTF_8).strip();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static List<Path> listDirs(Path dir) {
+        if (!Files.isDirectory(dir)) {
+            return List.of();
+        }
+        try (Stream<Path> s = Files.list(dir)) {
+            return s.filter(Files::isDirectory).filter(p -> !p.getFileName().toString().startsWith(".")).sorted().toList();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static List<Path> listFiles(Path dir) {
+        if (!Files.isDirectory(dir)) {
+            return List.of();
+        }
+        try (Stream<Path> s = Files.list(dir)) {
+            return s.filter(Files::isRegularFile).filter(p -> !p.getFileName().toString().startsWith(".")).sorted().toList();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static <T> List<T> list(List<T> value) {
+        return value == null ? List.of() : value;
+    }
+
+    static boolean blank(String s) {
+        return s == null || s.isBlank();
+    }
+
+    private static String nz(String s) {
+        return s == null ? "" : s;
+    }
+}
