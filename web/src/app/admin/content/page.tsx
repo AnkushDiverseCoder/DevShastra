@@ -6,7 +6,15 @@ import { useState } from "react";
 import { api, download } from "../_lib/client";
 import { ErrorBox, useToast } from "../_lib/ui";
 
-type ImportReport = { sections: number; topics: number; questions: number; projects: number; durationMs: number };
+type ImportReport = {
+  sections: number;
+  topics: number;
+  questions: number;
+  projects: number;
+  tracks: number;
+  practiceItems: number;
+  durationMs: number;
+};
 
 export default function AdminContentTools() {
   const toast = useToast();
@@ -89,7 +97,7 @@ export default function AdminContentTools() {
               setConfirmText("");
               toast(
                 "ok",
-                `Imported ${r.sections} sections, ${r.topics} topics, ${r.questions} questions, ${r.projects} projects in ${r.durationMs} ms`,
+                `Imported ${r.sections} sections, ${r.topics} topics, ${r.questions} questions, ${r.projects} projects, ${r.tracks} tracks and ${r.practiceItems} practice items in ${r.durationMs} ms`,
               );
             })
           }

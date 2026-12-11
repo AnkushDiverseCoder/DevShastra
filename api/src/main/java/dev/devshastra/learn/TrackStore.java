@@ -149,13 +149,15 @@ public class TrackStore {
                 select s.level, s.slug, s.position, s.title, s.summary,
                        (select count(*) from practice_item i where i.track_slug = s.track_slug and i.level = s.level and i.set_slug = s.slug),
                        (select coalesce(array_agg(distinct i.item_type), '{}') from practice_item i
+                         where i.track_slug = s.track_slug and i.level = s.level and i.set_slug = s.slug),
+                       (select coalesce(array_agg(i.item_key order by i.position), '{}') from practice_item i
                          where i.track_slug = s.track_slug and i.level = s.level and i.set_slug = s.slug)
                 from practice_set s where s.track_slug = :slug order by s.position, s.slug""")
                 .param("slug", slug)
                 .query((ResultSet rs) -> {
                     sets.computeIfAbsent(rs.getString(1), k -> new ArrayList<>()).add(new SetSummary(rs.getString(2),
                             slug + "/" + rs.getString(1) + "/" + rs.getString(2), rs.getInt(3), rs.getString(4),
-                            rs.getString(5), rs.getInt(6), strings(rs.getArray(7))));
+                            rs.getString(5), rs.getInt(6), strings(rs.getArray(7)), strings(rs.getArray(8))));
                 });
         List<LevelDetail> levels = jdbc.sql("""
                 select level, title, summary, outcomes, mistakes_mdx <> '' from track_level

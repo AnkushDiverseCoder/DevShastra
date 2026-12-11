@@ -184,6 +184,10 @@ public class TrackLoader {
                 continue;
             }
             String slug = m.group(2);
+            if (slug.equals("practice") || slug.equals("mistakes")) {
+                errors.add(at + ": '" + slug + "' is used by the site itself; pick another lesson slug");
+                continue;
+            }
             if (!slugs.add(slug)) {
                 errors.add(at + ": duplicate lesson slug '" + slug + "'");
                 continue;

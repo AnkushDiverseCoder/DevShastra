@@ -20,7 +20,7 @@ public final class TrackDtos {
     }
 
     public record SetSummary(String slug, String key, int position, String title, String summary, int items,
-            List<String> types) {
+            List<String> types, List<String> itemKeys) {
     }
 
     public record LevelDetail(String level, String label, String title, String summary, List<String> outcomes,

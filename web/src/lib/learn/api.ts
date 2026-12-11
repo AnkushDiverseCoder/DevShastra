@@ -1,0 +1,65 @@
+import "server-only";
+
+import { cacheLife, cacheTag } from "next/cache";
+
+import type { IndexEntry, LessonDetail, MistakesPage, PracticeSetDetail, TrackDetail, TrackSummary } from "./types";
+
+/**
+ * Portal content for public pages, cached like the library (see ../api.ts).
+ * Tags: "content" and "learn" for everything here, so a track re-sync refreshes every portal page.
+ */
+
+const API = process.env.API_INTERNAL_URL ?? "http://localhost:8080";
+const OFFLINE = process.env.DEVSHASTRA_OFFLINE_BUILD === "1";
+
+async function get<T>(path: string): Promise<T | null> {
+  if (OFFLINE) return null;
+  const res = await fetch(API + path, { headers: { accept: "application/json" } });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`API ${res.status} for ${path}`);
+  return (await res.json()) as T;
+}
+
+const e = encodeURIComponent;
+
+export async function getTracks() {
+  "use cache";
+  cacheLife("max");
+  cacheTag("content", "learn");
+  return (await get<TrackSummary[]>("/api/tracks")) ?? [];
+}
+
+export async function getTrack(slug: string) {
+  "use cache";
+  cacheLife("max");
+  cacheTag("content", "learn");
+  return get<TrackDetail>(`/api/tracks/${e(slug)}`);
+}
+
+export async function getLesson(track: string, level: string, slug: string) {
+  "use cache";
+  cacheLife("max");
+  cacheTag("content", "learn");
+  return get<LessonDetail>(`/api/tracks/${e(track)}/${e(level)}/lessons/${e(slug)}`);
+}
+
+export async function getPracticeSet(track: string, level: string, slug: string) {
+  "use cache";
+  cacheLife("max");
+  cacheTag("content", "learn");
+  return get<PracticeSetDetail>(`/api/tracks/${e(track)}/${e(level)}/practice/${e(slug)}`);
+}
+
+export async function getMistakesPage(track: string, level: string) {
+  "use cache";
+  cacheLife("max");
+  cacheTag("content", "learn");
+  return get<MistakesPage>(`/api/tracks/${e(track)}/${e(level)}/mistakes`);
+}
+
+export async function getLearnIndex() {
+  "use cache";
+  cacheLife("max");
+  cacheTag("content", "learn");
+  return (await get<IndexEntry[]>("/api/learn/index")) ?? [];
+}

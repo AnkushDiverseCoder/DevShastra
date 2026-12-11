@@ -1,0 +1,71 @@
+"use client";
+
+import { CheckCircle2, Circle, CircleDot } from "lucide-react";
+
+import { useLearn } from "@/lib/learn/store";
+
+import { ProgressRing } from "./ProgressRing";
+
+/** Ring for the share of the given lessons that are completed. */
+export function LessonsRing({ keys, size, label }: { keys: string[]; size?: number; label: string }) {
+  const s = useLearn();
+  const done = s ? keys.filter((k) => s.progress[k] === "completed").length : 0;
+  return <ProgressRing value={done} max={keys.length} size={size} label={label} />;
+}
+
+/** "3 / 8 lessons" for the given keys. */
+export function LessonsCount({ keys }: { keys: string[] }) {
+  const s = useLearn();
+  const done = s ? keys.filter((k) => s.progress[k] === "completed").length : 0;
+  return (
+    <>
+      <span className="stat-value">
+        {s ? done : "–"}
+        <span className="text-[var(--faint)]"> / {keys.length}</span>
+      </span>
+    </>
+  );
+}
+
+export function LessonStatusCell({ lessonKey }: { lessonKey: string }) {
+  const s = useLearn();
+  const status = s?.progress[lessonKey];
+  if (status === "completed")
+    return (
+      <span className="learn-row-status done">
+        <CheckCircle2 size={15} aria-hidden /> Done
+      </span>
+    );
+  if (status === "in_progress")
+    return (
+      <span className="learn-row-status going">
+        <CircleDot size={15} aria-hidden /> Reading
+      </span>
+    );
+  return (
+    <span className="learn-row-status">
+      <Circle size={15} aria-hidden /> {s ? "Not started" : ""}
+    </span>
+  );
+}
+
+/** "4 / 10 answered, 3 right" for a practice set, from the latest answer to each item. */
+export function SetStatusCell({ itemKeys }: { itemKeys: string[] }) {
+  const s = useLearn();
+  if (!s) return <span className="learn-row-status" />;
+  const tried = itemKeys.filter((k) => s.items[k]);
+  const right = tried.filter((k) => s.items[k].lastCorrect).length;
+  if (tried.length === 0)
+    return (
+      <span className="learn-row-status">
+        <Circle size={15} aria-hidden /> Not started
+      </span>
+    );
+  const allRight = right === itemKeys.length;
+  return (
+    <span className={`learn-row-status ${allRight ? "done" : "going"}`}>
+      {allRight ? <CheckCircle2 size={15} aria-hidden /> : <CircleDot size={15} aria-hidden />}
+      {right} / {itemKeys.length} right
+    </span>
+  );
+}

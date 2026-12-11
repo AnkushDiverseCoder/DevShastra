@@ -3,6 +3,7 @@ import Link from "next/link";
 import { getSections } from "@/lib/api";
 import { SITE } from "@/lib/labels";
 
+import { AccountButton } from "./learn/AccountButton";
 import { HeaderSearch } from "./HeaderSearch";
 import { MainNav } from "./MainNav";
 import { SectionSwitcher } from "./SectionSwitcher";
@@ -45,6 +46,7 @@ export async function SiteHeader() {
           <div className="ml-auto flex items-center gap-2.5">
             <HeaderSearch />
             <ThemeToggle />
+            <AccountButton />
             <IconLink href={REPO} label="DevShastra on GitHub" className="topbar-repo">
               <GithubMark />
             </IconLink>

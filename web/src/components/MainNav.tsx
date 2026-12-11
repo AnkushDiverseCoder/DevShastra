@@ -1,12 +1,13 @@
 "use client";
 
-import { Code2, GitFork, LayoutGrid, LayoutTemplate, Library, Package, PlayCircle } from "lucide-react";
+import { Code2, GitFork, GraduationCap, LayoutGrid, LayoutTemplate, Library, Package, PlayCircle } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { Suspense } from "react";
 
 const ITEMS = [
   { href: "/", label: "Dashboard", Icon: LayoutGrid },
+  { href: "/learn", label: "Learn", Icon: GraduationCap, also: ["/me"] },
   { href: "/library", label: "Library", Icon: Library, also: ["/compare", "/errors", "/internals", "/breakdowns"] },
   { href: "/projects", label: "Projects", Icon: Package },
   { href: "/templates", label: "Templates", Icon: LayoutTemplate },

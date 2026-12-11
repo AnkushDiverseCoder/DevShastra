@@ -1,11 +1,12 @@
 import type { MetadataRoute } from "next";
 
 import { getSitemap } from "@/lib/api";
+import { getLearnIndex, getTracks } from "@/lib/learn/api";
 import { ALGORITHMS } from "@/lib/visualizer/algorithms";
 
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const base = process.env.SITE_URL ?? "http://localhost:3000";
-  const { sections, topics, projects, entries } = await getSitemap();
+  const [{ sections, topics, projects, entries }, tracks, index] = await Promise.all([getSitemap(), getTracks(), getLearnIndex()]);
   return [
     { url: base, priority: 1 },
     { url: `${base}/projects`, priority: 0.7 },
@@ -21,5 +22,11 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     ...topics.map((t) => ({ url: `${base}/${t.sectionSlug}/${t.slug}/cheatsheet`, priority: 0.6 })),
     ...projects.map((p) => ({ url: `${base}/projects/${p}`, priority: 0.7 })),
     ...entries.map((e) => ({ url: `${base}/${e}`, priority: 0.8 })),
+    { url: `${base}/learn`, priority: 0.9 },
+    ...tracks.map((t) => ({ url: `${base}/learn/${t.slug}`, priority: 0.8 })),
+    ...index.map((e) => {
+      const [t, l, slug] = e.key.split("/");
+      return { url: `${base}/learn/${t}/${l}/${e.kind === "set" ? "practice/" : ""}${slug}`, priority: 0.7 };
+    }),
   ];
 }

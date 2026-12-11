@@ -1,10 +1,22 @@
 /**
- * Runtime proxy from the browser to the Spring Boot API (public search, downloads and the admin API).
+ * Runtime proxy from the browser to the Spring Boot API (public search, downloads, learner and admin APIs).
  * The API needs no public domain: only this web app is exposed. API_INTERNAL_URL is read at run time,
  * so the same Docker image works in every environment.
  */
 
 const API = process.env.API_INTERNAL_URL ?? "http://localhost:8080";
+
+/** Only the learner session and the Google sign-in state cookies reach the API; nothing else the browser holds. */
+const FORWARDED_COOKIES = new Set(["ds_session", "ds_oauth"]);
+
+function forwardedCookies(header: string | null): string | null {
+  if (!header) return null;
+  const kept = header
+    .split(";")
+    .map((c) => c.trim())
+    .filter((c) => FORWARDED_COOKIES.has(c.slice(0, c.indexOf("=")).trim()));
+  return kept.length > 0 ? kept.join("; ") : null;
+}
 
 // Hop-by-hop headers must not be forwarded (RFC 9110 §7.6.1).
 const HOP_BY_HOP = new Set([
@@ -30,6 +42,8 @@ async function proxy(request: Request, { params }: RouteContext<"/api/[...path]"
   request.headers.forEach((value, key) => {
     if (!HOP_BY_HOP.has(key.toLowerCase()) && key.toLowerCase() !== "cookie") headers.set(key, value);
   });
+  const cookie = forwardedCookies(request.headers.get("cookie"));
+  if (cookie) headers.set("cookie", cookie);
   headers.set("x-forwarded-host", incoming.host);
   headers.set("x-forwarded-proto", incoming.protocol.replace(":", ""));
 
@@ -54,8 +68,10 @@ async function proxy(request: Request, { params }: RouteContext<"/api/[...path]"
 
   const out = new Headers();
   upstream.headers.forEach((value, key) => {
-    if (!HOP_BY_HOP.has(key.toLowerCase())) out.set(key, value);
+    if (!HOP_BY_HOP.has(key.toLowerCase()) && key.toLowerCase() !== "set-cookie") out.set(key, value);
   });
+  // Each Set-Cookie must stay a separate header (they cannot be joined with commas).
+  for (const c of upstream.headers.getSetCookie()) out.append("set-cookie", c);
   return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers: out });
 }
 

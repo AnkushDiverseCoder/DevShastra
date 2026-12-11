@@ -12,7 +12,7 @@ import { revalidateTag } from "next/cache";
 
 const KINDS = "(compare|errors|internals|breakdowns)";
 const TAG = new RegExp(
-  `^(content|sections|projects|sitemap|map|tricky|section:[a-z0-9-]+|project:[a-z0-9-]+|topic:[a-z0-9-]+/[a-z0-9-]+|library:${KINDS}|entry:${KINDS}/[a-z0-9-]+)$`,
+  `^(content|learn|sections|projects|sitemap|map|tricky|section:[a-z0-9-]+|project:[a-z0-9-]+|topic:[a-z0-9-]+/[a-z0-9-]+|library:${KINDS}|entry:${KINDS}/[a-z0-9-]+)$`,
 );
 
 function sameSecret(given: string | null, expected: string) {

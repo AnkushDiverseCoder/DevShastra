@@ -1,0 +1,283 @@
+"use client";
+
+import { useSyncExternalStore } from "react";
+
+import { learnApi, LearnApiError } from "./client";
+import { isCorrect, mistakeTopic } from "./grading";
+import { addGuestAttempt, clearGuest, hasGuestData, mergeBody, readGuest, writeGuest, type GuestData } from "./guest";
+import type { Answer, ItemStat, ItemWithLocation, LessonStatus, Mistake, Note, PracticeItem, Profile, ServerState } from "./types";
+
+/**
+ * One store for learner state, whether signed in (server) or a guest (this browser).
+ * Pages are static; this store fills in progress, bookmarks and stats on the client.
+ * On sign-in, guest data is merged into the account and then cleared from the browser.
+ */
+
+export type Mode = "loading" | "guest" | "signed-in";
+export type LearnSnapshot = {
+  mode: Mode;
+  profile: Profile | null;
+  progress: Record<string, LessonStatus>;
+  bookmarks: string[];
+  noteKeys: string[];
+  items: Record<string, ItemStat>;
+  openMistakes: number;
+  notice: string | null;
+};
+
+const LOADING: LearnSnapshot = {
+  mode: "loading",
+  profile: null,
+  progress: {},
+  bookmarks: [],
+  noteKeys: [],
+  items: {},
+  openMistakes: 0,
+  notice: null,
+};
+
+let snapshot: LearnSnapshot = LOADING;
+let started = false;
+const listeners = new Set<() => void>();
+
+function emit(next: LearnSnapshot) {
+  snapshot = next;
+  listeners.forEach((l) => l());
+}
+
+function fromGuest(d: GuestData, notice: string | null = null): LearnSnapshot {
+  const items: Record<string, ItemStat> = {};
+  for (const a of d.attempts) {
+    const s = items[a.itemKey] ?? { tries: 0, lastCorrect: false };
+    items[a.itemKey] = { tries: s.tries + 1, lastCorrect: a.correct };
+  }
+  return {
+    mode: "guest",
+    profile: null,
+    progress: d.lessons,
+    bookmarks: d.bookmarks,
+    noteKeys: Object.keys(d.notes),
+    items,
+    openMistakes: Object.values(d.mistakes).filter((m) => !m.resolved).length,
+    notice,
+  };
+}
+
+function fromServer(s: ServerState, notice: string | null = null): LearnSnapshot {
+  return {
+    mode: "signed-in",
+    profile: s.profile,
+    progress: s.progress,
+    bookmarks: s.bookmarks,
+    noteKeys: s.noteKeys,
+    items: s.items,
+    openMistakes: s.openMistakes,
+    notice,
+  };
+}
+
+/** Loads the session; merges guest data into the account when there is any. */
+export async function refresh(): Promise<void> {
+  let state: ServerState;
+  try {
+    state = await learnApi<ServerState>("/me");
+  } catch (e) {
+    emit(fromGuest(readGuest(), e instanceof LearnApiError && e.status === 0 ? "Offline: showing progress saved on this device." : null));
+    return;
+  }
+  const guest = readGuest();
+  if (hasGuestData(guest)) {
+    try {
+      const r = await learnApi<{ lessons: number; attempts: number }>("/me/merge", { json: mergeBody(guest) });
+      clearGuest();
+      state = await learnApi<ServerState>("/me");
+      emit(fromServer(state, `Added ${r.lessons} lessons and ${r.attempts} answers from this device to your account.`));
+      return;
+    } catch {
+      emit(fromServer(state, "Progress saved on this device could not be added yet. It will be tried again."));
+      return;
+    }
+  }
+  emit(fromServer(state));
+}
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  if (!started) {
+    started = true;
+    void refresh();
+  }
+  const onStorage = (e: StorageEvent) => {
+    if (e.key?.startsWith("devshastra:learn") && snapshot.mode === "guest") emit(fromGuest(readGuest()));
+  };
+  window.addEventListener("storage", onStorage);
+  return () => {
+    listeners.delete(listener);
+    window.removeEventListener("storage", onStorage);
+  };
+}
+
+/** Null on the server and during hydration, so static HTML never depends on the learner. */
+export function useLearn(): LearnSnapshot | null {
+  return useSyncExternalStore(
+    subscribe,
+    () => snapshot,
+    () => null,
+  );
+}
+
+export function dismissNotice() {
+  emit({ ...snapshot, notice: null });
+}
+
+// ---- Lessons ----
+
+export async function setLessonStatus(key: string, status: LessonStatus | null) {
+  if (snapshot.mode === "signed-in") {
+    const progress = await learnApi<Record<string, LessonStatus>>("/me/progress", {
+      method: "PUT",
+      json: { lessonKey: key, status },
+    });
+    emit({ ...snapshot, progress });
+    return;
+  }
+  const d = readGuest();
+  if (status) d.lessons[key] = status;
+  else delete d.lessons[key];
+  writeGuest(d);
+  emit(fromGuest(d));
+}
+
+export async function setBookmark(key: string, on: boolean) {
+  if (snapshot.mode === "signed-in") {
+    const bookmarks = await learnApi<string[]>("/me/bookmarks", { method: "PUT", json: { lessonKey: key, on } });
+    emit({ ...snapshot, bookmarks });
+    return;
+  }
+  const d = readGuest();
+  d.bookmarks = on ? [key, ...d.bookmarks.filter((k) => k !== key)] : d.bookmarks.filter((k) => k !== key);
+  writeGuest(d);
+  emit(fromGuest(d));
+}
+
+export async function loadNote(key: string): Promise<string> {
+  if (snapshot.mode === "signed-in") {
+    const notes = await learnApi<Note[]>(`/me/notes?lesson=${encodeURIComponent(key)}`);
+    return notes[0]?.body ?? "";
+  }
+  return readGuest().notes[key] ?? "";
+}
+
+export async function saveNote(key: string, body: string) {
+  const text = body.trim();
+  if (snapshot.mode === "signed-in") {
+    await learnApi<void>("/me/notes", { method: "PUT", json: { lessonKey: key, body: text } });
+    const noteKeys = text ? [...new Set([key, ...snapshot.noteKeys])] : snapshot.noteKeys.filter((k) => k !== key);
+    emit({ ...snapshot, noteKeys });
+    return;
+  }
+  const d = readGuest();
+  if (text) d.notes[key] = text;
+  else delete d.notes[key];
+  writeGuest(d);
+  emit(fromGuest(d));
+}
+
+export async function listNotes(): Promise<Note[]> {
+  if (snapshot.mode === "signed-in") return learnApi<Note[]>("/me/notes");
+  return Object.entries(readGuest().notes).map(([lessonKey, body]) => ({ lessonKey, body, updatedAt: "" }));
+}
+
+// ---- Practice ----
+
+/**
+ * Grades in the browser for instant feedback. Signed in: the server grades again and its verdict wins.
+ * If the server cannot be reached, the attempt is kept on this device and merged on the next visit.
+ */
+export async function recordAttempt(item: PracticeItem, answer: Answer, timeMs: number): Promise<boolean> {
+  const local = isCorrect(item, answer);
+  const at = new Date().toISOString();
+  if (snapshot.mode === "signed-in") {
+    try {
+      const r = await learnApi<{ correct: boolean }>("/me/attempts", { json: { itemKey: item.id, answer, timeMs } });
+      const prev = snapshot.items[item.id];
+      const wasOpen = prev !== undefined && !prev.lastCorrect;
+      emit({
+        ...snapshot,
+        items: { ...snapshot.items, [item.id]: { tries: (prev?.tries ?? 0) + 1, lastCorrect: r.correct } },
+        openMistakes: snapshot.openMistakes + (!r.correct && !wasOpen ? 1 : 0),
+      });
+      return r.correct;
+    } catch (e) {
+      if (!(e instanceof LearnApiError) || e.status !== 0) throw e;
+      // Offline: fall through and keep it on this device.
+    }
+  }
+  const d = addGuestAttempt(readGuest(), { itemKey: item.id, answer, correct: local, timeMs, at, topic: mistakeTopic(item) });
+  writeGuest(d);
+  if (snapshot.mode !== "signed-in") emit(fromGuest(d));
+  return local;
+}
+
+export async function listMistakes(includeResolved = false): Promise<Mistake[]> {
+  if (snapshot.mode === "signed-in") return learnApi<Mistake[]>(`/me/mistakes?open=${!includeResolved}`);
+  const d = readGuest();
+  const keys = Object.keys(d.mistakes).filter((k) => includeResolved || !d.mistakes[k].resolved);
+  if (keys.length === 0) return [];
+  const items = await learnApi<ItemWithLocation[]>(`/practice/items?keys=${keys.slice(0, 200).map(encodeURIComponent).join(",")}`);
+  const byKey = new Map(items.map((i) => [i.item.id, i]));
+  return keys
+    .map((k) => {
+      const m = d.mistakes[k];
+      return {
+        itemKey: k,
+        topic: m.topic,
+        wrongCount: m.wrongCount,
+        firstWrongAt: m.lastWrongAt,
+        lastWrongAt: m.lastWrongAt,
+        lastRightAt: m.lastRightAt,
+        note: m.note,
+        resolvedAt: m.resolved ? m.lastWrongAt : null,
+        item: byKey.get(k) ?? null,
+      };
+    })
+    .sort((a, b) => b.lastWrongAt.localeCompare(a.lastWrongAt));
+}
+
+export async function updateMistake(itemKey: string, change: { note?: string; resolved?: boolean }) {
+  if (snapshot.mode === "signed-in") {
+    await learnApi<void>("/me/mistakes", { method: "PATCH", json: { itemKey, ...change } });
+    if (change.resolved !== undefined) {
+      emit({ ...snapshot, openMistakes: Math.max(0, snapshot.openMistakes + (change.resolved ? -1 : 1)) });
+    }
+    return;
+  }
+  const d = readGuest();
+  const m = d.mistakes[itemKey];
+  if (!m) return;
+  d.mistakes[itemKey] = { ...m, note: change.note ?? m.note, resolved: change.resolved ?? m.resolved };
+  writeGuest(d);
+  emit(fromGuest(d));
+}
+
+// ---- Account ----
+
+export async function signOut() {
+  await learnApi<void>("/auth/signout", { method: "POST" });
+  emit(fromGuest(readGuest()));
+}
+
+export async function renameAccount(displayName: string) {
+  const profile = await learnApi<Profile>("/me", { method: "PATCH", json: { displayName } });
+  emit({ ...snapshot, profile });
+}
+
+export async function deleteAccount() {
+  await learnApi<void>("/me", { method: "DELETE" });
+  emit(fromGuest(readGuest(), "Your account and all its data were deleted."));
+}
+
+/** Guest export: everything kept on this device, as JSON. */
+export function exportGuest(): string {
+  return JSON.stringify({ app: "devshastra", version: 1, guest: true, ...readGuest() }, null, 2);
+}

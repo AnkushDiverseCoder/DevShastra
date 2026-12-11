@@ -5,10 +5,15 @@ import {
   Braces,
   Briefcase,
   Bug,
+  Calculator,
   Cloud,
+  Code2,
   Coffee,
   Cog,
+  Cpu,
+  Database,
   GitGraph,
+  Landmark,
   Layers,
   type LucideIcon,
   Network,
@@ -35,6 +40,11 @@ const ICONS: Record<string, LucideIcon> = {
   scale: Scale,
   bug: Bug,
   cog: Cog,
+  code: Code2,
+  database: Database,
+  cpu: Cpu,
+  calculator: Calculator,
+  landmark: Landmark,
 };
 
 /** Maps the section's icon name (set in the admin console) to an icon. Unknown names fall back to a book. */
