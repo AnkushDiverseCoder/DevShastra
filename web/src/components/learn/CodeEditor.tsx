@@ -3,6 +3,7 @@
 import { indentWithTab } from "@codemirror/commands";
 import { javascript } from "@codemirror/lang-javascript";
 import { python } from "@codemirror/lang-python";
+import { PostgreSQL, sql } from "@codemirror/lang-sql";
 import { HighlightStyle, indentUnit, syntaxHighlighting } from "@codemirror/language";
 import { Compartment, EditorState } from "@codemirror/state";
 import { keymap } from "@codemirror/view";
@@ -51,6 +52,7 @@ const highlight = HighlightStyle.define([
 
 function language(lang: Lang) {
   if (lang === "python") return [python(), indentUnit.of("    ")];
+  if (lang === "sql") return [sql({ dialect: PostgreSQL }), indentUnit.of("  ")];
   return [javascript({ typescript: lang === "typescript" }), indentUnit.of("  ")];
 }
 

@@ -1,6 +1,6 @@
 "use client";
 
-import type { Lang, RunOutcome, RunRequest, WorkerMessage } from "./protocol";
+import type { Lang, RunOutcome, RunRequest, SqlSpec, WorkerMessage } from "./protocol";
 
 /**
  * Runs code in a Web Worker per language and enforces the time limit from the page: a run that does not answer
@@ -8,23 +8,26 @@ import type { Lang, RunOutcome, RunRequest, WorkerMessage } from "./protocol";
  */
 
 /** Python in WebAssembly is slower than native CPython, so it gets more time than the problem's base limit. */
-export const TIME_FACTOR: Record<Lang, number> = { javascript: 1, typescript: 1, python: 3 };
+export const TIME_FACTOR: Record<Lang, number> = { javascript: 1, typescript: 1, python: 3, sql: 1 };
 const LOAD_TIMEOUT_MS = 90_000;
 
+type HostKind = "js" | "py" | "sql";
 type Host = { worker: Worker; ready: Promise<void> };
-const hosts = new Map<"js" | "py", Host>();
+const hosts = new Map<HostKind, Host>();
 let nextId = 1;
 
-function kind(lang: Lang) {
-  return lang === "python" ? "py" : "js";
+function kind(lang: Lang): HostKind {
+  return lang === "python" ? "py" : lang === "sql" ? "sql" : "js";
 }
 
-function start(k: "js" | "py"): Host {
-  // The JS worker is bundled (it imports sucrase). The Python worker is a plain module in public/runner,
-  // because Pyodide needs a module worker and the bundler emits classic ones.
+function start(k: HostKind): Host {
+  // The JS worker is bundled (it imports sucrase). The Python and SQL workers are plain modules in public/runner,
+  // because Pyodide and PGlite need module workers and the bundler emits classic ones.
   let worker: Worker;
   if (k === "py") {
     worker = new Worker(/* turbopackIgnore: true */ "/runner/python.mjs", { type: "module", name: "python-runner" });
+  } else if (k === "sql") {
+    worker = new Worker(/* turbopackIgnore: true */ "/runner/sql.mjs", { type: "module", name: "sql-runner" });
   } else {
     worker = new Worker(new URL("./js-worker.ts", import.meta.url), { type: "module" });
   }
@@ -47,7 +50,7 @@ function start(k: "js" | "py"): Host {
   return host;
 }
 
-function stop(k: "js" | "py") {
+function stop(k: HostKind) {
   hosts.get(k)?.worker.terminate();
   hosts.delete(k);
 }
@@ -57,7 +60,12 @@ export function prepare(lang: Lang): Promise<void> {
   return (hosts.get(kind(lang)) ?? start(kind(lang))).ready;
 }
 
-export async function run(lang: Lang, code: string, input: string, limitMs: number): Promise<RunOutcome> {
+/** Throws away a worker that failed to load, so the next prepare() or run() starts a fresh one. */
+export function discard(lang: Lang) {
+  stop(kind(lang));
+}
+
+export async function run(lang: Lang, code: string, input: string, limitMs: number, sql?: SqlSpec): Promise<RunOutcome> {
   const k = kind(lang);
   const host = hosts.get(k) ?? start(k);
   await host.ready;
@@ -72,11 +80,11 @@ export async function run(lang: Lang, code: string, input: string, limitMs: numb
       if (e.data.type !== "result" || e.data.id !== id) return;
       clearTimeout(timer);
       host.worker.removeEventListener("message", onMessage);
-      const { status, stdout, stderr, timeMs } = e.data;
-      resolve(timeMs > limitMs ? { status: "time_limit", stdout: "", stderr: "", timeMs } : { status, stdout, stderr, timeMs });
+      const { status, stdout, stderr, timeMs, table } = e.data;
+      resolve(timeMs > limitMs ? { status: "time_limit", stdout: "", stderr: "", timeMs } : { status, stdout, stderr, timeMs, table });
     };
     host.worker.addEventListener("message", onMessage);
-    const req: RunRequest = { type: "run", id, lang, code, input };
+    const req: RunRequest = { type: "run", id, lang, code, input, sql };
     host.worker.postMessage(req);
   });
 }

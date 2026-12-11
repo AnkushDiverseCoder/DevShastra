@@ -140,6 +140,54 @@ class TrackLoaderTest {
                 .contains("problem folders must be named like 01-problem-slug");
     }
 
+    private static final String SQL_PROBLEM = PROBLEM.replace("input_format: One integer n.\n", "")
+            .replace("difficulty: easy", "difficulty: easy\nkind: sql\nsql:\n  mode: query\n  columns: [n]");
+
+    private void validSqlProblem(String dir) throws IOException {
+        write(dir + "/problem.yaml", SQL_PROBLEM);
+        write(dir + "/schema.sql", "CREATE TABLE t (n integer);\n");
+        write(dir + "/starter.sql", "SELECT n FROM t\n");
+        for (int i = 1; i <= 5; i++) {
+            write(String.format("%s/tests/%02d.in", dir, i), "INSERT INTO t VALUES (" + i + ");\n");
+            write(String.format("%s/tests/%02d.out", dir, i), (2 * i) + "\n");
+        }
+        write(dir + "/solutions/solution.sql", "SELECT 2 * n FROM t;");
+    }
+
+    @Test
+    void loadsAnSqlProblem() throws IOException {
+        validTrack();
+        validSqlProblem("tracks/db/basic/problems/02-double-it");
+        List<String> errors = new ArrayList<>();
+        List<TrackData> tracks = loader.load(root, Set.of(), errors);
+        assertThat(errors).isEmpty();
+        Problem p = tracks.getFirst().levels().getFirst().problems().getFirst().problem();
+        assertThat(p.kind()).isEqualTo("sql");
+        assertThat(p.languages()).containsExactly("sql");
+        assertThat(p.inputFormat()).isEmpty();
+        assertThat(p.sql()).isEqualTo(new Problem.Sql("query", "CREATE TABLE t (n integer);", null, false, List.of("n")));
+        assertThat(p.starter()).isEqualTo("SELECT n FROM t\n");
+        assertThat(tracks.getFirst().levels().getFirst().problems().getFirst().solutions()).containsOnlyKeys("sql");
+    }
+
+    @Test
+    void reportsBrokenSqlProblems() throws IOException {
+        validTrack();
+        String dir = "tracks/db/basic/problems/02-double-it";
+        validSqlProblem(dir);
+        write(dir + "/problem.yaml", SQL_PROBLEM.replace("mode: query", "mode: script").replace("columns: [n]", "columns: []"));
+        Files.delete(root.resolve(dir + "/schema.sql"));
+        validProblem("tracks/db/basic/problems/03-other");
+        write("tracks/db/basic/problems/03-other/problem.yaml", PROBLEM.replace("difficulty: easy", "difficulty: easy\nkind: graphql"));
+        List<String> errors = new ArrayList<>();
+        loader.load(root, Set.of(), errors);
+        assertThat(String.join("\n", errors))
+                .contains("schema.sql: an SQL problem needs the schema")
+                .contains("check.sql: a script-mode problem needs the query")
+                .contains("sql.columns lists the result's column names")
+                .contains("kind must be code, sql or rest");
+    }
+
     @Test
     void loadsAValidTrack() throws IOException {
         validTrack();

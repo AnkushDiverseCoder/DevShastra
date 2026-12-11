@@ -1,15 +1,21 @@
 #!/usr/bin/env node
-// Runs every reference solution (Java, Python, JavaScript, C++) on every test of every problem in
-// content/tracks/*/*/problems/*/ and checks the output. Expected outputs that are missing are written
-// with --write, but only when all four languages agree. CI runs it without --write.
+// Runs every reference solution on every test of every problem in content/tracks/*/*/problems/*/ and checks
+// the output. Expected outputs that are missing are written with --write, but only when every runner agrees.
+// CI runs it without --write.
+//
+//   kind code: Java, Python, JavaScript and C++ (needs JDK 21, python3, node, g++).
+//   kind sql:  solution.sql on PGlite (what the browser runs, via web/public/runner/sql-core.mjs) and on
+//              PostgreSQL 17 through psql (needs psql and a server; PGHOST, PGUSER… as usual). Both must agree.
 //
 //   node scripts/verify-solutions.mjs [--write] [problem-folder-substring]
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
-const ROOT = resolve(import.meta.dirname, "..", "content", "tracks");
+const REPO = resolve(import.meta.dirname, "..");
+const ROOT = join(REPO, "content", "tracks");
 const args = process.argv.slice(2);
 const write = args.includes("--write");
 const filter = args.find((a) => !a.startsWith("--")) ?? "";
@@ -32,6 +38,41 @@ function problemDirs() {
   return out.filter((d) => d.includes(filter)).sort();
 }
 
+/** The few problem.yaml fields this script needs (the API's loader validates the rest). */
+function meta(dir) {
+  const y = readFileSync(join(dir, "problem.yaml"), "utf8");
+  return {
+    kind: /^kind:\s*(\w+)/m.exec(y)?.[1] ?? "code",
+    mode: /^\s+mode:\s*(\w+)/m.exec(y)?.[1] ?? "query",
+    ordered: /^\s+ordered:\s*true\b/m.test(y),
+  };
+}
+
+let failures = 0;
+const fail = (msg) => {
+  console.error("✗ " + msg);
+  failures++;
+};
+
+/** Compares outputs with tests/NN.out, or writes it when it is missing, --write is on and all runners agree. */
+function settle(name, dir, t, outs) {
+  const expectedFile = join(dir, "tests", t.replace(/\.in$/, ".out"));
+  const distinct = new Set(Object.values(outs));
+  if (existsSync(expectedFile)) {
+    const expected = normalize(readFileSync(expectedFile, "utf8"));
+    for (const [runner, out] of Object.entries(outs)) {
+      if (out !== expected) fail(`${name} ${t} ${runner}: wrong output (got ${out.slice(0, 60)}…, expected ${expected.slice(0, 60)}…)`);
+    }
+  } else if (write && distinct.size === 1) {
+    writeFileSync(expectedFile, [...distinct][0] + "\n");
+    console.log(`  wrote ${t.replace(/\.in$/, ".out")}`);
+  } else {
+    fail(`${name} ${t}: no expected output${distinct.size > 1 ? " and the runners disagree" : " (run with --write)"}`);
+  }
+}
+
+// ---- kind: code ----
+
 function build(dir, work) {
   const sol = join(dir, "solutions");
   execFileSync("javac", ["-d", work, join(sol, "Main.java")], { stdio: "inherit" });
@@ -44,13 +85,10 @@ function build(dir, work) {
   };
 }
 
-let failures = 0;
-for (const dir of problemDirs()) {
-  const name = dir.slice(ROOT.length + 1);
+function verifyCode(name, dir, tests) {
   const work = mkdtempSync(join(tmpdir(), "ds-verify-"));
   try {
     const runners = build(dir, work);
-    const tests = readdirSync(join(dir, "tests")).filter((f) => f.endsWith(".in")).sort();
     const times = Object.fromEntries(Object.keys(runners).map((k) => [k, 0]));
     for (const t of tests) {
       const input = readFileSync(join(dir, "tests", t));
@@ -59,35 +97,130 @@ for (const dir of problemDirs()) {
         const start = performance.now();
         const r = spawnSync(cmd, argv, { input, maxBuffer: 64 * 1024 * 1024, timeout: 20000 });
         times[lang] = Math.max(times[lang], performance.now() - start);
-        if (r.status !== 0) {
-          console.error(`✗ ${name} ${t} ${lang}: exit ${r.status}${r.signal ? " " + r.signal : ""}\n${String(r.stderr).slice(0, 500)}`);
-          failures++;
-        }
+        if (r.status !== 0) fail(`${name} ${t} ${lang}: exit ${r.status}${r.signal ? " " + r.signal : ""}\n${String(r.stderr).slice(0, 500)}`);
         outs[lang] = normalize(String(r.stdout));
       }
-      const expectedFile = join(dir, "tests", t.replace(/\.in$/, ".out"));
-      const distinct = new Set(Object.values(outs));
-      if (existsSync(expectedFile)) {
-        const expected = normalize(readFileSync(expectedFile, "utf8"));
-        for (const [lang, out] of Object.entries(outs)) {
-          if (out !== expected) {
-            console.error(`✗ ${name} ${t} ${lang}: wrong output (got ${out.slice(0, 60)}…, expected ${expected.slice(0, 60)}…)`);
-            failures++;
-          }
-        }
-      } else if (write && distinct.size === 1) {
-        writeFileSync(expectedFile, outs.java + "\n");
-        console.log(`  wrote ${t.replace(/\.in$/, ".out")}`);
-      } else {
-        console.error(`✗ ${name} ${t}: no expected output${distinct.size > 1 ? " and the languages disagree" : " (run with --write)"}`);
-        failures++;
-      }
+      settle(name, dir, t, outs);
     }
-    const slowest = Object.entries(times).map(([k, v]) => `${k} ${Math.round(v)}ms`).join(", ");
-    console.log(`✓ ${name}: ${tests.length} tests, slowest per language: ${slowest}`);
+    return Object.entries(times).map(([k, v]) => `${k} ${Math.round(v)}ms`).join(", ");
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
+}
+
+// ---- kind: sql ----
+
+let pglite = null;
+async function sqlRunner() {
+  if (!pglite) {
+    const dist = join(REPO, "web", "node_modules", "@electric-sql", "pglite", "dist", "index.js");
+    if (!existsSync(dist)) throw new Error("PGlite is missing: run npm ci in web/ first");
+    const { PGlite } = await import(pathToFileURL(dist).href);
+    const { runSql } = await import(pathToFileURL(join(REPO, "web", "public", "runner", "sql-core.mjs")).href);
+    pglite = { db: await PGlite.create(), runSql };
+  }
+  return pglite;
+}
+
+const PSQL_DB = `ds_verify_${process.pid}`;
+let psqlReady = null;
+function psqlSetup() {
+  if (psqlReady === null) {
+    const r = spawnSync("psql", ["-X", "-q", "-d", "postgres", "-c", `CREATE DATABASE ${PSQL_DB}`], { encoding: "utf8" });
+    psqlReady = r.status === 0;
+    if (!psqlReady) fail(`psql could not create a scratch database: ${(r.stderr || r.error?.message || "").trim()}`);
+  }
+  return psqlReady;
+}
+function psqlCleanup() {
+  if (psqlReady) spawnSync("psql", ["-X", "-q", "-d", "postgres", "-c", `DROP DATABASE IF EXISTS ${PSQL_DB}`]);
+}
+
+/** Runs the solution on PostgreSQL through psql; returns the raw rows (tab-separated, NULL for null). */
+function psqlRun({ schema, data, code, mode, check }) {
+  const script = [
+    "SET TimeZone = 'UTC';",
+    "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;",
+    schema,
+    data,
+    mode === "script" ? code : `BEGIN READ ONLY;\n${code.replace(/;\s*$/, "")};\nROLLBACK;`,
+    mode === "script" ? check.replace(/;\s*$/, "") + ";" : "",
+  ].join("\n");
+  const r = spawnSync("psql", ["-X", "-q", "-A", "-t", "-F", "\t", "-P", "null=NULL", "-v", "ON_ERROR_STOP=1", "-d", PSQL_DB], {
+    input: script,
+    encoding: "utf8",
+  });
+  return { ok: r.status === 0, out: r.stdout, err: r.stderr };
+}
+
+const rawLines = (text, ordered) => {
+  const lines = text.replace(/\n$/, "").split("\n").filter((l, i, a) => !(a.length === 1 && l === ""));
+  return (ordered ? lines : [...lines].sort()).join("\n");
+};
+
+async function verifySql(name, dir, tests, m) {
+  const { db, runSql } = await sqlRunner();
+  const read = (f) => (existsSync(join(dir, f)) ? readFileSync(join(dir, f), "utf8") : "");
+  const schema = read("schema.sql");
+  const check = read("check.sql");
+  const code = read(join("solutions", "solution.sql"));
+  let slowest = 0;
+  for (const t of tests) {
+    const data = readFileSync(join(dir, "tests", t), "utf8");
+    const r = await runSql(db, { code, schema, data, mode: m.mode, check, ordered: m.ordered });
+    slowest = Math.max(slowest, r.timeMs);
+    if (r.status !== "ok") {
+      fail(`${name} ${t} pglite: ${r.status}\n${r.stderr}`);
+      continue;
+    }
+    if (psqlSetup()) {
+      const p = psqlRun({ schema, data, code, mode: m.mode, check });
+      if (!p.ok) {
+        fail(`${name} ${t} psql: ${p.err.trim()}`);
+      } else {
+        // PGlite's rows, raw (unescaped), against psql's: the same values in PostgreSQL's text form.
+        const fromPglite = rawLines((r.table.total ? r.stdout.split("\n") : []).map((l) => l.replace(/\\(\\|t|n|r)/g, (_, c) => ({ "\\": "\\", t: "\t", n: "\n", r: "\r" })[c])).join("\n"), m.ordered);
+        const fromPsql = rawLines(p.out, m.ordered);
+        if (fromPglite !== fromPsql) fail(`${name} ${t}: PGlite and PostgreSQL disagree\n  pglite: ${fromPglite.slice(0, 200)}\n  psql:   ${fromPsql.slice(0, 200)}`);
+      }
+    }
+    settle(name, dir, t, { pglite: normalize(r.stdout) });
+  }
+  // A "fix this query" starter must be wrong on at least one test, or there is nothing to fix.
+  const starter = read("starter.sql");
+  if (starter) {
+    let wrong = false;
+    for (const t of tests) {
+      const expectedFile = join(dir, "tests", t.replace(/\.in$/, ".out"));
+      if (!existsSync(expectedFile)) continue;
+      const data = readFileSync(join(dir, "tests", t), "utf8");
+      const r = await runSql(db, { code: starter, schema, data, mode: m.mode, check, ordered: m.ordered });
+      if (r.status !== "ok" || normalize(r.stdout) !== normalize(readFileSync(expectedFile, "utf8"))) wrong = true;
+    }
+    if (!wrong) fail(`${name}: starter.sql passes every test, so there is nothing to fix`);
+  }
+  return `pglite ${slowest}ms`;
+}
+
+// ---- main ----
+
+try {
+  for (const dir of problemDirs()) {
+    const name = dir.slice(ROOT.length + 1);
+    const tests = readdirSync(join(dir, "tests")).filter((f) => f.endsWith(".in")).sort();
+    const m = meta(dir);
+    let timing;
+    if (m.kind === "sql") timing = await verifySql(name, dir, tests, m);
+    else if (m.kind === "code") timing = verifyCode(name, dir, tests);
+    else {
+      fail(`${name}: unknown kind ${m.kind}`);
+      continue;
+    }
+    console.log(`✓ ${name}: ${tests.length} tests (${m.kind}), slowest: ${timing}`);
+  }
+} finally {
+  psqlCleanup();
+  await pglite?.db.close();
 }
 if (failures > 0) {
   console.error(`${failures} problem(s) found`);

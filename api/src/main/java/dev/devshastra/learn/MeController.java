@@ -55,7 +55,6 @@ public class MeController {
 
     static final int MAX_CODE = 64 * 1024;
     static final int MAX_MERGE_SUBMISSIONS = 200;
-    static final Set<String> LANGS = Set.of("javascript", "typescript", "python");
 
     public record SubmissionRequest(String problemKey, String lang, String code,
             List<ProblemGrading.RunResult> results) {
@@ -110,7 +109,7 @@ public class MeController {
             @RequestBody SubmissionRequest body) {
         Problem problem = tracks.findProblem(body.problemKey() == null ? "" : body.problemKey())
                 .orElseThrow(() -> ApiExceptions.notFound("Problem"));
-        String code = checkCode(body.lang(), body.code());
+        String code = checkCode(problem, body.lang(), body.code());
         ProblemGrading.Result result = ProblemGrading.grade(tracks.testsWithExpected(problem.key()), body.results());
         learners.recordSubmission(id, problem.key(), body.lang(), result, code, Instant.now());
         return result;
@@ -129,9 +128,9 @@ public class MeController {
         return ResponseEntity.noContent().build();
     }
 
-    static String checkCode(String lang, String code) {
-        if (lang == null || !LANGS.contains(lang)) {
-            throw new ApiExceptions.BadRequest("lang must be one of " + String.join(", ", new java.util.TreeSet<>(LANGS)) + ".");
+    static String checkCode(Problem problem, String lang, String code) {
+        if (lang == null || !problem.languages().contains(lang)) {
+            throw new ApiExceptions.BadRequest("lang must be one of " + String.join(", ", problem.languages()) + ".");
         }
         if (code == null || code.isBlank()) {
             throw new ApiExceptions.BadRequest("code is required.");
@@ -316,7 +315,7 @@ public class MeController {
                 }
                 try {
                     SubmissionRequest r = json.treeToValue(sub, SubmissionRequest.class);
-                    String code = checkCode(r.lang(), r.code());
+                    String code = checkCode(problem, r.lang(), r.code());
                     ProblemGrading.Result result = ProblemGrading.grade(tracks.testsWithExpected(problem.key()),
                             r.results());
                     learners.recordSubmission(id, problem.key(), r.lang(), result, code, at);

@@ -41,8 +41,10 @@ import tools.jackson.dataformat.yaml.YAMLMapper;
  * content/tracks/&lt;track&gt;/&lt;level&gt;/lessons/NN-slug.mdx   lesson: YAML front-matter, then MDX
  * content/tracks/&lt;track&gt;/&lt;level&gt;/practice/NN-slug.yaml practice set
  * content/tracks/&lt;track&gt;/&lt;level&gt;/mistakes.mdx         optional "common mistakes" page
- * content/tracks/&lt;track&gt;/&lt;level&gt;/problems/NN-slug/   coding problem: problem.yaml, tests/NN.in + NN.out,
- *                                                     solutions/Main.java, solution.py, solution.js, solution.cpp
+ * content/tracks/&lt;track&gt;/&lt;level&gt;/problems/NN-slug/   problem: problem.yaml, tests/NN.in + NN.out, solutions/
+ *     kind code: solutions/Main.java, solution.py, solution.js, solution.cpp
+ *     kind sql:  schema.sql, solutions/solution.sql, check.sql (script mode), optional starter.sql
+ *     kind rest: solutions/solution.py, solution.js
  * </pre>
  *
  * Track, level and order come from the path. Every problem is added to {@code errors}.
@@ -79,11 +81,16 @@ public class TrackLoader {
     record LimitsFile(Integer time_ms) {
     }
 
-    record ProblemFile(String title, String summary, String difficulty, String review, List<String> tags,
-            String statement, String input_format, String output_format, List<String> constraints,
-            List<ExampleFile> examples, List<String> hints, String approach, Problem.Complexity complexity,
-            LimitsFile limits, List<DocFile> docs) {
+    record SqlFile(String mode, Boolean ordered, List<String> columns) {
     }
+
+    record ProblemFile(String title, String summary, String difficulty, String review, List<String> tags,
+            String kind, SqlFile sql, String statement, String input_format, String output_format,
+            List<String> constraints, List<ExampleFile> examples, List<String> hints, String approach,
+            Problem.Complexity complexity, LimitsFile limits, List<DocFile> docs) {
+    }
+
+    static final Set<String> SQL_MODES = Set.of("query", "script");
 
     static final Pattern PROBLEM_DIR = Pattern.compile("^(\\d{2,3})-([a-z0-9]+(?:-[a-z0-9]+)*)$");
     static final Pattern TEST_FILE = Pattern.compile("^(\\d{2,3})\\.(in|out)$");
@@ -329,12 +336,47 @@ public class TrackLoader {
             }
             String slug = m.group(2);
             String key = track + "/" + level.id() + "/" + slug;
+            String kind = blank(f.kind()) ? Problem.CODE : f.kind().strip();
+            if (!Problem.KINDS.contains(kind)) {
+                errors.add(at + "/problem.yaml: kind must be code, sql or rest");
+                continue;
+            }
             for (String[] field : new String[][] {{"title", f.title()}, {"summary", f.summary()},
-                    {"statement", f.statement()}, {"input_format", f.input_format()},
-                    {"output_format", f.output_format()}, {"approach", f.approach()}}) {
+                    {"statement", f.statement()}, {"output_format", f.output_format()}, {"approach", f.approach()}}) {
                 if (blank(field[1])) {
                     errors.add(at + "/problem.yaml: " + field[0] + " is required");
                 }
+            }
+            if (Problem.CODE.equals(kind) && blank(f.input_format())) {
+                errors.add(at + "/problem.yaml: input_format is required");
+            }
+            Problem.Sql sql = null;
+            String starter = null;
+            if (Problem.SQL.equals(kind)) {
+                SqlFile sf = f.sql() == null ? new SqlFile(null, null, null) : f.sql();
+                String mode = blank(sf.mode()) ? "query" : sf.mode().strip();
+                if (!SQL_MODES.contains(mode)) {
+                    errors.add(at + "/problem.yaml: sql.mode must be query or script");
+                }
+                String schema = readText(pdir.resolve("schema.sql"));
+                if (schema.isEmpty()) {
+                    errors.add(at + "/schema.sql: an SQL problem needs the schema its tests' data goes into");
+                }
+                String check = readText(pdir.resolve("check.sql"));
+                if ("script".equals(mode) && check.isEmpty()) {
+                    errors.add(at + "/check.sql: a script-mode problem needs the query that shows the result");
+                } else if ("query".equals(mode) && !check.isEmpty()) {
+                    errors.add(at + "/check.sql: only script-mode problems have a check query");
+                }
+                if (list(sf.columns()).isEmpty()) {
+                    errors.add(at + "/problem.yaml: sql.columns lists the result's column names");
+                }
+                sql = new Problem.Sql(mode, schema, check.isEmpty() ? null : check, Boolean.TRUE.equals(sf.ordered()),
+                        list(sf.columns()));
+                String st = readText(pdir.resolve("starter.sql"));
+                starter = st.isEmpty() ? null : st + "\n";
+            } else if (f.sql() != null) {
+                errors.add(at + "/problem.yaml: only kind: sql problems have an sql block");
             }
             if (f.difficulty() == null || !DIFFICULTY.contains(f.difficulty())) {
                 errors.add(at + "/problem.yaml: difficulty must be easy, medium or hard");
@@ -378,7 +420,7 @@ public class TrackLoader {
                     .map(t -> new Problem.Test(t.no(), t.input(), t.expected(), exampleNos.contains(t.no()))).toList();
 
             Map<String, String> solutions = new LinkedHashMap<>();
-            for (Map.Entry<String, String> e : new java.util.TreeMap<>(Problem.SOLUTION_FILES).entrySet()) {
+            for (Map.Entry<String, String> e : new java.util.TreeMap<>(Problem.SOLUTION_FILES.get(kind)).entrySet()) {
                 String code = readText(pdir.resolve("solutions").resolve(e.getValue()));
                 if (code.isEmpty()) {
                     errors.add(at + "/solutions/" + e.getValue() + ": a reference solution is required in every language");
@@ -391,9 +433,10 @@ public class TrackLoader {
             }
             Problem problem = new Problem(key, track, level.id(), slug, Integer.parseInt(m.group(1)), f.title().strip(),
                     f.summary().strip(), f.difficulty(), f.review(), list(f.tags()), f.statement().strip(),
-                    f.input_format().strip(), f.output_format().strip(), list(f.constraints()), examples, hints,
+                    nz(f.input_format()).strip(), f.output_format().strip(), list(f.constraints()), examples, hints,
                     f.approach().strip(), f.complexity(), timeMs,
-                    docs.stream().map(d -> new TrackDtos.Doc(d.title(), d.url())).toList(), marked.size());
+                    docs.stream().map(d -> new TrackDtos.Doc(d.title(), d.url())).toList(), marked.size(), kind,
+                    Problem.LANGUAGES.get(kind), sql, starter);
             problems.add(new ProblemData(problem, marked, solutions));
         }
         return problems;

@@ -132,6 +132,13 @@ export type Problem = {
   timeMs: number;
   docs: Doc[];
   tests: number;
+  /** code: stdin → stdout program; sql: PGlite query or script; rest: program that calls the REST sandbox. */
+  kind: "code" | "sql" | "rest";
+  /** Languages a submission may use (java and cpp only through the local runner). */
+  languages: string[];
+  sql?: { mode: "query" | "script"; schema: string; check?: string; ordered: boolean; columns: string[] };
+  /** Starting code for the editor, e.g. a broken query to fix. */
+  starter?: string;
 };
 export type TestInput = { no: number; input: string; example: boolean };
 export type RunReport = { test: number; status: "ok" | "compile_error" | "runtime_error" | "time_limit" | "output_limit"; sha256?: string; timeMs: number };

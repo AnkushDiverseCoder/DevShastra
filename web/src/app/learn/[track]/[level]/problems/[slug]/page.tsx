@@ -5,6 +5,7 @@ import { Suspense } from "react";
 
 import { NoticeBar } from "@/components/learn/NoticeBar";
 import { ProblemWorkspace } from "@/components/learn/ProblemWorkspace";
+import { parseResultText, SqlResultTable } from "@/components/learn/SqlResultTable";
 import { Skeleton } from "@/components/Skeleton";
 import { Breadcrumbs, PageHeader } from "@/components/ui";
 import { PLACEHOLDER } from "@/lib/api";
@@ -46,20 +47,27 @@ async function ProblemView({ params }: Pick<Props, "params">) {
   if (!problem || !track || !levelDetail) notFound();
   const base = `/learn/${track.slug}/${level}`;
 
-  const [statement, inputFormat, outputFormat, hints, approach, examples] = await Promise.all([
+  const sql = problem.sql;
+  const [statement, inputFormat, outputFormat, hints, approach, examples, schema, check] = await Promise.all([
     renderMarkdown(problem.statement),
-    renderMarkdown(problem.inputFormat),
+    problem.inputFormat ? renderMarkdown(problem.inputFormat) : null,
     renderMarkdown(problem.outputFormat),
     Promise.all(problem.hints.map((h) => renderMarkdown(h))),
     renderMarkdown(problem.approach),
     Promise.all(
       problem.examples.map(async (ex) => ({
         test: ex.test,
-        input: await renderCode(ex.input.replace(/\n+$/, ""), "text"),
-        output: await renderCode(ex.output, "text"),
+        input: await renderCode(ex.input.replace(/\n+$/, ""), sql ? "sql" : "text"),
+        output: sql ? (
+          <SqlResultTable columns={sql.columns} rows={parseResultText(ex.output)} label={`Expected result of example test ${ex.test}`} />
+        ) : (
+          await renderCode(ex.output, "text")
+        ),
         explanation: ex.explanation ? await renderMarkdown(ex.explanation) : null,
       })),
     ),
+    sql ? renderCode(sql.schema, "sql") : null,
+    sql?.check ? renderCode(sql.check, "sql") : null,
   ]);
 
   return (
@@ -93,10 +101,26 @@ async function ProblemView({ params }: Pick<Props, "params">) {
             </p>
             <div className="prose-ds">{statement}</div>
 
-            <h2 className="problem-heading">Input</h2>
-            <div className="prose-ds">{inputFormat}</div>
-            <h2 className="problem-heading">Output</h2>
+            {schema ? (
+              <>
+                <h2 className="problem-heading">Tables</h2>
+                {schema}
+              </>
+            ) : null}
+            {inputFormat ? (
+              <>
+                <h2 className="problem-heading">{sql ? "Data" : "Input"}</h2>
+                <div className="prose-ds">{inputFormat}</div>
+              </>
+            ) : null}
+            <h2 className="problem-heading">{sql ? "Result" : "Output"}</h2>
             <div className="prose-ds">{outputFormat}</div>
+            {check ? (
+              <>
+                <p className="run-label">After your statements, this query shows the result</p>
+                {check}
+              </>
+            ) : null}
 
             {problem.constraints.length > 0 ? (
               <>
@@ -114,9 +138,9 @@ async function ProblemView({ params }: Pick<Props, "params">) {
                 <h2 id={`example-${i + 1}`} className="problem-heading">
                   Example {i + 1}
                 </h2>
-                <p className="run-label">Input</p>
+                <p className="run-label">{sql ? "Test data" : "Input"}</p>
                 {ex.input}
-                <p className="run-label">Output</p>
+                <p className="run-label">{sql ? "Expected result" : "Output"}</p>
                 {ex.output}
                 {ex.explanation ? <div className="prose-ds mt-2">{ex.explanation}</div> : null}
               </section>
