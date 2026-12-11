@@ -83,6 +83,8 @@
 18. **Starter template:** Spring Boot + PostgreSQL + Next.js
 
 ### 3 — OOP: The 4 Pillars
+> **Difficulty note (decided 11 Dec 2026):** Medium questions match the *hard* level of common service-company hiring assessments. Hard and Advanced go clearly beyond it: dispatch rules, constructor-chaining traps, overriding vs hiding edge cases, the fragile base class, JLS-level detail.
+
 1. Encapsulation: invariants, immutability, defensive copies
 2. Abstraction: interfaces as contracts, information hiding
 3. Inheritance: method resolution, constructor chaining, fragile base class, composition over inheritance
