@@ -9,7 +9,8 @@ Plans: [PLAN.md](PLAN.md) for the library, [PORTAL-PLAN.md](PORTAL-PLAN.md) for 
 Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─▶ api (Spring Boot 4.2, Java 21) ─▶ PostgreSQL 17
 ```
 
-- **content/** in git is the seed. On first start (empty DB) the API imports it, and `POST /api/admin/content/import?confirm=REPLACE` re-imports it. After that, PostgreSQL is the source of truth.
+- **content/** in git is the seed. On first start (empty DB) the API imports it, and `POST /api/admin/content/import?confirm=REPLACE` re-imports it. After that, PostgreSQL is the source of truth for the library.
+- **Portal tracks are the exception:** `TrackSync` re-reads `content/tracks/` on every API start and replaces the track tables (invalid content is logged and the stored tracks are kept). Tracks are not editable in the admin console yet.
 - **The API owns every rule.** `ContentLoader` parses and validates content. The publish rules (15/20/15 questions, docs links) live in `QualityRules`. Practice grading lives in `learn/Grading.java`, and it is authoritative: the server re-grades every attempt.
 - **web** prerenders every public page (`'use cache'`, `cacheLife('max')`, tags). Pages never read the session on the server, so they stay static. Learner state is loaded on the client from `/api/me/*`.
 - **Proxy** (`web/src/app/api/[...path]/route.ts`):
@@ -21,7 +22,7 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
   - The session is a JWT in an HttpOnly `ds_session` cookie (SameSite=Lax, 30 days).
   - Unsafe methods on `/api/me/**` and `/api/auth/**` must carry an `Origin` matching `SITE_URL`, which protects them from CSRF.
 - **Learner data references content by key strings** (`track/level/lesson`, item ids), never by foreign key. Re-importing content therefore never deletes progress.
-- **Guests** keep progress in `localStorage` (`devshastra:learn:v1`). On first sign-in it is merged with `POST /api/me/merge`.
+- **Guests** keep progress in `localStorage` (`devshastra:learn:v1`). `GET /api/me` answers 204 for a guest (every other `/api/me/**` call answers 401). On first sign-in the guest data is merged with `POST /api/me/merge`, which re-grades every attempt.
 
 ## Folders
 
@@ -47,6 +48,7 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
 | Type-check | `cd web && npm run typecheck` |
 | Build | `cd web && npm run build` and `cd api && ./mvnw -DskipTests package` |
 | Content validation | `npm run content:validate` (repo root). It runs `ContentValidationTest`, which loads `content/` with the real loader |
+| CI | `.github/workflows/ci.yml` runs all of the above on push and pull request (Postgres 17 service for API tests) |
 
 `JAVA_HOME` must point to JDK 21 (`/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home` on this Mac).
 
@@ -57,6 +59,8 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
   - Check links by page title. Oracle redirects bad URLs to the docs home with HTTP 200, so the status code proves nothing.
 - **Library topics:** 50 questions, split 15/20/15. For `output` and `debug` questions, `code` is the program or the symptom, never the fix.
 - **Portal items:** practice items carry `docs:` (required) and `review: verified | needs-human-review`. Anything Claude wrote from its own knowledge starts as `needs-human-review`.
+  - `output_prediction` answers are compared after trimming trailing spaces and blank edge lines. For SQL, ask for one value per line.
+  - Lesson slugs `practice` and `mistakes` are reserved.
 - **Original work only:** never copy problem statements or solutions from other platforms.
 - **YAML:**
   - quote any plain scalar containing `: `;
@@ -68,7 +72,8 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
 ## Conventions
 
 - Java: records for DTOs, `JdbcClient` for portal tables, `ApiExceptions` for errors (problem+json), constructor injection.
-- TypeScript: server components by default, small client islands, design tokens from `web/DESIGN.md` (no one-off colours).
+- TypeScript: server components by default, small client islands, design tokens from `web/DESIGN.md` (no one-off colours). Coloured small text uses the `-ink` tokens (`--green-ink`, `--rose-ink`, …), which pass 4.5:1.
+- Don't name classes after Tailwind utilities (`ring`, `shadow`, `border`…): Tailwind styles them too.
 - Read `web/AGENTS.md` before writing Next.js code. This Next.js version differs from older ones.
 - Accessibility: semantic HTML, labelled controls, visible focus, keyboard-only flows must work.
 

@@ -38,6 +38,10 @@ REVALIDATE_SECRET=<openssl rand -base64 48>
 WEB_INTERNAL_URL=http://localhost:3000
 SITE_URL=http://localhost:3000
 SHOW_DRAFTS=true
+# Optional: Google sign-in for learners. Without these, only passkeys are offered.
+# Create an OAuth client (Web application) with redirect URI <SITE_URL>/api/auth/google/callback.
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
 ```
 
 Create `web/.env.local`:
@@ -62,6 +66,16 @@ Open http://localhost:3000, and http://localhost:3000/admin for the admin consol
 
 With Docker instead: copy `.env.example` to `.env`, fill it in, and run `docker compose up --build`.
 
+### Checks
+
+| Check | Command |
+|---|---|
+| API tests (needs a local `devshastra_test` database) | `cd api && ./mvnw test` |
+| Content validation | `npm run content:validate` |
+| Web lint, types, unit tests | `cd web && npm run lint && npm run typecheck && npm test` |
+
+GitHub Actions runs all of them, plus both builds, on every push and pull request.
+
 ## Writing content
 
 Each topic is a folder `content/<section>/<NN-topic-slug>/` with:
@@ -83,6 +97,17 @@ Cross-cutting reference pages live in `content/library/<kind>/<slug>/` with `ent
 | `errors` (error encyclopedia) | What it means · Why it happens · How to fix it · How to prevent it |
 | `internals` (under the hood) | The big picture · Step by step, plus at least one ```mermaid diagram |
 | `breakdowns` (system design) | Problem and myths · Requirements · Capacity estimation · Data model · API design · Architecture · Deep dives · Trade-offs and interview tips · Summary |
+
+### Portal tracks
+
+Tracks are listed in `content/tracks.yaml`. Each one is a folder `content/tracks/<track>/`:
+
+- `track.yaml`: the roadmap and the four levels (title, summary, outcomes)
+- `<level>/lessons/NN-slug.mdx`: front-matter (`title`, `summary`, `estimated_minutes`, `review`, `docs`, optional `prerequisites`, `tags`, `topic`) and the lesson
+- `<level>/practice/NN-slug.yaml`: a practice set. Item types are `mcq`, `multi_select`, `output_prediction`, `fill_blank` (one `___` per blank) and `flashcard`. Every item needs `docs` and `review: verified | needs-human-review`
+- `<level>/mistakes.mdx`: the common mistakes of that level
+
+Tracks are re-read from `content/` every time the API starts. Run `npm run content:validate` to check them.
 
 Starter templates are projects with `kind: template` in `project.yaml`; they are listed on `/templates`. The tricky-code page (`/tricky-code`) collects every output question, and the prerequisite map (`/map`) is built from each topic's prerequisites, so neither needs its own content.
 

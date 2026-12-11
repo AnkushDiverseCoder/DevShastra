@@ -96,9 +96,11 @@ class LearnerApiTest {
 
     @Test
     void requiresASessionAndTheSiteOrigin() throws Exception {
-        mvc.perform(get("/api/me")).andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/me")).andExpect(status().isNoContent());
         mvc.perform(get("/api/me").cookie(new Cookie(LearnerSessions.SESSION_COOKIE, "forged")))
-                .andExpect(status().isUnauthorized());
+                .andExpect(status().isNoContent())
+                .andExpect(header().string("Set-Cookie", org.hamcrest.Matchers.containsString("Max-Age=0")));
+        mvc.perform(get("/api/me/mistakes")).andExpect(status().isUnauthorized());
         mvc.perform(post("/api/me/attempts").cookie(session).contentType(MediaType.APPLICATION_JSON)
                 .content("{\"itemKey\":\"t-mcq\",\"answer\":{\"choice\":1}}")).andExpect(status().isForbidden());
         mvc.perform(post("/api/me/attempts").cookie(session).header("Origin", "https://evil.example")
@@ -194,7 +196,8 @@ class LearnerApiTest {
                 .andExpect(header().string("Set-Cookie", org.hamcrest.Matchers.containsString("Max-Age=0")));
         assertThat(jdbc.sql("select count(*) from attempt").query(Integer.class).single()).isZero();
         assertThat(jdbc.sql("select count(*) from mistake").query(Integer.class).single()).isZero();
-        mvc.perform(get("/api/me").cookie(session)).andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/me").cookie(session)).andExpect(status().isNoContent());
+        mvc.perform(get("/api/me/notes").cookie(session)).andExpect(status().isUnauthorized());
     }
 
     @Test

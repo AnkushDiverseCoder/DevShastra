@@ -78,11 +78,15 @@ function fromServer(s: ServerState, notice: string | null = null): LearnSnapshot
 
 /** Loads the session; merges guest data into the account when there is any. */
 export async function refresh(): Promise<void> {
-  let state: ServerState;
+  let state: ServerState | undefined;
   try {
-    state = await learnApi<ServerState>("/me");
+    state = await learnApi<ServerState | undefined>("/me"); // 204 (undefined) means a guest
   } catch (e) {
     emit(fromGuest(readGuest(), e instanceof LearnApiError && e.status === 0 ? "Offline: showing progress saved on this device." : null));
+    return;
+  }
+  if (!state) {
+    emit(fromGuest(readGuest(), null));
     return;
   }
   const guest = readGuest();

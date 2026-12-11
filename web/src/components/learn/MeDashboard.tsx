@@ -189,10 +189,12 @@ function MistakeCard({ m, onChange }: { m: Mistake; onChange: (m: Mistake) => vo
         <span>
           Wrong {m.wrongCount} time{m.wrongCount === 1 ? "" : "s"}
         </span>
-        {rightSince ? <span className="text-[var(--green)]">Answered right since</span> : null}
+        {rightSince ? <span className="text-[var(--green-ink)]">Answered right since</span> : null}
         {m.resolvedAt ? <span>Resolved</span> : null}
       </div>
-      <p className="mt-2 font-medium">{prompt.length > 220 ? prompt.slice(0, 220) + "…" : prompt}</p>
+      <p className="mt-2 font-medium">
+        <InlineCode text={prompt.length > 220 ? prompt.slice(0, 220) + "…" : prompt} />
+      </p>
       {m.item ? <p className="mt-1 text-sm text-muted">From “{m.item.setTitle}”</p> : null}
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <label className="min-w-[14rem] flex-1">
@@ -219,6 +221,17 @@ function MistakeCard({ m, onChange }: { m: Mistake; onChange: (m: Mistake) => vo
         </span>
       </div>
     </li>
+  );
+}
+
+/** Shows `code` spans in plain-text prompts. */
+function InlineCode({ text }: { text: string }) {
+  return (
+    <>
+      {text.split(/(`[^`]+`)/g).map((t, i) =>
+        t.length > 2 && t.startsWith("`") && t.endsWith("`") ? <code key={i}>{t.slice(1, -1)}</code> : <span key={i}>{t}</span>,
+      )}
+    </>
   );
 }
 

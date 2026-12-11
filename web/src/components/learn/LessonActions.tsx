@@ -72,6 +72,21 @@ function NoteEditor({ lessonKey }: { lessonKey: string }) {
   const [text, setText] = useState<string | null>(null);
   const [state, setState] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pending = useRef<string | null>(null);
+
+  // Save a note that is still waiting for its debounce when the reader leaves the page.
+  useEffect(() => {
+    const flush = () => {
+      if (timer.current) clearTimeout(timer.current);
+      if (pending.current !== null) void saveNote(lessonKey, pending.current).catch(() => undefined);
+      pending.current = null;
+    };
+    window.addEventListener("pagehide", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      flush();
+    };
+  }, [lessonKey]);
 
   useEffect(() => {
     let live = true;
@@ -87,7 +102,9 @@ function NoteEditor({ lessonKey }: { lessonKey: string }) {
     setText(v);
     setState("saving");
     if (timer.current) clearTimeout(timer.current);
+    pending.current = v;
     timer.current = setTimeout(() => {
+      pending.current = null;
       saveNote(lessonKey, v)
         .then(() => setState("saved"))
         .catch(() => setState("error"));

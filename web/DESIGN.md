@@ -65,6 +65,8 @@ warnings and errors, sky for comparisons.
 | `--primary` | `#6e56d6` | `#a796f8` | Links, active states |
 | `--primary-3` | `#e6e1fb` | `#2c2552` | Active pill fill |
 | `--green` | `#1f9a55` | adjusted | Done, trends, meter ticks |
+| `--primary-ink`, `--green-ink`, `--amber-ink`, `--rose-ink` | darker shades | the base colour | **Text** in these colours, alone or on their `-soft` / `-3` tints. They pass 4.5:1; the base colours do not for small text |
+| `--code-comment` | `#8b949e` | same | Code comments (replaces Shiki's low-contrast grey) |
 | `--contrast` | `#18171f` | light | Black pill, brand mark |
 
 Dark mode is derived from light: the same roles, with surfaces stepped up from near-black and

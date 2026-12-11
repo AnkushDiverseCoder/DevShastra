@@ -19,15 +19,15 @@ export function ProgressRing({
   const pct = max <= 0 ? 0 : Math.min(1, value / max);
   return (
     <span
-      className="ring"
+      className="progress-ring"
       role="img"
       aria-label={`${label}: ${value} of ${max} (${Math.round(pct * 100)}%)`}
       style={{ width: size, height: size }}
     >
       <svg width={size} height={size} aria-hidden>
-        <circle className="ring-track" cx={size / 2} cy={size / 2} r={r} fill="none" strokeWidth={stroke} />
+        <circle className="progress-ring-track" cx={size / 2} cy={size / 2} r={r} fill="none" strokeWidth={stroke} />
         <circle
-          className="ring-arc"
+          className="progress-ring-arc"
           cx={size / 2}
           cy={size / 2}
           r={r}
@@ -38,7 +38,7 @@ export function ProgressRing({
           strokeDashoffset={c * (1 - pct)}
         />
       </svg>
-      {showText ? <span className="ring-label" aria-hidden>{Math.round(pct * 100)}%</span> : null}
+      {showText ? <span className="progress-ring-label" aria-hidden>{Math.round(pct * 100)}%</span> : null}
     </span>
   );
 }

@@ -22,11 +22,12 @@ const REPO = "https://github.com/AnkushDiverseCoder/DevShastra";
 
 export function Brand() {
   return (
-    <Link href="/" className="brand" aria-label={`${SITE.name} home`}>
+    <Link href="/" className="brand">
       <span className="brand-mark" aria-hidden>
         शा
       </span>
       <span className="brand-name">{SITE.name}</span>
+      <span className="sr-only"> home</span>
     </Link>
   );
 }

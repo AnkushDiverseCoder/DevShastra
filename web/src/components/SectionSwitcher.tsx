@@ -53,7 +53,8 @@ function Switcher({ sections, path }: { sections: Item[]; path: string }) {
   if (sections.length === 0) return null;
   return (
     <details ref={ref} className="dropdown">
-      <summary className="dropdown-trigger" aria-label="Choose a section">
+      <summary className="dropdown-trigger">
+        <span className="sr-only">Section: </span>
         <span className="switcher-icon" aria-hidden>
           <SectionIcon name={current?.icon ?? "book"} size={17} />
         </span>

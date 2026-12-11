@@ -56,6 +56,12 @@ public class LearnerSessionFilter extends OncePerRequestFilter {
             Optional<UUID> id = sessions.learnerId(request);
             if (id.isEmpty() || !learners.exists(id.get())) {
                 response.addHeader(HttpHeaders.SET_COOKIE, sessions.clearSession().toString());
+                if (path.equals("/api/me") && SAFE.contains(request.getMethod())) {
+                    // "Who am I?" from a guest is a normal answer, not an error: 204 means no account.
+                    response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
+                    response.setStatus(HttpStatus.NO_CONTENT.value());
+                    return;
+                }
                 problem(response, HttpStatus.UNAUTHORIZED, "Not signed in", "Sign in to use this.");
                 return;
             }

@@ -43,7 +43,7 @@ async function LearnView() {
       />
       <StatStrip label="Portal in numbers">
         <Stat label="Tracks" value={tracks.length} foot="each with four levels" />
-        <Stat label="Lessons" value={lessons} foot="written and checked so far" />
+        <Stat label="Lessons" value={lessons} foot="written so far" />
         <Stat label="Practice questions" value={items} foot="instant feedback" />
       </StatStrip>
       <div className="container-ds page-body">

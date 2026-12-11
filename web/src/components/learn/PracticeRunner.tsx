@@ -98,7 +98,7 @@ export function PracticeRunner({
         <span>
           Question {index + 1} of {items.length}
         </span>
-        <span className="dots" aria-label={`${answered} answered, ${right} right`}>
+        <span className="dots" role="img" aria-label={`${answered} answered, ${right} right`}>
           {items.map((it, i) => (
             <span
               key={it.id}

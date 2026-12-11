@@ -21,7 +21,7 @@ export function LessonsCount({ keys }: { keys: string[] }) {
     <>
       <span className="stat-value">
         {s ? done : "–"}
-        <span className="text-[var(--faint)]"> / {keys.length}</span>
+        <span className="text-muted"> / {keys.length}</span>
       </span>
     </>
   );
