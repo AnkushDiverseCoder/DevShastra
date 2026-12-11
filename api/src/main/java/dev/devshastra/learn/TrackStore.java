@@ -17,6 +17,7 @@ import org.springframework.stereotype.Repository;
 import dev.devshastra.common.ApiExceptions;
 import dev.devshastra.learn.TrackBundle.LessonData;
 import dev.devshastra.learn.TrackBundle.LevelData;
+import dev.devshastra.learn.TrackBundle.ProblemData;
 import dev.devshastra.learn.TrackBundle.SetData;
 import dev.devshastra.learn.TrackBundle.TrackData;
 import dev.devshastra.learn.TrackDtos.Doc;
@@ -28,6 +29,8 @@ import dev.devshastra.learn.TrackDtos.LevelDetail;
 import dev.devshastra.learn.TrackDtos.LevelSummary;
 import dev.devshastra.learn.TrackDtos.MistakesPage;
 import dev.devshastra.learn.TrackDtos.PracticeSetDetail;
+import dev.devshastra.learn.TrackDtos.ProblemSummary;
+import dev.devshastra.learn.TrackDtos.TestInput;
 import dev.devshastra.learn.TrackDtos.SetSummary;
 import dev.devshastra.learn.TrackDtos.TrackDetail;
 import dev.devshastra.learn.TrackDtos.TrackSummary;
@@ -98,6 +101,25 @@ public class TrackStore {
                                 .param("payload", json.writeValueAsString(item)).update();
                     }
                 }
+                for (ProblemData pd : l.problems()) {
+                    Problem p = pd.problem();
+                    jdbc.sql("""
+                            insert into track_problem (problem_key, track_slug, level, slug, position, title, difficulty,
+                                payload, solutions)
+                            values (:key, :track, :level, :slug, :position, :title, :difficulty,
+                                cast(:payload as jsonb), cast(:solutions as jsonb))""")
+                            .param("key", p.key()).param("track", t.slug()).param("level", l.level().id())
+                            .param("slug", p.slug()).param("position", p.position()).param("title", p.title())
+                            .param("difficulty", p.difficulty()).param("payload", json.writeValueAsString(p))
+                            .param("solutions", json.writeValueAsString(pd.solutions())).update();
+                    for (Problem.Test test : pd.tests()) {
+                        jdbc.sql("""
+                                insert into track_problem_test (problem_key, test_no, input, expected, example)
+                                values (:key, :no, :input, :expected, :example)""")
+                                .param("key", p.key()).param("no", test.no()).param("input", test.input())
+                                .param("expected", test.expected()).param("example", test.example()).update();
+                    }
+                }
             }
         }
     }
@@ -113,17 +135,19 @@ public class TrackStore {
         jdbc.sql("""
                 select l.track_slug, l.level, l.title, l.summary,
                        (select count(*) from track_lesson x where x.track_slug = l.track_slug and x.level = l.level),
-                       (select count(*) from practice_item i where i.track_slug = l.track_slug and i.level = l.level)
+                       (select count(*) from practice_item i where i.track_slug = l.track_slug and i.level = l.level),
+                       (select count(*) from track_problem p where p.track_slug = l.track_slug and p.level = l.level)
                 from track_level l order by l.track_slug, l.position""")
                 .query((ResultSet rs) -> {
                     String level = rs.getString(2);
                     levels.computeIfAbsent(rs.getString(1), k -> new ArrayList<>()).add(new LevelSummary(level,
-                            label(level), rs.getString(3), rs.getString(4), rs.getInt(5), rs.getInt(6)));
+                            label(level), rs.getString(3), rs.getString(4), rs.getInt(5), rs.getInt(6), rs.getInt(7)));
                 });
         return rows.stream().map(r -> {
             List<LevelSummary> ls = levels.getOrDefault(r.slug(), List.of());
             return new TrackSummary(r.slug(), r.title(), r.tagline(), r.icon(),
-                    ls.stream().mapToInt(LevelSummary::lessons).sum(), ls.stream().mapToInt(LevelSummary::items).sum(), ls);
+                    ls.stream().mapToInt(LevelSummary::lessons).sum(), ls.stream().mapToInt(LevelSummary::items).sum(),
+                    ls.stream().mapToInt(LevelSummary::problems).sum(), ls);
         }).toList();
     }
 
@@ -159,6 +183,17 @@ public class TrackStore {
                             slug + "/" + rs.getString(1) + "/" + rs.getString(2), rs.getInt(3), rs.getString(4),
                             rs.getString(5), rs.getInt(6), strings(rs.getArray(7)), strings(rs.getArray(8))));
                 });
+        Map<String, List<ProblemSummary>> problems = new LinkedHashMap<>();
+        jdbc.sql("""
+                select level, slug, position, title, payload->>'summary', difficulty,
+                       coalesce(array(select jsonb_array_elements_text(payload->'tags')), '{}')
+                from track_problem where track_slug = :slug order by position, slug""")
+                .param("slug", slug)
+                .query((ResultSet rs) -> {
+                    problems.computeIfAbsent(rs.getString(1), k -> new ArrayList<>()).add(new ProblemSummary(
+                            rs.getString(2), slug + "/" + rs.getString(1) + "/" + rs.getString(2), rs.getInt(3),
+                            rs.getString(4), rs.getString(5), rs.getString(6), strings(rs.getArray(7))));
+                });
         List<LevelDetail> levels = jdbc.sql("""
                 select level, title, summary, outcomes, mistakes_mdx <> '' from track_level
                 where track_slug = :slug order by position""")
@@ -167,7 +202,7 @@ public class TrackStore {
                     String level = rs.getString(1);
                     return new LevelDetail(level, label(level), rs.getString(2), rs.getString(3),
                             strings(rs.getArray(4)), rs.getBoolean(5), lessons.getOrDefault(level, List.of()),
-                            sets.getOrDefault(level, List.of()));
+                            sets.getOrDefault(level, List.of()), problems.getOrDefault(level, List.of()));
                 }).list();
         return new TrackDetail(head.slug(), head.title(), head.tagline(), head.icon(), head.passMark(),
                 head.roadmapMdx(), head.librarySections(), levels);
@@ -263,7 +298,47 @@ public class TrackStore {
                 select track_slug, level, slug, title from practice_set order by track_slug, level, position""")
                 .query((rs, n) -> new IndexEntry(rs.getString(1) + "/" + rs.getString(2) + "/" + rs.getString(3),
                         "set", rs.getString(1), rs.getString(2), rs.getString(4))).list());
+        out.addAll(jdbc.sql("""
+                select problem_key, track_slug, level, title from track_problem order by track_slug, level, position""")
+                .query((rs, n) -> new IndexEntry(rs.getString(1), "problem", rs.getString(2), rs.getString(3),
+                        rs.getString(4))).list());
         return out;
+    }
+
+    // ---- Problems ----
+
+    public Optional<Problem> findProblem(String key) {
+        return jdbc.sql("select payload::text from track_problem where problem_key = :key").param("key", key)
+                .query((rs, n) -> json.readValue(rs.getString(1), Problem.class)).optional();
+    }
+
+    public Problem getProblem(String track, String level, String slug) {
+        return findProblem(track + "/" + level + "/" + slug).orElseThrow(() -> ApiExceptions.notFound("Problem"));
+    }
+
+    public List<TestInput> testInputs(String key) {
+        return jdbc.sql("select test_no, input, example from track_problem_test where problem_key = :key order by test_no")
+                .param("key", key).query((rs, n) -> new TestInput(rs.getInt(1), rs.getString(2), rs.getBoolean(3)))
+                .list();
+    }
+
+    /** Hidden expected outputs, for grading only. Never return these from an endpoint. */
+    public List<Problem.Test> testsWithExpected(String key) {
+        return jdbc.sql("""
+                select test_no, expected, example from track_problem_test where problem_key = :key order by test_no""")
+                .param("key", key)
+                .query((rs, n) -> new Problem.Test(rs.getInt(1), "", rs.getString(2), rs.getBoolean(3))).list();
+    }
+
+    public Map<String, String> solutions(String key) {
+        return jdbc.sql("select solutions::text from track_problem where problem_key = :key").param("key", key)
+                .query((rs, n) -> json.readValue(rs.getString(1), new TypeReference<Map<String, String>>() { }))
+                .optional().orElseThrow(() -> ApiExceptions.notFound("Problem"));
+    }
+
+    public boolean problemExists(String key) {
+        return jdbc.sql("select count(*) from track_problem where problem_key = :key").param("key", key)
+                .query(Integer.class).single() > 0;
     }
 
     public boolean lessonExists(String key) {

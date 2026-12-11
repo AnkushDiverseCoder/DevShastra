@@ -13,7 +13,11 @@ public final class TrackBundle {
     }
 
     public record LevelData(Level level, String title, String summary, List<String> outcomes, String mistakesMdx,
-            List<LessonData> lessons, List<SetData> sets) {
+            List<LessonData> lessons, List<SetData> sets, List<ProblemData> problems) {
+    }
+
+    /** A problem with everything the loader read: the public part, the tests and the reference solutions. */
+    public record ProblemData(Problem problem, List<Problem.Test> tests, java.util.Map<String, String> solutions) {
     }
 
     public record DocData(String title, String url) {

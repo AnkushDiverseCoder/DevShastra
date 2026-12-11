@@ -20,9 +20,9 @@ class ContentValidationTest {
         ContentLoader loader = new ContentLoader(new TrackLoader());
         try {
             ContentBundle bundle = loader.load(Path.of("../content"));
-            System.out.printf("content: %d sections, %d topics, %d questions, %d projects, %d entries, %d tracks, %d practice items%n",
+            System.out.printf("content: %d sections, %d topics, %d questions, %d projects, %d entries, %d tracks, %d practice items, %d problems%n",
                     bundle.sections().size(), bundle.topicCount(), bundle.questionCount(), bundle.projects().size(),
-                    bundle.entries().size(), bundle.tracks().size(), bundle.practiceItemCount());
+                    bundle.entries().size(), bundle.tracks().size(), bundle.practiceItemCount(), bundle.problemCount());
             assertThat(bundle.sections()).isNotEmpty();
         } catch (ContentValidationException e) {
             fail("content/ has " + e.errors().size() + " problem(s):\n  - " + String.join("\n  - ", e.errors()));

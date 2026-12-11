@@ -24,6 +24,7 @@ import dev.devshastra.common.Slugs;
 import dev.devshastra.learn.TrackBundle.DocData;
 import dev.devshastra.learn.TrackBundle.LessonData;
 import dev.devshastra.learn.TrackBundle.LevelData;
+import dev.devshastra.learn.TrackBundle.ProblemData;
 import dev.devshastra.learn.TrackBundle.SetData;
 import dev.devshastra.learn.TrackBundle.TrackData;
 import tools.jackson.core.JacksonException;
@@ -40,6 +41,8 @@ import tools.jackson.dataformat.yaml.YAMLMapper;
  * content/tracks/&lt;track&gt;/&lt;level&gt;/lessons/NN-slug.mdx   lesson: YAML front-matter, then MDX
  * content/tracks/&lt;track&gt;/&lt;level&gt;/practice/NN-slug.yaml practice set
  * content/tracks/&lt;track&gt;/&lt;level&gt;/mistakes.mdx         optional "common mistakes" page
+ * content/tracks/&lt;track&gt;/&lt;level&gt;/problems/NN-slug/   coding problem: problem.yaml, tests/NN.in + NN.out,
+ *                                                     solutions/Main.java, solution.py, solution.js, solution.cpp
  * </pre>
  *
  * Track, level and order come from the path. Every problem is added to {@code errors}.
@@ -69,6 +72,24 @@ public class TrackLoader {
 
     record SetFile(String title, String summary, List<PracticeItem> items) {
     }
+
+    record ExampleFile(Integer test, String explanation) {
+    }
+
+    record LimitsFile(Integer time_ms) {
+    }
+
+    record ProblemFile(String title, String summary, String difficulty, String review, List<String> tags,
+            String statement, String input_format, String output_format, List<String> constraints,
+            List<ExampleFile> examples, List<String> hints, String approach, Problem.Complexity complexity,
+            LimitsFile limits, List<DocFile> docs) {
+    }
+
+    static final Pattern PROBLEM_DIR = Pattern.compile("^(\\d{2,3})-([a-z0-9]+(?:-[a-z0-9]+)*)$");
+    static final Pattern TEST_FILE = Pattern.compile("^(\\d{2,3})\\.(in|out)$");
+    static final Set<String> DIFFICULTY = Set.of("easy", "medium", "hard");
+    static final int MIN_TESTS = 5;
+    static final long MAX_TEST_BYTES = 2L * 1024 * 1024;
 
     private final YAMLMapper yaml = YAMLMapper.builder()
             .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
@@ -162,9 +183,10 @@ public class TrackLoader {
             String lw = where + "/" + level.id();
             List<LessonData> lessons = loadLessons(levelDir.resolve("lessons"), t.slug(), level, lw, topicKeys, errors);
             List<SetData> sets = loadSets(levelDir.resolve("practice"), lw, itemIds, errors);
+            List<ProblemData> problems = loadProblems(levelDir.resolve("problems"), t.slug(), level, lw, errors);
             String mistakes = readText(levelDir.resolve("mistakes.mdx"));
             levels.add(new LevelData(level, lf.title().strip(), lf.summary().strip(), list(lf.outcomes()), mistakes,
-                    lessons, sets));
+                    lessons, sets, problems));
         }
         return new TrackData(t.slug(), position, nz(t.title()).strip(), nz(t.tagline()).strip(),
                 blank(t.icon()) ? "book" : t.icon().strip(), passMark, nz(detail.roadmap()).strip(), list(t.library()),
@@ -285,6 +307,140 @@ public class TrackLoader {
                     nz(set.summary()).strip(), items));
         }
         return sets;
+    }
+
+    private List<ProblemData> loadProblems(Path dir, String track, Level level, String where, List<String> errors) {
+        List<ProblemData> problems = new ArrayList<>();
+        for (Path file : listFiles(dir)) {
+            errors.add(where + "/problems/" + file.getFileName() + ": only problem folders belong here");
+        }
+        for (Path pdir : listDirs(dir)) {
+            String name = pdir.getFileName().toString();
+            String at = where + "/problems/" + name;
+            Matcher m = PROBLEM_DIR.matcher(name);
+            if (!m.matches()) {
+                errors.add(at + "/: problem folders must be named like 01-problem-slug");
+                continue;
+            }
+            int before = errors.size();
+            ProblemFile f = readYaml(pdir.resolve("problem.yaml"), new TypeReference<>() { }, errors);
+            if (f == null) {
+                continue;
+            }
+            String slug = m.group(2);
+            String key = track + "/" + level.id() + "/" + slug;
+            for (String[] field : new String[][] {{"title", f.title()}, {"summary", f.summary()},
+                    {"statement", f.statement()}, {"input_format", f.input_format()},
+                    {"output_format", f.output_format()}, {"approach", f.approach()}}) {
+                if (blank(field[1])) {
+                    errors.add(at + "/problem.yaml: " + field[0] + " is required");
+                }
+            }
+            if (f.difficulty() == null || !DIFFICULTY.contains(f.difficulty())) {
+                errors.add(at + "/problem.yaml: difficulty must be easy, medium or hard");
+            }
+            if (f.review() == null || !REVIEW.contains(f.review())) {
+                errors.add(at + "/problem.yaml: review must be 'verified' or 'needs-human-review'");
+            }
+            List<String> hints = list(f.hints()).stream().filter(h -> !blank(h)).map(String::strip).toList();
+            if (hints.size() != 3) {
+                errors.add(at + "/problem.yaml: exactly 3 hints are required, from a nudge to almost the answer");
+            }
+            if (f.complexity() == null || blank(f.complexity().time()) || blank(f.complexity().space())) {
+                errors.add(at + "/problem.yaml: complexity needs time and space");
+            }
+            int timeMs = f.limits() == null || f.limits().time_ms() == null ? 2000 : f.limits().time_ms();
+            if (timeMs < 500 || timeMs > 10000) {
+                errors.add(at + "/problem.yaml: limits.time_ms must be between 500 and 10000");
+            }
+            List<DocData> docs = docs(f.docs(), at + "/problem.yaml", errors);
+            if (docs.isEmpty()) {
+                errors.add(at + "/problem.yaml: at least one official docs link is required");
+            }
+
+            List<Problem.Test> tests = loadTests(pdir.resolve("tests"), at, errors);
+            Map<Integer, Problem.Test> byNo = new HashMap<>();
+            tests.forEach(t -> byNo.put(t.no(), t));
+            List<Problem.Example> examples = new ArrayList<>();
+            Set<Integer> exampleNos = new HashSet<>();
+            for (ExampleFile e : list(f.examples())) {
+                Problem.Test t = e == null || e.test() == null ? null : byNo.get(e.test());
+                if (t == null) {
+                    errors.add(at + "/problem.yaml: every example must name an existing test (test: 3 means tests/03.in)");
+                } else if (exampleNos.add(t.no())) {
+                    examples.add(new Problem.Example(t.no(), t.input(), t.expected(), nz(e.explanation()).strip()));
+                }
+            }
+            if (examples.isEmpty()) {
+                errors.add(at + "/problem.yaml: at least one example is required");
+            }
+            List<Problem.Test> marked = tests.stream()
+                    .map(t -> new Problem.Test(t.no(), t.input(), t.expected(), exampleNos.contains(t.no()))).toList();
+
+            Map<String, String> solutions = new LinkedHashMap<>();
+            for (Map.Entry<String, String> e : new java.util.TreeMap<>(Problem.SOLUTION_FILES).entrySet()) {
+                String code = readText(pdir.resolve("solutions").resolve(e.getValue()));
+                if (code.isEmpty()) {
+                    errors.add(at + "/solutions/" + e.getValue() + ": a reference solution is required in every language");
+                } else {
+                    solutions.put(e.getKey(), code);
+                }
+            }
+            if (errors.size() > before) {
+                continue;
+            }
+            Problem problem = new Problem(key, track, level.id(), slug, Integer.parseInt(m.group(1)), f.title().strip(),
+                    f.summary().strip(), f.difficulty(), f.review(), list(f.tags()), f.statement().strip(),
+                    f.input_format().strip(), f.output_format().strip(), list(f.constraints()), examples, hints,
+                    f.approach().strip(), f.complexity(), timeMs,
+                    docs.stream().map(d -> new TrackDtos.Doc(d.title(), d.url())).toList(), marked.size());
+            problems.add(new ProblemData(problem, marked, solutions));
+        }
+        return problems;
+    }
+
+    private static List<Problem.Test> loadTests(Path dir, String at, List<String> errors) {
+        Map<Integer, String[]> pairs = new java.util.TreeMap<>();
+        for (Path file : listFiles(dir)) {
+            Matcher m = TEST_FILE.matcher(file.getFileName().toString());
+            if (!m.matches()) {
+                errors.add(at + "/tests/" + file.getFileName() + ": test files must be named like 01.in and 01.out");
+                continue;
+            }
+            try {
+                if (Files.size(file) > MAX_TEST_BYTES) {
+                    errors.add(at + "/tests/" + file.getFileName() + ": a test file must be at most 2 MB");
+                    continue;
+                }
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            String[] pair = pairs.computeIfAbsent(Integer.parseInt(m.group(1)), k -> new String[2]);
+            String text;
+            try {
+                text = Files.readString(file, StandardCharsets.UTF_8);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            pair[m.group(2).equals("in") ? 0 : 1] = text;
+        }
+        List<Problem.Test> tests = new ArrayList<>();
+        int expectedNo = 1;
+        for (Map.Entry<Integer, String[]> e : pairs.entrySet()) {
+            String name = String.format("%02d", e.getKey());
+            if (e.getKey() != expectedNo++) {
+                errors.add(at + "/tests/: tests must be numbered 01, 02, 03 … without gaps (" + name + " is out of order)");
+            }
+            if (e.getValue()[0] == null || e.getValue()[1] == null) {
+                errors.add(at + "/tests/" + name + ": needs both " + name + ".in and " + name + ".out");
+                continue;
+            }
+            tests.add(new Problem.Test(e.getKey(), e.getValue()[0], Grading.normalizeOutput(e.getValue()[1]), false));
+        }
+        if (tests.size() < MIN_TESTS) {
+            errors.add(at + "/tests/: at least " + MIN_TESTS + " tests are required");
+        }
+        return tests;
     }
 
     /** Validates one item. Returns true when it is usable. */

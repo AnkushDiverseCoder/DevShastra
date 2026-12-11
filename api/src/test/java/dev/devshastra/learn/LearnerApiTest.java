@@ -27,6 +27,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import dev.devshastra.learn.TrackBundle.LessonData;
 import dev.devshastra.learn.TrackBundle.LevelData;
+import dev.devshastra.learn.TrackBundle.ProblemData;
 import dev.devshastra.learn.TrackBundle.SetData;
 import dev.devshastra.learn.TrackBundle.TrackData;
 import jakarta.servlet.http.Cookie;
@@ -76,12 +77,19 @@ class LearnerApiTest {
                 PracticeItem.class);
         LessonData lesson = new LessonData("first", 1, "First", "s", 5, "verified", List.of(), List.of(), null,
                 List.of(), "body");
+        Problem doubler = new Problem("t/basic/doubler", "t", "basic", "doubler", 1, "Doubler", "s", "easy",
+                "verified", List.of(), "Print 2n.", "n", "2n", List.of(), List.of(new Problem.Example(1, "2\n", "4", "")),
+                List.of("h1", "h2", "h3"), "a", new Problem.Complexity("O(1)", "O(1)"), 2000,
+                List.of(new TrackDtos.Doc("d", "https://docs.python.org/3/")), 3);
+        ProblemData problem = new ProblemData(doubler, List.of(new Problem.Test(1, "2\n", "4", true),
+                new Problem.Test(2, "5\n", "10", false), new Problem.Test(3, "0\n", "0", false)),
+                java.util.Map.of("python", "print(2 * int(input()))"));
         List<LevelData> levels = List.of(
                 new LevelData(Level.BASIC, "Basic", "s", List.of(), "", List.of(lesson),
-                        List.of(new SetData("warm-up", 1, "Warm-up", "", List.of(mcq, blank)))),
-                new LevelData(Level.INTERMEDIATE, "Intermediate", "s", List.of(), "", List.of(), List.of()),
-                new LevelData(Level.ADVANCED, "Advanced", "s", List.of(), "", List.of(), List.of()),
-                new LevelData(Level.INTERVIEW, "Interview-ready", "s", List.of(), "", List.of(), List.of()));
+                        List.of(new SetData("warm-up", 1, "Warm-up", "", List.of(mcq, blank))), List.of(problem)),
+                new LevelData(Level.INTERMEDIATE, "Intermediate", "s", List.of(), "", List.of(), List.of(), List.of()),
+                new LevelData(Level.ADVANCED, "Advanced", "s", List.of(), "", List.of(), List.of(), List.of()),
+                new LevelData(Level.INTERVIEW, "Interview-ready", "s", List.of(), "", List.of(), List.of(), List.of()));
         tx.executeWithoutResult(s -> tracks.replaceAll(List.of(new TrackData("t", 1, "Test", "", "book", 70, "r",
                 List.of(), levels))));
         jdbc.sql("delete from learner").update();
@@ -198,6 +206,76 @@ class LearnerApiTest {
         assertThat(jdbc.sql("select count(*) from mistake").query(Integer.class).single()).isZero();
         mvc.perform(get("/api/me").cookie(session)).andExpect(status().isNoContent());
         mvc.perform(get("/api/me/notes").cookie(session)).andExpect(status().isUnauthorized());
+    }
+
+    private static final String ALL_RIGHT = """
+            [{"test":1,"status":"ok","stdout":"4\\n","timeMs":3},{"test":2,"status":"ok","stdout":"10","timeMs":5},
+             {"test":3,"status":"ok","stdout":"0  \\n\\n","timeMs":2}]""";
+
+    @Test
+    void problemsKeepExpectedOutputsOnTheServer() throws Exception {
+        mvc.perform(get("/api/tracks/t/basic/problems/doubler")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.tests").value(3)).andExpect(jsonPath("$.examples[0].output").value("4"))
+                .andExpect(jsonPath("$.solutions").doesNotExist());
+        String tests = mvc.perform(get("/api/tracks/t/basic/problems/doubler/tests")).andExpect(status().isOk())
+                .andExpect(jsonPath("$[1].input").value("5\n")).andExpect(jsonPath("$[0].example").value(true))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(tests).doesNotContain("expected").doesNotContain("\"10\"");
+        mvc.perform(get("/api/tracks/t").accept(MediaType.APPLICATION_JSON))
+                .andExpect(jsonPath("$.levels[0].problems[0].key").value("t/basic/doubler"));
+
+        // A guest check: graded, not stored. Trailing spaces and blank lines do not matter.
+        mvc.perform(post("/api/tracks/t/basic/problems/doubler/check").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"results\":" + ALL_RIGHT + "}"))
+                .andExpect(jsonPath("$.verdict").value("accepted")).andExpect(jsonPath("$.passed").value(3))
+                .andExpect(jsonPath("$.timeMs").value(5));
+        mvc.perform(post("/api/tracks/t/basic/problems/doubler/check").contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                        {"results":[{"test":1,"status":"ok","stdout":"4"},{"test":2,"status":"ok","stdout":"11"},
+                         {"test":3,"status":"time_limit","stdout":""}]}"""))
+                .andExpect(jsonPath("$.verdict").value("wrong_answer")).andExpect(jsonPath("$.passed").value(1))
+                .andExpect(jsonPath("$.tests[2].verdict").value("time_limit"));
+        mvc.perform(post("/api/tracks/t/basic/problems/doubler/check").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"results\":[{\"test\":1,\"status\":\"hacked\"}]}")).andExpect(status().isBadRequest());
+        assertThat(mvc.perform(get("/api/tracks/t/basic/problems/doubler/solutions")).andReturn().getResponse()
+                .getContentAsString()).contains("print(2 * int(input()))");
+    }
+
+    @Test
+    void signedInSubmissionsAndHintsAreRecordedAndMerged() throws Exception {
+        mvc.perform(signedIn(post("/api/me/submissions")).content("""
+                {"problemKey":"t/basic/doubler","lang":"python","code":"print(0)",
+                 "results":[{"test":1,"status":"ok","stdout":"0"}]}"""))
+                .andExpect(jsonPath("$.verdict").value("wrong_answer")).andExpect(jsonPath("$.tests[1].verdict").value("not_run"));
+        mvc.perform(signedIn(post("/api/me/submissions")).content(
+                "{\"problemKey\":\"t/basic/doubler\",\"lang\":\"python\",\"code\":\"print(2*int(input()))\",\"results\":"
+                        + ALL_RIGHT + "}"))
+                .andExpect(jsonPath("$.verdict").value("accepted"));
+        mvc.perform(signedIn(post("/api/me/submissions")).content(
+                "{\"problemKey\":\"t/basic/doubler\",\"lang\":\"cobol\",\"code\":\"x\",\"results\":[]}"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(signedIn(post("/api/me/hints")).content("{\"problemKey\":\"t/basic/doubler\",\"hint\":2}"))
+                .andExpect(status().isNoContent());
+        mvc.perform(signedIn(post("/api/me/hints")).content("{\"problemKey\":\"t/basic/doubler\",\"hint\":4}"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(get("/api/me").cookie(session))
+                .andExpect(jsonPath("$.problems['t/basic/doubler'].submissions").value(2))
+                .andExpect(jsonPath("$.problems['t/basic/doubler'].solved").value(true))
+                .andExpect(jsonPath("$.problems['t/basic/doubler'].lastVerdict").value("accepted"))
+                .andExpect(jsonPath("$.problems['t/basic/doubler'].hints").value(2));
+
+        // Guest submissions are graded again on merge; a forged "accepted" means nothing.
+        jdbc.sql("delete from submission").update();
+        jdbc.sql("delete from hint_use").update();
+        mvc.perform(signedIn(post("/api/me/merge")).content("""
+                {"submissions":[{"problemKey":"t/basic/doubler","lang":"javascript","code":"x","verdict":"accepted",
+                  "results":[{"test":1,"status":"ok","stdout":"5"}],"at":"2026-12-10T10:00:00Z"},
+                  {"problemKey":"t/basic/missing","lang":"python","code":"x","results":[],"at":"2026-12-10T10:00:00Z"}],
+                 "hints":{"t/basic/doubler":3}}"""))
+                .andExpect(jsonPath("$.submissions").value(1)).andExpect(jsonPath("$.skipped").value(1));
+        mvc.perform(get("/api/me").cookie(session))
+                .andExpect(jsonPath("$.problems['t/basic/doubler'].solved").value(false))
+                .andExpect(jsonPath("$.problems['t/basic/doubler'].hints").value(3));
     }
 
     @Test

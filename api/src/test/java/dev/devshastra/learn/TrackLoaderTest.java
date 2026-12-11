@@ -71,6 +71,75 @@ class TrackLoaderTest {
         write("tracks/db/basic/practice/01-warm-up.yaml", SET);
     }
 
+    private static final String PROBLEM = """
+            title: Doubler
+            summary: Print twice the number.
+            difficulty: easy
+            review: needs-human-review
+            statement: Read n and print 2n.
+            input_format: One integer n.
+            output_format: One integer.
+            examples:
+              - test: 1
+                explanation: Two times two.
+            hints: [one, two, three]
+            approach: Multiply.
+            complexity: {time: "O(1)", space: "O(1)"}
+            docs:
+              - title: Python input
+                url: https://docs.python.org/3/library/functions.html#input
+            """;
+
+    private void validProblem(String dir) throws IOException {
+        write(dir + "/problem.yaml", PROBLEM);
+        for (int i = 1; i <= 5; i++) {
+            write(String.format("%s/tests/%02d.in", dir, i), i + "\n");
+            write(String.format("%s/tests/%02d.out", dir, i), (2 * i) + "  \r\n\n");
+        }
+        write(dir + "/solutions/Main.java", "class Main {}");
+        write(dir + "/solutions/solution.py", "print(2 * int(input()))");
+        write(dir + "/solutions/solution.js", "console.log(1)");
+        write(dir + "/solutions/solution.cpp", "int main() {}");
+    }
+
+    @Test
+    void loadsAProblemWithTestsAndSolutions() throws IOException {
+        validTrack();
+        validProblem("tracks/db/basic/problems/01-doubler");
+        List<String> errors = new ArrayList<>();
+        List<TrackData> tracks = loader.load(root, Set.of(), errors);
+        assertThat(errors).isEmpty();
+        TrackBundle.ProblemData p = tracks.getFirst().levels().getFirst().problems().getFirst();
+        assertThat(p.problem().key()).isEqualTo("db/basic/doubler");
+        assertThat(p.problem().timeMs()).isEqualTo(2000);
+        assertThat(p.problem().examples().getFirst().output()).isEqualTo("2");
+        assertThat(p.tests()).hasSize(5).first().satisfies(t -> assertThat(t.example()).isTrue());
+        assertThat(p.tests().get(1).expected()).isEqualTo("4"); // normalised: no CRLF, spaces or blank lines
+        assertThat(p.solutions()).containsOnlyKeys("java", "python", "javascript", "cpp");
+    }
+
+    @Test
+    void reportsBrokenProblems() throws IOException {
+        validTrack();
+        String dir = "tracks/db/basic/problems/01-doubler";
+        validProblem(dir);
+        write(dir + "/problem.yaml", PROBLEM.replace("hints: [one, two, three]", "hints: [one]")
+                .replace("- test: 1", "- test: 9").replace("difficulty: easy", "difficulty: brutal"));
+        Files.delete(root.resolve(dir + "/solutions/solution.cpp"));
+        Files.delete(root.resolve(dir + "/tests/03.out"));
+        write("tracks/db/basic/problems/Bad Name/problem.yaml", PROBLEM);
+        List<String> errors = new ArrayList<>();
+        loader.load(root, Set.of(), errors);
+        assertThat(String.join("\n", errors))
+                .contains("exactly 3 hints")
+                .contains("every example must name an existing test")
+                .contains("difficulty must be easy, medium or hard")
+                .contains("solution.cpp: a reference solution is required")
+                .contains("03: needs both 03.in and 03.out")
+                .contains("at least 5 tests")
+                .contains("problem folders must be named like 01-problem-slug");
+    }
+
     @Test
     void loadsAValidTrack() throws IOException {
         validTrack();

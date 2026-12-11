@@ -50,7 +50,18 @@ public class MeController {
     }
 
     public record State(Profile profile, Map<String, String> progress, List<String> bookmarks, List<String> noteKeys,
-            Map<String, ItemStat> items, int openMistakes) {
+            Map<String, ItemStat> items, int openMistakes, Map<String, LearnerStore.ProblemStat> problems) {
+    }
+
+    static final int MAX_CODE = 64 * 1024;
+    static final int MAX_MERGE_SUBMISSIONS = 200;
+    static final Set<String> LANGS = Set.of("javascript", "typescript", "python");
+
+    public record SubmissionRequest(String problemKey, String lang, String code,
+            List<ProblemGrading.RunResult> results) {
+    }
+
+    public record HintRequest(String problemKey, int hint) {
     }
 
     public record AttemptResult(boolean correct, String itemKey) {
@@ -60,7 +71,7 @@ public class MeController {
             Instant lastRightAt, String note, Instant resolvedAt, ItemWithLocation item) {
     }
 
-    public record MergeResult(int lessons, int bookmarks, int notes, int attempts, int skipped) {
+    public record MergeResult(int lessons, int bookmarks, int notes, int attempts, int skipped, int submissions) {
     }
 
     private final LearnerStore learners;
@@ -87,7 +98,48 @@ public class MeController {
         Map<String, ItemStat> items = new LinkedHashMap<>();
         learners.itemStats(id).forEach((k, v) -> items.put(k, new ItemStat(v[0], v[1] == 1)));
         return new State(profile(id), learners.progress(id), learners.bookmarks(id),
-                learners.notes(id).stream().map(NoteRow::lessonKey).toList(), items, learners.openMistakeCount(id));
+                learners.notes(id).stream().map(NoteRow::lessonKey).toList(), items, learners.openMistakeCount(id),
+                learners.problemStats(id));
+    }
+
+    // ---- Problems ----
+
+    /** Grades the outputs the browser produced on every test and records the submission. */
+    @PostMapping("/submissions")
+    ProblemGrading.Result submit(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id,
+            @RequestBody SubmissionRequest body) {
+        Problem problem = tracks.findProblem(body.problemKey() == null ? "" : body.problemKey())
+                .orElseThrow(() -> ApiExceptions.notFound("Problem"));
+        String code = checkCode(body.lang(), body.code());
+        ProblemGrading.Result result = ProblemGrading.grade(tracks.testsWithExpected(problem.key()), body.results());
+        learners.recordSubmission(id, problem.key(), body.lang(), result, code, Instant.now());
+        return result;
+    }
+
+    /** Records that a hint was opened (1 to 3). Opening hint 3 implies 1 and 2. */
+    @PostMapping("/hints")
+    ResponseEntity<Void> hint(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id, @RequestBody HintRequest body) {
+        if (body.hint() < 1 || body.hint() > 3) {
+            throw new ApiExceptions.BadRequest("hint must be 1, 2 or 3.");
+        }
+        if (!tracks.problemExists(body.problemKey() == null ? "" : body.problemKey())) {
+            throw ApiExceptions.notFound("Problem");
+        }
+        learners.useHint(id, body.problemKey(), body.hint());
+        return ResponseEntity.noContent().build();
+    }
+
+    static String checkCode(String lang, String code) {
+        if (lang == null || !LANGS.contains(lang)) {
+            throw new ApiExceptions.BadRequest("lang must be one of " + String.join(", ", new java.util.TreeSet<>(LANGS)) + ".");
+        }
+        if (code == null || code.isBlank()) {
+            throw new ApiExceptions.BadRequest("code is required.");
+        }
+        if (code.length() > MAX_CODE) {
+            throw new ApiExceptions.BadRequest("Code is limited to 64 KB.");
+        }
+        return code;
     }
 
     /** Body: {"displayName": "..."} */
@@ -202,7 +254,11 @@ public class MeController {
         if (attempts.isArray() && attempts.size() > MAX_MERGE_ATTEMPTS) {
             throw new ApiExceptions.BadRequest("At most " + MAX_MERGE_ATTEMPTS + " attempts can be merged.");
         }
-        int[] counts = new int[5];
+        JsonNode submissions = body.path("submissions");
+        if (submissions.isArray() && submissions.size() > MAX_MERGE_SUBMISSIONS) {
+            throw new ApiExceptions.BadRequest("At most " + MAX_MERGE_SUBMISSIONS + " submissions can be merged.");
+        }
+        int[] counts = new int[6];
         tx.executeWithoutResult(s -> {
             for (Map.Entry<String, JsonNode> e : body.path("lessons").properties()) {
                 String status = e.getValue().asString("");
@@ -251,8 +307,36 @@ public class MeController {
                         timeMs(a.get("timeMs")), at, item.mistakeTopic());
                 counts[3]++;
             }
+            for (JsonNode sub : submissions) {
+                Problem problem = tracks.findProblem(sub.path("problemKey").asString("")).orElse(null);
+                Instant at = parseInstant(sub.path("at").asString(""));
+                if (problem == null || at == null) {
+                    counts[4]++;
+                    continue;
+                }
+                try {
+                    SubmissionRequest r = json.treeToValue(sub, SubmissionRequest.class);
+                    String code = checkCode(r.lang(), r.code());
+                    ProblemGrading.Result result = ProblemGrading.grade(tracks.testsWithExpected(problem.key()),
+                            r.results());
+                    learners.recordSubmission(id, problem.key(), r.lang(), result, code, at);
+                    counts[5]++;
+                } catch (ApiExceptions.BadRequest | tools.jackson.core.JacksonException ex) {
+                    counts[4]++;
+                }
+            }
+            for (Map.Entry<String, JsonNode> e : body.path("hints").properties()) {
+                int n = e.getValue().asInt(0);
+                if (n >= 1 && n <= 3 && tracks.problemExists(e.getKey())) {
+                    for (int h = 1; h <= n; h++) {
+                        learners.useHint(id, e.getKey(), h);
+                    }
+                } else {
+                    counts[4]++;
+                }
+            }
         });
-        return new MergeResult(counts[0], counts[1], counts[2], counts[3], counts[4]);
+        return new MergeResult(counts[0], counts[1], counts[2], counts[3], counts[4], counts[5]);
     }
 
     // ---- Export ----
@@ -279,11 +363,13 @@ public class MeController {
             attempts.add(m);
         }
         out.put("attempts", attempts);
+        out.put("problems", learners.problemStats(id));
+        out.put("submissions", learners.submissions(id, 100_000));
         return ResponseEntity.ok().header(HttpHeaders.CONTENT_DISPOSITION,
                 ContentDisposition.attachment().filename("devshastra-progress.json").build().toString()).body(out);
     }
 
-    /** CSV of one part: attempts, progress or mistakes. */
+    /** CSV of one part: attempts, progress, mistakes or submissions. */
     @GetMapping(path = "/export.csv")
     ResponseEntity<byte[]> exportCsv(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id,
             @RequestParam(defaultValue = "attempts") String part) {
@@ -310,7 +396,15 @@ public class MeController {
                             .append('\n');
                 }
             }
-            default -> throw new ApiExceptions.BadRequest("part must be attempts, progress or mistakes.");
+            case "submissions" -> {
+                csv.append("problem_key,lang,verdict,passed,total,time_ms,at\n");
+                for (LearnerStore.SubmissionRow r : learners.submissions(id, 100_000)) {
+                    csv.append(cell(r.problemKey())).append(',').append(r.lang()).append(',').append(r.verdict())
+                            .append(',').append(r.passed()).append(',').append(r.total()).append(',')
+                            .append(r.timeMs() == null ? "" : r.timeMs()).append(',').append(r.createdAt()).append('\n');
+                }
+            }
+            default -> throw new ApiExceptions.BadRequest("part must be attempts, progress, mistakes or submissions.");
         }
         return ResponseEntity.ok().contentType(new MediaType("text", "csv", StandardCharsets.UTF_8))
                 .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()

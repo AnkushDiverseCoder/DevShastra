@@ -8,11 +8,20 @@ public final class TrackDtos {
     private TrackDtos() {
     }
 
-    public record LevelSummary(String level, String label, String title, String summary, int lessons, int items) {
+    public record LevelSummary(String level, String label, String title, String summary, int lessons, int items,
+            int problems) {
     }
 
     public record TrackSummary(String slug, String title, String tagline, String icon, int lessons, int items,
-            List<LevelSummary> levels) {
+            int problems, List<LevelSummary> levels) {
+    }
+
+    public record ProblemSummary(String slug, String key, int position, String title, String summary,
+            String difficulty, List<String> tags) {
+    }
+
+    /** A test input as the browser receives it at submit time. The expected output never leaves the server. */
+    public record TestInput(int no, String input, boolean example) {
     }
 
     public record LessonSummary(String slug, String key, int position, String title, String summary, int minutes,
@@ -24,7 +33,7 @@ public final class TrackDtos {
     }
 
     public record LevelDetail(String level, String label, String title, String summary, List<String> outcomes,
-            boolean hasMistakes, List<LessonSummary> lessons, List<SetSummary> sets) {
+            boolean hasMistakes, List<LessonSummary> lessons, List<SetSummary> sets, List<ProblemSummary> problems) {
     }
 
     public record TrackDetail(String slug, String title, String tagline, String icon, int passMark, String roadmapMdx,

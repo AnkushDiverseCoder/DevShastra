@@ -49,6 +49,10 @@ public record ContentBundle(List<SectionData> sections, List<ProjectData> projec
                 .mapToInt(s -> s.items().size()).sum();
     }
 
+    public int problemCount() {
+        return tracks.stream().flatMap(t -> t.levels().stream()).mapToInt(l -> l.problems().size()).sum();
+    }
+
     public int questionCount() {
         return sections.stream().flatMap(s -> s.topics().stream()).mapToInt(t -> t.questions().size()).sum();
     }

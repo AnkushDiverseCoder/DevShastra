@@ -240,6 +240,61 @@ public class LearnerStore {
                 .query(Integer.class).single();
     }
 
+    // ---- Problems ----
+
+    public record ProblemStat(int submissions, boolean solved, String lastVerdict, int hints) {
+    }
+
+    public record SubmissionRow(String problemKey, String lang, String verdict, int passed, int total, Integer timeMs,
+            Instant createdAt) {
+    }
+
+    public void recordSubmission(UUID id, String problemKey, String lang, ProblemGrading.Result r, String code,
+            Instant at) {
+        jdbc.sql("""
+                insert into submission (learner_id, problem_key, lang, verdict, passed, total, time_ms, code, created_at)
+                values (:id, :k, :lang, :verdict, :passed, :total, :time, :code, :at)""")
+                .param("id", id).param("k", problemKey).param("lang", lang).param("verdict", r.verdict())
+                .param("passed", r.passed()).param("total", r.total()).param("time", r.timeMs()).param("code", code)
+                .param("at", Timestamp.from(at)).update();
+    }
+
+    public void useHint(UUID id, String problemKey, int hintNo) {
+        jdbc.sql("""
+                insert into hint_use (learner_id, problem_key, hint_no) values (:id, :k, :n)
+                on conflict do nothing""")
+                .param("id", id).param("k", problemKey).param("n", hintNo).update();
+    }
+
+    /** Per problem: submissions, whether any was accepted, the latest verdict and the hints opened. */
+    public Map<String, ProblemStat> problemStats(UUID id) {
+        Map<String, ProblemStat> out = new LinkedHashMap<>();
+        jdbc.sql("""
+                select k, coalesce(s.n, 0), coalesce(s.solved, false), s.last, coalesce(h.n, 0)
+                from (select problem_key k from submission where learner_id = :id
+                      union select problem_key from hint_use where learner_id = :id) keys
+                left join (select problem_key, count(*) n, bool_or(verdict = 'accepted') solved,
+                                  (array_agg(verdict order by created_at desc, id desc))[1] last
+                           from submission where learner_id = :id group by problem_key) s on s.problem_key = k
+                left join (select problem_key, max(hint_no) n from hint_use where learner_id = :id
+                           group by problem_key) h on h.problem_key = k""")
+                .param("id", id).query((java.sql.ResultSet rs) -> {
+                    out.put(rs.getString(1), new ProblemStat(rs.getInt(2), rs.getBoolean(3), rs.getString(4),
+                            rs.getInt(5)));
+                });
+        return out;
+    }
+
+    public List<SubmissionRow> submissions(UUID id, int limit) {
+        return jdbc.sql("""
+                select problem_key, lang, verdict, passed, total, time_ms, created_at from submission
+                where learner_id = :id order by created_at desc, id desc limit :limit""")
+                .param("id", id).param("limit", limit)
+                .query((rs, n) -> new SubmissionRow(rs.getString(1), rs.getString(2), rs.getString(3), rs.getInt(4),
+                        rs.getInt(5), (Integer) rs.getObject(6), rs.getTimestamp(7).toInstant()))
+                .list();
+    }
+
     private static Instant instant(Timestamp t) {
         return t == null ? null : t.toInstant();
     }
