@@ -1,0 +1,140 @@
+---
+title: "Upserts and MERGE"
+summary: "Insert or update in one statement with ON CONFLICT, and sync a table from another with MERGE."
+estimated_minutes: 15
+review: needs-human-review
+docs:
+  - title: "PostgreSQL 17: INSERT (ON CONFLICT Clause)"
+    url: https://www.postgresql.org/docs/17/sql-insert.html#SQL-ON-CONFLICT
+  - title: "PostgreSQL 17: MERGE"
+    url: https://www.postgresql.org/docs/17/sql-merge.html
+  - title: "PostgreSQL 17: 6.4 Returning Data from Modified Rows"
+    url: https://www.postgresql.org/docs/17/dml-returning.html
+  - title: "PostgreSQL 17: 9.17 Sequence Manipulation Functions"
+    url: https://www.postgresql.org/docs/17/functions-sequence.html
+prerequisites: [database/intermediate/junction-tables]
+tags: [upsert, on-conflict, merge, returning, identity]
+---
+## TL;DR
+
+- `INSERT … ON CONFLICT (key) DO NOTHING` skips rows whose key already exists.
+- `INSERT … ON CONFLICT (key) DO UPDATE SET col = excluded.col` updates the existing row instead. `excluded` is the row you tried to insert; the table name is the row already there.
+- The conflict target must match a unique index or constraint. One command cannot update the same row twice.
+- `MERGE` compares a source with a target and can insert, update **and delete** in one statement.
+- `RETURNING` hands back the rows a statement changed.
+
+## The table
+
+```sql
+create table stock (
+  sku      text    primary key,
+  quantity integer not null check (quantity >= 0),
+  updated  date    not null
+);
+insert into stock values ('PEN', 40, '2026-01-01'), ('INK', 5, '2026-01-01');
+```
+
+A plain insert of an existing key fails:
+
+```sql
+insert into stock values ('PEN', 10, '2026-01-02');
+-- ERROR:  duplicate key value violates unique constraint "stock_pkey"
+-- DETAIL:  Key (sku)=(PEN) already exists.
+```
+
+## DO UPDATE
+
+A delivery arrives: add to the stock we have, or create the row.
+
+```sql
+insert into stock values
+  ('PEN', 10, '2026-01-02'),
+  ('PAD', 25, '2026-01-02')
+on conflict (sku) do update
+  set quantity = stock.quantity + excluded.quantity,
+      updated  = excluded.updated
+returning sku, quantity;
+```
+
+```text
+ sku | quantity
+-----+----------
+ PEN |       50
+ PAD |       25
+(2 rows)
+```
+
+PEN existed, so `stock.quantity` (40) plus `excluded.quantity` (10) gives 50. PAD did not, so it was inserted. Unlike "select, then insert or update" in application code, this is a single statement, so two sessions cannot both see "no row" and both insert.
+
+A `WHERE` on the update makes it conditional. Here a new count only replaces a smaller one:
+
+```sql
+insert into stock values ('INK', 7, '2026-01-06')
+on conflict (sku) do update
+  set quantity = excluded.quantity
+  where stock.quantity < excluded.quantity;
+```
+
+When the `WHERE` is false the row is left alone, and `RETURNING` returns nothing for it.
+
+## DO NOTHING
+
+```sql
+insert into stock values ('INK', 99, '2026-01-03')
+on conflict do nothing
+returning sku;
+-- (0 rows)
+```
+
+Without a target, `DO NOTHING` skips a conflict on any unique constraint. `DO UPDATE` always needs a target.
+
+## Two errors to know
+
+```sql
+-- the same key twice in one command
+insert into stock values ('PEN', 1, '2026-01-04'), ('PEN', 2, '2026-01-04')
+on conflict (sku) do update set quantity = stock.quantity + excluded.quantity;
+-- ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+
+-- a target with no unique index behind it
+insert into stock values ('X', 1, '2026-01-04') on conflict (quantity) do nothing;
+-- ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification
+```
+
+Fix the first by combining the duplicates before inserting, for example with `GROUP BY sku` in an `INSERT … SELECT`.
+
+## MERGE
+
+A supplier sends a feed of current quantities. Zero means "discontinued":
+
+```sql
+create table stock_feed (sku text, quantity integer);
+insert into stock_feed values ('PEN', 0), ('INK', 20), ('CLIP', 100);
+
+merge into stock s
+using stock_feed f on s.sku = f.sku
+when matched and f.quantity = 0 then
+  delete
+when matched then
+  update set quantity = f.quantity, updated = date '2026-01-05'
+when not matched then
+  insert values (f.sku, f.quantity, date '2026-01-05');
+```
+
+PEN is deleted, INK becomes 20, and CLIP is inserted. PAD is not in the feed, so it is untouched. The `WHEN` clauses are checked in order and the first match wins, so the `quantity = 0` case must come before the general update.
+
+The `MERGE` page points to `INSERT … ON CONFLICT` as the alternative that can still run an `UPDATE` if another session inserts the same key at the same time. Use `ON CONFLICT` for a plain "insert or update", and `MERGE` for syncing with deletes.
+
+## Identity columns and gaps
+
+```sql
+create table tags (
+  id   integer generated always as identity primary key,
+  name text    not null unique
+);
+insert into tags (name) values ('sql'), ('java');  -- ids 1 and 2
+insert into tags (name) values ('sql');            -- fails: duplicate name
+insert into tags (name) values ('go') returning id; -- 4, not 3
+```
+
+The failed insert still took the next number from the sequence. A number taken with `nextval` is not reused when the transaction aborts, so gaps are normal. Never rely on ids having no gaps. `GENERATED ALWAYS` also refuses an explicit id unless you write `OVERRIDING SYSTEM VALUE`.

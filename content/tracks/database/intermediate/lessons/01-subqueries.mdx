@@ -1,0 +1,202 @@
+---
+title: "Subqueries: queries inside queries"
+summary: "Scalar, IN, EXISTS, ANY and ALL subqueries, and correlated subqueries that run once per row."
+estimated_minutes: 15
+review: needs-human-review
+docs:
+  - title: "PostgreSQL 17: 9.24 Subquery Expressions"
+    url: https://www.postgresql.org/docs/17/functions-subquery.html
+  - title: "PostgreSQL 17: 4.2.11 Scalar Subqueries"
+    url: https://www.postgresql.org/docs/17/sql-expressions.html#SQL-SYNTAX-SCALAR-SUBQUERIES
+prerequisites: [database/basic/joins]
+tags: [subquery, correlated-subquery, exists, any-all]
+---
+## TL;DR
+
+- A subquery is a `SELECT` in parentheses inside another statement.
+- A **scalar** subquery must return one row and one column. More than one row is an error; no row gives NULL.
+- `IN`, `EXISTS`, `ANY` and `ALL` test a subquery that returns a set of rows.
+- A **correlated** subquery uses a column of the outer query, so it is evaluated for each outer row.
+- `NOT IN` returns nothing useful when the subquery yields a NULL. Prefer `NOT EXISTS`.
+
+## The practice database
+
+Every lesson in this level uses these three tables: departments, employees with their managers, and account payments. Run this once in `psql`:
+
+```sql
+create table departments (
+  id   integer primary key,
+  name text    not null unique
+);
+create table employees (
+  id         integer primary key,
+  name       text    not null,
+  dept_id    integer references departments (id),
+  manager_id integer references employees (id),
+  salary     integer not null,
+  hired_on   date    not null
+);
+create table payments (
+  id      integer primary key,
+  account text    not null,
+  paid_on date    not null,
+  amount  numeric(10, 2) not null
+);
+insert into departments values (1, 'Engineering'), (2, 'Sales'), (3, 'Support'), (4, 'Legal');
+insert into employees values
+  (1,  'Anita',  1,    null, 300000, '2018-01-10'),
+  (2,  'Bharat', 1,    1,    180000, '2019-03-01'),
+  (3,  'Chitra', 1,    2,    120000, '2021-06-15'),
+  (4,  'Dev',    1,    2,    120000, '2022-02-01'),
+  (5,  'Esha',   2,    1,    150000, '2019-07-20'),
+  (6,  'Farhan', 2,    5,     90000, '2023-01-09'),
+  (7,  'Gita',   2,    5,     95000, '2023-01-09'),
+  (8,  'Hari',   3,    1,     70000, '2020-11-30'),
+  (9,  'Isha',   3,    8,     65000, '2024-04-01'),
+  (10, 'Jay',    null, 1,     80000, '2025-01-06');
+insert into payments values
+  (1, 'A', '2026-01-01',  100.00),
+  (2, 'A', '2026-01-03',  -30.00),
+  (3, 'A', '2026-01-03',   50.00),
+  (4, 'A', '2026-01-07',  -20.00),
+  (5, 'B', '2026-01-02',  500.00),
+  (6, 'B', '2026-01-05', -125.50);
+```
+
+Note the details the lessons rely on. Chitra and Dev earn the same. Jay has no department. Legal has no employees. Account A has two payments on 3 January.
+
+## Scalar subqueries
+
+Who earns more than the company average?
+
+```sql
+select name, salary
+from employees
+where salary > (select avg(salary) from employees);
+```
+
+```text
+  name  | salary
+--------+--------
+ Anita  | 300000
+ Bharat | 180000
+ Esha   | 150000
+(3 rows)
+```
+
+The inner query runs once and returns one value, 127000, which the outer `WHERE` compares with each row. A scalar subquery can also sit in the select list:
+
+```sql
+select d.name,
+       (select count(*) from employees e where e.dept_id = d.id) as headcount
+from departments d
+order by d.id;
+```
+
+```text
+    name     | headcount
+-------------+-----------
+ Engineering |         4
+ Sales       |         3
+ Support     |         2
+ Legal       |         0
+(4 rows)
+```
+
+If a scalar subquery finds two rows, the whole statement fails:
+
+```sql
+select (select id from employees where salary = 120000);
+-- ERROR:  more than one row returned by a subquery used as an expression
+```
+
+## Correlated subqueries
+
+The headcount query above is **correlated**: the inner query mentions `d.id` from the outer query, so PostgreSQL evaluates it again for each department. Here is the classic one, everyone who earns more than their own department's average:
+
+```sql
+select e.name, e.salary, e.dept_id
+from employees e
+where e.salary > (select avg(x.salary)
+                  from employees x
+                  where x.dept_id = e.dept_id)
+order by e.id;
+```
+
+```text
+ name  | salary | dept_id
+-------+--------+---------
+ Anita | 300000 |       1
+ Esha  | 150000 |       2
+ Hari  |  70000 |       3
+(3 rows)
+```
+
+Two aliases (`e` and `x`) for the same table keep the outer and inner rows apart. Jay is missing: his `dept_id` is NULL, so `x.dept_id = e.dept_id` matches nobody, the average is NULL, and `salary > NULL` is not true.
+
+## EXISTS and NOT EXISTS
+
+`EXISTS (subquery)` is true when the subquery returns at least one row. The select list does not matter, so `select 1` is the convention.
+
+```sql
+-- departments with no employees
+select d.name
+from departments d
+where not exists (select 1 from employees e where e.dept_id = d.id);
+```
+
+```text
+ name
+-------
+ Legal
+(1 row)
+```
+
+## IN, ANY and ALL
+
+`x IN (subquery)` is true when `x` equals some row. `x > ANY (subquery)` is true when the comparison holds for at least one row, and `x > ALL (subquery)` when it holds for every row.
+
+```sql
+-- earns more than everyone in Sales (150000, 90000, 95000)
+select name
+from employees
+where salary > all (select salary from employees where dept_id = 2);
+```
+
+```text
+  name
+--------
+ Anita
+ Bharat
+(2 rows)
+```
+
+`IN` is the same as `= ANY`. `NOT IN` is the same as `<> ALL`.
+
+## The NOT IN trap, again
+
+Departments 1 and 2 have someone earning over 140000. "Everyone outside those departments":
+
+```sql
+select name
+from employees
+where dept_id not in (select dept_id from employees where salary > 140000);
+```
+
+```text
+ name
+------
+ Hari
+ Isha
+(2 rows)
+```
+
+Jay is outside both departments but is missing. For him the test is `NULL NOT IN (1, 2)`, which is NULL, so `WHERE` drops him. The manual states the rule: if the left side is NULL, or no row matches and the subquery returns a NULL, the result of `NOT IN` is NULL, not true. When NULLs are possible, write `NOT EXISTS`, or handle the NULL explicitly.
+
+## Subquery or join?
+
+Many subqueries can be written as joins, and the planner often turns them into joins itself: `EXPLAIN` shows the `NOT EXISTS` query above as a `Hash Right Anti Join`. So pick the form that says what you mean:
+
+- "rows that have a match" → `EXISTS` (a join would repeat a row once per match);
+- "rows with no match" → `NOT EXISTS` or a `LEFT JOIN … IS NULL`;
+- "a value computed from other rows" → a scalar subquery, or a window function (lesson 3).

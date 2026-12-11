@@ -1,0 +1,107 @@
+---
+title: "Keys and normalisation (1NF to BCNF)"
+summary: "Superkeys, candidate keys and functional dependencies, and how 1NF, 2NF, 3NF and BCNF remove repeated facts."
+estimated_minutes: 20
+review: needs-human-review
+docs:
+  - title: "Microsoft Learn: Database normalization description"
+    url: https://learn.microsoft.com/en-us/office/troubleshoot/access/database-normalization-description
+  - title: "Database System Concepts, 7th ed., slides for chapter 7: Relational Database Design"
+    url: https://www.db-book.com/slides-dir/PDF-dir/ch7.pdf
+  - title: "PostgreSQL 17: 5.5.3 Unique Constraints"
+    url: https://www.postgresql.org/docs/17/ddl-constraints.html#DDL-CONSTRAINTS-UNIQUE-CONSTRAINTS
+  - title: "PostgreSQL 17: 5.5.4 Primary Keys"
+    url: https://www.postgresql.org/docs/17/ddl-constraints.html#DDL-CONSTRAINTS-PRIMARY-KEYS
+prerequisites: [database/intermediate/views]
+tags: [keys, functional-dependency, normalization, bcnf]
+---
+## TL;DR
+
+- A **superkey** is any set of columns whose values identify a row. A **candidate key** is a superkey with nothing extra: drop any column and it stops being unique. The **primary key** is the candidate key you pick; the others get `UNIQUE`.
+- A **functional dependency** `A → B` means: rows that agree on `A` always agree on `B`.
+- **1NF:** every value is atomic. No lists in a column, no `phone1, phone2, phone3`.
+- **2NF:** no non-key column depends on only part of a composite key.
+- **3NF:** no non-key column depends on another non-key column.
+- **BCNF:** for every dependency `A → B` (with `B` not part of `A`), `A` is a superkey.
+- Each step removes a fact that was stored many times, and with it the chance of updating one copy and not the others.
+
+## Keys
+
+In `employees`, `{id}` is a candidate key. `{id, name}` is a superkey but not a candidate key, because `id` alone is already unique. If every employee had a unique work email, `{email}` would be a second candidate key: you would keep `id` as the primary key and put `UNIQUE` on `email`.
+
+PostgreSQL's rules for the two constraints:
+
+- `PRIMARY KEY` means unique **and** not null. A table has at most one.
+- `UNIQUE` treats NULLs as different from each other by default, so two rows with a NULL email are allowed. `UNIQUE NULLS NOT DISTINCT` allows only one.
+
+A **natural key** comes from the data (a PAN number, an ISBN). A **surrogate key** is made up by the database (an identity column). Surrogate keys never need to change. Natural keys can change or turn out not to be unique, but they still deserve a `UNIQUE` constraint when they are meant to be unique.
+
+## One table that does too much
+
+A course office keeps one sheet:
+
+| student_id | student_name | course_code | course_title | instructor | office | grade |
+|---|---|---|---|---|---|---|
+| 1 | Asha | DB101 | Databases | Rao | B-12 | 88 |
+| 1 | Asha | OS102 | Operating Systems | Iyer | C-03 | 75 |
+| 2 | Ravi | DB101 | Databases | Rao | B-12 | 91 |
+
+The key is `(student_id, course_code)`. The dependencies are:
+
+- `student_id → student_name`
+- `course_code → course_title, instructor`
+- `instructor → office`
+- `(student_id, course_code) → grade`
+
+Rao's office is stored once per student in DB101. Update it on one row and the sheet now gives Rao two offices. That is an **update anomaly**. You also cannot record a course before anyone enrols (an insert anomaly), and deleting Ravi's only row loses the fact that Ravi exists (a delete anomaly).
+
+## 1NF: atomic values
+
+A `courses` column holding `'DB101, OS102'` breaks 1NF: you cannot join on it or put a foreign key on it. So do columns like `course1`, `course2`, `course3`. Microsoft's guide states the 1NF rule as "Eliminate repeating groups in individual tables". The fix is one row per student and course, which is what the sheet already has.
+
+## 2NF: the whole key
+
+`student_name` depends on `student_id` alone, and `course_title` and `instructor` depend on `course_code` alone. Each depends on part of the key, so the sheet is not in 2NF. Move them out:
+
+```sql
+create table students    (student_id integer primary key, student_name text not null);
+create table courses     (course_code text primary key, course_title text not null, instructor text not null, office text not null);
+create table enrolments  (student_id integer references students, course_code text references courses,
+                          grade integer, primary key (student_id, course_code));
+```
+
+A table whose key is a single column is in 2NF as soon as it is in 1NF: there is no "part of the key".
+
+## 3NF: nothing but the key
+
+`courses` still has `instructor → office`. `office` depends on the key only through `instructor`, a non-key column (a transitive dependency). Two courses taught by Rao store the office twice. Move it:
+
+```sql
+create table instructors (instructor text primary key, office text not null);
+-- courses keeps instructor as a foreign key to instructors and drops office
+```
+
+Microsoft's guide puts 3NF as "Eliminate fields that don't depend on the key."
+
+## BCNF: every determinant is a key
+
+The textbook definition of 3NF allows one exception: a dependency `A → B` is acceptable if each column of `B` is part of some candidate key. BCNF drops that exception. Most 3NF tables are already in BCNF; the gap shows up when a table has overlapping candidate keys.
+
+Example: each tutor teaches one subject, and each student has one tutor per subject.
+
+| student | subject | tutor |
+|---|---|---|
+| Asha | Maths | Menon |
+| Ravi | Maths | Menon |
+| Asha | Physics | Pillai |
+
+- `(student, subject) → tutor`
+- `tutor → subject`
+
+The candidate keys are `(student, subject)` and `(student, tutor)`. `tutor → subject` has a determinant, `tutor`, that is not a superkey. `subject` is part of a candidate key, so the table is in 3NF, but not in BCNF. "Menon teaches Maths" is stored once per student. Split it into `tutors(tutor, subject)` and `tutoring(student, tutor)`.
+
+The textbook slides note the cost: a BCNF split may no longer let the database check every dependency inside one table. Here `(student, subject) → tutor` now spans two tables, so nothing stops Asha getting two Maths tutors. 3NF can always keep every dependency checkable; BCNF sometimes cannot.
+
+## When to stop
+
+Normalise until each fact is stored once, usually 3NF or BCNF. Then denormalise only on purpose, for example with a materialized view for a slow report, and keep the normalised tables as the source of truth. Microsoft's guide also warns that perfect normalisation is not always practical, and that if you break a rule your application must handle the redundant data.

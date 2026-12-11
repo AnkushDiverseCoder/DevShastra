@@ -1,0 +1,189 @@
+---
+title: "Window functions"
+summary: "Rankings, running totals and row-to-row comparisons without collapsing rows."
+estimated_minutes: 20
+review: needs-human-review
+docs:
+  - title: "PostgreSQL 17: 3.5 Window Functions"
+    url: https://www.postgresql.org/docs/17/tutorial-window.html
+  - title: "PostgreSQL 17: 4.2.8 Window Function Calls"
+    url: https://www.postgresql.org/docs/17/sql-expressions.html#SYNTAX-WINDOW-FUNCTIONS
+  - title: "PostgreSQL 17: 9.22 Window Functions"
+    url: https://www.postgresql.org/docs/17/functions-window.html
+prerequisites: [database/intermediate/ctes-and-recursion]
+tags: [window-functions, rank, running-total, lag]
+---
+## TL;DR
+
+- `f(...) OVER (...)` computes a value from a set of related rows (the **window**) but keeps every row. `GROUP BY` collapses rows; a window does not.
+- `PARTITION BY` splits rows into groups. `ORDER BY` inside `OVER` orders each group.
+- `row_number()` always counts 1, 2, 3. `rank()` gives ties the same number and leaves a gap. `dense_rank()` leaves no gap.
+- With `ORDER BY`, the default frame runs from the start of the partition to the current row **and its peers** (rows with equal sort values). Ties therefore share one running total. Add `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` and a unique tiebreaker to step row by row.
+- Window functions are computed after `WHERE`, `GROUP BY` and `HAVING`, so you cannot filter on them directly. Wrap the query in a subquery or CTE.
+
+## A window keeps the rows
+
+```sql
+select name, dept_id, salary,
+       avg(salary) over (partition by dept_id) as dept_avg
+from employees
+where dept_id is not null
+order by dept_id, salary desc;
+```
+
+```text
+  name  | dept_id | salary |      dept_avg
+--------+---------+--------+---------------------
+ Anita  |       1 | 300000 | 180000.000000000000
+ Bharat |       1 | 180000 | 180000.000000000000
+ Chitra |       1 | 120000 | 180000.000000000000
+ Dev    |       1 | 120000 | 180000.000000000000
+ Esha   |       2 | 150000 | 111666.666666666667
+ Gita   |       2 |  95000 | 111666.666666666667
+ Farhan |       2 |  90000 | 111666.666666666667
+ Hari   |       3 |  70000 |  67500.000000000000
+ Isha   |       3 |  65000 |  67500.000000000000
+(9 rows)
+```
+
+Every employee stays, and each row also sees its department's average. Without `PARTITION BY`, `over ()` makes the whole result one window.
+
+## Ranking
+
+```sql
+select name, salary,
+       row_number() over w as row_number,
+       rank()       over w as rank,
+       dense_rank() over w as dense_rank
+from employees
+where dept_id = 1
+window w as (order by salary desc)
+order by salary desc, name;
+```
+
+```text
+  name  | salary | row_number | rank | dense_rank
+--------+--------+------------+------+------------
+ Anita  | 300000 |          1 |    1 |          1
+ Bharat | 180000 |          2 |    2 |          2
+ Chitra | 120000 |          3 |    3 |          3
+ Dev    | 120000 |          4 |    3 |          3
+(4 rows)
+```
+
+Chitra and Dev tie. `row_number()` still gives them 3 and 4, in an order PostgreSQL picks. Add a tiebreaker such as `order by salary desc, id` when you need it stable. A fifth person would get rank 5 but dense rank 4. The `WINDOW w AS (...)` clause names a window once so several functions can share it.
+
+## Top N per group
+
+Window functions run after `WHERE`, so this fails:
+
+```sql
+select name, rank() over (order by salary desc) as r
+from employees
+where r = 1;
+-- ERROR:  column "r" does not exist
+```
+
+Rank inside a subquery, then filter outside:
+
+```sql
+select *
+from (select name, dept_id, salary,
+             dense_rank() over (partition by dept_id order by salary desc) as r
+      from employees
+      where dept_id is not null) t
+where r = 1
+order by dept_id, name;
+```
+
+```text
+ name  | dept_id | salary | r
+-------+---------+--------+---
+ Anita |       1 | 300000 | 1
+ Esha  |       2 | 150000 | 1
+ Hari  |       3 |  70000 | 1
+(3 rows)
+```
+
+`dense_rank` keeps every tied top earner. `row_number` would keep exactly one per department.
+
+## Running totals and the peer trap
+
+```sql
+select id, account, paid_on, amount,
+       sum(amount) over (partition by account order by paid_on) as balance
+from payments
+order by account, paid_on, id;
+```
+
+```text
+ id | account |  paid_on   | amount  | balance
+----+---------+------------+---------+---------
+  1 | A       | 2026-01-01 |  100.00 |  100.00
+  2 | A       | 2026-01-03 |  -30.00 |  120.00
+  3 | A       | 2026-01-03 |   50.00 |  120.00
+  4 | A       | 2026-01-07 |  -20.00 |  100.00
+  5 | B       | 2026-01-02 |  500.00 |  500.00
+  6 | B       | 2026-01-05 | -125.50 |  374.50
+(6 rows)
+```
+
+Payments 2 and 3 share a date, so they are **peers**. The default frame (`RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`) includes all peers of the current row, and both show 120.00. To step one row at a time, make the order unique and use a `ROWS` frame:
+
+```sql
+sum(amount) over (partition by account
+                  order by paid_on, id
+                  rows between unbounded preceding and current row) as balance
+```
+
+Now payment 2 shows 70.00 and payment 3 shows 120.00.
+
+## Looking at other rows
+
+`lag(x)` reads `x` from the previous row of the window, `lead(x)` from the next. On the first row there is no previous row, so `lag` returns NULL (or its third argument, a default).
+
+```sql
+select paid_on, amount,
+       lag(amount) over (order by paid_on, id) as previous,
+       amount - lag(amount) over (order by paid_on, id) as change
+from payments
+where account = 'A'
+order by paid_on, id;
+```
+
+```text
+  paid_on   | amount | previous | change
+------------+--------+----------+---------
+ 2026-01-01 | 100.00 |          |
+ 2026-01-03 | -30.00 |   100.00 | -130.00
+ 2026-01-03 |  50.00 |   -30.00 |   80.00
+ 2026-01-07 | -20.00 |    50.00 |  -70.00
+(4 rows)
+```
+
+## first_value and last_value
+
+`first_value(name) over (partition by dept_id order by salary desc)` gives each row its department's top earner. `last_value` with the same window does **not** give the lowest earner: the default frame ends at the current row, so the "last" row of the frame is the current row (or its last peer). In Sales it returns Esha, Gita, Farhan, the row itself each time. Use `rows between unbounded preceding and unbounded following` to see the whole partition.
+
+## Windows and GROUP BY together
+
+A window is computed after grouping, so it can only use grouped columns and aggregates:
+
+```sql
+select dept_id, count(*) as n, sum(count(*)) over () as total
+from employees
+group by dept_id
+order by dept_id;
+```
+
+```text
+ dept_id | n | total
+---------+---+-------
+       1 | 4 |    10
+       2 | 3 |    10
+       3 | 2 |    10
+         | 1 |    10
+(4 rows)
+```
+
+`sum(salary) over ()` in the same query fails with `column "employees.salary" must appear in the GROUP BY clause or be used in an aggregate function`.

@@ -1,0 +1,103 @@
+---
+title: "Views and materialized views"
+summary: "Save a query under a name, write through simple views, and cache results with a materialized view."
+estimated_minutes: 12
+review: needs-human-review
+docs:
+  - title: "PostgreSQL 17: 3.2 Views"
+    url: https://www.postgresql.org/docs/17/tutorial-views.html
+  - title: "PostgreSQL 17: CREATE VIEW (Updatable Views)"
+    url: https://www.postgresql.org/docs/17/sql-createview.html#SQL-CREATEVIEW-UPDATABLE-VIEWS
+  - title: "PostgreSQL 17: 39.3 Materialized Views"
+    url: https://www.postgresql.org/docs/17/rules-materializedviews.html
+prerequisites: [database/intermediate/upserts-and-merge]
+tags: [views, materialized-view, check-option]
+---
+## TL;DR
+
+- A view is a saved query. It stores no rows: every read runs the query again, so it always shows current data.
+- A simple view (one table, no `GROUP BY`, `DISTINCT`, aggregates or window functions) is **automatically updatable**: `INSERT`, `UPDATE` and `DELETE` on it change the table.
+- A row inserted through a filtered view can be invisible in that view. `WITH CHECK OPTION` refuses such rows.
+- A **materialized view** stores its result. It is fast to read, but stale until `REFRESH MATERIALIZED VIEW`.
+
+## A view is a named query
+
+```sql
+create view dept_payroll as
+select d.name as dept,
+       count(e.id) as headcount,
+       coalesce(sum(e.salary), 0) as payroll
+from departments d
+left join employees e on e.dept_id = d.id
+group by d.id, d.name;
+
+select * from dept_payroll order by payroll desc;
+```
+
+```text
+    dept     | headcount | payroll
+-------------+-----------+---------
+ Engineering |         4 |  720000
+ Sales       |         3 |  335000
+ Support     |         2 |  135000
+ Legal       |         0 |       0
+(4 rows)
+```
+
+Give Isha a 10000 raise and Support's payroll in the view is 145000 at once: nothing was copied. Views give a stable name to a long join, and they can hide columns from users who should not see them.
+
+## Writing through a view
+
+```sql
+create view sales_team as
+select id, name, salary from employees where dept_id = 2;
+
+update sales_team set salary = salary + 5000 where name = 'Farhan';
+-- Farhan's row in employees now has salary 95000
+```
+
+The view reads one table with no grouping, so PostgreSQL turns the update into an update of `employees`. A grouped view cannot do that:
+
+```sql
+update dept_payroll set headcount = 0;
+-- ERROR:  cannot update view "dept_payroll"
+-- DETAIL:  Views containing GROUP BY are not automatically updatable.
+```
+
+## The row that disappears
+
+Inserting through `sales_team` sets only the view's columns. Columns not in the view get their defaults, so a `NOT NULL` column outside the view makes the insert fail:
+
+```sql
+insert into sales_team (id, name, salary) values (11, 'Kiran', 60000);
+-- ERROR:  null value in column "hired_on" of relation "employees" violates not-null constraint
+```
+
+Add `hired_on` to the view and the insert succeeds, but `dept_id` is still not set. Kiran is stored with a NULL department, and `select * from sales_team` does not show her. `WITH CHECK OPTION` refuses rows the view would not show:
+
+```sql
+create view sales_team as
+select id, name, salary, hired_on, dept_id
+from employees
+where dept_id = 2
+with check option;
+
+insert into sales_team (id, name, salary, hired_on) values (11, 'Kiran', 60000, '2026-02-01');
+-- ERROR:  new row violates check option for view "sales_team"
+```
+
+`CREATE OR REPLACE VIEW` can only add columns at the end, so dropping and recreating is sometimes needed.
+
+## Materialized views
+
+```sql
+create materialized view payroll_snapshot as select * from dept_payroll;
+```
+
+The result is stored like a table. Change a salary and the snapshot still shows the old payroll until you run:
+
+```sql
+refresh materialized view payroll_snapshot;
+```
+
+Use one for an expensive report that may be a little out of date, such as a dashboard refreshed every hour. You can index a materialized view. `REFRESH … CONCURRENTLY` lets reads continue during the refresh, but it needs a unique index on the materialized view.

@@ -1,0 +1,180 @@
+---
+title: "CTEs and recursive queries"
+summary: "Name a step with WITH, then walk hierarchies and generate rows with WITH RECURSIVE."
+estimated_minutes: 18
+review: needs-human-review
+docs:
+  - title: "PostgreSQL 17: 7.8 WITH Queries (Common Table Expressions)"
+    url: https://www.postgresql.org/docs/17/queries-with.html
+  - title: "PostgreSQL 17: 7.8.2 Recursive Queries"
+    url: https://www.postgresql.org/docs/17/queries-with.html#QUERIES-WITH-RECURSIVE
+  - title: "PostgreSQL 17: 7.8.2.2 Cycle Detection"
+    url: https://www.postgresql.org/docs/17/queries-with.html#QUERIES-WITH-CYCLE
+  - title: "PostgreSQL 17: 7.8.3 Common Table Expression Materialization"
+    url: https://www.postgresql.org/docs/17/queries-with.html#QUERIES-WITH-CTE-MATERIALIZATION
+prerequisites: [database/intermediate/subqueries]
+tags: [cte, with, recursive-cte, hierarchy]
+---
+## TL;DR
+
+- `WITH name AS (query)` names a step. Later parts of the statement read it like a table. It exists only for that statement.
+- A CTE can be used several times, which a subquery cannot.
+- `WITH RECURSIVE` = a starting query, `UNION ALL`, and a query that reads the CTE itself. It repeats until a round adds no rows.
+- Every recursive CTE needs something that stops it: a depth limit, `UNION` instead of `UNION ALL`, or the `CYCLE` clause.
+- By default, a CTE that is not recursive, has no side effects and is used once is folded into the main query. `MATERIALIZED` forces a separate step.
+
+## Naming a step
+
+Which departments pay more in total than the average department?
+
+```sql
+with dept_pay as (
+  select dept_id, sum(salary) as total
+  from employees
+  where dept_id is not null
+  group by dept_id
+)
+select d.name, p.total
+from dept_pay p
+join departments d on d.id = p.dept_id
+where p.total > (select avg(total) from dept_pay)
+order by p.total desc;
+```
+
+```text
+    name     | total
+-------------+--------
+ Engineering | 720000
+(1 row)
+```
+
+`dept_pay` is used twice: once in `FROM` and once inside the subquery. As subqueries you would write the grouping twice. A `WITH` list can hold several CTEs separated by commas, and each can read the ones before it.
+
+## Recursive CTEs
+
+A recursive CTE has two parts joined by `UNION ALL`:
+
+1. the **non-recursive term** runs once and gives the starting rows;
+2. the **recursive term** reads the rows added in the previous round and produces the next ones.
+
+PostgreSQL repeats step 2 until it returns no rows. Here is the whole reporting chain, starting from the one person with no manager:
+
+```sql
+with recursive chain as (
+  select id, name, manager_id, 1 as depth, name::text as path
+  from employees
+  where manager_id is null
+  union all
+  select e.id, e.name, e.manager_id, c.depth + 1, c.path || ' > ' || e.name
+  from employees e
+  join chain c on e.manager_id = c.id
+)
+select name, depth, path from chain order by path;
+```
+
+```text
+  name  | depth |          path
+--------+-------+-------------------------
+ Anita  |     1 | Anita
+ Bharat |     2 | Anita > Bharat
+ Chitra |     3 | Anita > Bharat > Chitra
+ Dev    |     3 | Anita > Bharat > Dev
+ Esha   |     2 | Anita > Esha
+ Farhan |     3 | Anita > Esha > Farhan
+ Gita   |     3 | Anita > Esha > Gita
+ Hari   |     2 | Anita > Hari
+ Isha   |     3 | Anita > Hari > Isha
+ Jay    |     2 | Anita > Jay
+(10 rows)
+```
+
+Round 1 finds Anita. Round 2 joins employees whose manager is Anita. Round 3 finds their reports. Round 4 finds nobody, so it stops. `name::text` matters: both terms must produce the same column types, and `||` builds a longer `text` each round.
+
+To get everyone under one manager, start from that person instead:
+
+```sql
+with recursive under_bharat as (
+  select id, name from employees where name = 'Bharat'
+  union all
+  select e.id, e.name from employees e join under_bharat u on e.manager_id = u.id
+)
+select name from under_bharat;
+-- Bharat, Chitra, Dev
+```
+
+## Generating rows
+
+A recursive CTE can count. This one fills in the days with no payments, so a daily report has no gaps:
+
+```sql
+with recursive days(d) as (
+  select date '2026-01-01'
+  union all
+  select d + 1 from days where d < date '2026-01-07'
+)
+select d, coalesce(sum(p.amount), 0) as total
+from days
+left join payments p on p.paid_on = d
+group by d
+order by d;
+```
+
+```text
+     d      |  total
+------------+---------
+ 2026-01-01 |  100.00
+ 2026-01-02 |  500.00
+ 2026-01-03 |   20.00
+ 2026-01-04 |       0
+ 2026-01-05 | -125.50
+ 2026-01-06 |       0
+ 2026-01-07 |  -20.00
+(7 rows)
+```
+
+The `where d < …` condition in the recursive term is what stops it. PostgreSQL also has `generate_series()`, which is shorter for plain number and date ranges.
+
+## Stopping a cycle
+
+Data with a loop (1 → 2 → 3 → 1) makes a `UNION ALL` recursion run forever. There are three ways out:
+
+- a counter, such as `where w.steps < 4`, which stops after a fixed depth;
+- `UNION` instead of `UNION ALL`, which throws away rows already seen; once every node is found, a round adds nothing and the query stops (here: 1, 2, 3);
+- the `CYCLE` clause, which tracks the path and marks the row that closes a loop:
+
+```sql
+with recursive walk(node) as (
+  select 1
+  union all
+  select e.b from edges e join walk w on e.a = w.node
+) cycle node set is_cycle using path
+select node, is_cycle, path from walk;
+```
+
+```text
+ node | is_cycle |       path
+------+----------+-------------------
+    1 | f        | {(1)}
+    2 | f        | {(1),(2)}
+    3 | f        | {(1),(2),(3)}
+    1 | t        | {(1),(2),(3),(1)}
+(4 rows)
+```
+
+## Is a CTE a separate step?
+
+By default, a CTE that is not recursive, has no side effects and is used once is folded into the main query, so a filter outside can use an index inside:
+
+```sql
+explain (costs off)
+with t as (select * from employees) select * from t where id = 3;
+-- Index Scan using employees_pkey on employees
+
+explain (costs off)
+with t as materialized (select * from employees) select * from t where id = 3;
+-- CTE Scan on t, Filter: (id = 3), over a Seq Scan on employees
+```
+
+Use `MATERIALIZED` when the CTE is expensive and read several times. Use `NOT MATERIALIZED` to fold a CTE that is used twice.
+
+> **Oracle:** besides recursive `WITH`, Oracle has its own `CONNECT BY` syntax for hierarchies ([hierarchical queries](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/Hierarchical-Queries.html)).

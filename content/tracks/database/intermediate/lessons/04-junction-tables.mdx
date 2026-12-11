@@ -1,0 +1,133 @@
+---
+title: "Many-to-many: junction tables"
+summary: "Model many-to-many links with a table of key pairs, query it, and find rows linked to every item."
+estimated_minutes: 15
+review: needs-human-review
+docs:
+  - title: "PostgreSQL 17: 5.5.5 Foreign Keys"
+    url: https://www.postgresql.org/docs/17/ddl-constraints.html#DDL-CONSTRAINTS-FK
+  - title: "PostgreSQL 17: 5.5.4 Primary Keys"
+    url: https://www.postgresql.org/docs/17/ddl-constraints.html#DDL-CONSTRAINTS-PRIMARY-KEYS
+  - title: "PostgreSQL 17: 4.2.7 Aggregate Expressions (FILTER)"
+    url: https://www.postgresql.org/docs/17/sql-expressions.html#SYNTAX-AGGREGATES
+prerequisites: [database/intermediate/window-functions]
+tags: [many-to-many, junction-table, foreign-key, relational-division]
+---
+## TL;DR
+
+- One employee works on many projects, and one project has many employees. Neither table can hold the link, so a third table does: one row per pair.
+- The junction table's primary key is the pair, `(employee_id, project_id)`. It stops the same link being stored twice.
+- Facts about the link itself (role, start date) belong in the junction table.
+- `ON DELETE CASCADE` on both foreign keys removes the links when an employee or project is deleted.
+- "Linked to every project" is relational division: compare a count, or use a double `NOT EXISTS`.
+
+## The tables
+
+Add these to the practice database:
+
+```sql
+create table projects (
+  id    integer primary key,
+  title text    not null
+);
+create table assignments (
+  employee_id integer references employees (id) on delete cascade,
+  project_id  integer references projects (id) on delete cascade,
+  role        text    not null default 'member',
+  primary key (employee_id, project_id)
+);
+insert into projects values (1, 'Payments'), (2, 'Search'), (3, 'Mobile app');
+insert into assignments values
+  (2, 1, 'lead'), (3, 1, 'member'), (4, 1, 'member'),
+  (3, 2, 'lead'), (6, 2, 'member'),
+  (3, 3, 'member'), (7, 3, 'lead');
+```
+
+A column like `projects text` holding `'Payments,Search'` looks simpler, but you cannot join on it, index it properly or stop typos. Comma lists also break first normal form (lesson 7).
+
+## Querying through the junction
+
+Two joins walk from one side to the other:
+
+```sql
+select p.title, e.name, a.role
+from assignments a
+join employees e on e.id = a.employee_id
+join projects  p on p.id = a.project_id
+order by p.id, e.id;
+```
+
+```text
+   title    |  name  |  role
+------------+--------+--------
+ Payments   | Bharat | lead
+ Payments   | Chitra | member
+ Payments   | Dev    | member
+ Search     | Chitra | lead
+ Search     | Farhan | member
+ Mobile app | Chitra | member
+ Mobile app | Gita   | lead
+(7 rows)
+```
+
+To count projects per person, including people with none, start from `employees` and `LEFT JOIN`. Count a column of the junction, not `*`, so that people without links count 0:
+
+```sql
+select e.name, count(a.project_id) as projects
+from employees e
+left join assignments a on a.employee_id = e.id
+where e.dept_id in (1, 2)
+group by e.id, e.name
+order by projects desc, e.name;
+-- Chitra 3, then Bharat, Dev, Farhan, Gita 1, then Anita, Esha 0
+```
+
+`FILTER` counts a subset inside one group:
+
+```sql
+select p.title,
+       count(*) filter (where a.role = 'lead') as leads,
+       count(*) as members
+from projects p
+join assignments a on a.project_id = p.id
+group by p.id, p.title
+order by p.id;
+```
+
+## The key stops duplicates
+
+```sql
+insert into assignments values (3, 1, 'member');
+-- ERROR:  duplicate key value violates unique constraint "assignments_pkey"
+-- DETAIL:  Key (employee_id, project_id)=(3, 1) already exists.
+```
+
+Without the composite key, a double click in an app would store the link twice, and every count would be off by one.
+
+## Deleting a side
+
+With `on delete cascade`, deleting project 2 also deletes its two assignment rows. Without it, the default (`NO ACTION`) refuses to delete a project that still has assignments. Pick deliberately: cascading is right for links, but rarely right for, say, orders that point to a customer.
+
+## Linked to every project
+
+Who works on all three projects? Two ways:
+
+```sql
+-- count the links and compare with the number of projects
+select e.name
+from employees e
+join assignments a on a.employee_id = e.id
+group by e.id, e.name
+having count(*) = (select count(*) from projects);
+
+-- "there is no project they are not on"
+select e.name
+from employees e
+where not exists (
+  select 1 from projects p
+  where not exists (
+    select 1 from assignments a
+    where a.employee_id = e.id and a.project_id = p.id));
+```
+
+Both return Chitra. The count version relies on the primary key: without it, a duplicate link could push a count to 3 for someone on two projects.
