@@ -64,6 +64,7 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
 - **Portal items:** practice items carry `docs:` (required) and `review: verified | needs-human-review`. Anything Claude wrote from its own knowledge starts as `needs-human-review`.
   - `output_prediction` answers are compared after trimming trailing spaces and blank edge lines. For SQL, ask for one value per line.
   - Lesson slugs `practice` and `mistakes` are reserved.
+- **English track:** grammar and writing facts cite Purdue OWL, the Microsoft Style Guide or Digital.gov; exam formats cite the official notice PDF; each vocabulary card links to its Oxford Learner's Dictionaries entry, checked for headword and part of speech. Cambridge, Merriam-Webster, Collins and British Council block scripts (403), and the RBI and UPSC PDFs sit behind bot checks, so don't cite what you couldn't read.
 - **Problems:** original statements, stdin → stdout, exactly 3 hints (nudge → almost the answer), at least 5 tests including edge cases and large ones that make a slow solution time out, and reference solutions in Java, Python, JavaScript and C++ (standard headers only, no `bits/stdc++.h`). Run `npm run solutions:verify` before committing.
 - **Original work only:** never copy problem statements or solutions from other platforms.
 - **YAML:**

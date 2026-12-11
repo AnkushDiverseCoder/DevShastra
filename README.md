@@ -111,6 +111,8 @@ Tracks are listed in `content/tracks.yaml`. Each one is a folder `content/tracks
 
 Learners run JavaScript, TypeScript and Python in the browser (Python with Pyodide, copied into `web/public/pyodide` by `npm run dev` and `npm run build`). Expected outputs stay on the API, which grades each submission. Write missing `.out` files with `node scripts/verify-solutions.mjs --write <problem>`; it fills them only when all four languages agree.
 
+The English track (`english`) teaches how grammar works, passage reading and critical reasoning, and descriptive writing for bank and government exams and the workplace, with 500 vocabulary flashcards (daily, exam, corporate). Its sources are Purdue OWL, the Microsoft Style Guide, Digital.gov and the official SBI and IBPS notices; every word links to its Oxford Learner's Dictionaries entry.
+
 Tracks are re-read from `content/` every time the API starts. Run `npm run content:validate` to check them.
 
 Starter templates are projects with `kind: template` in `project.yaml`; they are listed on `/templates`. The tricky-code page (`/tricky-code`) collects every output question, and the prerequisite map (`/map`) is built from each topic's prerequisites, so neither needs its own content.

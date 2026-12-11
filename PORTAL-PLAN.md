@@ -96,6 +96,7 @@ The existing DevShastra sections are reused, not duplicated.
 | 12 | Aptitude and verbal | new | speed engine |
 | 13 | Exam packs | new, pluggable | banking pack first |
 | 14 | Interview skills | `first-job` + new | STAR, project explanation, test time management |
+| 15 | English for work and exams | `english` | how grammar works, passage reading and reasoning, descriptive writing (letters, emails, essays, précis, situations), 500 words |
 
 ### 3.1 Database training (new full track)
 
