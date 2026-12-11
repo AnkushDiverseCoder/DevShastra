@@ -74,8 +74,9 @@ With Docker instead: copy `.env.example` to `.env`, fill it in, and run `docker 
 | Content validation | `npm run content:validate` |
 | Web lint, types, unit tests | `cd web && npm run lint && npm run typecheck && npm test` |
 | Reference solutions (JDK 21, Python 3, Node, g++) | `npm run solutions:verify` |
+| Git cheat sheet: flags and docs links (git with man pages, gh, network) | `npm run git:verify` |
 
-GitHub Actions runs all of them, plus both builds, on every push and pull request.
+GitHub Actions runs all of them except the Git cheat sheet check, plus both builds, on every push and pull request.
 
 ## Writing content
 
@@ -114,6 +115,8 @@ Learners run JavaScript, TypeScript and Python in the browser (Python with Pyodi
 The English track (`english`) teaches how grammar works, passage reading and critical reasoning, and descriptive writing for bank and government exams and the workplace, with 500 vocabulary flashcards (daily, exam, corporate). Its sources are Purdue OWL, the Microsoft Style Guide, Digital.gov and the official SBI and IBPS notices; every word links to its Oxford Learner's Dictionaries entry.
 
 Tracks are re-read from `content/` every time the API starts. Run `npm run content:validate` to check them.
+
+The Git and GitHub pages are code, not content. `/git` is a searchable cheat sheet (`web/src/lib/git/cheatsheet.ts`): about 200 commands in groups, recipes and `.gitignore` patterns, each linked to git-scm.com, the GitHub CLI manual or GitHub Docs. `/git/visualizer` is a sandbox: a pure Git model in the browser (`web/src/lib/git/engine.ts`) draws your repository and GitHub side by side, with the three file areas and 11 guided lessons (`scenarios.ts`, deep link `?lesson=<slug>`). Its messages follow real Git output. `npm run git:verify` checks every flag against the installed `git` and `gh` manuals and every link by page title.
 
 Starter templates are projects with `kind: template` in `project.yaml`; they are listed on `/templates`. The tricky-code page (`/tricky-code`) collects every output question, and the prerequisite map (`/map`) is built from each topic's prerequisites, so neither needs its own content.
 

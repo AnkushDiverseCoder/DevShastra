@@ -36,6 +36,8 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
 | `content/<section>/NN-topic/` | Library topics: `meta.yaml`, `lesson.mdx`, `questions.yaml`, `cheatsheet.mdx` |
 | `content/tracks.yaml`, `content/tracks/<track>/` | Portal tracks: `track.yaml`, then `<level>/lessons/NN-slug.mdx`, `<level>/practice/NN-slug.yaml`, `<level>/mistakes.mdx`, `<level>/problems/NN-slug/` (`problem.yaml`, `tests/`, `solutions/`) |
 | `scripts/verify-solutions.mjs` | Runs every reference solution (Java, Python, JS, C++) on every test |
+| `web/src/lib/git/` | Git pages: `cheatsheet.ts` (`/git`), and for `/git/visualizer` the pure engine `engine.ts`, graph `layout.ts`, lessons `scenarios.ts` |
+| `scripts/verify-git-cheatsheet.mjs` | Checks every cheat sheet flag against `man git-<cmd>` / `gh … --help`, and every link by title |
 | `shared/grading-vectors.json` | Test cases that both the Java and the TypeScript grader must pass |
 
 ## Commands
@@ -50,6 +52,7 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
 | Type-check | `cd web && npm run typecheck` |
 | Build | `cd web && npm run build` and `cd api && ./mvnw -DskipTests package` |
 | Content validation | `npm run content:validate` (repo root). It runs `ContentValidationTest`, which loads `content/` with the real loader |
+| Git cheat sheet | `npm run git:verify` (repo root; needs git man pages, gh, network; `--no-links` skips links). Not in CI |
 | Reference solutions | `npm run solutions:verify` (repo root; needs JDK 21 on PATH, python3, node, g++). `--write` fills missing `.out` files only when all four languages agree |
 | CI | `.github/workflows/ci.yml` runs all of the above on push and pull request (Postgres 17 service for API tests) |
 
@@ -67,6 +70,7 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
 - **English track:** grammar and writing facts cite Purdue OWL, the Microsoft Style Guide or Digital.gov; exam formats cite the official notice PDF; each vocabulary card links to its Oxford Learner's Dictionaries entry, checked for headword and part of speech. Cambridge, Merriam-Webster, Collins and British Council block scripts (403), and the RBI and UPSC PDFs sit behind bot checks, so don't cite what you couldn't read.
 - **Problems:** original statements, stdin → stdout, exactly 3 hints (nudge → almost the answer), at least 5 tests including edge cases and large ones that make a slow solution time out, and reference solutions in Java, Python, JavaScript and C++ (standard headers only, no `bits/stdc++.h`). Run `npm run solutions:verify` before committing.
 - **Original work only:** never copy problem statements or solutions from other platforms.
+- **Git pages:** every flag on `/git` must pass `npm run git:verify`. The visualizer engine never mutates its input (`run(repo, cmd)` returns a new repo), and its messages copy real Git output: run the command in a scratch repo before changing one. `engine.test.ts` runs every lesson as written.
 - **YAML:**
   - quote any plain scalar containing `: `;
   - never start a value with `"` unless the whole value is quoted;

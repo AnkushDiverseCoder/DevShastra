@@ -16,6 +16,8 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     { url: `${base}/tricky-code`, priority: 0.6 },
     { url: `${base}/map`, priority: 0.6 },
     { url: `${base}/visualizer`, priority: 0.7 },
+    { url: `${base}/git`, priority: 0.7 },
+    { url: `${base}/git/visualizer`, priority: 0.7 },
     ...ALGORITHMS.map((a) => ({ url: `${base}/visualizer/${a.slug}`, priority: 0.6 })),
     ...sections.map((s) => ({ url: `${base}/${s}`, priority: 0.8 })),
     ...topics.map((t) => ({ url: `${base}/${t.sectionSlug}/${t.slug}`, priority: 0.9 })),

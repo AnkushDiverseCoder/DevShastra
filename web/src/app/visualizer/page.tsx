@@ -1,8 +1,8 @@
-import { ArrowUpRight, PlayCircle } from "lucide-react";
+import { ArrowUpRight, GitBranch, PlayCircle } from "lucide-react";
 import type { Metadata } from "next";
 import Link from "next/link";
 
-import { Breadcrumbs, PageHeader, Stat, StatStrip } from "@/components/ui";
+import { Breadcrumbs, ButtonLink, PageHeader, Stat, StatStrip } from "@/components/ui";
 import { ALGORITHMS } from "@/lib/visualizer/algorithms";
 
 export const metadata: Metadata = {
@@ -23,6 +23,11 @@ export default function VisualizerIndex() {
           </span>
         }
         title="DSA visualizer"
+        actions={
+          <ButtonLink href="/git/visualizer" icon={<GitBranch size={16} aria-hidden />}>
+            Git visualizer
+          </ButtonLink>
+        }
       />
       <StatStrip label="Visualizer in numbers">
         <Stat label="Algorithms" value={ALGORITHMS.length} foot="each step explained" />
