@@ -1,0 +1,246 @@
+package dev.devshastra.learn;
+
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Repository;
+
+/** Learner rows and their learning data, with plain SQL. Every method is scoped to one learner. */
+@Repository
+public class LearnerStore {
+
+    public record Learner(UUID id, String displayName, Instant createdAt) {
+    }
+
+    public record Identity(String provider, Instant createdAt) {
+    }
+
+    public record AttemptRow(String itemKey, boolean correct, String answerJson, Integer timeMs, Instant createdAt) {
+    }
+
+    public record MistakeRow(String itemKey, String topic, int wrongCount, Instant firstWrongAt, Instant lastWrongAt,
+            Instant lastRightAt, String note, Instant resolvedAt) {
+    }
+
+    public record NoteRow(String lessonKey, String body, Instant updatedAt) {
+    }
+
+    private final JdbcClient jdbc;
+
+    public LearnerStore(JdbcClient jdbc) {
+        this.jdbc = jdbc;
+    }
+
+    // ---- Accounts ----
+
+    public Learner create(String displayName, String provider, String subject) {
+        UUID id = UUID.randomUUID();
+        jdbc.sql("insert into learner (id, display_name) values (:id, :name)").param("id", id)
+                .param("name", displayName).update();
+        jdbc.sql("insert into learner_identity (provider, subject, learner_id) values (:p, :s, :id)")
+                .param("p", provider).param("s", subject).param("id", id).update();
+        return find(id).orElseThrow();
+    }
+
+    public Optional<Learner> find(UUID id) {
+        return jdbc.sql("select id, display_name, created_at from learner where id = :id").param("id", id)
+                .query((rs, n) -> new Learner(rs.getObject(1, UUID.class), rs.getString(2),
+                        rs.getTimestamp(3).toInstant()))
+                .optional();
+    }
+
+    public Optional<UUID> findByIdentity(String provider, String subject) {
+        return jdbc.sql("select learner_id from learner_identity where provider = :p and subject = :s")
+                .param("p", provider).param("s", subject).query(UUID.class).optional();
+    }
+
+    public List<Identity> identities(UUID id) {
+        return jdbc.sql("select provider, created_at from learner_identity where learner_id = :id order by created_at")
+                .param("id", id).query((rs, n) -> new Identity(rs.getString(1), rs.getTimestamp(2).toInstant())).list();
+    }
+
+    public List<String> passkeySubjects(UUID id) {
+        return jdbc.sql("select subject from learner_identity where learner_id = :id and provider = 'passkey'")
+                .param("id", id).query(String.class).list();
+    }
+
+    public void rename(UUID id, String displayName) {
+        jdbc.sql("update learner set display_name = :name where id = :id").param("id", id).param("name", displayName)
+                .update();
+    }
+
+    /** Updates last_seen_at at most once an hour, so normal traffic causes no writes. */
+    public void touch(UUID id) {
+        jdbc.sql("update learner set last_seen_at = now() where id = :id and last_seen_at < now() - interval '1 hour'")
+                .param("id", id).update();
+    }
+
+    public boolean exists(UUID id) {
+        return jdbc.sql("select count(*) from learner where id = :id").param("id", id).query(Integer.class).single() > 0;
+    }
+
+    public void delete(UUID id) {
+        jdbc.sql("delete from learner where id = :id").param("id", id).update();
+    }
+
+    // ---- Lessons ----
+
+    public Map<String, String> progress(UUID id) {
+        Map<String, String> out = new LinkedHashMap<>();
+        jdbc.sql("select lesson_key, status from lesson_progress where learner_id = :id order by updated_at")
+                .param("id", id).query((java.sql.ResultSet rs) -> {
+                    out.put(rs.getString(1), rs.getString(2));
+                });
+        return out;
+    }
+
+    public void setProgress(UUID id, String lessonKey, String status) {
+        if (status == null) {
+            jdbc.sql("delete from lesson_progress where learner_id = :id and lesson_key = :k").param("id", id)
+                    .param("k", lessonKey).update();
+            return;
+        }
+        jdbc.sql("""
+                insert into lesson_progress (learner_id, lesson_key, status) values (:id, :k, :s)
+                on conflict (learner_id, lesson_key) do update set status = excluded.status, updated_at = now()""")
+                .param("id", id).param("k", lessonKey).param("s", status).update();
+    }
+
+    /** Merge rule: completed wins over in progress; never downgrades. */
+    public void mergeProgress(UUID id, String lessonKey, String status) {
+        jdbc.sql("""
+                insert into lesson_progress (learner_id, lesson_key, status) values (:id, :k, :s)
+                on conflict (learner_id, lesson_key) do update
+                  set status = case when lesson_progress.status = 'completed' then 'completed' else excluded.status end,
+                      updated_at = now()""")
+                .param("id", id).param("k", lessonKey).param("s", status).update();
+    }
+
+    public List<String> bookmarks(UUID id) {
+        return jdbc.sql("select lesson_key from bookmark where learner_id = :id order by created_at desc")
+                .param("id", id).query(String.class).list();
+    }
+
+    public void setBookmark(UUID id, String lessonKey, boolean on) {
+        if (on) {
+            jdbc.sql("insert into bookmark (learner_id, lesson_key) values (:id, :k) on conflict do nothing")
+                    .param("id", id).param("k", lessonKey).update();
+        } else {
+            jdbc.sql("delete from bookmark where learner_id = :id and lesson_key = :k").param("id", id)
+                    .param("k", lessonKey).update();
+        }
+    }
+
+    public List<NoteRow> notes(UUID id) {
+        return jdbc.sql("select lesson_key, body, updated_at from lesson_note where learner_id = :id order by updated_at desc")
+                .param("id", id)
+                .query((rs, n) -> new NoteRow(rs.getString(1), rs.getString(2), rs.getTimestamp(3).toInstant())).list();
+    }
+
+    public Optional<NoteRow> note(UUID id, String lessonKey) {
+        return jdbc.sql("select lesson_key, body, updated_at from lesson_note where learner_id = :id and lesson_key = :k")
+                .param("id", id).param("k", lessonKey)
+                .query((rs, n) -> new NoteRow(rs.getString(1), rs.getString(2), rs.getTimestamp(3).toInstant()))
+                .optional();
+    }
+
+    public void setNote(UUID id, String lessonKey, String body) {
+        if (body == null || body.isBlank()) {
+            jdbc.sql("delete from lesson_note where learner_id = :id and lesson_key = :k").param("id", id)
+                    .param("k", lessonKey).update();
+            return;
+        }
+        jdbc.sql("""
+                insert into lesson_note (learner_id, lesson_key, body) values (:id, :k, :b)
+                on conflict (learner_id, lesson_key) do update set body = excluded.body, updated_at = now()""")
+                .param("id", id).param("k", lessonKey).param("b", body).update();
+    }
+
+    // ---- Attempts and mistakes ----
+
+    public void recordAttempt(UUID id, String itemKey, boolean correct, String answerJson, Integer timeMs, Instant at,
+            String topic) {
+        Timestamp when = Timestamp.from(at);
+        jdbc.sql("""
+                insert into attempt (learner_id, item_key, correct, answer, time_ms, created_at)
+                values (:id, :k, :c, cast(:a as jsonb), :t, :at)""")
+                .param("id", id).param("k", itemKey).param("c", correct).param("a", answerJson).param("t", timeMs)
+                .param("at", when).update();
+        if (correct) {
+            jdbc.sql("""
+                    update mistake set last_right_at = greatest(coalesce(last_right_at, :at), :at)
+                    where learner_id = :id and item_key = :k""")
+                    .param("id", id).param("k", itemKey).param("at", when).update();
+        } else {
+            jdbc.sql("""
+                    insert into mistake (learner_id, item_key, topic, first_wrong_at, last_wrong_at)
+                    values (:id, :k, :topic, :at, :at)
+                    on conflict (learner_id, item_key) do update
+                      set wrong_count = mistake.wrong_count + 1,
+                          last_wrong_at = greatest(mistake.last_wrong_at, excluded.last_wrong_at),
+                          topic = excluded.topic,
+                          resolved_at = null""")
+                    .param("id", id).param("k", itemKey).param("topic", topic).param("at", when).update();
+        }
+    }
+
+    public List<AttemptRow> attempts(UUID id, int limit) {
+        return jdbc.sql("""
+                select item_key, correct, answer::text, time_ms, created_at from attempt
+                where learner_id = :id order by created_at desc limit :limit""")
+                .param("id", id).param("limit", limit)
+                .query((rs, n) -> new AttemptRow(rs.getString(1), rs.getBoolean(2), rs.getString(3),
+                        (Integer) rs.getObject(4), rs.getTimestamp(5).toInstant()))
+                .list();
+    }
+
+    /** Per item: number of attempts and whether the latest one was right. */
+    public Map<String, int[]> itemStats(UUID id) {
+        Map<String, int[]> out = new LinkedHashMap<>();
+        jdbc.sql("""
+                select item_key, count(*),
+                       (array_agg(correct order by created_at desc))[1]::int
+                from attempt where learner_id = :id group by item_key""")
+                .param("id", id).query((java.sql.ResultSet rs) -> {
+                    out.put(rs.getString(1), new int[] {rs.getInt(2), rs.getInt(3)});
+                });
+        return out;
+    }
+
+    public List<MistakeRow> mistakes(UUID id, boolean openOnly) {
+        return jdbc.sql("""
+                select item_key, topic, wrong_count, first_wrong_at, last_wrong_at, last_right_at, note, resolved_at
+                from mistake where learner_id = :id and (:all or resolved_at is null)
+                order by last_wrong_at desc""")
+                .param("id", id).param("all", !openOnly)
+                .query((rs, n) -> new MistakeRow(rs.getString(1), rs.getString(2), rs.getInt(3),
+                        rs.getTimestamp(4).toInstant(), rs.getTimestamp(5).toInstant(), instant(rs.getTimestamp(6)),
+                        rs.getString(7), instant(rs.getTimestamp(8))))
+                .list();
+    }
+
+    public boolean updateMistake(UUID id, String itemKey, String note, Boolean resolved) {
+        int n = jdbc.sql("""
+                update mistake set note = coalesce(cast(:note as text), note),
+                       resolved_at = case when cast(:resolved as boolean) is null then resolved_at
+                                          when cast(:resolved as boolean) then coalesce(resolved_at, now()) else null end
+                where learner_id = :id and item_key = :k""")
+                .param("id", id).param("k", itemKey).param("note", note).param("resolved", resolved).update();
+        return n > 0;
+    }
+
+    public int openMistakeCount(UUID id) {
+        return jdbc.sql("select count(*) from mistake where learner_id = :id and resolved_at is null").param("id", id)
+                .query(Integer.class).single();
+    }
+
+    private static Instant instant(Timestamp t) {
+        return t == null ? null : t.toInstant();
+    }
+}

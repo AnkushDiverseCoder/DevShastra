@@ -150,6 +150,44 @@ class PasskeyServiceTest {
 
     // ---- Browser stand-in: does what web/src/app/admin/_lib/passkeys.ts does ----
 
+    @Test
+    void aNewLearnerRegistersWithAReadableNameAndCanBeDeleted() {
+        String username = "Asha (0a1b2c3d)";
+        PasskeyService.Started started = service.startNewUserRegistration(username, "Asha");
+        JsonNode user = options(started).path("user");
+        assertThat(user.path("name").asString()).isEqualTo(username);
+        assertThat(user.path("displayName").asString()).isEqualTo("Asha");
+        assertThatThrownBy(() -> service.startNewUserRegistration(username, "Asha"))
+                .isInstanceOf(ApiExceptions.Conflict.class);
+
+        String body = registrationBody(started, "Phone");
+        assertThat(service.pendingRegistrationUser(body)).isEqualTo(username);
+        assertThatThrownBy(() -> service.finishRegistration("someone-else", body))
+                .isInstanceOf(ApiExceptions.BadRequest.class);
+        PasskeyService.Started again = service.startNewUserRegistration("Ravi (00000001)", "Ravi");
+        service.finishRegistration("Ravi (00000001)", registrationBody(again, "Laptop"));
+
+        PasskeyService.Started login = service.startLogin();
+        assertThat(service.finishLogin(assertion(login))).isEqualTo("Ravi (00000001)");
+
+        service.deleteUser("Ravi (00000001)");
+        assertThat(service.list("Ravi (00000001)")).isEmpty();
+        PasskeyService.Started after = service.startLogin();
+        assertThatThrownBy(() -> service.finishLogin(assertion(after)))
+                .isInstanceOf(PasskeyService.PasskeyLoginFailed.class);
+    }
+
+    private String registrationBody(PasskeyService.Started started, String label) {
+        PublicKeyCredential<AuthenticatorAttestationResponse, ?> cred = device.create(toWebauthn4j(options(started)));
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("attestationObject", B64.encodeToString(cred.getResponse().getAttestationObject()));
+        response.put("clientDataJSON", B64.encodeToString(cred.getResponse().getClientDataJSON()));
+        response.put("transports", List.of("internal"));
+        Map<String, Object> credential = credentialJson(cred.getRawId(), response);
+        return JSON.writeValueAsString(Map.of("requestId", started.requestId(),
+                "publicKey", Map.of("credential", credential, "label", label)));
+    }
+
     private PasskeyService.PasskeyView register(String label) {
         PasskeyService.Started started = service.startRegistration(admin);
         PublicKeyCredential<AuthenticatorAttestationResponse, ?> cred = device.create(toWebauthn4j(options(started)));

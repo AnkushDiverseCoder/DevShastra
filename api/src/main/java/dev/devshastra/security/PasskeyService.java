@@ -15,12 +15,14 @@ import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.security.authentication.AnonymousAuthenticationToken;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.authority.AuthorityUtils;
 import org.springframework.security.web.webauthn.api.AuthenticatorAssertionResponse;
 import org.springframework.security.web.webauthn.api.AuthenticatorSelectionCriteria;
 import org.springframework.security.web.webauthn.api.Bytes;
 import org.springframework.security.web.webauthn.api.CredentialRecord;
+import org.springframework.security.web.webauthn.api.ImmutablePublicKeyCredentialUserEntity;
 import org.springframework.security.web.webauthn.api.PublicKeyCredential;
 import org.springframework.security.web.webauthn.api.PublicKeyCredentialCreationOptions;
 import org.springframework.security.web.webauthn.api.PublicKeyCredentialRequestOptions;
@@ -44,7 +46,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
- * Passkey (WebAuthn) registration and sign-in for the single admin account, built on Spring
+ * Passkey (WebAuthn) registration and sign-in for the admin account and for learners, built on Spring
  * Security's relying-party operations (webauthn4j does the cryptographic checks).
  *
  * <p>Choices that make passkeys work on any device:
@@ -99,7 +101,7 @@ public class PasskeyService {
         String origin = site.getScheme() + "://" + site.getHost() + (site.getPort() == -1 ? "" : ":" + site.getPort());
         PublicKeyCredentialRpEntity rp = PublicKeyCredentialRpEntity.builder()
                 .id(site.getHost())
-                .name("DevShastra admin")
+                .name("DevShastra")
                 .build();
         this.relyingParty = new Webauthn4JRelyingPartyOperations(users, credentials, rp, Set.of(origin));
         this.relyingParty.setCustomizeCreationOptions(o -> o
@@ -123,11 +125,58 @@ public class PasskeyService {
         return new Started(id, json.writeValueAsString(options));
     }
 
+    /**
+     * Starts registering the first passkey of a new learner. The WebAuthn user entity is created here
+     * with a readable name, so the browser's passkey picker shows the learner's name, not an id.
+     */
+    public Started startNewUserRegistration(String username, String displayName) {
+        if (users.findByUsername(username) != null) {
+            throw new ApiExceptions.Conflict("This passkey account already exists.");
+        }
+        users.save(ImmutablePublicKeyCredentialUserEntity.builder()
+                .name(username)
+                .id(Bytes.random())
+                .displayName(displayName)
+                .build());
+        Authentication who = new UsernamePasswordAuthenticationToken(username, null, List.of());
+        PublicKeyCredentialCreationOptions options = relyingParty
+                .createPublicKeyCredentialCreationOptions(new ImmutablePublicKeyCredentialCreationOptionsRequest(who));
+        String id = remember(registrations, options);
+        return new Started(id, json.writeValueAsString(options));
+    }
+
+    /** Removes a WebAuthn user entity and all its passkeys (learner account deletion, abandoned sign-ups). */
+    public void deleteUser(String username) {
+        PublicKeyCredentialUserEntity user = users.findByUsername(username);
+        if (user == null) {
+            return;
+        }
+        for (CredentialRecord r : credentials.findByUserId(user.getId())) {
+            credentials.delete(r.getCredentialId());
+        }
+        users.delete(user.getId());
+    }
+
+    /** Peeks at the user name a pending registration was started for, without using it up. */
+    public String pendingRegistrationUser(String body) {
+        JsonNode root = parse(body);
+        Pending<PublicKeyCredentialCreationOptions> p = registrations.get(root.path("requestId").asString(""));
+        if (p == null || p.expires().isBefore(clock.instant())) {
+            throw new ApiExceptions.BadRequest("This passkey request expired. Start again.");
+        }
+        return p.options().getUser().getName();
+    }
+
     /** Body: {"requestId": "...", "publicKey": {"credential": {...}, "label": "..."}} */
     public PasskeyView finishRegistration(Authentication admin, String body) {
+        return finishRegistration(admin.getName(), body);
+    }
+
+    /** Same as {@link #finishRegistration(Authentication, String)}, for a known user name. */
+    public PasskeyView finishRegistration(String username, String body) {
         JsonNode root = parse(body);
         PublicKeyCredentialCreationOptions options = take(registrations, root.path("requestId").asString(""));
-        if (!options.getUser().getName().equals(admin.getName())) {
+        if (!options.getUser().getName().equals(username)) {
             throw new ApiExceptions.BadRequest("This registration was started by another account.");
         }
         RelyingPartyPublicKey publicKey;
@@ -266,7 +315,7 @@ public class PasskeyService {
      * {"requestId": ..., "options": ...} for the browser. The id is base64url (no characters that need
      * escaping) and the options are already JSON.
      */
-    static String startedJson(Started started) {
+    public static String startedJson(Started started) {
         return "{\"requestId\":\"" + started.requestId() + "\",\"options\":" + started.optionsJson() + "}";
     }
 }

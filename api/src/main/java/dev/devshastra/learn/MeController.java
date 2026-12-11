@@ -1,0 +1,368 @@
+package dev.devshastra.learn;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+import org.springframework.http.ContentDisposition;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PatchMapping;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestAttribute;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+import dev.devshastra.common.ApiExceptions;
+import dev.devshastra.learn.LearnerStore.AttemptRow;
+import dev.devshastra.learn.LearnerStore.MistakeRow;
+import dev.devshastra.learn.LearnerStore.NoteRow;
+import dev.devshastra.learn.TrackDtos.ItemWithLocation;
+import dev.devshastra.security.PasskeyService;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
+/** The signed-in learner's own data. {@link LearnerSessionFilter} guarantees the learner id. */
+@RestController
+@RequestMapping("/api/me")
+public class MeController {
+
+    static final int MAX_MERGE_ATTEMPTS = 2_000;
+    static final Set<String> STATUSES = Set.of("in_progress", "completed");
+
+    public record Profile(String id, String displayName, Instant createdAt, List<String> signInMethods) {
+    }
+
+    public record ItemStat(int tries, boolean lastCorrect) {
+    }
+
+    public record State(Profile profile, Map<String, String> progress, List<String> bookmarks, List<String> noteKeys,
+            Map<String, ItemStat> items, int openMistakes) {
+    }
+
+    public record AttemptResult(boolean correct, String itemKey) {
+    }
+
+    public record MistakeView(String itemKey, String topic, int wrongCount, Instant firstWrongAt, Instant lastWrongAt,
+            Instant lastRightAt, String note, Instant resolvedAt, ItemWithLocation item) {
+    }
+
+    public record MergeResult(int lessons, int bookmarks, int notes, int attempts, int skipped) {
+    }
+
+    private final LearnerStore learners;
+    private final TrackStore tracks;
+    private final PasskeyService passkeys;
+    private final LearnerSessions sessions;
+    private final TransactionTemplate tx;
+    private final JsonMapper json;
+
+    public MeController(LearnerStore learners, TrackStore tracks, PasskeyService passkeys, LearnerSessions sessions,
+            TransactionTemplate tx, JsonMapper json) {
+        this.learners = learners;
+        this.tracks = tracks;
+        this.passkeys = passkeys;
+        this.sessions = sessions;
+        this.tx = tx;
+        this.json = json;
+    }
+
+    // ---- Profile ----
+
+    @GetMapping
+    State state(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id) {
+        Map<String, ItemStat> items = new LinkedHashMap<>();
+        learners.itemStats(id).forEach((k, v) -> items.put(k, new ItemStat(v[0], v[1] == 1)));
+        return new State(profile(id), learners.progress(id), learners.bookmarks(id),
+                learners.notes(id).stream().map(NoteRow::lessonKey).toList(), items, learners.openMistakeCount(id));
+    }
+
+    /** Body: {"displayName": "..."} */
+    @PatchMapping
+    Profile rename(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id, @RequestBody JsonNode body) {
+        learners.rename(id, LearnerAuthController.displayName(body.path("displayName").asString("")));
+        return profile(id);
+    }
+
+    /** Deletes the account and every row about the learner, including their passkeys. */
+    @DeleteMapping
+    ResponseEntity<Void> delete(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id) {
+        tx.executeWithoutResult(s -> {
+            learners.passkeySubjects(id).forEach(passkeys::deleteUser);
+            learners.delete(id);
+        });
+        return ResponseEntity.noContent().header(HttpHeaders.SET_COOKIE, sessions.clearSession().toString()).build();
+    }
+
+    // ---- Lessons ----
+
+    /** Body: {"lessonKey": "track/level/slug", "status": "in_progress" | "completed" | null} */
+    @PutMapping("/progress")
+    Map<String, String> setProgress(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id, @RequestBody JsonNode body) {
+        String key = lessonKey(body);
+        String status = body.path("status").isNull() || body.path("status").isMissingNode() ? null
+                : body.path("status").asString("");
+        if (status != null && !STATUSES.contains(status)) {
+            throw new ApiExceptions.BadRequest("status must be in_progress, completed or null.");
+        }
+        learners.setProgress(id, key, status);
+        return learners.progress(id);
+    }
+
+    /** Body: {"lessonKey": "...", "on": true} */
+    @PutMapping("/bookmarks")
+    List<String> setBookmark(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id, @RequestBody JsonNode body) {
+        learners.setBookmark(id, lessonKey(body), body.path("on").asBoolean(true));
+        return learners.bookmarks(id);
+    }
+
+    @GetMapping("/notes")
+    List<NoteRow> notes(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id,
+            @RequestParam(required = false) String lesson) {
+        if (lesson != null) {
+            return learners.note(id, lesson).map(List::of).orElse(List.of());
+        }
+        return learners.notes(id);
+    }
+
+    /** Body: {"lessonKey": "...", "body": "..."}; an empty body deletes the note. */
+    @PutMapping("/notes")
+    ResponseEntity<Void> setNote(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id, @RequestBody JsonNode body) {
+        String text = body.path("body").asString("");
+        if (text.length() > 5000) {
+            throw new ApiExceptions.BadRequest("A note can be at most 5000 characters.");
+        }
+        learners.setNote(id, lessonKey(body), text.strip());
+        return ResponseEntity.noContent().build();
+    }
+
+    // ---- Practice ----
+
+    /** Body: {"itemKey": "...", "answer": {...}, "timeMs": 4200}. The server grades it. */
+    @PostMapping("/attempts")
+    AttemptResult attempt(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id, @RequestBody JsonNode body) {
+        String key = body.path("itemKey").asString("");
+        PracticeItem item = tracks.findItem(key).orElseThrow(() -> ApiExceptions.notFound("Practice item"));
+        JsonNode answer = body.get("answer");
+        boolean correct = Grading.isCorrect(item, answer);
+        learners.recordAttempt(id, key, correct, json.writeValueAsString(answer), timeMs(body.get("timeMs")),
+                Instant.now(), item.mistakeTopic());
+        return new AttemptResult(correct, key);
+    }
+
+    @GetMapping("/mistakes")
+    List<MistakeView> mistakes(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id,
+            @RequestParam(defaultValue = "true") boolean open) {
+        List<MistakeRow> rows = learners.mistakes(id, open);
+        Map<String, ItemWithLocation> items = new HashMap<>();
+        tracks.findItems(rows.stream().map(MistakeRow::itemKey).toList()).forEach(i -> items.put(i.item().id(), i));
+        return rows.stream().map(m -> new MistakeView(m.itemKey(), m.topic(), m.wrongCount(), m.firstWrongAt(),
+                m.lastWrongAt(), m.lastRightAt(), m.note(), m.resolvedAt(), items.get(m.itemKey()))).toList();
+    }
+
+    /** Body: {"itemKey": "...", "note": "...", "resolved": true}. Fields left out are unchanged. */
+    @PatchMapping("/mistakes")
+    ResponseEntity<Void> updateMistake(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id,
+            @RequestBody JsonNode body) {
+        String key = body.path("itemKey").asString("");
+        String note = body.has("note") ? body.path("note").asString("") : null;
+        if (note != null && note.length() > 2000) {
+            throw new ApiExceptions.BadRequest("A mistake note can be at most 2000 characters.");
+        }
+        Boolean resolved = body.has("resolved") ? body.path("resolved").asBoolean() : null;
+        if (!learners.updateMistake(id, key, note == null ? null : note.strip(), resolved)) {
+            throw ApiExceptions.notFound("Mistake");
+        }
+        return ResponseEntity.noContent().build();
+    }
+
+    // ---- Guest merge ----
+
+    /**
+     * Body: {"lessons": {"key": "completed"}, "bookmarks": ["key"], "notes": {"key": "text"},
+     * "attempts": [{"itemKey": "...", "answer": {...}, "timeMs": 1200, "at": "2026-12-11T10:00:00Z"}]}.
+     * Attempts are re-graded here. Unknown lessons or items are skipped, not fatal.
+     */
+    @PostMapping("/merge")
+    MergeResult merge(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id, @RequestBody JsonNode body) {
+        JsonNode attempts = body.path("attempts");
+        if (attempts.isArray() && attempts.size() > MAX_MERGE_ATTEMPTS) {
+            throw new ApiExceptions.BadRequest("At most " + MAX_MERGE_ATTEMPTS + " attempts can be merged.");
+        }
+        int[] counts = new int[5];
+        tx.executeWithoutResult(s -> {
+            for (Map.Entry<String, JsonNode> e : body.path("lessons").properties()) {
+                String status = e.getValue().asString("");
+                if (STATUSES.contains(status) && tracks.lessonExists(e.getKey())) {
+                    learners.mergeProgress(id, e.getKey(), status);
+                    counts[0]++;
+                } else {
+                    counts[4]++;
+                }
+            }
+            for (JsonNode k : body.path("bookmarks")) {
+                if (tracks.lessonExists(k.asString(""))) {
+                    learners.setBookmark(id, k.asString(), true);
+                    counts[1]++;
+                } else {
+                    counts[4]++;
+                }
+            }
+            for (Map.Entry<String, JsonNode> e : body.path("notes").properties()) {
+                String text = e.getValue().asString("").strip();
+                if (!text.isEmpty() && text.length() <= 5000 && tracks.lessonExists(e.getKey())
+                        && learners.note(id, e.getKey()).isEmpty()) {
+                    learners.setNote(id, e.getKey(), text);
+                    counts[2]++;
+                } else {
+                    counts[4]++;
+                }
+            }
+            List<JsonNode> sorted = new ArrayList<>();
+            attempts.forEach(sorted::add);
+            for (JsonNode a : sorted) {
+                PracticeItem item = tracks.findItem(a.path("itemKey").asString("")).orElse(null);
+                Instant at = parseInstant(a.path("at").asString(""));
+                if (item == null || at == null) {
+                    counts[4]++;
+                    continue;
+                }
+                boolean correct;
+                try {
+                    correct = Grading.isCorrect(item, a.get("answer"));
+                } catch (ApiExceptions.BadRequest ex) {
+                    counts[4]++;
+                    continue;
+                }
+                learners.recordAttempt(id, item.id(), correct, json.writeValueAsString(a.get("answer")),
+                        timeMs(a.get("timeMs")), at, item.mistakeTopic());
+                counts[3]++;
+            }
+        });
+        return new MergeResult(counts[0], counts[1], counts[2], counts[3], counts[4]);
+    }
+
+    // ---- Export ----
+
+    @GetMapping(path = "/export", produces = MediaType.APPLICATION_JSON_VALUE)
+    ResponseEntity<Map<String, Object>> export(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("app", "devshastra");
+        out.put("version", 1);
+        out.put("exportedAt", Instant.now());
+        out.put("profile", profile(id));
+        out.put("progress", learners.progress(id));
+        out.put("bookmarks", learners.bookmarks(id));
+        out.put("notes", learners.notes(id));
+        out.put("mistakes", learners.mistakes(id, false));
+        List<Map<String, Object>> attempts = new ArrayList<>();
+        for (AttemptRow a : learners.attempts(id, 100_000)) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("itemKey", a.itemKey());
+            m.put("correct", a.correct());
+            m.put("answer", json.readTree(a.answerJson()));
+            m.put("timeMs", a.timeMs());
+            m.put("at", a.createdAt());
+            attempts.add(m);
+        }
+        out.put("attempts", attempts);
+        return ResponseEntity.ok().header(HttpHeaders.CONTENT_DISPOSITION,
+                ContentDisposition.attachment().filename("devshastra-progress.json").build().toString()).body(out);
+    }
+
+    /** CSV of one part: attempts, progress or mistakes. */
+    @GetMapping(path = "/export.csv")
+    ResponseEntity<byte[]> exportCsv(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id,
+            @RequestParam(defaultValue = "attempts") String part) {
+        StringBuilder csv = new StringBuilder();
+        switch (part) {
+            case "attempts" -> {
+                csv.append("item_key,correct,time_ms,at\n");
+                for (AttemptRow a : learners.attempts(id, 100_000)) {
+                    csv.append(cell(a.itemKey())).append(',').append(a.correct()).append(',')
+                            .append(a.timeMs() == null ? "" : a.timeMs()).append(',').append(a.createdAt()).append('\n');
+                }
+            }
+            case "progress" -> {
+                csv.append("lesson_key,status\n");
+                learners.progress(id).forEach((k, v) -> csv.append(cell(k)).append(',').append(v).append('\n'));
+            }
+            case "mistakes" -> {
+                csv.append("item_key,topic,wrong_count,first_wrong_at,last_wrong_at,last_right_at,resolved_at,note\n");
+                for (MistakeRow m : learners.mistakes(id, false)) {
+                    csv.append(cell(m.itemKey())).append(',').append(cell(m.topic())).append(',').append(m.wrongCount())
+                            .append(',').append(m.firstWrongAt()).append(',').append(m.lastWrongAt()).append(',')
+                            .append(m.lastRightAt() == null ? "" : m.lastRightAt()).append(',')
+                            .append(m.resolvedAt() == null ? "" : m.resolvedAt()).append(',').append(cell(m.note()))
+                            .append('\n');
+                }
+            }
+            default -> throw new ApiExceptions.BadRequest("part must be attempts, progress or mistakes.");
+        }
+        return ResponseEntity.ok().contentType(new MediaType("text", "csv", StandardCharsets.UTF_8))
+                .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()
+                        .filename("devshastra-" + part + ".csv").build().toString())
+                .body(csv.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    // ---- Helpers ----
+
+    private Profile profile(UUID id) {
+        LearnerStore.Learner l = learners.find(id).orElseThrow(() -> ApiExceptions.notFound("Learner"));
+        return new Profile(l.id().toString(), l.displayName(), l.createdAt(),
+                learners.identities(id).stream().map(LearnerStore.Identity::provider).toList());
+    }
+
+    private String lessonKey(JsonNode body) {
+        String key = body.path("lessonKey").asString("");
+        if (!tracks.lessonExists(key)) {
+            throw ApiExceptions.notFound("Lesson");
+        }
+        return key;
+    }
+
+    private static Integer timeMs(JsonNode n) {
+        if (n == null || !n.isNumber()) {
+            return null;
+        }
+        long v = n.longValue();
+        return v < 0 || v > 86_400_000 ? null : (int) v;
+    }
+
+    private static Instant parseInstant(String s) {
+        try {
+            Instant at = Instant.parse(s);
+            return at.isAfter(Instant.now().plusSeconds(300)) ? null : at;
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** CSV cell, quoted when needed. Cells starting with = + - @ are prefixed with ' so spreadsheets do not run them. */
+    static String cell(String v) {
+        if (v == null) {
+            return "";
+        }
+        String s = v;
+        if (!s.isEmpty() && "=+-@\t\r".indexOf(s.charAt(0)) >= 0) {
+            s = "'" + s;
+        }
+        if (s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r")) {
+            s = "\"" + s.replace("\"", "\"\"") + "\"";
+        }
+        return s;
+    }
+}
