@@ -12,6 +12,7 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
 - **content/** in git is the seed. On first start (empty DB) the API imports it, and `POST /api/admin/content/import?confirm=REPLACE` re-imports it. After that, PostgreSQL is the source of truth for the library.
 - **Portal tracks are the exception:** `TrackSync` re-reads `content/tracks/` on every API start and replaces the track tables (invalid content is logged and the stored tracks are kept). Tracks are not editable in the admin console yet.
 - **The API owns every rule.** `ContentLoader` parses and validates content. The publish rules (15/20/15 questions, docs links) live in `QualityRules`. Practice grading lives in `learn/Grading.java`, and it is authoritative: the server re-grades every attempt.
+- **Code problems run in the browser, the API grades them.** JS/TS run in a bundled Web Worker (`web/src/lib/learn/run/`). Python runs with Pyodide in `web/public/runner/python.mjs`, a plain module worker (Pyodide refuses classic workers, and Turbopack bundles workers as classic). The page kills a worker that passes the time limit (Python gets 3×). The browser sends a SHA-256 of each normalised output; `ProblemGrading` compares it with the hidden expected output, which no endpoint returns.
 - **web** prerenders every public page (`'use cache'`, `cacheLife('max')`, tags). Pages never read the session on the server, so they stay static. Learner state is loaded on the client from `/api/me/*`.
 - **Proxy** (`web/src/app/api/[...path]/route.ts`):
   - forwards only the `ds_session` and `ds_oauth` cookies;
@@ -33,7 +34,8 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
 | `web/src/app/learn/` | Portal pages. `web/src/app/me/` is the learner dashboard, `web/src/app/signin/` the sign-in page |
 | `web/src/lib/learn/` | Client stores (guest + server), grading (mirrors `Grading.java`), API calls |
 | `content/<section>/NN-topic/` | Library topics: `meta.yaml`, `lesson.mdx`, `questions.yaml`, `cheatsheet.mdx` |
-| `content/tracks.yaml`, `content/tracks/<track>/` | Portal tracks: `track.yaml`, then `<level>/lessons/NN-slug.mdx`, `<level>/practice/NN-slug.yaml`, `<level>/mistakes.mdx` |
+| `content/tracks.yaml`, `content/tracks/<track>/` | Portal tracks: `track.yaml`, then `<level>/lessons/NN-slug.mdx`, `<level>/practice/NN-slug.yaml`, `<level>/mistakes.mdx`, `<level>/problems/NN-slug/` (`problem.yaml`, `tests/`, `solutions/`) |
+| `scripts/verify-solutions.mjs` | Runs every reference solution (Java, Python, JS, C++) on every test |
 | `shared/grading-vectors.json` | Test cases that both the Java and the TypeScript grader must pass |
 
 ## Commands
@@ -48,6 +50,7 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
 | Type-check | `cd web && npm run typecheck` |
 | Build | `cd web && npm run build` and `cd api && ./mvnw -DskipTests package` |
 | Content validation | `npm run content:validate` (repo root). It runs `ContentValidationTest`, which loads `content/` with the real loader |
+| Reference solutions | `npm run solutions:verify` (repo root; needs JDK 21 on PATH, python3, node, g++). `--write` fills missing `.out` files only when all four languages agree |
 | CI | `.github/workflows/ci.yml` runs all of the above on push and pull request (Postgres 17 service for API tests) |
 
 `JAVA_HOME` must point to JDK 21 (`/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home` on this Mac).
@@ -61,6 +64,7 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
 - **Portal items:** practice items carry `docs:` (required) and `review: verified | needs-human-review`. Anything Claude wrote from its own knowledge starts as `needs-human-review`.
   - `output_prediction` answers are compared after trimming trailing spaces and blank edge lines. For SQL, ask for one value per line.
   - Lesson slugs `practice` and `mistakes` are reserved.
+- **Problems:** original statements, stdin → stdout, exactly 3 hints (nudge → almost the answer), at least 5 tests including edge cases and large ones that make a slow solution time out, and reference solutions in Java, Python, JavaScript and C++ (standard headers only, no `bits/stdc++.h`). Run `npm run solutions:verify` before committing.
 - **Original work only:** never copy problem statements or solutions from other platforms.
 - **YAML:**
   - quote any plain scalar containing `: `;

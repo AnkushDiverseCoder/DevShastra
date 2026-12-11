@@ -73,6 +73,7 @@ With Docker instead: copy `.env.example` to `.env`, fill it in, and run `docker 
 | API tests (needs a local `devshastra_test` database) | `cd api && ./mvnw test` |
 | Content validation | `npm run content:validate` |
 | Web lint, types, unit tests | `cd web && npm run lint && npm run typecheck && npm test` |
+| Reference solutions (JDK 21, Python 3, Node, g++) | `npm run solutions:verify` |
 
 GitHub Actions runs all of them, plus both builds, on every push and pull request.
 
@@ -106,6 +107,9 @@ Tracks are listed in `content/tracks.yaml`. Each one is a folder `content/tracks
 - `<level>/lessons/NN-slug.mdx`: front-matter (`title`, `summary`, `estimated_minutes`, `review`, `docs`, optional `prerequisites`, `tags`, `topic`) and the lesson
 - `<level>/practice/NN-slug.yaml`: a practice set. Item types are `mcq`, `multi_select`, `output_prediction`, `fill_blank` (one `___` per blank) and `flashcard`. Every item needs `docs` and `review: verified | needs-human-review`
 - `<level>/mistakes.mdx`: the common mistakes of that level
+- `<level>/problems/NN-slug/`: a coding problem. `problem.yaml` (statement, input and output format, constraints, `examples` by test number, exactly 3 `hints`, `approach`, `complexity`, `limits.time_ms`, `docs`, `review`), `tests/01.in` + `tests/01.out` … (at least 5), and reference solutions `solutions/Main.java`, `solution.py`, `solution.js`, `solution.cpp`. Programs read standard input and write standard output
+
+Learners run JavaScript, TypeScript and Python in the browser (Python with Pyodide, copied into `web/public/pyodide` by `npm run dev` and `npm run build`). Expected outputs stay on the API, which grades each submission. Write missing `.out` files with `node scripts/verify-solutions.mjs --write <problem>`; it fills them only when all four languages agree.
 
 Tracks are re-read from `content/` every time the API starts. Run `npm run content:validate` to check them.
 

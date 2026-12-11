@@ -1,6 +1,6 @@
 # DevShastra Learning Portal — Phase 0 Plan
 
-**Status:** approved 11 Dec 2026. Phase 1 built 11 Dec 2026 (passkey and Google sign-in still to be tried by hand in a browser). Phase 2 next.
+**Status:** approved 11 Dec 2026. Phase 1 built 11 Dec 2026 (passkey and Google sign-in still to be tried by hand in a browser). Phase 2 built 11 Dec 2026 (3 DSA Basic problems). Phase 3 next.
 **What it is:** a practice and progress layer on top of the DevShastra library. Learners can follow tracks from Basic to Interview-ready, practise every day, get instant feedback and take timed mock tests.
 
 ---
@@ -137,9 +137,10 @@ content/
 │   │   ├── practice/<set>.yaml         # typed items
 │   │   ├── checkpoint.yaml
 │   │   └── mistakes.mdx
-├── problems/<slug>/
-│   ├── problem.yaml            # statement, constraints, I/O format, examples, limits, hints[3], approach, complexity, tags
+├── problems/NN-slug/
+│   ├── problem.yaml            # statement, constraints, I/O format, examples (by test number), limits, hints[3], approach, complexity, tags
 │   ├── tests/                  # 01.in/01.out … hidden; examples are listed in problem.yaml
+│   ├── solutions/              # Main.java, solution.py, solution.js, solution.cpp (stdin → stdout)
 │   └── solutions/Main.java  solution.py  solution.js  solution.cpp
 ├── sql/<slug>/                 # schema.sql, seed.sql, problem.yaml (expected result, accepted alternatives, explanation)
 ├── sandbox/<slug>.yaml         # REST API problems: mock endpoint spec, task, expected value, tests
@@ -226,7 +227,7 @@ Topic work (Java Core 5→) alternates with phases.
 | Phase | Delivers | Acceptance |
 |---|---|---|
 | **1 — MVP** | `CLAUDE.md`; learner accounts (Google, passkey, guest + merge); track/level/lesson pages with progress rings, mark complete, notes, bookmarks; MCQ, multi-select, output-prediction, fill-blank and flashcard practice; attempts and progress API; mistake notebook; content validator v1; GitHub Actions (lint, type-check, Vitest, JUnit, validate, build). First content: track skeletons for all 14 tracks, the DB-training Basic level. | Sign in, read a lesson, answer a practice set, see progress and mistakes. |
-| **2 — Code** | Monaco (lazy) with a language selector, custom input, Run/Submit; JS/TS worker runner and Pyodide; hidden tests (browser-graded, practice only); 3-level hints (tracked); per-test results with clear compile/WA/TLE/RE messages; solutions unlock after an attempt. | Solve a DSA problem in JS or Python and get accurate pass/fail per test. |
+| **2 — Code** (built) | CodeMirror 6 (see 7) with a language selector, custom input, Run/Submit; JS/TS worker runner and Pyodide; hidden tests (browser-graded, practice only); 3-level hints (tracked); per-test results with clear compile/WA/TLE/RE messages; solutions unlock after an attempt. | Solve a DSA problem in JS or Python and get accurate pass/fail per test. |
 | **3 — SQL and REST** | PGlite SQL runner and the full DB-training Intermediate level; REST sandbox with paginated, nested, deterministic mock data (empty pages, `next` links); Java/C++ local-runner scripts and downloadable tests; rate limits on submit; graceful errors when a runner fails to load, with retry. | Solve SQL and REST problems with server-checked results. |
 | **4 — Learning loop** | Checkpoint gating (hard, for signed-in learners); daily plan generator (hours/day, tracks, target date → editable day-by-day plan, "today" on home); SM-2 revision queue from flashcards and mistakes; dashboard (mastery heat-map, streaks, time, accuracy by topic, weak topics, readiness per target). Cloud training Basic + Intermediate, including the IAM policy evaluator. | Follow a generated plan for a week; failed items return in revision. |
 | **5 — Tests** | Mock-test composer (coding, SQL, MCQ, aptitude); global and section timers; auto-submit; negative marking; post-test review with solutions and time per question; speed engine with seconds-per-question vs target by topic; aptitude and verbal items; the banking exam pack. | Take a full timed mock and review it. |
@@ -245,8 +246,9 @@ Topic work (Java Core 5→) alternates with phases.
 
 | Need | Choice | Why |
 |---|---|---|
-| Editor | Monaco via `@monaco-editor/react`, dynamic import | standard, lazy-loads off the critical path |
-| Python in browser | Pyodide in a worker | official CPython-on-WASM |
+| Editor | CodeMirror 6 (changed from Monaco in Phase 2) | about a tenth of Monaco's size, no CDN, works on phones, screen-reader friendly |
+| Python in browser | Pyodide in a module worker, self-hosted from `public/pyodide` | official CPython-on-WASM; no CDN |
+| Grading | browser posts a SHA-256 of each normalised output; the API compares | expected outputs never leave the server; guest submissions stay small |
 | SQL in browser | PGlite in a worker | real PostgreSQL semantics |
 | Server judge | none for now; Piston later (Phase 7) | you chose browser-only execution |
 | Unit tests | Vitest (web), JUnit 5 + Testcontainers (api) | Testcontainers is already the plan for the API |
