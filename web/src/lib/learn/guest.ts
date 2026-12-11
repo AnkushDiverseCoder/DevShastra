@@ -1,6 +1,6 @@
 "use client";
 
-import type { Answer, LessonStatus } from "./types";
+import type { Answer, LessonStatus, ProblemStat, RunReport, Verdict } from "./types";
 
 /**
  * Guest data, kept only in this browser until the learner signs in (then merged with POST /api/me/merge).
@@ -9,18 +9,33 @@ import type { Answer, LessonStatus } from "./types";
 
 export const GUEST_KEY = "devshastra:learn:v1";
 export const MAX_GUEST_ATTEMPTS = 1500;
+export const MAX_GUEST_SUBMISSIONS = 60;
 
 export type GuestAttempt = { itemKey: string; answer: Answer; correct: boolean; timeMs: number; at: string; topic: string };
 export type GuestMistake = { topic: string; wrongCount: number; lastWrongAt: string; lastRightAt: string | null; note: string; resolved: boolean };
+/** Outputs are kept as hashes only, so a guest submission stays small and can be graded again on merge. */
+export type GuestSubmission = {
+  problemKey: string;
+  lang: string;
+  code: string;
+  results: RunReport[];
+  verdict: Verdict;
+  passed: number;
+  total: number;
+  at: string;
+};
 export type GuestData = {
   lessons: Record<string, LessonStatus>;
   bookmarks: string[];
   notes: Record<string, string>;
   attempts: GuestAttempt[];
   mistakes: Record<string, GuestMistake>;
+  submissions: GuestSubmission[];
+  /** Highest hint opened per problem (1 to 3). */
+  hints: Record<string, number>;
 };
 
-export const emptyGuest = (): GuestData => ({ lessons: {}, bookmarks: [], notes: {}, attempts: [], mistakes: {} });
+export const emptyGuest = (): GuestData => ({ lessons: {}, bookmarks: [], notes: {}, attempts: [], mistakes: {}, submissions: [], hints: {} });
 
 export function readGuest(): GuestData {
   try {
@@ -33,6 +48,8 @@ export function readGuest(): GuestData {
       notes: d.notes && typeof d.notes === "object" ? d.notes : {},
       attempts: Array.isArray(d.attempts) ? d.attempts : [],
       mistakes: d.mistakes && typeof d.mistakes === "object" ? d.mistakes : {},
+      submissions: Array.isArray(d.submissions) ? d.submissions : [],
+      hints: d.hints && typeof d.hints === "object" ? d.hints : {},
     };
   } catch {
     return emptyGuest();
@@ -57,7 +74,12 @@ export function clearGuest() {
 
 export function hasGuestData(d: GuestData) {
   return (
-    Object.keys(d.lessons).length > 0 || d.bookmarks.length > 0 || Object.keys(d.notes).length > 0 || d.attempts.length > 0
+    Object.keys(d.lessons).length > 0 ||
+    d.bookmarks.length > 0 ||
+    Object.keys(d.notes).length > 0 ||
+    d.attempts.length > 0 ||
+    d.submissions.length > 0 ||
+    Object.keys(d.hints).length > 0
   );
 }
 
@@ -81,12 +103,36 @@ export function addGuestAttempt(d: GuestData, a: GuestAttempt): GuestData {
   return { ...d, attempts, mistakes };
 }
 
-/** Body for POST /api/me/merge. */
+export function addGuestSubmission(d: GuestData, s: GuestSubmission): GuestData {
+  return { ...d, submissions: [...d.submissions, s].slice(-MAX_GUEST_SUBMISSIONS) };
+}
+
+export function addGuestHint(d: GuestData, problemKey: string, hint: number): GuestData {
+  return { ...d, hints: { ...d.hints, [problemKey]: Math.max(d.hints[problemKey] ?? 0, hint) } };
+}
+
+/** Same shape as the API's per-problem stats. */
+export function guestProblemStats(d: GuestData): Record<string, ProblemStat> {
+  const out: Record<string, ProblemStat> = {};
+  const stat = (k: string) => (out[k] ??= { submissions: 0, solved: false, lastVerdict: null, hints: 0 });
+  for (const s of d.submissions) {
+    const p = stat(s.problemKey);
+    p.submissions++;
+    p.solved ||= s.verdict === "accepted";
+    p.lastVerdict = s.verdict;
+  }
+  for (const [k, n] of Object.entries(d.hints)) stat(k).hints = n;
+  return out;
+}
+
+/** Body for POST /api/me/merge. Submissions are graded again there; the stored verdict is not trusted. */
 export function mergeBody(d: GuestData) {
   return {
     lessons: d.lessons,
     bookmarks: d.bookmarks,
     notes: d.notes,
     attempts: d.attempts.map(({ itemKey, answer, timeMs, at }) => ({ itemKey, answer, timeMs, at })),
+    submissions: d.submissions.map(({ problemKey, lang, code, results, at }) => ({ problemKey, lang, code, results, at })),
+    hints: d.hints,
   };
 }

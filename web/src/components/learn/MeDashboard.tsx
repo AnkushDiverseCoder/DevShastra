@@ -26,6 +26,8 @@ export function MeDashboard({ tracks, index }: { tracks: TrackSummary[]; index: 
   const completed = Object.values(s.progress).filter((v) => v === "completed").length;
   const answered = Object.keys(s.items).length;
   const right = Object.values(s.items).filter((i) => i.lastCorrect).length;
+  const problems = Object.values(s.problems);
+  const solved = problems.filter((p) => p.solved).length;
   const started = tracks.filter((t) => (lessonsByTrack.get(t.slug) ?? []).some((k) => s.progress[k]));
 
   return (
@@ -44,6 +46,11 @@ export function MeDashboard({ tracks, index }: { tracks: TrackSummary[]; index: 
         <Stat label="Lessons completed" value={completed} foot={`of ${index.filter((e) => e.kind === "lesson").length} written so far`} />
         <Stat label="Questions answered" value={answered} foot={answered ? `${right} right on the latest try` : "start a practice set"} />
         <Stat label="Accuracy" value={answered ? Math.round((right / answered) * 100) : 0} rest="%" foot="latest answer per question" />
+        <Stat
+          label="Problems solved"
+          value={solved}
+          foot={problems.length ? `${problems.reduce((n, p) => n + p.submissions, 0)} submissions on ${problems.length} problems` : "code runs in your browser"}
+        />
         <Stat label="Open mistakes" value={s.openMistakes} foot="in your notebook below" />
       </StatStrip>
 
@@ -332,6 +339,9 @@ function Account() {
             </a>
             <a href="/api/me/export.csv?part=mistakes" className="btn-secondary btn-sm">
               <Download size={15} aria-hidden /> Mistakes CSV
+            </a>
+            <a href="/api/me/export.csv?part=submissions" className="btn-secondary btn-sm">
+              <Download size={15} aria-hidden /> Submissions CSV
             </a>
             <button type="button" className="btn-ghost btn-sm" onClick={() => void signOut()}>
               <LogOut size={15} aria-hidden /> Sign out

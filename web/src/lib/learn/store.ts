@@ -4,8 +4,34 @@ import { useSyncExternalStore } from "react";
 
 import { learnApi, LearnApiError } from "./client";
 import { isCorrect, mistakeTopic } from "./grading";
-import { addGuestAttempt, clearGuest, hasGuestData, mergeBody, readGuest, writeGuest, type GuestData } from "./guest";
-import type { Answer, ItemStat, ItemWithLocation, LessonStatus, Mistake, Note, PracticeItem, Profile, ServerState } from "./types";
+import {
+  addGuestAttempt,
+  addGuestHint,
+  addGuestSubmission,
+  clearGuest,
+  guestProblemStats,
+  hasGuestData,
+  mergeBody,
+  readGuest,
+  writeGuest,
+  type GuestData,
+} from "./guest";
+import type {
+  Answer,
+  ItemStat,
+  ItemWithLocation,
+  LessonStatus,
+  Mistake,
+  Note,
+  PracticeItem,
+  Problem,
+  ProblemResult,
+  ProblemStat,
+  Profile,
+  RunReport,
+  ServerState,
+  TestInput,
+} from "./types";
 
 /**
  * One store for learner state, whether signed in (server) or a guest (this browser).
@@ -22,6 +48,7 @@ export type LearnSnapshot = {
   noteKeys: string[];
   items: Record<string, ItemStat>;
   openMistakes: number;
+  problems: Record<string, ProblemStat>;
   notice: string | null;
 };
 
@@ -33,6 +60,7 @@ const LOADING: LearnSnapshot = {
   noteKeys: [],
   items: {},
   openMistakes: 0,
+  problems: {},
   notice: null,
 };
 
@@ -59,6 +87,7 @@ function fromGuest(d: GuestData, notice: string | null = null): LearnSnapshot {
     noteKeys: Object.keys(d.notes),
     items,
     openMistakes: Object.values(d.mistakes).filter((m) => !m.resolved).length,
+    problems: guestProblemStats(d),
     notice,
   };
 }
@@ -72,6 +101,7 @@ function fromServer(s: ServerState, notice: string | null = null): LearnSnapshot
     noteKeys: s.noteKeys,
     items: s.items,
     openMistakes: s.openMistakes,
+    problems: s.problems ?? {},
     notice,
   };
 }
@@ -92,10 +122,11 @@ export async function refresh(): Promise<void> {
   const guest = readGuest();
   if (hasGuestData(guest)) {
     try {
-      const r = await learnApi<{ lessons: number; attempts: number }>("/me/merge", { json: mergeBody(guest) });
+      const r = await learnApi<{ lessons: number; attempts: number; submissions: number }>("/me/merge", { json: mergeBody(guest) });
       clearGuest();
       state = await learnApi<ServerState>("/me");
-      emit(fromServer(state, `Added ${r.lessons} lessons and ${r.attempts} answers from this device to your account.`));
+      const subs = r.submissions ? `, ${r.submissions} code submissions` : "";
+      emit(fromServer(state, `Added ${r.lessons} lessons, ${r.attempts} answers${subs} from this device to your account.`));
       return;
     } catch {
       emit(fromServer(state, "Progress saved on this device could not be added yet. It will be tried again."));
@@ -260,6 +291,62 @@ export async function updateMistake(itemKey: string, change: { note?: string; re
   const m = d.mistakes[itemKey];
   if (!m) return;
   d.mistakes[itemKey] = { ...m, note: change.note ?? m.note, resolved: change.resolved ?? m.resolved };
+  writeGuest(d);
+  emit(fromGuest(d));
+}
+
+// ---- Coding problems ----
+
+const problemPath = (p: Problem) => `/tracks/${encodeURIComponent(p.track)}/${p.level}/problems/${encodeURIComponent(p.slug)}`;
+
+/** Every test input. Fetched at submit time; expected outputs stay on the server. */
+export function loadTests(p: Problem): Promise<TestInput[]> {
+  return learnApi<TestInput[]>(`${problemPath(p)}/tests`);
+}
+
+export function loadSolutions(p: Problem): Promise<Record<string, string>> {
+  return learnApi<Record<string, string>>(`${problemPath(p)}/solutions`);
+}
+
+/** The server grades every submission. Signed in, it is stored there; as a guest, on this device. */
+export async function submitSolution(p: Problem, lang: string, code: string, results: RunReport[]): Promise<ProblemResult> {
+  if (snapshot.mode === "signed-in") {
+    const r = await learnApi<ProblemResult>("/me/submissions", { json: { problemKey: p.key, lang, code, results } });
+    const prev = snapshot.problems[p.key] ?? { submissions: 0, solved: false, lastVerdict: null, hints: 0 };
+    emit({
+      ...snapshot,
+      problems: {
+        ...snapshot.problems,
+        [p.key]: { ...prev, submissions: prev.submissions + 1, solved: prev.solved || r.verdict === "accepted", lastVerdict: r.verdict },
+      },
+    });
+    return r;
+  }
+  const r = await learnApi<ProblemResult>(`${problemPath(p)}/check`, { json: { results } });
+  const d = addGuestSubmission(readGuest(), {
+    problemKey: p.key,
+    lang,
+    code: code.slice(0, 64 * 1024),
+    results,
+    verdict: r.verdict,
+    passed: r.passed,
+    total: r.total,
+    at: new Date().toISOString(),
+  });
+  writeGuest(d);
+  emit(fromGuest(d));
+  return r;
+}
+
+export async function recordHint(problemKey: string, hint: number) {
+  const prev = snapshot.problems[problemKey] ?? { submissions: 0, solved: false, lastVerdict: null, hints: 0 };
+  if (hint <= prev.hints) return;
+  if (snapshot.mode === "signed-in") {
+    emit({ ...snapshot, problems: { ...snapshot.problems, [problemKey]: { ...prev, hints: hint } } });
+    await learnApi<void>("/me/hints", { json: { problemKey, hint } });
+    return;
+  }
+  const d = addGuestHint(readGuest(), problemKey, hint);
   writeGuest(d);
   emit(fromGuest(d));
 }

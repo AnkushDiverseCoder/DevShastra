@@ -1,6 +1,10 @@
 package dev.devshastra.learn;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -11,11 +15,14 @@ import dev.devshastra.common.ApiExceptions;
  * Grades a submission. The browser runs the learner's code on every test input and posts what happened; this
  * class compares each output with the expected output, which only the server has. Output is compared after the
  * same normalisation as output-prediction items (line endings, trailing spaces, blank edge lines).
+ *
+ * <p>The browser may send {@code sha256} (hex SHA-256 of the normalised output, UTF-8) instead of {@code stdout}.
+ * That keeps large outputs off the wire and lets guests keep submissions on their device for a later merge.
  */
 public final class ProblemGrading {
 
     /** What the browser reports for one test run. */
-    public record RunResult(int test, String status, String stdout, Integer timeMs) {
+    public record RunResult(int test, String status, String stdout, String sha256, Integer timeMs) {
     }
 
     public record TestVerdict(int no, String verdict, Integer timeMs, boolean example) {
@@ -46,6 +53,9 @@ public final class ProblemGrading {
             if (r == null || r.status() == null || !RUN_STATUSES.contains(r.status())) {
                 throw new ApiExceptions.BadRequest("Each result needs a status: " + String.join(", ", RUN_STATUSES) + ".");
             }
+            if (r.sha256() != null && !r.sha256().matches("[0-9a-f]{64}")) {
+                throw new ApiExceptions.BadRequest("sha256 must be 64 lowercase hex digits.");
+            }
             if (r.stdout() != null && r.stdout().length() > MAX_STDOUT) {
                 throw new ApiExceptions.BadRequest("Output is limited to 4 MB per test.");
             }
@@ -64,7 +74,8 @@ public final class ProblemGrading {
                 v = NOT_RUN;
             } else if (!"ok".equals(r.status())) {
                 v = r.status();
-            } else if (Grading.normalizeOutput(r.stdout() == null ? "" : r.stdout()).equals(t.expected())) {
+            } else if (r.sha256() != null ? r.sha256().equals(sha256(t.expected()))
+                    : Grading.normalizeOutput(r.stdout() == null ? "" : r.stdout()).equals(t.expected())) {
                 v = ACCEPTED;
             } else {
                 v = WRONG_ANSWER;
@@ -82,5 +93,14 @@ public final class ProblemGrading {
         }
         return new Result(overall == null ? ACCEPTED : overall, passed, tests.size(), maxTime < 0 ? null : maxTime,
                 verdicts);
+    }
+
+    static String sha256(String text) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(text.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
 }

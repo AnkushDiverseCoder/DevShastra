@@ -4,7 +4,7 @@ export type LevelId = "basic" | "intermediate" | "advanced" | "interview";
 export const LEVELS: LevelId[] = ["basic", "intermediate", "advanced", "interview"];
 export type Review = "verified" | "needs-human-review";
 
-export type LevelSummary = { level: LevelId; label: string; title: string; summary: string; lessons: number; items: number };
+export type LevelSummary = { level: LevelId; label: string; title: string; summary: string; lessons: number; items: number; problems: number };
 export type TrackSummary = {
   slug: string;
   title: string;
@@ -12,6 +12,7 @@ export type TrackSummary = {
   icon: string;
   lessons: number;
   items: number;
+  problems: number;
   levels: LevelSummary[];
 };
 
@@ -35,6 +36,7 @@ export type LevelDetail = {
   hasMistakes: boolean;
   lessons: LessonSummary[];
   sets: SetSummary[];
+  problems: ProblemSummary[];
 };
 export type TrackDetail = {
   slug: string;
@@ -102,7 +104,46 @@ export type PracticeSetDetail = {
   items: PracticeItem[];
 };
 export type ItemWithLocation = { item: PracticeItem; track: string; level: LevelId; set: string; setTitle: string };
-export type IndexEntry = { key: string; kind: "lesson" | "set"; track: string; level: LevelId; title: string };
+export type IndexEntry = { key: string; kind: "lesson" | "set" | "problem"; track: string; level: LevelId; title: string };
+
+// ---- Coding problems (Problem.java, ProblemGrading.java) ----
+
+export type Difficulty = "easy" | "medium" | "hard";
+export type ProblemSummary = { slug: string; key: string; position: number; title: string; summary: string; difficulty: Difficulty; tags: string[] };
+export type Problem = {
+  key: string;
+  track: string;
+  level: LevelId;
+  slug: string;
+  position: number;
+  title: string;
+  summary: string;
+  difficulty: Difficulty;
+  review: Review;
+  tags: string[];
+  statement: string;
+  inputFormat: string;
+  outputFormat: string;
+  constraints: string[];
+  examples: { test: number; input: string; output: string; explanation: string }[];
+  hints: string[];
+  approach: string;
+  complexity: { time: string; space: string };
+  timeMs: number;
+  docs: Doc[];
+  tests: number;
+};
+export type TestInput = { no: number; input: string; example: boolean };
+export type RunReport = { test: number; status: "ok" | "compile_error" | "runtime_error" | "time_limit" | "output_limit"; sha256?: string; timeMs: number };
+export type Verdict = "accepted" | "wrong_answer" | "compile_error" | "runtime_error" | "time_limit" | "output_limit" | "not_run";
+export type ProblemResult = {
+  verdict: Verdict;
+  passed: number;
+  total: number;
+  timeMs: number | null;
+  tests: { no: number; verdict: Verdict; timeMs: number | null; example: boolean }[];
+};
+export type ProblemStat = { submissions: number; solved: boolean; lastVerdict: Verdict | null; hints: number };
 
 /** Answers sent to the grader. */
 export type Answer =
@@ -123,6 +164,7 @@ export type ServerState = {
   noteKeys: string[];
   items: Record<string, ItemStat>;
   openMistakes: number;
+  problems: Record<string, ProblemStat>;
 };
 export type Mistake = {
   itemKey: string;

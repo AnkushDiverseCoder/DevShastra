@@ -69,3 +69,27 @@ export function SetStatusCell({ itemKeys }: { itemKeys: string[] }) {
     </span>
   );
 }
+
+/** "Solved", "Tried" or "Not started" for a coding problem. */
+export function ProblemStatusCell({ problemKey }: { problemKey: string }) {
+  const s = useLearn();
+  if (!s) return <span className="learn-row-status" />;
+  const p = s.problems[problemKey];
+  if (p?.solved)
+    return (
+      <span className="learn-row-status done">
+        <CheckCircle2 size={15} aria-hidden /> Solved
+      </span>
+    );
+  if (p && p.submissions > 0)
+    return (
+      <span className="learn-row-status going">
+        <CircleDot size={15} aria-hidden /> Tried {p.submissions}×
+      </span>
+    );
+  return (
+    <span className="learn-row-status">
+      <Circle size={15} aria-hidden /> Not started
+    </span>
+  );
+}

@@ -1,10 +1,10 @@
-import { BookOpen, Dumbbell, TriangleAlert } from "lucide-react";
+import { BookOpen, Code2, Dumbbell, TriangleAlert } from "lucide-react";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
 
-import { LessonsCount, LessonStatusCell, SetStatusCell } from "@/components/learn/LearnProgress";
+import { LessonsCount, LessonStatusCell, ProblemStatusCell, SetStatusCell } from "@/components/learn/LearnProgress";
 import { Skeleton } from "@/components/Skeleton";
 import { AlertRow, Breadcrumbs, ButtonLink, PageHeader, Stat, StatStrip } from "@/components/ui";
 import { PLACEHOLDER } from "@/lib/api";
@@ -71,13 +71,14 @@ async function LevelView({ params }: Pick<Props, "params">) {
       <StatStrip label="Level in numbers">
         <Stat label="Lessons" value={level.lessons.length} foot={`${minutes} min of reading`} />
         <Stat label="Practice" value={items} foot={`${level.sets.length} sets`} />
+        {level.problems.length > 0 ? <Stat label="Problems" value={level.problems.length} foot="run in your browser" /> : null}
         <div className="stat">
           <p className="stat-label">Completed</p>
           <LessonsCount keys={keys} />
         </div>
       </StatStrip>
       <div className="container-ds page-body">
-        {level.lessons.length + level.sets.length === 0 ? (
+        {level.lessons.length + level.sets.length + level.problems.length === 0 ? (
           <p className="text-muted">Lessons for this level are being written. The roadmap shows what it will cover.</p>
         ) : null}
 
@@ -131,6 +132,37 @@ async function LevelView({ params }: Pick<Props, "params">) {
                     <span className="topic-cell topic-cell-wide" />
                     <span className="topic-cell">
                       <SetStatusCell itemKeys={s.itemKeys} />
+                    </span>
+                  </Link>
+                </li>
+              ))}
+            </ol>
+          </section>
+        ) : null}
+
+        {level.problems.length > 0 ? (
+          <section aria-labelledby="problems-title" className="mb-12">
+            <h2 id="problems-title" className="section-heading">
+              Problems
+            </h2>
+            <ol className="topic-list">
+              {level.problems.map((p, i) => (
+                <li key={p.slug}>
+                  <Link href={`${base}/problems/${p.slug}`} className="topic-row" prefetch>
+                    <span className="topic-index">
+                      <Code2 size={16} aria-hidden />
+                      <span className="sr-only">Problem {i + 1}</span>
+                    </span>
+                    <span className="min-w-0">
+                      <span className="topic-title">{p.title}</span>
+                      <span className="topic-summary">{p.summary}</span>
+                    </span>
+                    <span className="topic-cell topic-cell-wide">
+                      <span className={`difficulty difficulty-${p.difficulty}`}>{p.difficulty}</span>
+                    </span>
+                    <span className="topic-cell topic-cell-wide">{p.tags.slice(0, 2).join(" · ")}</span>
+                    <span className="topic-cell">
+                      <ProblemStatusCell problemKey={p.key} />
                     </span>
                   </Link>
                 </li>

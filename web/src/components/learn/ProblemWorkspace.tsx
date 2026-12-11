@@ -1,0 +1,436 @@
+"use client";
+
+import { Lightbulb, Play, RotateCcw, Send, Unlock } from "lucide-react";
+import Link from "next/link";
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+
+import { normalizeOutput } from "@/lib/learn/grading";
+import { outputHash } from "@/lib/learn/run/hash";
+import { LANGS, type Lang, type RunOutcome } from "@/lib/learn/run/protocol";
+import { prepare, run, TIME_FACTOR } from "@/lib/learn/run/runner";
+import { loadSolutions, loadTests, recordHint, submitSolution, useLearn } from "@/lib/learn/store";
+import type { Problem, ProblemResult, RunReport, Verdict } from "@/lib/learn/types";
+
+import { CodeEditor } from "./CodeEditor";
+
+const STARTER: Record<Lang, string> = {
+  javascript: `const input = require("fs").readFileSync(0, "utf8");
+const lines = input.trim().split("\\n");
+
+// Write your solution here. Print the answer with console.log.
+`,
+  typescript: `import { readFileSync } from "fs";
+
+const input: string = readFileSync(0, "utf8");
+const lines: string[] = input.trim().split("\\n");
+
+// Write your solution here. Print the answer with console.log.
+`,
+  python: `import sys
+
+data = sys.stdin.read().split()
+
+# Write your solution here. Print the answer with print().
+`,
+};
+
+export const VERDICT_LABEL: Record<Verdict, string> = {
+  accepted: "Passed",
+  wrong_answer: "Wrong answer",
+  compile_error: "Compile error",
+  runtime_error: "Runtime error",
+  time_limit: "Time limit exceeded",
+  output_limit: "Output too large",
+  not_run: "Not run",
+};
+const STATUS_LABEL: Record<RunOutcome["status"], string> = {
+  ok: "Finished",
+  compile_error: "Compile error",
+  runtime_error: "Runtime error",
+  time_limit: "Time limit exceeded",
+  output_limit: "Output too large",
+};
+const SOLUTION_LANGS: [string, string][] = [
+  ["java", "Java"],
+  ["python", "Python"],
+  ["javascript", "JavaScript"],
+  ["cpp", "C++"],
+];
+
+// ---- Language preference and drafts (this device only) ----
+
+const LANG_KEY = "devshastra:code:lang";
+const langListeners = new Set<() => void>();
+function readLang(): Lang {
+  try {
+    const v = window.localStorage.getItem(LANG_KEY);
+    return LANGS.some((l) => l.id === v) ? (v as Lang) : "javascript";
+  } catch {
+    return "javascript";
+  }
+}
+function subscribeLang(l: () => void) {
+  langListeners.add(l);
+  return () => langListeners.delete(l);
+}
+function saveLang(lang: Lang) {
+  try {
+    window.localStorage.setItem(LANG_KEY, lang);
+  } catch {
+    // ignore
+  }
+  langListeners.forEach((l) => l());
+}
+const draftKey = (problemKey: string, lang: Lang) => `devshastra:code:${problemKey}:${lang}`;
+function readDraft(problemKey: string, lang: Lang) {
+  try {
+    return window.localStorage.getItem(draftKey(problemKey, lang));
+  } catch {
+    return null;
+  }
+}
+function writeDraft(problemKey: string, lang: Lang, code: string | null) {
+  try {
+    if (code === null || code === STARTER[lang]) window.localStorage.removeItem(draftKey(problemKey, lang));
+    else window.localStorage.setItem(draftKey(problemKey, lang), code);
+  } catch {
+    // Storage full or blocked: the code still runs.
+  }
+}
+
+type RunState = { phase: "idle" } | { phase: "running"; note: string } | { phase: "done"; outcome: RunOutcome; example: { test: number; ok: boolean } | null } | { phase: "error"; message: string };
+type SubmitState =
+  | { phase: "idle" }
+  | { phase: "running"; note: string }
+  | { phase: "done"; result: ProblemResult; outputs: Record<number, string>; error: { test: number; text: string } | null; stoppedAfterTle: boolean }
+  | { phase: "error"; message: string };
+
+const errorText = (e: unknown) => (e instanceof Error ? e.message : "Something went wrong.");
+const seconds = (ms: number) => `${(ms / 1000).toLocaleString("en", { maximumFractionDigits: 1 })} s`;
+
+export function ProblemWorkspace({ problem, hints, approach }: { problem: Problem; hints: ReactNode[]; approach: ReactNode }) {
+  const s = useLearn();
+  const stat = s?.problems[problem.key];
+  const lang = useSyncExternalStore(subscribeLang, readLang, () => "javascript" as Lang);
+  const [resets, setResets] = useState(0);
+  const code = useRef("");
+  const [input, setInput] = useState(problem.examples[0]?.input ?? "");
+  const [runState, setRunState] = useState<RunState>({ phase: "idle" });
+  const [submitState, setSubmitState] = useState<SubmitState>({ phase: "idle" });
+  const [hintsOpen, setHintsOpen] = useState(0);
+  const [solutions, setSolutions] = useState<Record<string, string> | null>(null);
+  const [solutionLang, setSolutionLang] = useState("java");
+  const [solutionError, setSolutionError] = useState<string | null>(null);
+  const id = useId();
+  const busy = runState.phase === "running" || submitState.phase === "running";
+  const limitMs = problem.timeMs * TIME_FACTOR[lang];
+  const shownHints = Math.max(hintsOpen, stat?.hints ?? 0);
+  const unlocked = (stat?.submissions ?? 0) > 0 || submitState.phase === "done";
+
+  useEffect(() => {
+    if (lang === "python") prepare("python").catch(() => undefined); // warm up; errors show on Run
+  }, [lang]);
+
+  const pythonNote = "Loading Python. The first time takes a few seconds…";
+
+  async function runCustom() {
+    if (busy) return;
+    const source = code.current;
+    setRunState({ phase: "running", note: lang === "python" ? pythonNote : "Running…" });
+    try {
+      if (lang === "python") await prepare("python");
+      setRunState({ phase: "running", note: "Running…" });
+      const outcome = await run(lang, source, input, limitMs);
+      const ex = problem.examples.find((e) => normalizeOutput(e.input) === normalizeOutput(input));
+      setRunState({
+        phase: "done",
+        outcome,
+        example: ex && outcome.status === "ok" ? { test: ex.test, ok: normalizeOutput(outcome.stdout) === normalizeOutput(ex.output) } : null,
+      });
+    } catch (e) {
+      setRunState({ phase: "error", message: errorText(e) });
+    }
+  }
+
+  async function submit() {
+    if (busy) return;
+    const source = code.current;
+    if (!source.trim()) return;
+    setSubmitState({ phase: "running", note: lang === "python" ? pythonNote : "Getting the tests…" });
+    try {
+      if (lang === "python") await prepare("python");
+      const tests = await loadTests(problem);
+      const reports: RunReport[] = [];
+      const outputs: Record<number, string> = {};
+      let error: { test: number; text: string } | null = null;
+      let tle = 0;
+      let stoppedAfterTle = false;
+      for (const [i, t] of tests.entries()) {
+        setSubmitState({ phase: "running", note: `Running test ${i + 1} of ${tests.length}…` });
+        const o = await run(lang, source, t.input, limitMs);
+        const report: RunReport = { test: t.no, status: o.status, timeMs: o.timeMs };
+        if (o.status === "ok") report.sha256 = await outputHash(o.stdout);
+        reports.push(report);
+        if (t.example) outputs[t.no] = o.stdout;
+        if (!error && o.stderr && o.status !== "ok") error = { test: t.no, text: o.stderr };
+        if (o.status === "compile_error") break;
+        if (o.status === "time_limit" && ++tle >= 2 && i < tests.length - 1) {
+          stoppedAfterTle = true;
+          break;
+        }
+      }
+      setSubmitState({ phase: "running", note: "Checking your answers…" });
+      const result = await submitSolution(problem, lang, source, reports);
+      setSubmitState({ phase: "done", result, outputs, error, stoppedAfterTle });
+    } catch (e) {
+      setSubmitState({ phase: "error", message: errorText(e) });
+    }
+  }
+
+  function openHint(n: number) {
+    setHintsOpen(Math.max(hintsOpen, n));
+    recordHint(problem.key, n).catch(() => undefined);
+  }
+
+  async function showSolutions() {
+    setSolutionError(null);
+    try {
+      setSolutions(await loadSolutions(problem));
+    } catch (e) {
+      setSolutionError(errorText(e));
+    }
+  }
+
+  return (
+    <section className="problem-workspace" aria-labelledby={`${id}-title`}>
+      <h2 id={`${id}-title`} className="sr-only">
+        Your solution
+      </h2>
+      <div className="workspace-bar">
+        <label className="workspace-field">
+          <span>Language</span>
+          <select className="select" value={lang} disabled={busy} onChange={(e) => saveLang(e.target.value as Lang)}>
+            {LANGS.map((l) => (
+              <option key={l.id} value={l.id}>
+                {l.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <span className="text-muted text-sm">Time limit {seconds(limitMs)}</span>
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm ml-auto"
+          disabled={busy}
+          onClick={() => {
+            writeDraft(problem.key, lang, null);
+            setResets(resets + 1);
+          }}
+        >
+          <RotateCcw size={15} aria-hidden /> Reset code
+        </button>
+      </div>
+
+      <p id={`${id}-editor-label`} className="sr-only">
+        Code editor, {LANGS.find((l) => l.id === lang)?.label}
+      </p>
+      <CodeEditor
+        lang={lang}
+        docId={`${problem.key}:${lang}:${resets}`}
+        load={() => readDraft(problem.key, lang) ?? STARTER[lang]}
+        onChange={(c) => {
+          code.current = c;
+          writeDraft(problem.key, lang, c);
+        }}
+        onRun={() => void runCustom()}
+        labelledBy={`${id}-editor-label`}
+        describedBy={`${id}-editor-help`}
+      />
+      <p id={`${id}-editor-help`} className="text-muted text-sm mt-2">
+        Read from standard input, print to standard output. Ctrl+Enter runs. Esc then Tab leaves the editor. Java and C++ run locally; their
+        reference solutions unlock after a submission.
+      </p>
+
+      <label className="workspace-field mt-4" htmlFor={`${id}-input`}>
+        <span>Custom input</span>
+      </label>
+      <textarea id={`${id}-input`} className="textarea code-input" rows={4} value={input} spellCheck={false} onChange={(e) => setInput(e.target.value)} />
+
+      <div className="workspace-actions">
+        <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => void runCustom()}>
+          <Play size={16} aria-hidden /> Run
+        </button>
+        <button type="button" className="btn btn-dark" disabled={busy} onClick={() => void submit()}>
+          <Send size={16} aria-hidden /> Submit
+        </button>
+        {s?.mode === "guest" ? (
+          <span className="text-muted text-sm">
+            Saved on this device. <Link href={`/signin?next=/learn/${problem.track}/${problem.level}/problems/${problem.slug}`}>Sign in</Link> to keep it.
+          </span>
+        ) : null}
+      </div>
+
+      <div aria-live="polite">
+        <RunPanel state={runState} />
+        <SubmitPanel state={submitState} problem={problem} />
+      </div>
+
+      <section className="workspace-section" aria-labelledby={`${id}-hints`}>
+        <h3 id={`${id}-hints`} className="workspace-heading">
+          <Lightbulb size={17} aria-hidden /> Hints
+        </h3>
+        {shownHints > 0 ? (
+          <ol className="hint-list">
+            {hints.slice(0, shownHints).map((h, i) => (
+              <li key={i} className="prose-ds">
+                {h}
+              </li>
+            ))}
+          </ol>
+        ) : null}
+        {shownHints < hints.length ? (
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => openHint(shownHints + 1)}>
+            Show hint {shownHints + 1} of {hints.length}
+          </button>
+        ) : null}
+      </section>
+
+      <section className="workspace-section" aria-labelledby={`${id}-solutions`}>
+        <h3 id={`${id}-solutions`} className="workspace-heading">
+          <Unlock size={17} aria-hidden /> Solution
+        </h3>
+        {!unlocked ? (
+          <p className="text-muted text-sm">Submit once to unlock the approach and reference solutions.</p>
+        ) : solutions ? (
+          <>
+            <div className="prose-ds">{approach}</div>
+            <p className="text-sm mt-2">
+              <strong>Time:</strong> {problem.complexity.time}. <strong>Space:</strong> {problem.complexity.space}.
+            </p>
+            <div className="solution-tabs" role="group" aria-label="Solution language">
+              {SOLUTION_LANGS.filter(([k]) => solutions[k]).map(([k, label]) => (
+                <button key={k} type="button" className="btn btn-ghost btn-sm" aria-pressed={solutionLang === k} onClick={() => setSolutionLang(k)}>
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="code-block">
+              <pre tabIndex={0} aria-label={`Reference solution in ${SOLUTION_LANGS.find(([k]) => k === solutionLang)?.[1]}`}>
+                <code>{solutions[solutionLang]}</code>
+              </pre>
+            </div>
+          </>
+        ) : (
+          <>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => void showSolutions()}>
+              Show the solution
+            </button>
+            {solutionError ? <p className="text-sm verdict-bad mt-2">{solutionError}</p> : null}
+          </>
+        )}
+      </section>
+    </section>
+  );
+}
+
+function RunPanel({ state }: { state: RunState }) {
+  if (state.phase === "idle") return null;
+  if (state.phase === "running") return <p className="run-note">{state.note}</p>;
+  if (state.phase === "error") return <p className="run-note verdict-bad">{state.message}</p>;
+  const { outcome, example } = state;
+  return (
+    <div className="run-panel">
+      <p className="run-summary">
+        <span className={outcome.status === "ok" ? "verdict-ok" : "verdict-bad"}>{STATUS_LABEL[outcome.status]}</span>
+        <span className="text-muted"> in {outcome.timeMs} ms</span>
+        {example ? (
+          <span className={example.ok ? "verdict-ok" : "verdict-bad"}>
+            {" "}
+            · {example.ok ? "matches" : "does not match"} the expected output of the example
+          </span>
+        ) : null}
+      </p>
+      <p className="run-label">Output</p>
+      <pre className="run-output" tabIndex={0}>
+        {outcome.stdout || <span className="text-muted">(no output)</span>}
+      </pre>
+      {outcome.stderr ? (
+        <>
+          <p className="run-label">Errors</p>
+          <pre className="run-output run-error" tabIndex={0}>
+            {outcome.stderr}
+          </pre>
+        </>
+      ) : null}
+    </div>
+  );
+}
+
+function SubmitPanel({ state, problem }: { state: SubmitState; problem: Problem }) {
+  if (state.phase === "idle") return null;
+  if (state.phase === "running") return <p className="run-note">{state.note}</p>;
+  if (state.phase === "error") return <p className="run-note verdict-bad">{state.message}</p>;
+  const { result, outputs, error, stoppedAfterTle } = state;
+  const firstBad = result.tests.find((t) => t.verdict !== "accepted");
+  const accepted = result.verdict === "accepted";
+  const failedExamples = result.tests.filter((t) => t.example && t.verdict === "wrong_answer");
+  return (
+    <div className={`submit-panel ${accepted ? "ok" : "bad"}`}>
+      <p className="submit-title">
+        {accepted
+          ? `Accepted: all ${result.total} tests passed${result.timeMs !== null ? `, slowest ${result.timeMs} ms` : ""}.`
+          : `${VERDICT_LABEL[result.verdict]}${firstBad ? ` on test ${firstBad.no}` : ""}: ${result.passed} of ${result.total} tests passed.`}
+      </p>
+      {stoppedAfterTle ? <p className="text-sm">Stopped after two tests ran out of time. Make the solution faster, then submit again.</p> : null}
+      {error ? (
+        <>
+          <p className="run-label">
+            {VERDICT_LABEL[result.tests.find((t) => t.no === error.test)?.verdict ?? "runtime_error"]} on test {error.test}
+          </p>
+          <pre className="run-output run-error" tabIndex={0}>
+            {error.text}
+          </pre>
+        </>
+      ) : null}
+      {failedExamples.map((t) => {
+        const ex = problem.examples.find((e) => e.test === t.no);
+        if (!ex) return null;
+        return (
+          <div key={t.no} className="example-diff">
+            <p className="run-label">Example (test {t.no}): expected</p>
+            <pre className="run-output" tabIndex={0}>
+              {ex.output}
+            </pre>
+            <p className="run-label">Your output</p>
+            <pre className="run-output" tabIndex={0}>
+              {outputs[t.no] || "(no output)"}
+            </pre>
+          </div>
+        );
+      })}
+      <table className="verdict-table">
+        <caption className="sr-only">Result of each test</caption>
+        <thead>
+          <tr>
+            <th scope="col">Test</th>
+            <th scope="col">Result</th>
+            <th scope="col">Time</th>
+          </tr>
+        </thead>
+        <tbody>
+          {result.tests.map((t) => (
+            <tr key={t.no}>
+              <td>
+                {t.no}
+                {t.example ? <span className="text-muted"> (example)</span> : null}
+              </td>
+              <td className={t.verdict === "accepted" ? "verdict-ok" : t.verdict === "not_run" ? "text-muted" : "verdict-bad"}>{VERDICT_LABEL[t.verdict]}</td>
+              <td className="text-muted">{t.timeMs === null ? "–" : `${t.timeMs} ms`}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {!accepted ? <p className="text-sm text-muted">Hidden tests show only their result. Examples show the expected output.</p> : null}
+    </div>
+  );
+}
