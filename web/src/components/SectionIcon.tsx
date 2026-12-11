@@ -4,6 +4,7 @@ import {
   Box,
   Braces,
   Briefcase,
+  Languages,
   Bug,
   Calculator,
   Cloud,
@@ -45,6 +46,7 @@ const ICONS: Record<string, LucideIcon> = {
   cpu: Cpu,
   calculator: Calculator,
   landmark: Landmark,
+  languages: Languages,
 };
 
 /** Maps the section's icon name (set in the admin console) to an icon. Unknown names fall back to a book. */
