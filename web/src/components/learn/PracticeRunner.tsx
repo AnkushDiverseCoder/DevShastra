@@ -330,7 +330,7 @@ function ItemCard({
   );
 }
 
-/** Prompt text with an input for each ___. Supports `inline code`. */
+/** Prompt text with an input for each ___. `Inline code` may contain blanks. */
 function FillText({
   prompt,
   values,
@@ -342,36 +342,31 @@ function FillText({
   onChange: (v: string[]) => void;
   disabled: boolean;
 }) {
-  const parts = prompt.split("___");
-  return (
-    <p className="practice-prompt fill-text">
-      {parts.map((part, i) => (
-        <span key={i}>
-          <InlineCode text={part} />
-          {i < parts.length - 1 ? (
-            <input
-              className="input fill-input"
-              aria-label={`Blank ${i + 1}`}
-              value={values[i] ?? ""}
-              disabled={disabled}
-              spellCheck={false}
-              autoCapitalize="off"
-              autoCorrect="off"
-              onChange={(e) => onChange(values.map((v, j) => (j === i ? e.target.value : v)))}
-            />
-          ) : null}
-        </span>
-      ))}
-    </p>
-  );
-}
-
-function InlineCode({ text }: { text: string }) {
-  return (
-    <>
-      {text.split(/(`[^`]+`)/g).map((t, i) =>
-        t.startsWith("`") && t.endsWith("`") && t.length > 1 ? <code key={i}>{t.slice(1, -1)}</code> : <span key={i}>{t}</span>,
-      )}
-    </>
-  );
+  const nodes: ReactNode[] = [];
+  let inCode = false;
+  let blank = 0;
+  let key = 0;
+  for (const piece of prompt.split(/(`|___)/g)) {
+    if (piece === "`") {
+      inCode = !inCode;
+    } else if (piece === "___") {
+      const i = blank++;
+      nodes.push(
+        <input
+          key={key++}
+          className={`input fill-input ${inCode ? "in-code" : ""}`}
+          aria-label={`Blank ${i + 1}`}
+          value={values[i] ?? ""}
+          disabled={disabled}
+          spellCheck={false}
+          autoCapitalize="off"
+          autoCorrect="off"
+          onChange={(e) => onChange(values.map((v, j) => (j === i ? e.target.value : v)))}
+        />,
+      );
+    } else if (piece) {
+      nodes.push(inCode ? <code key={key++}>{piece}</code> : <span key={key++}>{piece}</span>);
+    }
+  }
+  return <p className="practice-prompt fill-text">{nodes}</p>;
 }

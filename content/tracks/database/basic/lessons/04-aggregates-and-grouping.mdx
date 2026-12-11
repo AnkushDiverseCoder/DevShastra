@@ -1,0 +1,111 @@
+---
+title: "Aggregates, GROUP BY and HAVING"
+summary: "Count, sum and average rows, per group, and filter the groups."
+estimated_minutes: 14
+review: needs-human-review
+docs:
+  - title: "PostgreSQL 17: 9.21 Aggregate Functions"
+    url: https://www.postgresql.org/docs/17/functions-aggregate.html
+  - title: "PostgreSQL 17: 7.2.3 The GROUP BY and HAVING Clauses"
+    url: https://www.postgresql.org/docs/17/queries-table-expressions.html#QUERIES-GROUP
+  - title: "PostgreSQL 17: 2.7 Aggregate Functions (tutorial)"
+    url: https://www.postgresql.org/docs/17/tutorial-agg.html
+  - title: "PostgreSQL 17: SELECT (GROUP BY clause)"
+    url: https://www.postgresql.org/docs/17/sql-select.html#SQL-GROUPBY
+prerequisites: [database/basic/sorting-and-limits]
+tags: [aggregates, group-by, having]
+---
+## TL;DR
+
+- `count(*)` counts rows. `count(col)`, `sum`, `avg`, `min` and `max` **ignore NULLs**.
+- On zero rows, `count` returns 0 but `sum`, `avg`, `min` and `max` return **NULL**.
+- With `GROUP BY`, every selected column must be grouped or inside an aggregate (or depend on a grouped primary key).
+- `WHERE` filters rows **before** grouping; `HAVING` filters groups **after**. Aggregates are not allowed in `WHERE`.
+
+## Aggregates skip NULLs
+
+```sql
+select count(*), count(grade), sum(grade), avg(grade), min(grade), max(grade)
+from enrollments;
+```
+
+```text
+ count | count | sum |         avg         | min | max
+-------+-------+-----+---------------------+-----+-----
+     6 |     5 | 395 | 79.0000000000000000 |  65 |  91
+```
+
+Six rows, but Ravi's grade is NULL, so `count(grade)` is 5 and the average is 395 / 5 = 79. Writing `sum(grade) / count(*)` gives 65: the wrong denominator and integer division at once.
+
+`avg` of integers returns `numeric`, hence the long decimal. Use `round(avg(grade), 1)` to show `79.0`.
+
+```sql
+select sum(grade), count(*) from enrollments where course_id = 999;
+-- sum is NULL, count is 0
+```
+
+Wrap with `coalesce(sum(grade), 0)` when a report needs 0.
+
+## One row per group
+
+```sql
+select course_id, count(*) as students, round(avg(grade), 1) as avg_grade
+from enrollments
+group by course_id
+order by course_id;
+```
+
+```text
+ course_id | students | avg_grade
+-----------+----------+-----------
+       101 |        3 |      83.5
+       102 |        1 |      72.0
+       201 |        2 |      78.0
+```
+
+Course 101 has three rows but only two grades, so its average is (88 + 79) / 2 = 83.5. NULL keys form one group of their own: `group by city` returns a `(null)` row for Meera.
+
+## The GROUP BY error
+
+```sql
+select course_id, student_id, count(*) from enrollments group by course_id;
+-- ERROR:  column "enrollments.student_id" must appear in the GROUP BY clause
+--         or be used in an aggregate function
+```
+
+Each course group holds several students, so there is no single `student_id` to show. Group by it too, aggregate it (`count(student_id)`, `max(student_id)`), or drop it.
+
+One exception: if you group by a table's **primary key**, its other columns are allowed, because they cannot vary inside the group:
+
+```sql
+select s.id, s.name, count(e.course_id)
+from students s left join enrollments e on e.student_id = s.id
+group by s.id;
+```
+
+## WHERE versus HAVING
+
+```mermaid
+flowchart LR
+  A["FROM and WHERE: rows"] --> B["GROUP BY"] --> C["HAVING: groups"] --> D["SELECT, ORDER BY"]
+```
+
+```sql
+-- courses with at least two good grades
+select course_id
+from enrollments
+where grade >= 70          -- drop rows first (NULL grades go too)
+group by course_id
+having count(*) > 1;       -- then drop small groups
+-- 101
+```
+
+`where count(*) > 1` fails with "aggregate functions are not allowed in WHERE": counts do not exist until the rows are grouped. Put row conditions in `WHERE` even when you also have a `HAVING`, so fewer rows reach the grouping step.
+
+<Callout type="tip">
+`count(*) filter (where grade >= 80)` counts only matching rows inside one aggregate, without changing the rest of the query.
+</Callout>
+
+## Integer division
+
+`7 / 2` is `3` in PostgreSQL: dividing two integers truncates. Write `7 / 2.0` or cast (`7::numeric / 2`) to get `3.5`.
