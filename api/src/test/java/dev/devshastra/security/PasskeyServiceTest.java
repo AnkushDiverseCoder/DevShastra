@@ -160,12 +160,14 @@ class PasskeyServiceTest {
         assertThatThrownBy(() -> service.startNewUserRegistration(username, "Asha"))
                 .isInstanceOf(ApiExceptions.Conflict.class);
 
-        String body = registrationBody(started, "Phone");
+        // Asha's registration is never finished. Her credential lives on another device, so the assertion
+        // below cannot pick it: which credential a device signs with depends on hash order, which varies by OS.
+        String body = registrationBody(started, "Phone", newDevice(SITE));
         assertThat(service.pendingRegistrationUser(body)).isEqualTo(username);
         assertThatThrownBy(() -> service.finishRegistration("someone-else", body))
                 .isInstanceOf(ApiExceptions.BadRequest.class);
         PasskeyService.Started again = service.startNewUserRegistration("Ravi (00000001)", "Ravi");
-        service.finishRegistration("Ravi (00000001)", registrationBody(again, "Laptop"));
+        service.finishRegistration("Ravi (00000001)", registrationBody(again, "Laptop", device));
 
         PasskeyService.Started login = service.startLogin();
         assertThat(service.finishLogin(assertion(login))).isEqualTo("Ravi (00000001)");
@@ -177,8 +179,8 @@ class PasskeyServiceTest {
                 .isInstanceOf(PasskeyService.PasskeyLoginFailed.class);
     }
 
-    private String registrationBody(PasskeyService.Started started, String label) {
-        PublicKeyCredential<AuthenticatorAttestationResponse, ?> cred = device.create(toWebauthn4j(options(started)));
+    private String registrationBody(PasskeyService.Started started, String label, ClientPlatform platform) {
+        PublicKeyCredential<AuthenticatorAttestationResponse, ?> cred = platform.create(toWebauthn4j(options(started)));
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("attestationObject", B64.encodeToString(cred.getResponse().getAttestationObject()));
         response.put("clientDataJSON", B64.encodeToString(cred.getResponse().getClientDataJSON()));
