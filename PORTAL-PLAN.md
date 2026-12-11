@@ -1,6 +1,6 @@
 # DevShastra Learning Portal — Phase 0 Plan
 
-**Status:** proposal, waiting for approval. No code has been written for it.
+**Status:** approved 11 Dec 2026. Phase 1 in progress.
 **What it is:** a practice and progress layer on top of the DevShastra library. Learners can follow tracks from Basic to Interview-ready, practise every day, get instant feedback and take timed mock tests.
 
 ---
@@ -19,7 +19,7 @@
 | 8 | Gating | **Hard gate** for signed-in learners: the next level's lessons and practice stay locked until its checkpoint is passed. Guests and search engines see everything, so SEO is unaffected. | You chose |
 | 9 | New tracks | **Database training** and **Cloud training** become full tracks, each with hands-on practice (see §3.1 and §3.2). | You asked |
 
-### Rule changes to PLAN.md (applied once this plan is approved)
+### Rule changes to PLAN.md (applied)
 
 | Old rule | New rule |
 |---|---|

@@ -4,7 +4,7 @@
 
 A free, organised developer library: Java Core, full-stack Java (Spring Boot), OOP, DSA, system design, JavaScript, React/Next.js, Linux, Docker, AWS and deployment. Every topic goes from scratch to internals, with the top 50 interview questions (15 Medium, 20 Hard, 15 Advanced), an eye-catching cheat sheet, official docs links and production-grade mini projects you can download and plug in.
 
-Information and materials only: no accounts, no gamification. Readers mark topics as not started, in progress or completed, and that progress stays in their browser.
+The library needs no account: readers mark topics as not started, in progress or completed, and that progress stays in their browser. The learning portal at `/learn` adds tracks from Basic to Interview-ready, practice sets and a mistake notebook, with optional sign-in (Google or passkey) to sync progress. See [PORTAL-PLAN.md](PORTAL-PLAN.md).
 
 > Motto: quality over quantity.
 

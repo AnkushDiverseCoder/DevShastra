@@ -12,18 +12,18 @@
 | Rule | What it means |
 |---|---|
 | **Quality over quantity (the motto)** | Nothing ships half-done. A topic, question or project goes live only when it is correct, complete and checked against official docs. |
-| **Information and materials only** | An organised library. No accounts, no practice tools inside the site, no AI features, no gamification (no streaks, points, badges or study paths). |
-| **Progress bar only** | The reader marks each topic **Not started / In progress / Completed**. Progress bars fill per section and overall. |
+| **Library open, portal optional** | The library stays free to read with no login. The learning portal (`/learn`, see [PORTAL-PLAN.md](PORTAL-PLAN.md)) adds optional accounts, practice, checkpoints, streaks and daily plans. No AI features. |
+| **Progress** | Library readers mark each topic **Not started / In progress / Completed** in the browser. Portal learners also get lesson progress, attempts and a mistake notebook: in the browser as a guest, synced to the server once signed in. Export as JSON or CSV. |
 | **Complete but short** | Every topic covers everything that matters, from scratch to internals, but stays tight and fun: 10–20 minutes to read. It assumes the reader can code and will explore further on their own. |
-| **Questions start at Medium** | No Easy questions. **50 per topic**: Medium / Hard / Advanced (default split 15 / 20 / 15). |
+| **Questions start at Medium (library)** | Library topics: no Easy questions, **50 per topic**, Medium / Hard / Advanced (15 / 20 / 15). Portal practice items use the track levels (Basic, Intermediate, Advanced, Interview-ready) so freshers have a starting point. |
 | **Official docs everywhere** | Every topic, question and project links to the exact official doc section. |
 | **Version changes as information** | No version badges. A short "What changed" note says what each Java/Spring/Next.js version changed. |
 | **Production-grade code** | Every mini project meets the **production standard** in section 5, built to scale to about 1 million users (or 1M operations for libraries). |
 | **Easy to extend** | Adding a topic, question, cheat sheet or project means adding files to `content/`. No code changes. |
 | **Open source** | Public GitHub repo. Code under MIT, written content under CC BY-SA. Anyone can send fixes or new questions. |
-| **Java first** | Main focus: core Java, full-stack Java, OOP and DSA, deep enough that any idea can go straight into code. |
+| **Java first, four languages** | Main focus stays core Java, full-stack Java, OOP and DSA. Portal code examples and solutions come in Java, Python, JavaScript/TypeScript and C++ tabs, every one run and verified. |
 
-**First milestone:** Sections 1–4 by **28 Dec 2026**.
+**Milestones:** portal phases alternate with Java Core topics; see [PORTAL-PLAN.md §9](PORTAL-PLAN.md#9-milestones-alternating-with-java-core-topics). The old "sections 1–4 by 28 Dec 2026" date has moved.
 
 ---
 

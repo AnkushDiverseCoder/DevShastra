@@ -1,0 +1,87 @@
+# DevShastra — notes for Claude
+
+A free developer library (reading, no login) plus a learning portal at `/learn` (tracks, practice, progress, optional sign-in).
+Plans: [PLAN.md](PLAN.md) for the library, [PORTAL-PLAN.md](PORTAL-PLAN.md) for the portal and its phases.
+
+## Architecture
+
+```
+Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─▶ api (Spring Boot 4.2, Java 21) ─▶ PostgreSQL 17
+```
+
+- **content/** in git is the seed. On first start (empty DB) the API imports it, and `POST /api/admin/content/import?confirm=REPLACE` re-imports it. After that, PostgreSQL is the source of truth.
+- **The API owns every rule.** `ContentLoader` parses and validates content. The publish rules (15/20/15 questions, docs links) live in `QualityRules`. Practice grading lives in `learn/Grading.java`, and it is authoritative: the server re-grades every attempt.
+- **web** prerenders every public page (`'use cache'`, `cacheLife('max')`, tags). Pages never read the session on the server, so they stay static. Learner state is loaded on the client from `/api/me/*`.
+- **Proxy** (`web/src/app/api/[...path]/route.ts`):
+  - forwards only the `ds_session` and `ds_oauth` cookies;
+  - passes `Set-Cookie` back to the browser;
+  - the admin API uses Bearer tokens instead of cookies.
+- **Learner auth**:
+  - Google (OIDC code flow with PKCE, done by the API) or a passkey (WebAuthn, shared with the admin console).
+  - The session is a JWT in an HttpOnly `ds_session` cookie (SameSite=Lax, 30 days).
+  - Unsafe methods on `/api/me/**` and `/api/auth/**` must carry an `Origin` matching `SITE_URL`, which protects them from CSRF.
+- **Learner data references content by key strings** (`track/level/lesson`, item ids), never by foreign key. Re-importing content therefore never deletes progress.
+- **Guests** keep progress in `localStorage` (`devshastra:learn:v1`). On first sign-in it is merged with `POST /api/me/merge`.
+
+## Folders
+
+| Path | What |
+|---|---|
+| `api/src/main/java/dev/devshastra/` | `catalog/` library entities, `content/` loader and importer, `learn/` portal (tracks, learners, attempts), `security/`, `publicapi/`, `admin/` |
+| `api/src/main/resources/db/migration/` | Flyway migrations. Never edit an applied one; add `V<n+1>__name.sql` |
+| `web/src/app/learn/` | Portal pages. `web/src/app/me/` is the learner dashboard, `web/src/app/signin/` the sign-in page |
+| `web/src/lib/learn/` | Client stores (guest + server), grading (mirrors `Grading.java`), API calls |
+| `content/<section>/NN-topic/` | Library topics: `meta.yaml`, `lesson.mdx`, `questions.yaml`, `cheatsheet.mdx` |
+| `content/tracks.yaml`, `content/tracks/<track>/` | Portal tracks: `track.yaml`, then `<level>/lessons/NN-slug.mdx`, `<level>/practice/NN-slug.yaml`, `<level>/mistakes.mdx` |
+| `shared/grading-vectors.json` | Test cases that both the Java and the TypeScript grader must pass |
+
+## Commands
+
+| Task | Command |
+|---|---|
+| API dev | `cd api && ./mvnw spring-boot:run` (needs `api/.env`) |
+| Web dev | `cd web && npm run dev` |
+| API tests | `cd api && ./mvnw test` |
+| Web unit tests | `cd web && npm test` |
+| Lint | `cd web && npm run lint` |
+| Type-check | `cd web && npm run typecheck` |
+| Build | `cd web && npm run build` and `cd api && ./mvnw -DskipTests package` |
+| Content validation | `npm run content:validate` (repo root). It runs `ContentValidationTest`, which loads `content/` with the real loader |
+
+`JAVA_HOME` must point to JDK 21 (`/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home` on this Mac).
+
+## Content rules
+
+- **Facts:** every fact comes from official docs and links to the exact section.
+  - Code facts are run before they are written: JDK 21 for Java, PostgreSQL 17 (`psql`) for SQL.
+  - Check links by page title. Oracle redirects bad URLs to the docs home with HTTP 200, so the status code proves nothing.
+- **Library topics:** 50 questions, split 15/20/15. For `output` and `debug` questions, `code` is the program or the symptom, never the fix.
+- **Portal items:** practice items carry `docs:` (required) and `review: verified | needs-human-review`. Anything Claude wrote from its own knowledge starts as `needs-human-review`.
+- **Original work only:** never copy problem statements or solutions from other platforms.
+- **YAML:**
+  - quote any plain scalar containing `: `;
+  - never start a value with `"` unless the whole value is quoted;
+  - no `: ` inside list items.
+- **Mermaid:** diagrams render lazily, so scroll to a diagram before judging it broken. Keep LR flowcharts to about 4 boxes.
+- **Style:** short, plain sentences. Keep the text under page titles to a minimum.
+
+## Conventions
+
+- Java: records for DTOs, `JdbcClient` for portal tables, `ApiExceptions` for errors (problem+json), constructor injection.
+- TypeScript: server components by default, small client islands, design tokens from `web/DESIGN.md` (no one-off colours).
+- Read `web/AGENTS.md` before writing Next.js code. This Next.js version differs from older ones.
+- Accessibility: semantic HTML, labelled controls, visible focus, keyboard-only flows must work.
+
+## Security
+
+- Never print or commit secrets (`api/.env`, `web/.env.local`).
+- Store the minimum about learners: a display name and auth identities. Google is asked for `openid profile` only, so no email is stored.
+- No user code runs on the server.
+
+## Definition of done (every phase)
+
+- API tests, web unit tests, lint, type-check, content validation and both builds pass.
+- New pages pass an axe check, and their keyboard flows work.
+- `CLAUDE.md` and `README.md` are updated.
+- A short demo script exists in `docs/demo/phase-N.md`.
+- The work is committed and pushed to `main` (never force-push).
