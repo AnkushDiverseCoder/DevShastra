@@ -110,5 +110,6 @@ The image is built without the API (Dokploy builds cannot reach it), so on start
 
 - Run **one replica** of web. The page cache is kept in each web container; several replicas would need a shared cache handler (Redis) so a save refreshes all of them.
 - The API needs about 512 MB of memory, web about 256 MB.
-- `/internal/revalidate` only accepts requests with the right `REVALIDATE_SECRET`. Admin sign-in is limited to 5 failed attempts per 15 minutes per IP.
+- `/internal/revalidate` only accepts requests with the right `REVALIDATE_SECRET`. Admin sign-in is limited to 5 failed attempts per 15 minutes per IP. Graded submissions are limited to 30 per 5 minutes, per learner or, for guests, per IP.
+- Those IP limits read the client address from `X-Forwarded-For`. The router in front of web must set it and drop any value the client sent; Traefik, Dokploy's router, ignores forwarded headers from clients it does not trust. Without such a router, every guest shares one limit.
 - If you lose the admin password, set a new `DEVSHASTRA_ADMIN_PASSWORD` in the API's environment and redeploy.

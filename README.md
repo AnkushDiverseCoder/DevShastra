@@ -73,7 +73,7 @@ With Docker instead: copy `.env.example` to `.env`, fill it in, and run `docker 
 | API tests (needs a local `devshastra_test` database) | `cd api && ./mvnw test` |
 | Content validation | `npm run content:validate` |
 | Web lint, types, unit tests | `cd web && npm run lint && npm run typecheck && npm test` |
-| Reference solutions (JDK 21, Python 3, Node, g++) | `npm run solutions:verify` |
+| Reference solutions (JDK 21, Python 3, Node, g++, psql, perl; `npm install` in `web/`) | `npm run solutions:verify` |
 | Git cheat sheet: flags and docs links (git with man pages, gh, network) | `npm run git:verify` |
 
 GitHub Actions runs all of them except the Git cheat sheet check, plus both builds, on every push and pull request.
@@ -110,7 +110,15 @@ Tracks are listed in `content/tracks.yaml`. Each one is a folder `content/tracks
 - `<level>/mistakes.mdx`: the common mistakes of that level
 - `<level>/problems/NN-slug/`: a coding problem. `problem.yaml` (statement, input and output format, constraints, `examples` by test number, exactly 3 `hints`, `approach`, `complexity`, `limits.time_ms`, `docs`, `review`), `tests/01.in` + `tests/01.out` … (at least 5), and reference solutions `solutions/Main.java`, `solution.py`, `solution.js`, `solution.cpp`. Programs read standard input and write standard output
 
-Learners run JavaScript, TypeScript and Python in the browser (Python with Pyodide, copied into `web/public/pyodide` by `npm run dev` and `npm run build`). Expected outputs stay on the API, which grades each submission. Write missing `.out` files with `node scripts/verify-solutions.mjs --write <problem>`; it fills them only when all four languages agree.
+Learners run JavaScript, TypeScript and Python in the browser (Python with Pyodide, copied into `web/public/pyodide` by `npm run dev` and `npm run build`). Expected outputs stay on the API, which grades each submission (at most 30 per 5 minutes).
+
+A problem's `kind` is `code` (the default), `sql` or `rest`:
+
+- `sql`: the learner writes PostgreSQL, which runs in the browser on PGlite (PostgreSQL 17). Each test `.in` is SQL that builds and fills the tables. `problem.yaml` has a `sql:` block: `columns`, `ordered`, and `mode: query` or `script` (a script problem adds `check.sql`, whose result is compared). Reference solutions are `solutions/solution.sql`, checked on PGlite and on `psql`.
+- `rest`: the learner calls a mock API at `https://api.devshastra.test` with `fetch` (JavaScript) or `requests` (Python). Each test `.in` is a JSON fixture: `collections`, `page_size`, `children`, `unlisted`, `faults`, `empty_last_page` and `max_requests`. Lists come back as `{data, next}`. Reference solutions are `solution.js` and `solution.py`.
+- `code`: Java and C++ run on the learner's computer. The problem page offers a zip with every test input, the examples' outputs and `run.sh` (bash and perl). `run.sh` prints a `DEVSHASTRA1:` line that the learner pastes back to submit.
+
+`npm run solutions:verify` needs `psql` with a local PostgreSQL 17 (set `PG*` variables if it is not the default) and `npm install` in `web/` for PGlite. Write missing `.out` files with `node scripts/verify-solutions.mjs --write <problem>`; it fills them only when all four languages agree.
 
 The English track (`english`) teaches how grammar works, passage reading and critical reasoning, and descriptive writing for bank and government exams and the workplace, with 500 vocabulary flashcards (daily, exam, corporate). Its sources are Purdue OWL, the Microsoft Style Guide, Digital.gov and the official SBI and IBPS notices; every word links to its Oxford Learner's Dictionaries entry.
 

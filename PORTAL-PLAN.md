@@ -1,6 +1,6 @@
 # DevShastra Learning Portal — Phase 0 Plan
 
-**Status:** approved 11 Dec 2026. Phase 1 built 11 Dec 2026 (passkey and Google sign-in still to be tried by hand in a browser). Phase 2 built 11 Dec 2026 (3 DSA Basic problems). Phase 3 next.
+**Status:** approved 11 Dec 2026. Phase 1 built 11 Dec 2026 (passkey and Google sign-in still to be tried by hand in a browser). Phase 2 built 11 Dec 2026 (3 DSA Basic problems). Phase 3 built 12 Dec 2026 (SQL on PGlite, Database Intermediate, REST sandbox, Java/C++ local runner, submit limits). Phase 4 next.
 **What it is:** a practice and progress layer on top of the DevShastra library. Learners can follow tracks from Basic to Interview-ready, practise every day, get instant feedback and take timed mock tests.
 
 ---
@@ -45,8 +45,8 @@ Browser
  │   ├─ content (existing), learners, auth (Google OIDC + passkeys)
  │   ├─ attempts, progress, mistakes, SRS, plans, checkpoints, mocks
  │   ├─ grading: compares submitted outputs with expected outputs kept on the server
- │   ├─ REST sandbox: deterministic mock endpoints (/api/sandbox/*)
- │   └─ rate limits (Bucket4j), structured JSON logs
+ │   ├─ REST sandbox: built in the browser instead (see below)
+ │   └─ rate limits (in memory, per learner or IP), structured JSON logs
  │                                ▼
  └─ PostgreSQL (Dokploy database)
 ```
@@ -144,7 +144,7 @@ content/
 │   ├── solutions/              # Main.java, solution.py, solution.js, solution.cpp (stdin → stdout)
 │   └── solutions/Main.java  solution.py  solution.js  solution.cpp
 ├── sql/<slug>/                 # schema.sql, seed.sql, problem.yaml (expected result, accepted alternatives, explanation)
-├── sandbox/<slug>.yaml         # REST API problems: mock endpoint spec, task, expected value, tests
+├── sandbox/<slug>.yaml         # (built differently: REST problems are problems/ with kind: rest, each test .in is the mock data as JSON)
 ├── mocks/<slug>.yaml           # sections, timers, negative marking
 └── packs/banking/…             # exam packs
 ```
@@ -229,7 +229,10 @@ Topic work (Java Core 5→) alternates with phases.
 |---|---|---|
 | **1 — MVP** | `CLAUDE.md`; learner accounts (Google, passkey, guest + merge); track/level/lesson pages with progress rings, mark complete, notes, bookmarks; MCQ, multi-select, output-prediction, fill-blank and flashcard practice; attempts and progress API; mistake notebook; content validator v1; GitHub Actions (lint, type-check, Vitest, JUnit, validate, build). First content: track skeletons for all 14 tracks, the DB-training Basic level. | Sign in, read a lesson, answer a practice set, see progress and mistakes. |
 | **2 — Code** (built) | CodeMirror 6 (see 7) with a language selector, custom input, Run/Submit; JS/TS worker runner and Pyodide; hidden tests (browser-graded, practice only); 3-level hints (tracked); per-test results with clear compile/WA/TLE/RE messages; solutions unlock after an attempt. | Solve a DSA problem in JS or Python and get accurate pass/fail per test. |
-| **3 — SQL and REST** | PGlite SQL runner and the full DB-training Intermediate level; REST sandbox with paginated, nested, deterministic mock data (empty pages, `next` links); Java/C++ local-runner scripts and downloadable tests; rate limits on submit; graceful errors when a runner fails to load, with retry. | Solve SQL and REST problems with server-checked results. |
+| **3 — SQL and REST** (built) | PGlite SQL runner and the full DB-training Intermediate level; REST sandbox with paginated, nested, deterministic mock data (empty pages, `next` links); Java/C++ local-runner scripts and downloadable tests; rate limits on submit; graceful errors when a runner fails to load, with retry. | Solve SQL and REST problems with server-checked results. |
+
+**Phase 3 as built (differences from the plan):** the REST sandbox runs in the browser, not at `/api/sandbox/*`. One mock engine (`web/public/runner/rest-mock.mjs`) serves `fetch` in the JS worker and a `requests` stand-in in Pyodide, and the same engine runs in `verify-solutions`. No user code and no learner requests reach the server; the API still grades the output hashes. Rate limits are a small in-memory limiter, not Bucket4j.
+
 | **4 — Learning loop** | Checkpoint gating (hard, for signed-in learners); daily plan generator (hours/day, tracks, target date → editable day-by-day plan, "today" on home); SM-2 revision queue from flashcards and mistakes; dashboard (mastery heat-map, streaks, time, accuracy by topic, weak topics, readiness per target). Cloud training Basic + Intermediate, including the IAM policy evaluator. | Follow a generated plan for a week; failed items return in revision. |
 | **5 — Tests** | Mock-test composer (coding, SQL, MCQ, aptitude); global and section timers; auto-submit; negative marking; post-test review with solutions and time per question; speed engine with seconds-per-question vs target by topic; aptitude and verbal items; the banking exam pack. | Take a full timed mock and review it. |
 | **6 — Ship** | `/seed` importer with a "could not convert" report; admin area (preview, run validator, import/export content and progress); PWA (cached lessons and MCQ sets); accessibility audit; performance pass (mid-range phone); security review; deployment guide update; JSON/CSV progress export; account deletion. | Import your seed files; install the PWA; pass the audit. |

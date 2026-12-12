@@ -13,6 +13,10 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
 - **Portal tracks are the exception:** `TrackSync` re-reads `content/tracks/` on every API start and replaces the track tables (invalid content is logged and the stored tracks are kept). Tracks are not editable in the admin console yet.
 - **The API owns every rule.** `ContentLoader` parses and validates content. The publish rules (15/20/15 questions, docs links) live in `QualityRules`. Practice grading lives in `learn/Grading.java`, and it is authoritative: the server re-grades every attempt.
 - **Code problems run in the browser, the API grades them.** JS/TS run in a bundled Web Worker (`web/src/lib/learn/run/`). Python runs with Pyodide in `web/public/runner/python.mjs`, a plain module worker (Pyodide refuses classic workers, and Turbopack bundles workers as classic). The page kills a worker that passes the time limit (Python gets 3×). The browser sends a SHA-256 of each normalised output; `ProblemGrading` compares it with the hidden expected output, which no endpoint returns.
+  - `kind: sql` runs on PGlite 0.4.5 (= PostgreSQL 17.5) in `web/public/runner/sql.mjs`. `sql-core.mjs` (setup, statement split, result text) is shared with `verify-solutions`.
+  - `kind: rest` runs against a mock API in the browser, not on the server. `web/public/runner/rest-mock.mjs` is the one engine: `fetch` in the JS worker, a `requests` stand-in (`REQUESTS_PY`) in Pyodide, and both in `verify-solutions` (Node preload; CPython through a local HTTP bridge). A test's `.in` is the fixture JSON.
+  - Java and C++: `GET …/problems/{slug}/local-runner.zip` (`LocalRunnerPack`, templates in `api/src/main/resources/local-runner/`). `run.sh` prints `DEVSHASTRA1:<base64 JSON>`, which the page parses (`web/src/lib/learn/local-run.ts`) and submits like a browser run. Keep `run.sh`'s normalisation in step with `Grading.normalize`; `verify-solutions` runs it once to prove they match.
+  - `SubmitRateLimiter`: 30 graded submissions per 5 minutes, per learner (`/me/submissions`, `/me/merge`) or per IP (guest `…/check`). IPs come from `X-Forwarded-For` (`forward-headers-strategy: framework`).
 - **web** prerenders every public page (`'use cache'`, `cacheLife('max')`, tags). Pages never read the session on the server, so they stay static. Learner state is loaded on the client from `/api/me/*`.
 - **Proxy** (`web/src/app/api/[...path]/route.ts`):
   - forwards only the `ds_session` and `ds_oauth` cookies;
@@ -35,7 +39,7 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
 | `web/src/lib/learn/` | Client stores (guest + server), grading (mirrors `Grading.java`), API calls |
 | `content/<section>/NN-topic/` | Library topics: `meta.yaml`, `lesson.mdx`, `questions.yaml`, `cheatsheet.mdx` |
 | `content/tracks.yaml`, `content/tracks/<track>/` | Portal tracks: `track.yaml`, then `<level>/lessons/NN-slug.mdx`, `<level>/practice/NN-slug.yaml`, `<level>/mistakes.mdx`, `<level>/problems/NN-slug/` (`problem.yaml`, `tests/`, `solutions/`) |
-| `scripts/verify-solutions.mjs` | Runs every reference solution (Java, Python, JS, C++) on every test |
+| `scripts/verify-solutions.mjs` | Runs every reference solution on every test: Java, Python, JS, C++ for code; PGlite and psql for SQL; JS and CPython against the mock for REST |
 | `web/src/lib/git/` | Git pages: `cheatsheet.ts` (`/git`), and for `/git/visualizer` the pure engine `engine.ts`, graph `layout.ts`, lessons `scenarios.ts` |
 | `scripts/verify-git-cheatsheet.mjs` | Checks every cheat sheet flag against `man git-<cmd>` / `gh … --help`, and every link by title |
 | `shared/grading-vectors.json` | Test cases that both the Java and the TypeScript grader must pass |
@@ -53,7 +57,7 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
 | Build | `cd web && npm run build` and `cd api && ./mvnw -DskipTests package` |
 | Content validation | `npm run content:validate` (repo root). It runs `ContentValidationTest`, which loads `content/` with the real loader |
 | Git cheat sheet | `npm run git:verify` (repo root; needs git man pages, gh, network; `--no-links` skips links). Not in CI |
-| Reference solutions | `npm run solutions:verify` (repo root; needs JDK 21 on PATH, python3, node, g++). `--write` fills missing `.out` files only when all four languages agree |
+| Reference solutions | `npm run solutions:verify` (repo root; needs JDK 21 on PATH, python3, node, g++, perl, psql with a PostgreSQL 17 server, and `npm install` in `web/`). `--write` fills missing `.out` files only when every runner agrees |
 | CI | `.github/workflows/ci.yml` runs all of the above on push and pull request (Postgres 17 service for API tests) |
 
 `JAVA_HOME` must point to JDK 21 (`/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home` on this Mac).
@@ -68,7 +72,8 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
   - `output_prediction` answers are compared after trimming trailing spaces and blank edge lines. For SQL, ask for one value per line.
   - Lesson slugs `practice` and `mistakes` are reserved.
 - **English track:** grammar and writing facts cite Purdue OWL, the Microsoft Style Guide or Digital.gov; exam formats cite the official notice PDF; each vocabulary card links to its Oxford Learner's Dictionaries entry, checked for headword and part of speech. Cambridge, Merriam-Webster, Collins and British Council block scripts (403), and the RBI and UPSC PDFs sit behind bot checks, so don't cite what you couldn't read.
-- **Problems:** original statements, stdin → stdout, exactly 3 hints (nudge → almost the answer), at least 5 tests including edge cases and large ones that make a slow solution time out, and reference solutions in Java, Python, JavaScript and C++ (standard headers only, no `bits/stdc++.h`). Run `npm run solutions:verify` before committing.
+- **SQL and REST problems:** SQL facts are run on psql first. A SQL test `.in` builds its own tables; `sql.mode` is `query` or `script` (`check.sql` reads the result). A REST fixture is JSON: `collections`, `page_size` (3), `children` (`"parent/child": key`), `unlisted`, `faults` (`[{path, status: […]}]`), `empty_last_page`, `max_requests` (2000). Make traps real: pagination, retries and caching must each fail some test when skipped.
+- **Problems:** original statements, stdin → stdout, exactly 3 hints (nudge → almost the answer), at least 5 tests including edge cases and large ones that make a slow solution time out, and reference solutions: Java, Python, JavaScript and C++ for code problems (standard headers only, no `bits/stdc++.h`), `solution.sql` for SQL, `solution.js` and `solution.py` for REST. Run `npm run solutions:verify` before committing.
 - **Original work only:** never copy problem statements or solutions from other platforms.
 - **Git pages:** every flag on `/git` must pass `npm run git:verify`. The visualizer engine never mutates its input (`run(repo, cmd)` returns a new repo), and its messages copy real Git output: run the command in a scratch repo before changing one. `engine.test.ts` runs every lesson as written.
 - **YAML:**
