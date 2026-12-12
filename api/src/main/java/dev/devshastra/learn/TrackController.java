@@ -7,6 +7,9 @@ import java.util.Map;
 import java.util.Set;
 
 import org.springframework.http.CacheControl;
+import org.springframework.http.ContentDisposition;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 
 import org.springframework.web.bind.annotation.GetMapping;
@@ -85,6 +88,22 @@ public class TrackController {
             @RequestBody CheckRequest body) {
         Problem p = store.getProblem(track, level, slug);
         return ProblemGrading.grade(store.testsWithExpected(p.key()), body.results());
+    }
+
+    /** The local runner for Java and C++ (code problems only): see LocalRunnerPack. */
+    @GetMapping("/tracks/{track}/{level}/problems/{slug}/local-runner.zip")
+    ResponseEntity<byte[]> localRunner(@PathVariable String track, @PathVariable String level,
+            @PathVariable String slug) {
+        Problem p = store.getProblem(track, level, slug);
+        if (!Problem.CODE.equals(p.kind())) {
+            throw new ApiExceptions.NotFound("Only code problems have a local runner.");
+        }
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType("application/zip"))
+                .header(HttpHeaders.CONTENT_DISPOSITION,
+                        ContentDisposition.attachment().filename(LocalRunnerPack.fileName(p)).build().toString())
+                .cacheControl(CacheControl.noStore())
+                .body(LocalRunnerPack.build(p, store.testInputs(p.key())));
     }
 
     /** Reference solutions. The site shows them after a first submission; they are not a secret. */

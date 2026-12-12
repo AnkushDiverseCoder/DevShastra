@@ -1,10 +1,11 @@
 "use client";
 
-import { Lightbulb, Play, RefreshCw, RotateCcw, Send, Unlock } from "lucide-react";
+import { Download, Lightbulb, Play, RefreshCw, RotateCcw, Send, Unlock } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 
 import { normalizeOutput } from "@/lib/learn/grading";
+import { parseLocalRun } from "@/lib/learn/local-run";
 import { outputHash } from "@/lib/learn/run/hash";
 import { LANGS, type Lang, type RunOutcome, type SqlSpec } from "@/lib/learn/run/protocol";
 import { discard, prepare, run, TIME_FACTOR } from "@/lib/learn/run/runner";
@@ -150,7 +151,10 @@ export function ProblemWorkspace({ problem, hints, approach }: { problem: Proble
   const busy = runState.phase === "running" || submitState.phase === "running";
   const limitMs = problem.timeMs * TIME_FACTOR[lang];
   const shownHints = Math.max(hintsOpen, stat?.hints ?? 0);
-  const unlocked = (stat?.submissions ?? 0) > 0 || submitState.phase === "done";
+  const [localLine, setLocalLine] = useState("");
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [localState, setLocalState] = useState<SubmitState>({ phase: "idle" });
+  const unlocked = (stat?.submissions ?? 0) > 0 || submitState.phase === "done" || localState.phase === "done";
 
   useEffect(() => {
     if (lang === "python" || lang === "sql") prepare(lang).catch(() => undefined); // warm up; errors show on Run
@@ -223,6 +227,27 @@ export function ProblemWorkspace({ problem, hints, approach }: { problem: Proble
       setSubmitState({ phase: "done", result, outputs, error, stoppedAfterTle });
     } catch (e) {
       setSubmitState(failed(e, () => void submit()));
+    }
+  }
+
+  /** Submits the result line printed by the local runner (Java or C++): the API grades its hashes. */
+  async function submitLocal() {
+    if (localState.phase === "running") return;
+    setLocalError(null);
+    let local;
+    try {
+      local = parseLocalRun(localLine, problem.key);
+    } catch (e) {
+      setLocalError(errorText(e));
+      return;
+    }
+    setLocalState({ phase: "running", note: "Checking your answers…" });
+    try {
+      const result = await submitSolution(problem, local.lang, local.code, local.results);
+      const stoppedAfterTle = local.results.length < problem.tests && local.results.some((r) => r.status === "time_limit");
+      setLocalState({ phase: "done", result, outputs: {}, error: null, stoppedAfterTle });
+    } catch (e) {
+      setLocalState({ phase: "error", message: errorText(e), retry: () => void submitLocal() });
     }
   }
 
@@ -324,6 +349,52 @@ export function ProblemWorkspace({ problem, hints, approach }: { problem: Proble
         <RunPanel state={runState} problem={problem} />
         <SubmitPanel state={submitState} problem={problem} />
       </div>
+
+      {problem.kind === "code" ? (
+        <section className="workspace-section" aria-labelledby={`${id}-local`}>
+          <h3 id={`${id}-local`} className="workspace-heading">
+            <Download size={17} aria-hidden /> Java or C++ on your computer
+          </h3>
+          <ol className="local-steps text-sm">
+            <li>
+              <a href={`/api/tracks/${encodeURIComponent(problem.track)}/${problem.level}/problems/${encodeURIComponent(problem.slug)}/local-runner.zip`} download>
+                Download the local runner
+              </a>
+              : every test input, the examples&apos; outputs, and a starting <code>Main.java</code> and <code>solution.cpp</code>.
+            </li>
+            <li>
+              Write your solution, then run <code>bash run.sh java</code> or <code>bash run.sh cpp</code>. It needs bash and perl, which macOS and Linux have. On Windows, use Git Bash.
+            </li>
+            <li>Paste the line it prints, starting with <code>DEVSHASTRA1:</code>, below.</li>
+          </ol>
+          <label className="workspace-field mt-2" htmlFor={`${id}-local-line`}>
+            <span>Result line</span>
+          </label>
+          <textarea
+            id={`${id}-local-line`}
+            className="textarea code-input"
+            rows={3}
+            value={localLine}
+            spellCheck={false}
+            aria-invalid={localError ? true : undefined}
+            aria-describedby={localError ? `${id}-local-error` : undefined}
+            onChange={(e) => setLocalLine(e.target.value)}
+          />
+          {localError ? (
+            <p id={`${id}-local-error`} className="verdict-bad text-sm mt-2" role="alert">
+              {localError}
+            </p>
+          ) : null}
+          <div className="workspace-actions">
+            <button type="button" className="btn btn-dark" disabled={localState.phase === "running" || !localLine.trim()} onClick={() => void submitLocal()}>
+              <Send size={16} aria-hidden /> Submit local run
+            </button>
+          </div>
+          <div aria-live="polite">
+            <SubmitPanel state={localState} problem={problem} />
+          </div>
+        </section>
+      ) : null}
 
       <section className="workspace-section" aria-labelledby={`${id}-hints`}>
         <h3 id={`${id}-hints`} className="workspace-heading">
@@ -464,7 +535,7 @@ function SubmitPanel({ state, problem }: { state: SubmitState; problem: Problem 
       ) : null}
       {failedExamples.map((t) => {
         const ex = problem.examples.find((e) => e.test === t.no);
-        if (!ex) return null;
+        if (!ex || !(t.no in outputs)) return null; // a local run sends hashes only
         return (
           <div key={t.no} className="example-diff">
             <p className="run-label">Example (test {t.no}): expected</p>

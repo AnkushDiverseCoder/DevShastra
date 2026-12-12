@@ -6,12 +6,16 @@
 //   kind code: Java, Python, JavaScript and C++ (needs JDK 21, python3, node, g++).
 //   kind sql:  solution.sql on PGlite (what the browser runs, via web/public/runner/sql-core.mjs) and on
 //              PostgreSQL 17 through psql (needs psql and a server; PGHOST, PGUSER… as usual). Both must agree.
+//   The local runner (api/src/main/resources/local-runner/run.sh) also runs once, on the first code problem, with
+//   the Java and C++ solutions: its output hashes must match the expected outputs, as the site would grade them.
 //   kind rest: solution.js on Node with fetch() replaced by the REST sandbox (web/public/runner/rest-mock.mjs), and
 //              solution.py on CPython with the sandbox's requests stand-in, which reaches the same mock through a
 //              local HTTP bridge. Each test's .in is the sandbox data.
 //
 //   node scripts/verify-solutions.mjs [--write] [problem-folder-substring]
 import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { cpSync, mkdirSync } from "node:fs";
 import { createServer } from "node:http";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -107,6 +111,41 @@ function verifyCode(name, dir, tests) {
       settle(name, dir, t, outs);
     }
     return Object.entries(times).map(([k, v]) => `${k} ${Math.round(v)}ms`).join(", ");
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
+// ---- local runner (run.sh) ----
+
+let localRunnerChecked = false;
+
+function verifyLocalRunner(name, dir, tests) {
+  localRunnerChecked = true;
+  const work = mkdtempSync(join(tmpdir(), "ds-runner-"));
+  try {
+    const template = readFileSync(join(REPO, "api", "src", "main", "resources", "local-runner", "run.sh"), "utf8");
+    writeFileSync(join(work, "run.sh"), template.replace("{{TITLE}}", name).replace("{{KEY}}", name).replace("{{TIME_MS}}", "10000"));
+    mkdirSync(join(work, "tests"));
+    for (const t of tests) cpSync(join(dir, "tests", t), join(work, "tests", t));
+    cpSync(join(dir, "solutions", "Main.java"), join(work, "Main.java"));
+    cpSync(join(dir, "solutions", "solution.cpp"), join(work, "solution.cpp"));
+    for (const lang of ["java", "cpp"]) {
+      const r = spawnSync("bash", ["run.sh", lang], { cwd: work, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 300000 });
+      const line = r.status === 0 ? readFileSync(join(work, "build", "result.txt"), "utf8").trim() : "";
+      if (!line.startsWith("DEVSHASTRA1:")) {
+        fail(`local runner (${lang}) on ${name}: no result line\n${(r.stdout + r.stderr).slice(-800)}`);
+        continue;
+      }
+      const result = JSON.parse(Buffer.from(line.slice("DEVSHASTRA1:".length), "base64").toString("utf8"));
+      for (const t of tests) {
+        const no = Number.parseInt(t, 10);
+        const expected = createHash("sha256").update(normalize(readFileSync(join(dir, "tests", t.replace(/\.in$/, ".out")), "utf8"))).digest("hex");
+        const got = result.results.find((x) => x.test === no);
+        if (!got || got.status !== "ok" || got.sha256 !== expected) fail(`local runner (${lang}) on ${name} ${t}: ${got ? got.status : "missing"}, hash does not match`);
+      }
+    }
+    console.log(`✓ local runner (run.sh) agrees with the site on ${name}`);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
@@ -281,7 +320,10 @@ try {
     const m = meta(dir);
     let timing;
     if (m.kind === "sql") timing = await verifySql(name, dir, tests, m);
-    else if (m.kind === "code") timing = verifyCode(name, dir, tests);
+    else if (m.kind === "code") {
+      timing = verifyCode(name, dir, tests);
+      if (!localRunnerChecked) verifyLocalRunner(name, dir, tests);
+    }
     else if (m.kind === "rest") timing = await verifyRest(name, dir, tests);
     else {
       fail(`${name}: unknown kind ${m.kind}`);
