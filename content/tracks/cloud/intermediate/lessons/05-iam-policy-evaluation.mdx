@@ -1,0 +1,82 @@
+---
+title: "How AWS evaluates IAM policies"
+summary: "Policy JSON, explicit and implicit deny, permissions boundaries, SCPs and resource policies, in the order AWS checks them."
+estimated_minutes: 18
+review: needs-human-review
+docs:
+  - title: "IAM User Guide: How AWS enforcement code logic evaluates requests to allow or deny access"
+    url: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic_policy-eval-denyallow.html
+  - title: "IAM User Guide: Policy evaluation for requests within a single account"
+    url: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic_policy-eval-basics.html
+  - title: "IAM User Guide: Policy evaluation logic"
+    url: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html
+  - title: "IAM User Guide: Permissions boundaries for IAM entities"
+    url: https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_boundaries.html
+  - title: "IAM User Guide: IAM JSON policy elements: Resource"
+    url: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_resource.html#reference_policies_elements_resource_wildcards
+  - title: "IAM User Guide: IAM JSON policy elements: Condition operators"
+    url: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_condition_operators.html
+  - title: "IAM User Guide: Conditions with multiple context keys or values"
+    url: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_condition-logic-multiple-context-keys-or-values.html
+tags: [iam, policies, permissions-boundary, scp]
+---
+## TL;DR
+
+- Every request starts **denied** (an implicit deny). An **Allow** can open it; an **explicit Deny** anywhere closes it for good.
+- In one account, for an IAM user, AWS checks in this order:
+  1. Any explicit **Deny** in any policy → denied.
+  2. If the account is in an organization with **SCPs**, an SCP must allow → otherwise denied.
+  3. A **resource-based policy** that allows the user by its ARN → allowed.
+  4. Otherwise an **identity-based policy** must allow, **and** the **permissions boundary** (if set) must allow too.
+- Try every case in the [IAM policy evaluator](/learn/iam-evaluator).
+
+## A policy statement
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadReports",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:ListBucket"],
+      "Resource": ["arn:aws:s3:::reports", "arn:aws:s3:::reports/*"],
+      "Condition": { "Bool": { "aws:SecureTransport": "true" } }
+    }
+  ]
+}
+```
+
+- `Effect` is `Allow` or `Deny`.
+- `Action` names are not case-sensitive; `s3:Get*` matches every `s3:Get…` action.
+- In `Resource`, names can be case-sensitive: the IAM user name in an ARN is. (The evaluator on this site matches every ARN case-sensitively.) `*` matches any characters and `?` one character. A wildcard stays inside its segment (the parts between colons), except a `*` at the end of a segment, which can match past the colon.
+- A resource policy (such as an S3 bucket policy) also has a `Principal`: who the statement is about.
+
+## Conditions
+
+- Separate **operators** in one `Condition` block must all be true (AND).
+- Separate **keys** under one operator must all be true (AND).
+- Several **values** for one key: any one may match (OR).
+- If the request does not have the key at all, the condition is false (for negated operators such as `StringNotEquals`, it is true).
+
+## The policy types
+
+| Policy | Attached to | What it does |
+|---|---|---|
+| Identity-based | A user, group or role | Grants permissions |
+| Resource-based | A resource, such as a bucket | Grants access to the principals it names |
+| Permissions boundary | A user or role | Sets the **maximum**; grants nothing by itself |
+| SCP | An account in AWS Organizations | Sets the maximum for the account; grants nothing |
+
+A boundary and an SCP are filters. The effective permissions are where the identity policy **and** the boundary both allow.
+
+## Worked examples
+
+1. Identity policy allows `s3:GetObject` on `reports/*`, and a second statement denies `s3:*` on `reports/2026/*`. A request for `reports/2026/q1.csv` → **denied** by the explicit Deny.
+2. Identity policy allows `s3:GetObject`; the boundary allows only `ec2:*`. → **denied**: the boundary does not allow S3.
+3. No identity policy, but the bucket policy allows the user's ARN `arn:aws:iam::111122223333:user/asha`. → **allowed** by the resource policy alone (same account).
+4. The bucket policy denies everyone when `aws:SecureTransport` is `false`, and the request came over plain HTTP. → **denied**.
+
+## Check yourself
+
+A user has `AdministratorAccess`, and the account's only SCP allows `ec2:*` and `cloudwatch:*`. Can the user read S3? No. No SCP allows S3, so the request is denied before identity policies count.

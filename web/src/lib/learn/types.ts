@@ -102,6 +102,8 @@ export type PracticeItem = {
   review: Review;
   tags?: string[];
   topic?: string;
+  /** An IAM scenario (request and policies); the item's code shows it as JSON. */
+  iam?: unknown;
 };
 export type PracticeSetDetail = {
   track: string;

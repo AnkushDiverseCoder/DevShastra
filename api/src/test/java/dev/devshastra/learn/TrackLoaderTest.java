@@ -212,6 +212,50 @@ class TrackLoaderTest {
     }
 
     @Test
+    void checksIamItemsWithTheEvaluator() throws IOException {
+        validTrack();
+        write("tracks/db/basic/practice/02-iam.yaml", """
+                title: IAM
+                items:
+                  - id: iam-ok
+                    type: mcq
+                    prompt: Is it allowed?
+                    options: [Allowed, Denied]
+                    answer: 1
+                    explanation: Nothing allows it.
+                    docs: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html
+                    review: needs-human-review
+                    iam:
+                      request:
+                        principal: "arn:aws:iam::111122223333:user/asha"
+                        action: "s3:GetObject"
+                        resource: "arn:aws:s3:::reports/a.csv"
+                      identityPolicies: []
+                  - id: iam-wrong
+                    type: mcq
+                    prompt: Is it allowed?
+                    options: [Allowed, Denied]
+                    answer: 0
+                    explanation: Wrong on purpose.
+                    docs: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html
+                    review: needs-human-review
+                    iam:
+                      request:
+                        principal: "arn:aws:iam::111122223333:user/asha"
+                        action: "s3:GetObject"
+                        resource: "arn:aws:s3:::reports/a.csv"
+                      identityPolicies: []
+                """);
+        List<String> errors = new ArrayList<>();
+        List<TrackData> tracks = loader.load(root, Set.of(), errors);
+        assertThat(errors).containsExactly(
+                "tracks/db/basic/practice/02-iam.yaml › iam-wrong: the evaluator says Deny (no-identity-allow), but answer is 0");
+        PracticeItem ok = tracks.getFirst().levels().getFirst().sets().get(1).items().getFirst();
+        assertThat(ok.codeLang()).isEqualTo("json");
+        assertThat(ok.code()).contains("\"identityPolicies\" : [ ]");
+    }
+
+    @Test
     void loadsTargetsAndRejectsUnknownTracks() throws IOException {
         validTrack();
         write("targets.yaml", """

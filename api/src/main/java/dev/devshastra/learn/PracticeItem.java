@@ -16,6 +16,9 @@ import com.fasterxml.jackson.annotation.JsonInclude;
  * <li>{@code fill_blank}: prompt with one {@code ___} per blank, blanks (accepted answers per blank), optional caseSensitive</li>
  * <li>{@code flashcard}: prompt (front), back. Self-graded.</li>
  * </ul>
+ *
+ * <p>An mcq may carry {@code iam}: an IAM scenario (request and policies). Its options are "Allowed" and
+ * "Denied", the loader checks the answer with {@link IamPolicy} and shows the scenario as the item's code.
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public record PracticeItem(
@@ -36,9 +39,15 @@ public record PracticeItem(
         String docs,
         String review,
         List<String> tags,
-        String topic) {
+        String topic,
+        tools.jackson.databind.JsonNode iam) {
 
     public static final String BLANK = "___";
+
+    public PracticeItem withCode(String newCode, String newLang) {
+        return new PracticeItem(id, type, prompt, newCode, newLang, options, answer, answers, expected, accept, blanks,
+                caseSensitive, back, explanation, docs, review, tags, topic, iam);
+    }
 
     public ItemType itemType() {
         return ItemType.parse(type).orElseThrow(() -> new IllegalStateException("Unknown item type " + type));

@@ -370,7 +370,7 @@ public class TrackLoader {
             if (item != null && ItemType.FLASHCARD.id().equals(item.type())) {
                 errors.add(at + " › " + item.id() + ": a checkpoint cannot have flashcards (they are self-graded)");
             } else if (checkItem(item, at, itemIds, errors)) {
-                items.add(item);
+                items.add(prepare(item));
             }
         }
         if (items.size() < MIN_CHECKPOINT_ITEMS || items.size() > MAX_CHECKPOINT_ITEMS) {
@@ -405,7 +405,7 @@ public class TrackLoader {
             List<PracticeItem> items = new ArrayList<>();
             for (PracticeItem item : list(set.items())) {
                 if (checkItem(item, at, itemIds, errors)) {
-                    items.add(item);
+                    items.add(prepare(item));
                 }
             }
             if (items.isEmpty()) {
@@ -610,6 +610,35 @@ public class TrackLoader {
     }
 
     /** Validates one item. Returns true when it is usable. */
+    static final List<String> IAM_OPTIONS = List.of("Allowed", "Denied");
+    private static final JsonMapper PRETTY = JsonMapper.builder().enable(tools.jackson.databind.SerializationFeature.INDENT_OUTPUT).build();
+
+    /** An IAM item: the evaluator must agree with the answer, and the scenario becomes the code shown. */
+    static void checkIam(PracticeItem item, ItemType type, String at, List<String> errors) {
+        if (type != ItemType.MCQ || !IAM_OPTIONS.equals(item.options())) {
+            errors.add(at + ": an iam item is an mcq with options [Allowed, Denied]");
+            return;
+        }
+        if (!blank(item.code())) {
+            errors.add(at + ": an iam item's code is made from the scenario; leave code out");
+        }
+        try {
+            IamPolicy.Result r = IamPolicy.evaluate(item.iam());
+            int expected = r.decision().equals("Allow") ? 0 : 1;
+            if (item.answer() == null || item.answer() != expected) {
+                errors.add(at + ": the evaluator says " + r.decision() + " (" + r.reason()
+                        + (r.by() == null ? "" : ", " + r.by()) + "), but answer is " + item.answer());
+            }
+        } catch (IamPolicy.Invalid ex) {
+            errors.add(at + ": iam scenario: " + ex.getMessage());
+        }
+    }
+
+    /** What is stored: IAM items show their scenario as JSON code. */
+    static PracticeItem prepare(PracticeItem item) {
+        return item.iam() == null ? item : item.withCode(PRETTY.writeValueAsString(item.iam()), "json");
+    }
+
     static boolean checkItem(PracticeItem item, String where, Set<String> itemIds, List<String> errors) {
         String at = where + " › " + (item == null ? "?" : item.id());
         int before = errors.size();
@@ -641,6 +670,9 @@ public class TrackLoader {
             errors.add(at + ": codeLang is required when code is given");
         }
         int options = item.options() == null ? 0 : item.options().size();
+        if (item.iam() != null) {
+            checkIam(item, type, at, errors);
+        }
         switch (type) {
             case MCQ -> {
                 if (options < 2 || options > 6) {
