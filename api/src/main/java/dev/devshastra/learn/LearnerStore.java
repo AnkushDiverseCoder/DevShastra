@@ -191,6 +191,62 @@ public class LearnerStore {
         }
     }
 
+    // ---- Revision (SM-2) ----
+
+    public record CardRow(String itemKey, double ease, int intervalDays, int reps, Instant dueAt, int lastQuality,
+            Instant reviewedAt) {
+    }
+
+    /**
+     * Updates the item's revision card with this answer's quality. A card is created only when
+     * {@code mayCreate} (a flashcard, or a wrong answer); a right answer to an item without a card changes nothing.
+     */
+    public void review(UUID id, String itemKey, int quality, boolean mayCreate, Instant at) {
+        Optional<Srs.Card> old = jdbc.sql("""
+                select ease, interval_days, reps, due_at from srs_card where learner_id = :id and item_key = :k""")
+                .param("id", id).param("k", itemKey)
+                .query((rs, n) -> new Srs.Card(rs.getDouble(1), rs.getInt(2), rs.getInt(3),
+                        rs.getTimestamp(4).toInstant()))
+                .optional();
+        if (old.isEmpty() && !mayCreate) {
+            return;
+        }
+        Srs.Card c = Srs.next(old.orElse(null), quality, at);
+        jdbc.sql("""
+                insert into srs_card (learner_id, item_key, ease, interval_days, reps, due_at, last_quality, reviewed_at)
+                values (:id, :k, :ease, :interval, :reps, :due, :q, :at)
+                on conflict (learner_id, item_key) do update
+                  set ease = excluded.ease, interval_days = excluded.interval_days, reps = excluded.reps,
+                      due_at = excluded.due_at, last_quality = excluded.last_quality, reviewed_at = excluded.reviewed_at""")
+                .param("id", id).param("k", itemKey).param("ease", c.ease()).param("interval", c.intervalDays())
+                .param("reps", c.reps()).param("due", Timestamp.from(c.dueAt())).param("q", quality)
+                .param("at", Timestamp.from(at)).update();
+    }
+
+    public List<CardRow> dueCards(UUID id, Instant now, int limit) {
+        return jdbc.sql("""
+                select item_key, ease, interval_days, reps, due_at, last_quality, reviewed_at from srs_card
+                where learner_id = :id and due_at <= :now order by due_at, item_key limit :limit""")
+                .param("id", id).param("now", Timestamp.from(now)).param("limit", limit)
+                .query((rs, n) -> new CardRow(rs.getString(1), rs.getDouble(2), rs.getInt(3), rs.getInt(4),
+                        rs.getTimestamp(5).toInstant(), rs.getInt(6), rs.getTimestamp(7).toInstant()))
+                .list();
+    }
+
+    /** [due now, all cards] and the next due time after now (null when nothing is waiting). */
+    public record RevisionCounts(int due, int total, Instant nextDueAt) {
+    }
+
+    public RevisionCounts revisionCounts(UUID id, Instant now) {
+        return jdbc.sql("""
+                select count(*) filter (where due_at <= :now), count(*), min(due_at) filter (where due_at > :now)
+                from srs_card where learner_id = :id""")
+                .param("id", id).param("now", Timestamp.from(now))
+                .query((rs, n) -> new RevisionCounts(rs.getInt(1), rs.getInt(2),
+                        rs.getTimestamp(3) == null ? null : rs.getTimestamp(3).toInstant()))
+                .single();
+    }
+
     public List<AttemptRow> attempts(UUID id, int limit) {
         return jdbc.sql("""
                 select item_key, correct, answer::text, time_ms, created_at from attempt

@@ -186,7 +186,12 @@ export type ServerState = {
   openMistakes: number;
   problems: Record<string, ProblemStat>;
   checkpoints: Record<string, CheckpointStat>;
+  revisionDue: number;
 };
+
+// ---- Revision (SM-2) ----
+export type RevisionCard = { itemKey: string; intervalDays: number; reps: number; dueAt: string; lastQuality: number; item: ItemWithLocation };
+export type Revision = { due: number; total: number; nextDueAt: string | null; cards: RevisionCard[] };
 
 // ---- Checkpoints (Checkpoints.java) ----
 

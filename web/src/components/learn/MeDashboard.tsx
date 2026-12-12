@@ -8,6 +8,7 @@ import { Stat, StatStrip } from "@/components/ui";
 import { deleteAccount, exportGuest, listMistakes, listNotes, renameAccount, signOut, updateMistake, useLearn } from "@/lib/learn/store";
 import type { IndexEntry, Mistake, Note, TrackSummary } from "@/lib/learn/types";
 
+import { RevisionDue } from "./LearnProgress";
 import { NoticeBar } from "./NoticeBar";
 import { ProgressRing } from "./ProgressRing";
 
@@ -55,6 +56,7 @@ export function MeDashboard({ tracks, index }: { tracks: TrackSummary[]; index: 
       </StatStrip>
 
       <div className="container-ds page-body">
+        <RevisionDue />
         <section className="me-section" aria-labelledby="tracks-title">
           <h2 id="tracks-title" className="section-heading">
             Your tracks

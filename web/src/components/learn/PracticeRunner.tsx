@@ -4,6 +4,7 @@ import { ArrowLeft, ArrowRight, CheckCircle2, ExternalLink, Eye, RotateCcw, XCir
 import Link from "next/link";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 
+import { GRADES } from "@/lib/learn/srs";
 import { recordAttempt, useLearn } from "@/lib/learn/store";
 import type { Answer, PracticeItem } from "@/lib/learn/types";
 
@@ -16,6 +17,9 @@ export type RenderedItem = {
 };
 
 type Result = { correct: boolean };
+
+/** Outside components, so the React compiler does not treat reading the clock as impure render work. */
+const wallClock = () => Date.now();
 
 const TYPE_LABEL: Record<PracticeItem["type"], string> = {
   mcq: "Choose one",
@@ -133,16 +137,24 @@ export function PracticeRunner({
   );
 }
 
-function ItemCard({
+/**
+ * One practice item. On the revision page a flashcard is graded Forgot / Hard / Good / Easy (SM-2 quality)
+ * instead of "Not yet / I knew it", and `save` can replace recording (a repeat that should not count).
+ */
+export function ItemCard({
   item,
   r,
   result,
   onResult,
+  rateFlashcard = false,
+  save = recordAttempt,
 }: {
   item: PracticeItem;
   r: RenderedItem;
   result: Result | undefined;
   onResult: (r: Result) => void;
+  rateFlashcard?: boolean;
+  save?: (item: PracticeItem, a: Answer, timeMs: number, grade?: number) => Promise<boolean>;
 }) {
   const shownAt = useRef(0);
   const [choice, setChoice] = useState<number | null>(null);
@@ -155,7 +167,7 @@ function ItemCard({
   const headingRef = useRef<HTMLParagraphElement>(null);
 
   useEffect(() => {
-    shownAt.current = Date.now();
+    shownAt.current = wallClock();
     headingRef.current?.focus();
   }, []);
 
@@ -177,11 +189,11 @@ function ItemCard({
     }
   }
 
-  async function submit(a: Answer) {
+  async function submit(a: Answer, grade?: number) {
     setSaving(true);
     setError(null);
     try {
-      const correct = await recordAttempt(item, a, Date.now() - shownAt.current);
+      const correct = await save(item, a, wallClock() - shownAt.current, grade);
       onResult({ correct });
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not save your answer.");
@@ -273,7 +285,22 @@ function ItemCard({
       {!done ? (
         <div className="practice-nav">
           {item.type === "flashcard" ? (
-            revealed ? (
+            revealed && rateFlashcard ? (
+              <div className="flex flex-wrap gap-2" role="group" aria-label="How well did you remember it?">
+                {GRADES.map((g) => (
+                  <button
+                    key={g.grade}
+                    type="button"
+                    className={`btn ${g.grade === 4 ? "btn-dark" : "btn-secondary"}`}
+                    disabled={saving}
+                    title={g.hint}
+                    onClick={() => void submit({ knew: g.grade >= 3 }, g.grade)}
+                  >
+                    {g.label}
+                  </button>
+                ))}
+              </div>
+            ) : revealed ? (
               <div className="flex flex-wrap gap-2">
                 <button type="button" className="btn btn-secondary" disabled={saving} onClick={() => void submit({ knew: false })}>
                   Not yet

@@ -1,5 +1,6 @@
 "use client";
 
+import { nextCard, quality, type SrsCard } from "./srs";
 import type { Answer, CheckpointStat, LessonStatus, ProblemStat, RunReport, Verdict } from "./types";
 
 /**
@@ -11,7 +12,8 @@ export const GUEST_KEY = "devshastra:learn:v1";
 export const MAX_GUEST_ATTEMPTS = 1500;
 export const MAX_GUEST_SUBMISSIONS = 60;
 
-export type GuestAttempt = { itemKey: string; answer: Answer; correct: boolean; timeMs: number; at: string; topic: string };
+/** grade: a flashcard's SM-2 grade from the revision page (1 to 5). */
+export type GuestAttempt = { itemKey: string; answer: Answer; correct: boolean; timeMs: number; at: string; topic: string; grade?: number };
 export type GuestMistake = { topic: string; wrongCount: number; lastWrongAt: string; lastRightAt: string | null; note: string; resolved: boolean };
 /** Outputs are kept as hashes only, so a guest submission stays small and can be graded again on merge. */
 export type GuestSubmission = {
@@ -35,10 +37,12 @@ export type GuestData = {
   hints: Record<string, number>;
   /** Per "track/level": the best try, kept with its answers so the API can grade it again on merge. */
   checkpoints: Record<string, GuestCheckpoint>;
+  /** SM-2 revision cards by item key (see srs.ts). */
+  srs: Record<string, SrsCard>;
 };
 export type GuestCheckpoint = CheckpointStat & { answers: Record<string, Answer>; timeMs: number };
 
-export const emptyGuest = (): GuestData => ({ lessons: {}, bookmarks: [], notes: {}, attempts: [], mistakes: {}, submissions: [], hints: {}, checkpoints: {} });
+export const emptyGuest = (): GuestData => ({ lessons: {}, bookmarks: [], notes: {}, attempts: [], mistakes: {}, submissions: [], hints: {}, checkpoints: {}, srs: {} });
 
 export function readGuest(): GuestData {
   try {
@@ -54,6 +58,7 @@ export function readGuest(): GuestData {
       submissions: Array.isArray(d.submissions) ? d.submissions : [],
       hints: d.hints && typeof d.hints === "object" ? d.hints : {},
       checkpoints: d.checkpoints && typeof d.checkpoints === "object" ? d.checkpoints : {},
+      srs: d.srs && typeof d.srs === "object" ? d.srs : {},
     };
   } catch {
     return emptyGuest();
@@ -88,8 +93,11 @@ export function hasGuestData(d: GuestData) {
   );
 }
 
-/** Pure update for a graded guest attempt (unit-tested). */
-export function addGuestAttempt(d: GuestData, a: GuestAttempt): GuestData {
+/**
+ * Pure update for a graded guest attempt (unit-tested). It also updates the item's revision card, creating one
+ * for a flashcard or a wrong answer, like the API does.
+ */
+export function addGuestAttempt(d: GuestData, a: GuestAttempt, flashcard = false): GuestData {
   const attempts = [...d.attempts, a].slice(-MAX_GUEST_ATTEMPTS);
   const mistakes = { ...d.mistakes };
   const m = mistakes[a.itemKey];
@@ -105,7 +113,9 @@ export function addGuestAttempt(d: GuestData, a: GuestAttempt): GuestData {
   } else if (m) {
     mistakes[a.itemKey] = { ...m, lastRightAt: a.at };
   }
-  return { ...d, attempts, mistakes };
+  const card = d.srs[a.itemKey];
+  const srs = card || flashcard || !a.correct ? { ...d.srs, [a.itemKey]: nextCard(card, quality(a.correct, a.grade), new Date(a.at)) } : d.srs;
+  return { ...d, attempts, mistakes, srs };
 }
 
 export function addGuestSubmission(d: GuestData, s: GuestSubmission): GuestData {
@@ -151,7 +161,7 @@ export function mergeBody(d: GuestData) {
     lessons: d.lessons,
     bookmarks: d.bookmarks,
     notes: d.notes,
-    attempts: d.attempts.map(({ itemKey, answer, timeMs, at }) => ({ itemKey, answer, timeMs, at })),
+    attempts: d.attempts.map(({ itemKey, answer, timeMs, at, grade }) => ({ itemKey, answer, timeMs, at, ...(grade ? { grade } : {}) })),
     submissions: d.submissions.map(({ problemKey, lang, code, results, at }) => ({ problemKey, lang, code, results, at })),
     hints: d.hints,
     checkpoints: Object.entries(d.checkpoints).map(([key, c]) => {

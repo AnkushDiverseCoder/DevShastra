@@ -51,8 +51,17 @@ public class MeController {
 
     public record State(Profile profile, Map<String, String> progress, List<String> bookmarks, List<String> noteKeys,
             Map<String, ItemStat> items, int openMistakes, Map<String, LearnerStore.ProblemStat> problems,
-            Map<String, LearnerStore.CheckpointStat> checkpoints) {
+            Map<String, LearnerStore.CheckpointStat> checkpoints, int revisionDue) {
     }
+
+    public record RevisionCard(String itemKey, int intervalDays, int reps, Instant dueAt, int lastQuality,
+            ItemWithLocation item) {
+    }
+
+    public record Revision(int due, int total, Instant nextDueAt, List<RevisionCard> cards) {
+    }
+
+    static final int REVISION_BATCH = 50;
 
     public record CheckpointRequest(String track, String level, JsonNode answers, Integer timeMs) {
     }
@@ -113,7 +122,24 @@ public class MeController {
         learners.itemStats(id).forEach((k, v) -> items.put(k, new ItemStat(v[0], v[1] == 1)));
         return new State(profile(id), learners.progress(id), learners.bookmarks(id),
                 learners.notes(id).stream().map(NoteRow::lessonKey).toList(), items, learners.openMistakeCount(id),
-                learners.problemStats(id), learners.checkpointStats(id));
+                learners.problemStats(id), learners.checkpointStats(id), learners.revisionCounts(id, Instant.now()).due());
+    }
+
+    // ---- Revision ----
+
+    /** Cards due now (up to 50, oldest first), with their items. Cards whose item no longer exists are left out. */
+    @GetMapping("/revision")
+    Revision revision(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id) {
+        Instant now = Instant.now();
+        List<LearnerStore.CardRow> rows = learners.dueCards(id, now, REVISION_BATCH);
+        Map<String, ItemWithLocation> items = new HashMap<>();
+        tracks.findItems(rows.stream().map(LearnerStore.CardRow::itemKey).toList()).forEach(i -> items.put(i.item().id(), i));
+        List<RevisionCard> cards = rows.stream().filter(r -> items.containsKey(r.itemKey()))
+                .map(r -> new RevisionCard(r.itemKey(), r.intervalDays(), r.reps(), r.dueAt(), r.lastQuality(),
+                        items.get(r.itemKey())))
+                .toList();
+        LearnerStore.RevisionCounts c = learners.revisionCounts(id, now);
+        return new Revision(c.due(), c.total(), c.nextDueAt(), cards);
     }
 
     // ---- Checkpoints ----
@@ -244,8 +270,11 @@ public class MeController {
         tracks.itemLocation(key).ifPresent(loc -> checkpoints.requireUnlocked(id, loc[0], loc[1]));
         JsonNode answer = body.get("answer");
         boolean correct = Grading.isCorrect(item, answer);
+        Integer grade = flashcardGrade(item, correct, body.get("grade"));
+        Instant now = Instant.now();
         learners.recordAttempt(id, key, correct, json.writeValueAsString(answer), timeMs(body.get("timeMs")),
-                Instant.now(), item.mistakeTopic());
+                now, item.mistakeTopic());
+        learners.review(id, key, Srs.quality(correct, grade), item.itemType() == ItemType.FLASHCARD || !correct, now);
         return new AttemptResult(correct, key);
     }
 
@@ -347,6 +376,8 @@ public class MeController {
             }
             List<JsonNode> sorted = new ArrayList<>();
             attempts.forEach(sorted::add);
+            // Oldest first: revision cards replay the answers in the order they were given (ISO-8601 sorts as text).
+            sorted.sort(java.util.Comparator.comparing((JsonNode a) -> a.path("at").asString("")));
             for (JsonNode a : sorted) {
                 PracticeItem item = tracks.findItem(a.path("itemKey").asString("")).orElse(null);
                 Instant at = parseInstant(a.path("at").asString(""));
@@ -361,8 +392,16 @@ public class MeController {
                     counts[4]++;
                     continue;
                 }
+                Integer grade;
+                try {
+                    grade = flashcardGrade(item, correct, a.get("grade"));
+                } catch (ApiExceptions.BadRequest ex) {
+                    grade = null;
+                }
                 learners.recordAttempt(id, item.id(), correct, json.writeValueAsString(a.get("answer")),
                         timeMs(a.get("timeMs")), at, item.mistakeTopic());
+                learners.review(id, item.id(), Srs.quality(correct, grade),
+                        item.itemType() == ItemType.FLASHCARD || !correct, at);
                 counts[3]++;
             }
             for (JsonNode sub : submissions) {
@@ -423,6 +462,8 @@ public class MeController {
         out.put("attempts", attempts);
         out.put("problems", learners.problemStats(id));
         out.put("submissions", learners.submissions(id, 100_000));
+        out.put("checkpoints", learners.checkpointStats(id));
+        out.put("revisionCards", learners.dueCards(id, Instant.parse("9999-12-31T00:00:00Z"), 100_000));
         return ResponseEntity.ok().header(HttpHeaders.CONTENT_DISPOSITION,
                 ContentDisposition.attachment().filename("devshastra-progress.json").build().toString()).body(out);
     }
@@ -484,6 +525,21 @@ public class MeController {
             throw ApiExceptions.notFound("Lesson");
         }
         return key;
+    }
+
+    /**
+     * A flashcard may carry the learner's SM-2 grade (1 to 5) from the revision page. It must agree with
+     * "knew": 3 or more means known. Other item types take no grade.
+     */
+    static Integer flashcardGrade(PracticeItem item, boolean correct, JsonNode grade) {
+        if (grade == null || grade.isNull() || grade.isMissingNode()) {
+            return null;
+        }
+        if (item.itemType() != ItemType.FLASHCARD || !grade.isInt() || grade.intValue() < 1 || grade.intValue() > 5
+                || (grade.intValue() >= 3) != correct) {
+            throw new ApiExceptions.BadRequest("grade is 1 to 5, for flashcards only, and 3 or more means you knew it.");
+        }
+        return grade.intValue();
     }
 
     private static Integer timeMs(JsonNode n) {

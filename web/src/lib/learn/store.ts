@@ -23,6 +23,7 @@ import type {
   CheckpointStat,
   CheckpointView,
   ItemStat,
+  Revision,
   ItemWithLocation,
   LessonStatus,
   Mistake,
@@ -55,6 +56,8 @@ export type LearnSnapshot = {
   problems: Record<string, ProblemStat>;
   /** Keyed "track/level". */
   checkpoints: Record<string, CheckpointStat>;
+  /** Revision cards due now. */
+  revisionDue: number;
   notice: string | null;
 };
 
@@ -68,6 +71,7 @@ const LOADING: LearnSnapshot = {
   openMistakes: 0,
   problems: {},
   checkpoints: {},
+  revisionDue: 0,
   notice: null,
 };
 
@@ -96,6 +100,7 @@ function fromGuest(d: GuestData, notice: string | null = null): LearnSnapshot {
     openMistakes: Object.values(d.mistakes).filter((m) => !m.resolved).length,
     problems: guestProblemStats(d),
     checkpoints: Object.fromEntries(Object.entries(d.checkpoints).map(([k, { best, passed, tries, lastAt }]) => [k, { best, passed, tries, lastAt }])),
+    revisionDue: guestDue(d, new Date()).length,
     notice,
   };
 }
@@ -111,6 +116,7 @@ function fromServer(s: ServerState, notice: string | null = null): LearnSnapshot
     openMistakes: s.openMistakes,
     problems: s.problems ?? {},
     checkpoints: s.checkpoints ?? {},
+    revisionDue: s.revisionDue ?? 0,
     notice,
   };
 }
@@ -238,12 +244,12 @@ export async function listNotes(): Promise<Note[]> {
  * Grades in the browser for instant feedback. Signed in: the server grades again and its verdict wins.
  * If the server cannot be reached, the attempt is kept on this device and merged on the next visit.
  */
-export async function recordAttempt(item: PracticeItem, answer: Answer, timeMs: number): Promise<boolean> {
+export async function recordAttempt(item: PracticeItem, answer: Answer, timeMs: number, grade?: number): Promise<boolean> {
   const local = isCorrect(item, answer);
   const at = new Date().toISOString();
   if (snapshot.mode === "signed-in") {
     try {
-      const r = await learnApi<{ correct: boolean }>("/me/attempts", { json: { itemKey: item.id, answer, timeMs } });
+      const r = await learnApi<{ correct: boolean }>("/me/attempts", { json: { itemKey: item.id, answer, timeMs, ...(grade ? { grade } : {}) } });
       const prev = snapshot.items[item.id];
       const wasOpen = prev !== undefined && !prev.lastCorrect;
       emit({
@@ -257,10 +263,49 @@ export async function recordAttempt(item: PracticeItem, answer: Answer, timeMs: 
       // Offline: fall through and keep it on this device.
     }
   }
-  const d = addGuestAttempt(readGuest(), { itemKey: item.id, answer, correct: local, timeMs, at, topic: mistakeTopic(item) });
+  const d = addGuestAttempt(
+    readGuest(),
+    { itemKey: item.id, answer, correct: local, timeMs, at, topic: mistakeTopic(item), ...(grade ? { grade } : {}) },
+    item.type === "flashcard",
+  );
   writeGuest(d);
   if (snapshot.mode !== "signed-in") emit(fromGuest(d));
   return local;
+}
+
+// ---- Revision (SM-2) ----
+
+function guestDue(d: GuestData, now: Date): string[] {
+  return Object.entries(d.srs)
+    .filter(([, c]) => new Date(c.dueAt) <= now)
+    .sort(([ka, a], [kb, b]) => a.dueAt.localeCompare(b.dueAt) || ka.localeCompare(kb))
+    .map(([k]) => k);
+}
+
+/** Cards due now, oldest first (at most 50), with their items. */
+export async function loadRevision(): Promise<Revision> {
+  if (snapshot.mode === "signed-in") {
+    const r = await learnApi<Revision>("/me/revision");
+    if (r.due !== snapshot.revisionDue) emit({ ...snapshot, revisionDue: r.due });
+    return r;
+  }
+  const d = readGuest();
+  const now = new Date();
+  const due = guestDue(d, now);
+  const later = Object.values(d.srs).map((c) => c.dueAt).filter((t) => new Date(t) > now).sort();
+  const keys = due.slice(0, 50);
+  const items = keys.length ? await learnApi<ItemWithLocation[]>(`/practice/items?keys=${keys.map(encodeURIComponent).join(",")}`) : [];
+  const byKey = new Map(items.map((i) => [i.item.id, i]));
+  return {
+    due: due.length,
+    total: Object.keys(d.srs).length,
+    nextDueAt: later[0] ?? null,
+    cards: keys.flatMap((k) => {
+      const c = d.srs[k];
+      const item = byKey.get(k);
+      return item ? [{ itemKey: k, intervalDays: c.interval, reps: c.reps, dueAt: c.dueAt, lastQuality: 0, item }] : [];
+    }),
+  };
 }
 
 export async function listMistakes(includeResolved = false): Promise<Mistake[]> {

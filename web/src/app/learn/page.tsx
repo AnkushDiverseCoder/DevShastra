@@ -3,7 +3,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { Suspense } from "react";
 
-import { LessonsRing } from "@/components/learn/LearnProgress";
+import { LessonsRing, RevisionDue } from "@/components/learn/LearnProgress";
 import { NoticeBar } from "@/components/learn/NoticeBar";
 import { SectionIcon } from "@/components/SectionIcon";
 import { Skeleton } from "@/components/Skeleton";
@@ -48,6 +48,7 @@ async function LearnView() {
       </StatStrip>
       <div className="container-ds page-body">
         <NoticeBar />
+        <RevisionDue />
         <ul className="section-grid stagger">
           {tracks.map((t) => (
             <li key={t.slug}>

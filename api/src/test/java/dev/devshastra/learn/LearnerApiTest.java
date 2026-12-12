@@ -183,6 +183,35 @@ class LearnerApiTest {
     }
 
     @Test
+    void failedItemsAndFlashcardsReturnInRevision() throws Exception {
+        // A right first answer makes no card; a wrong one does, due a day later.
+        mvc.perform(signedIn(post("/api/me/attempts")).content("{\"itemKey\":\"t-blank\",\"answer\":{\"blanks\":[\"HAVING\"]}}"))
+                .andExpect(jsonPath("$.correct").value(true));
+        mvc.perform(signedIn(post("/api/me/attempts")).content("{\"itemKey\":\"t-mcq\",\"answer\":{\"choice\":0}}"))
+                .andExpect(jsonPath("$.correct").value(false));
+        mvc.perform(get("/api/me/revision").cookie(session)).andExpect(jsonPath("$.due").value(0))
+                .andExpect(jsonPath("$.total").value(1)).andExpect(jsonPath("$.nextDueAt").exists());
+
+        // A day later it is due, with its item.
+        jdbc.sql("update srs_card set due_at = now() - interval '1 minute' where learner_id = :id").param("id", learnerId).update();
+        mvc.perform(get("/api/me/revision").cookie(session)).andExpect(jsonPath("$.due").value(1))
+                .andExpect(jsonPath("$.cards[0].itemKey").value("t-mcq"))
+                .andExpect(jsonPath("$.cards[0].item.setTitle").value("Warm-up"));
+        mvc.perform(get("/api/me").cookie(session)).andExpect(jsonPath("$.revisionDue").value(1));
+
+        // Answering it right moves it on (reps 1, 1 day); wrong again resets it.
+        mvc.perform(signedIn(post("/api/me/attempts")).content("{\"itemKey\":\"t-mcq\",\"answer\":{\"choice\":1}}"));
+        Integer interval = jdbc.sql("select interval_days from srs_card where learner_id = :id and item_key = 't-mcq'")
+                .param("id", learnerId).query(Integer.class).single();
+        org.assertj.core.api.Assertions.assertThat(interval).isEqualTo(1);
+        mvc.perform(get("/api/me/revision").cookie(session)).andExpect(jsonPath("$.due").value(0));
+
+        // A grade must agree with "knew" and is for flashcards only.
+        mvc.perform(signedIn(post("/api/me/attempts")).content("{\"itemKey\":\"t-mcq\",\"answer\":{\"choice\":1},\"grade\":5}"))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
     void gradesAttemptsOnTheServerAndKeepsAMistakeNotebook() throws Exception {
         // The client claims nothing about correctness; the server grades.
         mvc.perform(signedIn(post("/api/me/attempts")).content("{\"itemKey\":\"t-mcq\",\"answer\":{\"choice\":0},\"timeMs\":2500}"))
