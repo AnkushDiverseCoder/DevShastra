@@ -28,6 +28,12 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
   - Unsafe methods on `/api/me/**` and `/api/auth/**` must carry an `Origin` matching `SITE_URL`, which protects them from CSRF.
 - **Learner data references content by key strings** (`track/level/lesson`, item ids), never by foreign key. Re-importing content therefore never deletes progress.
 - **Guests** keep progress in `localStorage` (`devshastra:learn:v1`). `GET /api/me` answers 204 for a guest (every other `/api/me/**` call answers 401). On first sign-in the guest data is merged with `POST /api/me/merge`, which re-grades every attempt.
+- **Learning loop** (Phase 4):
+  - **Checkpoints:** `<level>/checkpoint.yaml` is graded on the server (`Checkpoints.java`, pass mark from `tracks.yaml`). A signed-in learner can't open a level until the nearest earlier checkpoint, or a later one, is passed (403 "Level locked"). Guests are never gated. The rule is in `shared/gate-vectors.json`.
+  - **Revision:** SM-2 (`Srs.java`, `web/src/lib/learn/srs.ts`, `shared/srs-vectors.json`). A wrong answer or a flashcard creates a card in `srs_card`; every later attempt updates it. `/learn/revision` shows what is due.
+  - **Study plan:** generated in the browser (`plan.ts`), stored as JSON by `PUT /api/me/plan`. `/learn/plan`; "Today" shows on `/learn` and `/me`.
+  - **Dashboard:** `GET /api/me/stats?tz=` returns activity per day and accuracy per topic. Streaks, heat-map, mastery and readiness are computed in the browser (`stats.ts`); readiness weights come from `content/targets.yaml`.
+- **IAM evaluator:** `IamPolicy.java` and `web/src/lib/learn/iam.ts` decide one IAM user's request in one account (explicit deny, SCPs, resource policy, identity policy plus boundary), checked by `shared/iam-vectors.json`. A practice item with an `iam:` scenario must be an mcq with options `[Allowed, Denied]`; the loader rejects an answer the evaluator disagrees with. `/learn/iam-evaluator` is the playground.
 
 ## Folders
 
@@ -38,11 +44,12 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
 | `web/src/app/learn/` | Portal pages. `web/src/app/me/` is the learner dashboard, `web/src/app/signin/` the sign-in page |
 | `web/src/lib/learn/` | Client stores (guest + server), grading (mirrors `Grading.java`), API calls |
 | `content/<section>/NN-topic/` | Library topics: `meta.yaml`, `lesson.mdx`, `questions.yaml`, `cheatsheet.mdx` |
-| `content/tracks.yaml`, `content/tracks/<track>/` | Portal tracks: `track.yaml`, then `<level>/lessons/NN-slug.mdx`, `<level>/practice/NN-slug.yaml`, `<level>/mistakes.mdx`, `<level>/problems/NN-slug/` (`problem.yaml`, `tests/`, `solutions/`) |
+| `content/tracks.yaml`, `content/tracks/<track>/` | Portal tracks: `track.yaml`, then `<level>/lessons/NN-slug.mdx`, `<level>/practice/NN-slug.yaml`, `<level>/mistakes.mdx`, `<level>/checkpoint.yaml`, `<level>/problems/NN-slug/` (`problem.yaml`, `tests/`, `solutions/`) |
+| `content/targets.yaml` | Readiness targets: weighted tracks up to a level |
 | `scripts/verify-solutions.mjs` | Runs every reference solution on every test: Java, Python, JS, C++ for code; PGlite and psql for SQL; JS and CPython against the mock for REST |
 | `web/src/lib/git/` | Git pages: `cheatsheet.ts` (`/git`), and for `/git/visualizer` the pure engine `engine.ts`, graph `layout.ts`, lessons `scenarios.ts` |
 | `scripts/verify-git-cheatsheet.mjs` | Checks every cheat sheet flag against `man git-<cmd>` / `gh … --help`, and every link by title |
-| `shared/grading-vectors.json` | Test cases that both the Java and the TypeScript grader must pass |
+| `shared/*-vectors.json` | Cases that both the Java and the TypeScript code must pass: grading, gate, SM-2, IAM |
 
 ## Commands
 
@@ -72,6 +79,7 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
   - `output_prediction` answers are compared after trimming trailing spaces and blank edge lines. For SQL, ask for one value per line.
   - Lesson slugs `practice` and `mistakes` are reserved.
 - **English track:** grammar and writing facts cite Purdue OWL, the Microsoft Style Guide or Digital.gov; exam formats cite the official notice PDF; each vocabulary card links to its Oxford Learner's Dictionaries entry, checked for headword and part of speech. Cambridge, Merriam-Webster, Collins and British Council block scripts (403), and the RBI and UPSC PDFs sit behind bot checks, so don't cite what you couldn't read.
+- **Cloud track:** facts cite docs.aws.amazon.com (or aws.amazon.com for the cloud models and shared responsibility). Every docs page has a Markdown copy at the same URL with `.md` instead of `.html`: read that, and check a link by its `# ` title and `<a name>` anchor.
 - **SQL and REST problems:** SQL facts are run on psql first. A SQL test `.in` builds its own tables; `sql.mode` is `query` or `script` (`check.sql` reads the result). A REST fixture is JSON: `collections`, `page_size` (3), `children` (`"parent/child": key`), `unlisted`, `faults` (`[{path, status: […]}]`), `empty_last_page`, `max_requests` (2000). Make traps real: pagination, retries and caching must each fail some test when skipped.
 - **Problems:** original statements, stdin → stdout, exactly 3 hints (nudge → almost the answer), at least 5 tests including edge cases and large ones that make a slow solution time out, and reference solutions: Java, Python, JavaScript and C++ for code problems (standard headers only, no `bits/stdc++.h`), `solution.sql` for SQL, `solution.js` and `solution.py` for REST. Run `npm run solutions:verify` before committing.
 - **Original work only:** never copy problem statements or solutions from other platforms.

@@ -1,6 +1,6 @@
 # DevShastra Learning Portal — Phase 0 Plan
 
-**Status:** approved 11 Dec 2026. Phase 1 built 11 Dec 2026 (passkey and Google sign-in still to be tried by hand in a browser). Phase 2 built 11 Dec 2026 (3 DSA Basic problems). Phase 3 built 12 Dec 2026 (SQL on PGlite, Database Intermediate, REST sandbox, Java/C++ local runner, submit limits). Phase 4 next.
+**Status:** approved 11 Dec 2026. Phase 1 built 11 Dec 2026 (passkey and Google sign-in still to be tried by hand in a browser). Phase 2 built 11 Dec 2026 (3 DSA Basic problems). Phase 3 built 12 Dec 2026 (SQL on PGlite, Database Intermediate, REST sandbox, Java/C++ local runner, submit limits). Phase 4 built 13 Dec 2026 (checkpoints and the gate, SM-2 revision, study plan, dashboard, Cloud Basic and Intermediate, IAM evaluator). Phase 5 next.
 **What it is:** a practice and progress layer on top of the DevShastra library. Learners can follow tracks from Basic to Interview-ready, practise every day, get instant feedback and take timed mock tests.
 
 ---
@@ -233,10 +233,12 @@ Topic work (Java Core 5→) alternates with phases.
 
 **Phase 3 as built (differences from the plan):** the REST sandbox runs in the browser, not at `/api/sandbox/*`. One mock engine (`web/public/runner/rest-mock.mjs`) serves `fetch` in the JS worker and a `requests` stand-in in Pyodide, and the same engine runs in `verify-solutions`. No user code and no learner requests reach the server; the API still grades the output hashes. Rate limits are a small in-memory limiter, not Bucket4j.
 
-| **4 — Learning loop** | Checkpoint gating (hard, for signed-in learners); daily plan generator (hours/day, tracks, target date → editable day-by-day plan, "today" on home); SM-2 revision queue from flashcards and mistakes; dashboard (mastery heat-map, streaks, time, accuracy by topic, weak topics, readiness per target). Cloud training Basic + Intermediate, including the IAM policy evaluator. | Follow a generated plan for a week; failed items return in revision. |
+| **4 — Learning loop** (built) | Checkpoint gating (hard, for signed-in learners); daily plan generator (hours/day, tracks, target date → editable day-by-day plan, "today" on home); SM-2 revision queue from flashcards and mistakes; dashboard (mastery heat-map, streaks, time, accuracy by topic, weak topics, readiness per target). Cloud training Basic + Intermediate, including the IAM policy evaluator. | Follow a generated plan for a week; failed items return in revision. |
 | **5 — Tests** | Mock-test composer (coding, SQL, MCQ, aptitude); global and section timers; auto-submit; negative marking; post-test review with solutions and time per question; speed engine with seconds-per-question vs target by topic; aptitude and verbal items; the banking exam pack. | Take a full timed mock and review it. |
 | **6 — Ship** | `/seed` importer with a "could not convert" report; admin area (preview, run validator, import/export content and progress); PWA (cached lessons and MCQ sets); accessibility audit; performance pass (mid-range phone); security review; deployment guide update; JSON/CSV progress export; account deletion. | Import your seed files; install the PWA; pass the audit. |
 | **7 — Server judge (optional, later)** | Piston or Judge0 on its own host with strict CPU, memory, time, network and filesystem limits; `PistonRunner`; Java and C++ run on the site; Java/C++ coding sections in mocks. Only when you decide on a host. | Run and submit Java and C++ on the site. |
+
+**Phase 4 as built (differences from the plan):** the plan generator runs in the browser and the API only stores the plan as JSON. Streaks, the heat-map, mastery and readiness are computed in the browser from `/api/me/stats` and the targets in `content/targets.yaml`. The IAM evaluator models one IAM user in one account (no roles, sessions, RCPs or cross-account requests) and rejects what it does not model.
 
 **Seed content I write** (marked `needs-human-review` until you check it; all problems original):
 - a skeleton for each of the 14 tracks;

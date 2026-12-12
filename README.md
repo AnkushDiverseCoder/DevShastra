@@ -122,6 +122,12 @@ A problem's `kind` is `code` (the default), `sql` or `rest`:
 
 The English track (`english`) teaches how grammar works, passage reading and critical reasoning, and descriptive writing for bank and government exams and the workplace, with 500 vocabulary flashcards (daily, exam, corporate). Its sources are Purdue OWL, the Microsoft Style Guide, Digital.gov and the official SBI and IBPS notices; every word links to its Oxford Learner's Dictionaries entry.
 
+A level may have a `checkpoint.yaml` (title, summary, minutes, 5 to 40 items, no flashcards). Signed-in learners must pass it to open the next level. `content/targets.yaml` lists readiness targets (weighted tracks up to a level) for the dashboard.
+
+Wrong answers and flashcards go into an SM-2 revision queue (`/learn/revision`). `/learn/plan` builds a day-by-day study plan from hours per day, tracks and a target date. `/me` shows activity, streaks, mastery, readiness and weak topics.
+
+Cloud Training (`cloud`) covers AWS Basic and Intermediate from the AWS docs. A practice item can carry an `iam:` scenario (a request plus identity policies, and optionally a permissions boundary, SCPs and a resource policy); the loader checks its answer with the IAM evaluator, which learners can also use at `/learn/iam-evaluator`.
+
 Tracks are re-read from `content/` every time the API starts. Run `npm run content:validate` to check them.
 
 The Git and GitHub pages are code, not content. `/git` is a searchable cheat sheet (`web/src/lib/git/cheatsheet.ts`): about 200 commands in groups, recipes and `.gitignore` patterns, each linked to git-scm.com, the GitHub CLI manual or GitHub Docs. `/git/visualizer` is a sandbox: a pure Git model in the browser (`web/src/lib/git/engine.ts`) draws your repository and GitHub side by side, with the three file areas and 11 guided lessons (`scenarios.ts`, deep link `?lesson=<slug>`). Its messages follow real Git output. `npm run git:verify` checks every flag against the installed `git` and `gh` manuals and every link by page title.
