@@ -6,6 +6,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import jakarta.servlet.http.HttpServletRequest;
+
 import org.springframework.http.CacheControl;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
@@ -36,9 +38,11 @@ import dev.devshastra.learn.TrackDtos.TrackSummary;
 public class TrackController {
 
     private final TrackStore store;
+    private final SubmitRateLimiter submitLimiter;
 
-    public TrackController(TrackStore store) {
+    public TrackController(TrackStore store, SubmitRateLimiter submitLimiter) {
         this.store = store;
+        this.submitLimiter = submitLimiter;
     }
 
     @GetMapping("/tracks")
@@ -85,7 +89,8 @@ public class TrackController {
     /** Grades a guest's run. Nothing is stored; signed-in learners use POST /api/me/submissions. */
     @PostMapping("/tracks/{track}/{level}/problems/{slug}/check")
     ProblemGrading.Result check(@PathVariable String track, @PathVariable String level, @PathVariable String slug,
-            @RequestBody CheckRequest body) {
+            @RequestBody CheckRequest body, HttpServletRequest http) {
+        submitLimiter.acquire("ip:" + http.getRemoteAddr());
         Problem p = store.getProblem(track, level, slug);
         return ProblemGrading.grade(store.testsWithExpected(p.key()), body.results());
     }

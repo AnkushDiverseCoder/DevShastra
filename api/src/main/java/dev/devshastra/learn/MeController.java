@@ -79,15 +79,17 @@ public class MeController {
     private final LearnerSessions sessions;
     private final TransactionTemplate tx;
     private final JsonMapper json;
+    private final SubmitRateLimiter submitLimiter;
 
     public MeController(LearnerStore learners, TrackStore tracks, PasskeyService passkeys, LearnerSessions sessions,
-            TransactionTemplate tx, JsonMapper json) {
+            TransactionTemplate tx, JsonMapper json, SubmitRateLimiter submitLimiter) {
         this.learners = learners;
         this.tracks = tracks;
         this.passkeys = passkeys;
         this.sessions = sessions;
         this.tx = tx;
         this.json = json;
+        this.submitLimiter = submitLimiter;
     }
 
     // ---- Profile ----
@@ -107,6 +109,7 @@ public class MeController {
     @PostMapping("/submissions")
     ProblemGrading.Result submit(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id,
             @RequestBody SubmissionRequest body) {
+        submitLimiter.acquire("learner:" + id);
         Problem problem = tracks.findProblem(body.problemKey() == null ? "" : body.problemKey())
                 .orElseThrow(() -> ApiExceptions.notFound("Problem"));
         String code = checkCode(problem, body.lang(), body.code());
@@ -249,6 +252,7 @@ public class MeController {
      */
     @PostMapping("/merge")
     MergeResult merge(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id, @RequestBody JsonNode body) {
+        submitLimiter.acquire("learner:" + id); // a merge re-grades and stores up to MAX_MERGE_SUBMISSIONS
         JsonNode attempts = body.path("attempts");
         if (attempts.isArray() && attempts.size() > MAX_MERGE_ATTEMPTS) {
             throw new ApiExceptions.BadRequest("At most " + MAX_MERGE_ATTEMPTS + " attempts can be merged.");
