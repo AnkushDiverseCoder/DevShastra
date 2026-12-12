@@ -135,6 +135,11 @@ public class TrackController {
         return checkpoints.grade(track, level, body.get("answers"));
     }
 
+    @GetMapping("/learn/targets")
+    List<TrackStore.TargetView> targets() {
+        return store.targets();
+    }
+
     @GetMapping("/learn/index")
     List<IndexEntry> index() {
         return store.index();

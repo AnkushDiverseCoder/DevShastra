@@ -2,6 +2,7 @@ import "server-only";
 
 import { cacheLife, cacheTag } from "next/cache";
 
+import type { Target } from "./stats";
 import type { CheckpointView, IndexEntry, LessonDetail, MistakesPage, PracticeSetDetail, Problem, TrackDetail, TrackSummary } from "./types";
 
 /**
@@ -69,6 +70,13 @@ export async function getMistakesPage(track: string, level: string) {
   cacheLife("max");
   cacheTag("content", "learn");
   return get<MistakesPage>(`/api/tracks/${e(track)}/${e(level)}/mistakes`);
+}
+
+export async function getTargets() {
+  "use cache";
+  cacheLife("max");
+  cacheTag("content", "learn");
+  return (await get<Target[]>("/api/learn/targets")) ?? [];
 }
 
 export async function getLearnIndex() {

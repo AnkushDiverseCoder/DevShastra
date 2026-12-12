@@ -27,6 +27,8 @@ import dev.devshastra.learn.TrackBundle.LessonData;
 import dev.devshastra.learn.TrackBundle.LevelData;
 import dev.devshastra.learn.TrackBundle.ProblemData;
 import dev.devshastra.learn.TrackBundle.SetData;
+import dev.devshastra.learn.TrackBundle.TargetData;
+import dev.devshastra.learn.TrackBundle.TargetTrack;
 import dev.devshastra.learn.TrackBundle.TrackData;
 import tools.jackson.core.JacksonException;
 import tools.jackson.core.type.TypeReference;
@@ -163,6 +165,61 @@ public class TrackLoader {
         }
         checkPrerequisites(tracks, errors);
         return tracks;
+    }
+
+    record TargetFile(String slug, String title, String summary, List<TargetTrackFile> tracks) {
+    }
+
+    record TargetTrackFile(String track, String upTo, Integer weight) {
+    }
+
+    /** Reads content/targets.yaml (optional). Every track it names must exist. */
+    public List<TargetData> loadTargets(Path root, List<TrackData> tracks, List<String> errors) {
+        Path file = root.resolve("targets.yaml");
+        if (!Files.exists(file)) {
+            return List.of();
+        }
+        List<TargetFile> files = readYaml(file, new TypeReference<>() { }, errors);
+        if (files == null) {
+            return List.of();
+        }
+        Set<String> known = new HashSet<>();
+        tracks.forEach(t -> known.add(t.slug()));
+        Set<String> slugs = new HashSet<>();
+        List<TargetData> out = new ArrayList<>();
+        for (TargetFile t : files) {
+            String where = "targets.yaml › " + t.slug();
+            if (!Slugs.isSlug(t.slug()) || !slugs.add(t.slug())) {
+                errors.add(where + ": slug must be unique lowercase words joined by hyphens");
+                continue;
+            }
+            if (blank(t.title())) {
+                errors.add(where + ": title is required");
+            }
+            if (t.tracks() == null || t.tracks().isEmpty()) {
+                errors.add(where + ": list at least one track");
+                continue;
+            }
+            List<TargetTrack> list = new ArrayList<>();
+            Set<String> seen = new HashSet<>();
+            for (TargetTrackFile w : t.tracks()) {
+                String at = where + " › " + w.track();
+                Level upTo = w.upTo() == null ? null : Level.parse(w.upTo()).orElse(null);
+                if (!known.contains(w.track())) {
+                    errors.add(at + ": no such track");
+                } else if (!seen.add(w.track())) {
+                    errors.add(at + ": track listed twice");
+                } else if (upTo == null) {
+                    errors.add(at + ": upTo must be basic, intermediate, advanced or interview");
+                } else if (w.weight() == null || w.weight() < 1 || w.weight() > 5) {
+                    errors.add(at + ": weight must be 1 to 5");
+                } else {
+                    list.add(new TargetTrack(w.track(), upTo, w.weight()));
+                }
+            }
+            out.add(new TargetData(t.slug(), out.size() + 1, t.title(), t.summary() == null ? "" : t.summary().strip(), list));
+        }
+        return out;
     }
 
     private TrackData loadTrack(Path dir, TrackFile t, int position, int passMark, Set<String> topicKeys,

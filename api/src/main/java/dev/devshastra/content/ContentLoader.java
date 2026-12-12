@@ -106,6 +106,7 @@ public class ContentLoader {
         Set<String> topicKeys = new HashSet<>();
         sections.forEach(s -> s.topics().forEach(t -> topicKeys.add(s.slug() + "/" + t.slug())));
         List<TrackData> tracks = trackLoader.load(root, topicKeys, errors);
+        trackLoader.loadTargets(root, tracks, errors); // validated here; TrackSync stores them
 
         if (!errors.isEmpty()) {
             throw new ContentValidationException(errors);

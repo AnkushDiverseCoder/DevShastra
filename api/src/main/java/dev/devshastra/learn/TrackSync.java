@@ -59,11 +59,15 @@ public class TrackSync implements ApplicationRunner {
                 .query(String.class).list());
         List<String> errors = new ArrayList<>();
         var tracks = loader.load(contentDir, topicKeys, errors);
+        var targets = loader.loadTargets(contentDir, tracks, errors);
         if (!errors.isEmpty()) {
             log.error("Track content is invalid; keeping the stored tracks:\n  - {}", String.join("\n  - ", errors));
             return -1;
         }
-        tx.executeWithoutResult(s -> store.replaceAll(tracks));
+        tx.executeWithoutResult(s -> {
+            store.replaceAll(tracks);
+            store.replaceTargets(targets);
+        });
         events.publishEvent(new ContentChanged(Set.of("learn"), Set.of("/learn")));
         log.info("Synced {} portal tracks from {}", tracks.size(), contentDir.toAbsolutePath());
         return tracks.size();

@@ -183,6 +183,26 @@ class LearnerApiTest {
     }
 
     @Test
+    void statsCountActivityPerDayAndAccuracyByTopic() throws Exception {
+        mvc.perform(signedIn(post("/api/me/attempts")).content("{\"itemKey\":\"t-mcq\",\"answer\":{\"choice\":0},\"timeMs\":4000}"));
+        mvc.perform(signedIn(post("/api/me/attempts")).content("{\"itemKey\":\"t-mcq\",\"answer\":{\"choice\":1},\"timeMs\":2000}"));
+        // 23:30 UTC yesterday and 00:30 UTC today: two days in UTC, one day (05:00 and 06:00) in Kolkata (UTC+5:30).
+        String midnight = "(date_trunc('day', now() at time zone 'UTC') at time zone 'UTC')";
+        jdbc.sql("update attempt set created_at = " + midnight + " - interval '30 minutes' where learner_id = :id and time_ms = 2000")
+                .param("id", learnerId).update();
+        jdbc.sql("update attempt set created_at = " + midnight + " + interval '30 minutes' where learner_id = :id and time_ms = 4000")
+                .param("id", learnerId).update();
+        mvc.perform(get("/api/me/stats?tz=UTC").cookie(session)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.days.length()").value(2))
+                .andExpect(jsonPath("$.topics[0].tries").value(2)).andExpect(jsonPath("$.topics[0].right").value(1));
+        mvc.perform(get("/api/me/stats?tz=Asia/Kolkata").cookie(session))
+                .andExpect(jsonPath("$.timeZone").value("Asia/Kolkata"))
+                .andExpect(jsonPath("$.days.length()").value(1))
+                .andExpect(jsonPath("$.days[0].attempts").value(2)).andExpect(jsonPath("$.days[0].seconds").value(6));
+        mvc.perform(get("/api/me/stats?tz=Mars/Base").cookie(session)).andExpect(status().isBadRequest());
+    }
+
+    @Test
     void studyPlansAreStoredAsGiven() throws Exception {
         mvc.perform(get("/api/me/plan").cookie(session)).andExpect(status().isNoContent());
         String plan = "{\"version\":1,\"createdAt\":\"2026-12-12T10:00:00Z\",\"settings\":{\"tracks\":[\"test\"],\"minutesPerDay\":60,"

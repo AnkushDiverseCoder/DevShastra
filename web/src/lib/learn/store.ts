@@ -5,6 +5,7 @@ import { useSyncExternalStore } from "react";
 import { learnApi, LearnApiError } from "./client";
 import { isCorrect, mistakeTopic } from "./grading";
 import { isPlan, type PlanTask, type StudyPlan } from "./plan";
+import { guestStats, type Stats } from "./stats";
 import {
   addGuestAttempt,
   addGuestCheckpoint,
@@ -272,6 +273,16 @@ export async function recordAttempt(item: PracticeItem, answer: Answer, timeMs: 
   writeGuest(d);
   if (snapshot.mode !== "signed-in") emit(fromGuest(d));
   return local;
+}
+
+// ---- Dashboard ----
+
+export async function loadStats(): Promise<Stats> {
+  if (snapshot.mode === "signed-in") {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+    return learnApi<Stats>(`/me/stats?tz=${encodeURIComponent(tz)}`);
+  }
+  return guestStats(readGuest());
 }
 
 // ---- Study plan ----

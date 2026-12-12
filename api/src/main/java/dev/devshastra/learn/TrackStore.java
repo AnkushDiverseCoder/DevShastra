@@ -312,6 +312,32 @@ public class TrackStore {
                 .list();
     }
 
+    public void replaceTargets(List<TrackBundle.TargetData> targets) {
+        jdbc.sql("delete from learn_target").update();
+        for (TrackBundle.TargetData t : targets) {
+            List<TargetTrackView> tracks = t.tracks().stream()
+                    .map(w -> new TargetTrackView(w.track(), w.upTo().id(), w.weight())).toList();
+            jdbc.sql("""
+                    insert into learn_target (slug, position, title, summary, tracks)
+                    values (:slug, :position, :title, :summary, cast(:tracks as jsonb))""")
+                    .param("slug", t.slug()).param("position", t.position()).param("title", t.title())
+                    .param("summary", t.summary()).param("tracks", json.writeValueAsString(tracks)).update();
+        }
+    }
+
+    public record TargetTrackView(String track, String upTo, int weight) {
+    }
+
+    public record TargetView(String slug, String title, String summary, List<TargetTrackView> tracks) {
+    }
+
+    public List<TargetView> targets() {
+        return jdbc.sql("select slug, title, summary, tracks::text from learn_target order by position")
+                .query((rs, n) -> new TargetView(rs.getString(1), rs.getString(2), rs.getString(3),
+                        List.of(json.readValue(rs.getString(4), TargetTrackView[].class))))
+                .list();
+    }
+
     public List<IndexEntry> index() {
         List<IndexEntry> out = new ArrayList<>();
         out.addAll(jdbc.sql("""

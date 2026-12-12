@@ -212,6 +212,34 @@ class TrackLoaderTest {
     }
 
     @Test
+    void loadsTargetsAndRejectsUnknownTracks() throws IOException {
+        validTrack();
+        write("targets.yaml", """
+                - slug: first-job
+                  title: First job
+                  tracks:
+                    - track: db
+                      upTo: intermediate
+                      weight: 3
+                - slug: broken
+                  title: Broken
+                  tracks:
+                    - track: nope
+                      upTo: basic
+                      weight: 1
+                    - track: db
+                      upTo: expert
+                      weight: 1
+                """);
+        List<String> errors = new ArrayList<>();
+        List<TrackData> tracks = loader.load(root, Set.of(), errors);
+        List<TrackBundle.TargetData> targets = loader.loadTargets(root, tracks, errors);
+        assertThat(targets.getFirst().tracks()).containsExactly(new TrackBundle.TargetTrack("db", Level.INTERMEDIATE, 3));
+        assertThat(errors).containsExactly("targets.yaml › broken › nope: no such track",
+                "targets.yaml › broken › db: upTo must be basic, intermediate, advanced or interview");
+    }
+
+    @Test
     void loadsACheckpointAndRejectsBrokenOnes() throws IOException {
         validTrack();
         StringBuilder good = new StringBuilder("title: Basic checkpoint\nminutes: 20\nitems:\n");

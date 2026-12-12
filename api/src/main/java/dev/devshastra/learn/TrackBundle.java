@@ -24,6 +24,13 @@ public final class TrackBundle {
     public record ProblemData(Problem problem, List<Problem.Test> tests, java.util.Map<String, String> solutions) {
     }
 
+    /** A readiness target: weighted tracks, each counted up to a level. */
+    public record TargetData(String slug, int position, String title, String summary, List<TargetTrack> tracks) {
+    }
+
+    public record TargetTrack(String track, Level upTo, int weight) {
+    }
+
     public record DocData(String title, String url) {
     }
 

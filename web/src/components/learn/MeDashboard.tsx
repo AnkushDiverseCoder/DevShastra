@@ -6,21 +6,27 @@ import { useEffect, useMemo, useState } from "react";
 
 import { Stat, StatStrip } from "@/components/ui";
 import { deleteAccount, exportGuest, listMistakes, listNotes, renameAccount, signOut, updateMistake, useLearn } from "@/lib/learn/store";
+import type { MasteryTrack, Target } from "@/lib/learn/stats";
 import type { IndexEntry, Mistake, Note, TrackSummary } from "@/lib/learn/types";
 
+import { ProgressPanels } from "./ProgressPanels";
 import { TodayPanel } from "./StudyPlan";
 import { NoticeBar } from "./NoticeBar";
-import { ProgressRing } from "./ProgressRing";
 
-/** The learner's dashboard: progress per track, mistake notebook, notes, bookmarks and account. */
-export function MeDashboard({ tracks, index }: { tracks: TrackSummary[]; index: IndexEntry[] }) {
+/** The learner's dashboard: today, activity, readiness, mastery, topics, mistakes, notes, bookmarks and account. */
+export function MeDashboard({
+  tracks,
+  index,
+  mastery,
+  targets,
+}: {
+  tracks: TrackSummary[];
+  index: IndexEntry[];
+  mastery: MasteryTrack[];
+  targets: Target[];
+}) {
   const s = useLearn();
   const titles = useMemo(() => new Map(index.map((e) => [e.key, e])), [index]);
-  const lessonsByTrack = useMemo(() => {
-    const m = new Map<string, string[]>();
-    for (const e of index) if (e.kind === "lesson") m.set(e.track, [...(m.get(e.track) ?? []), e.key]);
-    return m;
-  }, [index]);
 
   if (!s || s.mode === "loading") return <p className="text-muted">Loading your progress…</p>;
 
@@ -29,7 +35,6 @@ export function MeDashboard({ tracks, index }: { tracks: TrackSummary[]; index: 
   const right = Object.values(s.items).filter((i) => i.lastCorrect).length;
   const problems = Object.values(s.problems);
   const solved = problems.filter((p) => p.solved).length;
-  const started = tracks.filter((t) => (lessonsByTrack.get(t.slug) ?? []).some((k) => s.progress[k]));
 
   return (
     <>
@@ -57,36 +62,7 @@ export function MeDashboard({ tracks, index }: { tracks: TrackSummary[]; index: 
 
       <div className="container-ds page-body">
         <TodayPanel trackTitles={Object.fromEntries(tracks.map((t) => [t.slug, t.title]))} />
-        <section className="me-section" aria-labelledby="tracks-title">
-          <h2 id="tracks-title" className="section-heading">
-            Your tracks
-          </h2>
-          {started.length === 0 ? (
-            <p className="text-muted">
-              Nothing started yet. <Link href="/learn">Pick a track</Link> to begin.
-            </p>
-          ) : (
-            <ul className="section-grid">
-              {started.map((t) => {
-                const keys = lessonsByTrack.get(t.slug) ?? [];
-                const done = keys.filter((k) => s.progress[k] === "completed").length;
-                return (
-                  <li key={t.slug}>
-                    <Link href={`/learn/${t.slug}`} className="section-card">
-                      <span className="track-card-head">
-                        <span className="section-title">{t.title}</span>
-                        <ProgressRing value={done} max={keys.length} label={`${t.title} lessons completed`} />
-                      </span>
-                      <span className="section-tagline">
-                        {done} of {keys.length} lessons completed
-                      </span>
-                    </Link>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </section>
+        <ProgressPanels mastery={mastery} targets={targets} />
 
         <MistakeNotebook />
 
