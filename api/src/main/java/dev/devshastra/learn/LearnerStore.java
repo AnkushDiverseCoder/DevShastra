@@ -1,5 +1,6 @@
 package dev.devshastra.learn;
 
+import java.sql.ResultSet;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.LinkedHashMap;
@@ -238,6 +239,47 @@ public class LearnerStore {
     public int openMistakeCount(UUID id) {
         return jdbc.sql("select count(*) from mistake where learner_id = :id and resolved_at is null").param("id", id)
                 .query(Integer.class).single();
+    }
+
+    // ---- Checkpoints ----
+
+    public record CheckpointStat(int best, boolean passed, int tries, Instant lastAt) {
+    }
+
+    public void recordCheckpoint(UUID id, String track, String level, Checkpoints.Result r, boolean skipped,
+            String answersJson, Integer timeMs, Instant at) {
+        jdbc.sql("""
+                insert into checkpoint_result (learner_id, track_slug, level, correct, total, score, passed, skipped,
+                    answers, time_ms, created_at)
+                values (:id, :track, :level, :correct, :total, :score, :passed, :skipped, cast(:answers as jsonb),
+                    :time, :at)""")
+                .param("id", id).param("track", track).param("level", level).param("correct", r.correct())
+                .param("total", r.total()).param("score", r.score()).param("passed", r.passed())
+                .param("skipped", skipped).param("answers", answersJson).param("time", timeMs)
+                .param("at", Timestamp.from(at)).update();
+    }
+
+    /** Best score per "track/level" checkpoint. */
+    public Map<String, CheckpointStat> checkpointStats(UUID id) {
+        Map<String, CheckpointStat> out = new LinkedHashMap<>();
+        jdbc.sql("""
+                select track_slug || '/' || level, max(score), bool_or(passed), count(*), max(created_at)
+                from checkpoint_result where learner_id = :id group by track_slug, level""")
+                .param("id", id)
+                .query((ResultSet rs) -> {
+                    out.put(rs.getString(1), new CheckpointStat(rs.getInt(2), rs.getBoolean(3), rs.getInt(4),
+                            rs.getTimestamp(5).toInstant()));
+                });
+        return out;
+    }
+
+    /** Levels of a track whose checkpoint this learner has passed. */
+    public List<Level> passedLevels(UUID id, String track) {
+        return jdbc.sql("""
+                select distinct level from checkpoint_result where learner_id = :id and track_slug = :track and passed""")
+                .param("id", id).param("track", track)
+                .query((rs, n) -> Level.parse(rs.getString(1)).orElse(null)).list().stream()
+                .filter(java.util.Objects::nonNull).toList();
     }
 
     // ---- Problems ----

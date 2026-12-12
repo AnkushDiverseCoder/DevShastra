@@ -5,6 +5,7 @@ import { notFound } from "next/navigation";
 import { Suspense } from "react";
 
 import { LessonActions } from "@/components/learn/LessonActions";
+import { LevelGate } from "@/components/learn/LevelGate";
 import { Skeleton } from "@/components/Skeleton";
 import { Breadcrumbs, PageHeader } from "@/components/ui";
 import { PLACEHOLDER } from "@/lib/api";
@@ -39,8 +40,9 @@ export default function LessonPage(props: Props) {
 async function LessonView({ params }: Pick<Props, "params">) {
   const { track, level, lesson: slug } = await params;
   if (track === PLACEHOLDER) notFound();
-  const lesson = await getLesson(track, level, slug);
+  const [lesson, detail] = await Promise.all([getLesson(track, level, slug), getTrack(track)]);
   if (!lesson) notFound();
+  const checkpointLevels = (detail?.levels ?? []).filter((l) => l.checkpoint).map((l) => l.level);
   const body = await renderMdx(lesson.bodyMdx);
   const base = `/learn/${lesson.track}/${lesson.level}`;
 
@@ -64,8 +66,10 @@ async function LessonView({ params }: Pick<Props, "params">) {
       <div className="container-ds page-body">
         <div className="topic-layout">
           <article className="min-w-0">
-            <LessonActions lessonKey={lesson.key} />
-            <div className="prose-ds mt-8">{body}</div>
+            <LevelGate track={lesson.track} level={lesson.level} checkpointLevels={checkpointLevels}>
+              <LessonActions lessonKey={lesson.key} />
+              <div className="prose-ds mt-8">{body}</div>
+            </LevelGate>
             <nav className="pager" aria-label="Lessons">
               {lesson.prev ? (
                 <Link href={`${base}/${lesson.prev.slug}`} className="pager-link" prefetch>

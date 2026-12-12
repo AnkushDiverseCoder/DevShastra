@@ -47,6 +47,11 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
         return problem(HttpStatus.BAD_REQUEST, "Bad request", ex.getMessage());
     }
 
+    @ExceptionHandler(ApiExceptions.Locked.class)
+    ProblemDetail locked(ApiExceptions.Locked ex) {
+        return problem(HttpStatus.FORBIDDEN, "Level locked", ex.getMessage());
+    }
+
     @ExceptionHandler(TooManyRequests.class)
     ProblemDetail tooMany(TooManyRequests ex) {
         return problem(HttpStatus.TOO_MANY_REQUESTS, "Too many requests", ex.getMessage());

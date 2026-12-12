@@ -331,7 +331,7 @@ function ItemCard({
 }
 
 /** Prompt text with an input for each ___. `Inline code` may contain blanks. */
-function FillText({
+export function FillText({
   prompt,
   values,
   onChange,

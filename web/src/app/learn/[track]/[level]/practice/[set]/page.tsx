@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
 
+import { LevelGate } from "@/components/learn/LevelGate";
 import { NoticeBar } from "@/components/learn/NoticeBar";
 import { PracticeRunner, type RenderedItem } from "@/components/learn/PracticeRunner";
 import { Skeleton } from "@/components/Skeleton";
@@ -53,8 +54,9 @@ async function renderItem(item: PracticeItem): Promise<RenderedItem> {
 async function PracticeView({ params }: Pick<Props, "params">) {
   const { track, level, set: slug } = await params;
   if (track === PLACEHOLDER) notFound();
-  const set = await getPracticeSet(track, level, slug);
+  const [set, detail] = await Promise.all([getPracticeSet(track, level, slug), getTrack(track)]);
   if (!set) notFound();
+  const checkpointLevels = (detail?.levels ?? []).filter((l) => l.checkpoint).map((l) => l.level);
   const rendered: Record<string, RenderedItem> = {};
   for (const item of set.items) rendered[item.id] = await renderItem(item);
   const base = `/learn/${set.track}/${set.level}`;
@@ -77,7 +79,9 @@ async function PracticeView({ params }: Pick<Props, "params">) {
       />
       <div className="container-ds page-body">
         <NoticeBar />
-        <PracticeRunner items={set.items} rendered={rendered} backHref={base} />
+        <LevelGate track={set.track} level={set.level} checkpointLevels={checkpointLevels}>
+          <PracticeRunner items={set.items} rendered={rendered} backHref={base} />
+        </LevelGate>
       </div>
     </>
   );

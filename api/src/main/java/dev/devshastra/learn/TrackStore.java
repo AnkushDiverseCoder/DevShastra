@@ -6,6 +6,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -15,11 +16,13 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
 import dev.devshastra.common.ApiExceptions;
+import dev.devshastra.learn.TrackBundle.CheckpointData;
 import dev.devshastra.learn.TrackBundle.LessonData;
 import dev.devshastra.learn.TrackBundle.LevelData;
 import dev.devshastra.learn.TrackBundle.ProblemData;
 import dev.devshastra.learn.TrackBundle.SetData;
 import dev.devshastra.learn.TrackBundle.TrackData;
+import dev.devshastra.learn.TrackDtos.CheckpointSummary;
 import dev.devshastra.learn.TrackDtos.Doc;
 import dev.devshastra.learn.TrackDtos.IndexEntry;
 import dev.devshastra.learn.TrackDtos.ItemWithLocation;
@@ -101,6 +104,15 @@ public class TrackStore {
                                 .param("payload", json.writeValueAsString(item)).update();
                     }
                 }
+                if (l.checkpoint() != null) {
+                    CheckpointData cp = l.checkpoint();
+                    jdbc.sql("""
+                            insert into track_checkpoint (track_slug, level, title, summary, minutes, items)
+                            values (:track, :level, :title, :summary, :minutes, cast(:items as jsonb))""")
+                            .param("track", t.slug()).param("level", l.level().id()).param("title", cp.title())
+                            .param("summary", cp.summary()).param("minutes", cp.minutes())
+                            .param("items", json.writeValueAsString(cp.items())).update();
+                }
                 for (ProblemData pd : l.problems()) {
                     Problem p = pd.problem();
                     jdbc.sql("""
@@ -136,12 +148,14 @@ public class TrackStore {
                 select l.track_slug, l.level, l.title, l.summary,
                        (select count(*) from track_lesson x where x.track_slug = l.track_slug and x.level = l.level),
                        (select count(*) from practice_item i where i.track_slug = l.track_slug and i.level = l.level),
-                       (select count(*) from track_problem p where p.track_slug = l.track_slug and p.level = l.level)
+                       (select count(*) from track_problem p where p.track_slug = l.track_slug and p.level = l.level),
+                       exists (select 1 from track_checkpoint c where c.track_slug = l.track_slug and c.level = l.level)
                 from track_level l order by l.track_slug, l.position""")
                 .query((ResultSet rs) -> {
                     String level = rs.getString(2);
                     levels.computeIfAbsent(rs.getString(1), k -> new ArrayList<>()).add(new LevelSummary(level,
-                            label(level), rs.getString(3), rs.getString(4), rs.getInt(5), rs.getInt(6), rs.getInt(7)));
+                            label(level), rs.getString(3), rs.getString(4), rs.getInt(5), rs.getInt(6), rs.getInt(7),
+                            rs.getBoolean(8)));
                 });
         return rows.stream().map(r -> {
             List<LevelSummary> ls = levels.getOrDefault(r.slug(), List.of());
@@ -194,6 +208,15 @@ public class TrackStore {
                             rs.getString(2), slug + "/" + rs.getString(1) + "/" + rs.getString(2), rs.getInt(3),
                             rs.getString(4), rs.getString(5), rs.getString(6), strings(rs.getArray(7))));
                 });
+        Map<String, CheckpointSummary> checkpoints = new HashMap<>();
+        jdbc.sql("""
+                select level, title, summary, minutes, jsonb_array_length(items) from track_checkpoint
+                where track_slug = :slug""")
+                .param("slug", slug)
+                .query((ResultSet rs) -> {
+                    checkpoints.put(rs.getString(1), new CheckpointSummary(rs.getString(2), rs.getString(3),
+                            rs.getInt(4), rs.getInt(5)));
+                });
         List<LevelDetail> levels = jdbc.sql("""
                 select level, title, summary, outcomes, mistakes_mdx <> '' from track_level
                 where track_slug = :slug order by position""")
@@ -202,7 +225,8 @@ public class TrackStore {
                     String level = rs.getString(1);
                     return new LevelDetail(level, label(level), rs.getString(2), rs.getString(3),
                             strings(rs.getArray(4)), rs.getBoolean(5), lessons.getOrDefault(level, List.of()),
-                            sets.getOrDefault(level, List.of()), problems.getOrDefault(level, List.of()));
+                            sets.getOrDefault(level, List.of()), problems.getOrDefault(level, List.of()),
+                            checkpoints.get(level));
                 }).list();
         return new TrackDetail(head.slug(), head.title(), head.tagline(), head.icon(), head.passMark(),
                 head.roadmapMdx(), head.librarySections(), levels);
@@ -303,6 +327,37 @@ public class TrackStore {
                 .query((rs, n) -> new IndexEntry(rs.getString(1), "problem", rs.getString(2), rs.getString(3),
                         rs.getString(4))).list());
         return out;
+    }
+
+    // ---- Checkpoints ----
+
+    /** A checkpoint with its answers, for grading. Never return the items from an endpoint as they are. */
+    public record CheckpointRow(String track, String trackTitle, int passMark, String level, String title,
+            String summary, int minutes, List<PracticeItem> items) {
+    }
+
+    public Optional<CheckpointRow> checkpoint(String track, String level) {
+        return jdbc.sql("""
+                select c.track_slug, t.title, t.pass_mark, c.level, c.title, c.summary, c.minutes, c.items::text
+                from track_checkpoint c join track t on t.slug = c.track_slug
+                where c.track_slug = :track and c.level = :level""")
+                .param("track", track).param("level", level)
+                .query((rs, n) -> new CheckpointRow(rs.getString(1), rs.getString(2), rs.getInt(3), rs.getString(4),
+                        rs.getString(5), rs.getString(6), rs.getInt(7),
+                        List.of(json.readValue(rs.getString(8), PracticeItem[].class))))
+                .optional();
+    }
+
+    /** Levels of a track that have a checkpoint, in study order. */
+    public List<Level> checkpointLevels(String track) {
+        return jdbc.sql("select level from track_checkpoint where track_slug = :track").param("track", track)
+                .query((rs, n) -> Level.parse(rs.getString(1)).orElseThrow()).list().stream().sorted().toList();
+    }
+
+    /** Track and level of a lesson key ("track/level/slug"), or empty when there is no such lesson. */
+    public Optional<String[]> lessonLocation(String key) {
+        String[] p = key.split("/", -1);
+        return p.length == 3 && lessonExists(key) ? Optional.of(new String[] {p[0], p[1]}) : Optional.empty();
     }
 
     // ---- Problems ----

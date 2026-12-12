@@ -50,8 +50,18 @@ public class MeController {
     }
 
     public record State(Profile profile, Map<String, String> progress, List<String> bookmarks, List<String> noteKeys,
-            Map<String, ItemStat> items, int openMistakes, Map<String, LearnerStore.ProblemStat> problems) {
+            Map<String, ItemStat> items, int openMistakes, Map<String, LearnerStore.ProblemStat> problems,
+            Map<String, LearnerStore.CheckpointStat> checkpoints) {
     }
+
+    public record CheckpointRequest(String track, String level, JsonNode answers, Integer timeMs) {
+    }
+
+    /** skipped: the level was locked when the checkpoint was taken (the learner tested out). */
+    public record CheckpointAnswer(Checkpoints.Result result, boolean skipped) {
+    }
+
+    static final int MAX_MERGE_CHECKPOINTS = 50;
 
     static final int MAX_CODE = 64 * 1024;
     static final int MAX_MERGE_SUBMISSIONS = 200;
@@ -70,7 +80,8 @@ public class MeController {
             Instant lastRightAt, String note, Instant resolvedAt, ItemWithLocation item) {
     }
 
-    public record MergeResult(int lessons, int bookmarks, int notes, int attempts, int skipped, int submissions) {
+    public record MergeResult(int lessons, int bookmarks, int notes, int attempts, int skipped, int submissions,
+            int checkpoints) {
     }
 
     private final LearnerStore learners;
@@ -80,9 +91,10 @@ public class MeController {
     private final TransactionTemplate tx;
     private final JsonMapper json;
     private final SubmitRateLimiter submitLimiter;
+    private final Checkpoints checkpoints;
 
     public MeController(LearnerStore learners, TrackStore tracks, PasskeyService passkeys, LearnerSessions sessions,
-            TransactionTemplate tx, JsonMapper json, SubmitRateLimiter submitLimiter) {
+            TransactionTemplate tx, JsonMapper json, SubmitRateLimiter submitLimiter, Checkpoints checkpoints) {
         this.learners = learners;
         this.tracks = tracks;
         this.passkeys = passkeys;
@@ -90,6 +102,7 @@ public class MeController {
         this.tx = tx;
         this.json = json;
         this.submitLimiter = submitLimiter;
+        this.checkpoints = checkpoints;
     }
 
     // ---- Profile ----
@@ -100,7 +113,23 @@ public class MeController {
         learners.itemStats(id).forEach((k, v) -> items.put(k, new ItemStat(v[0], v[1] == 1)));
         return new State(profile(id), learners.progress(id), learners.bookmarks(id),
                 learners.notes(id).stream().map(NoteRow::lessonKey).toList(), items, learners.openMistakeCount(id),
-                learners.problemStats(id));
+                learners.problemStats(id), learners.checkpointStats(id));
+    }
+
+    // ---- Checkpoints ----
+
+    /** Grades a checkpoint on the server and records it. Taking a locked level's checkpoint is allowed (testing out). */
+    @PostMapping("/checkpoints")
+    CheckpointAnswer checkpoint(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id,
+            @RequestBody CheckpointRequest body) {
+        submitLimiter.acquire("learner:" + id);
+        String track = body.track() == null ? "" : body.track();
+        String level = body.level() == null ? "" : body.level();
+        boolean skipped = !checkpoints.unlocked(id, track, level);
+        Checkpoints.Result result = checkpoints.grade(track, level, body.answers());
+        learners.recordCheckpoint(id, track, level, result, skipped, json.writeValueAsString(body.answers()),
+                body.timeMs() == null || body.timeMs() < 0 || body.timeMs() > 86_400_000 ? null : body.timeMs(), Instant.now());
+        return new CheckpointAnswer(result, skipped);
     }
 
     // ---- Problems ----
@@ -112,6 +141,7 @@ public class MeController {
         submitLimiter.acquire("learner:" + id);
         Problem problem = tracks.findProblem(body.problemKey() == null ? "" : body.problemKey())
                 .orElseThrow(() -> ApiExceptions.notFound("Problem"));
+        checkpoints.requireUnlocked(id, problem.track(), problem.level());
         String code = checkCode(problem, body.lang(), body.code());
         ProblemGrading.Result result = ProblemGrading.grade(tracks.testsWithExpected(problem.key()), body.results());
         learners.recordSubmission(id, problem.key(), body.lang(), result, code, Instant.now());
@@ -172,6 +202,7 @@ public class MeController {
         if (status != null && !STATUSES.contains(status)) {
             throw new ApiExceptions.BadRequest("status must be in_progress, completed or null.");
         }
+        tracks.lessonLocation(key).ifPresent(loc -> checkpoints.requireUnlocked(id, loc[0], loc[1]));
         learners.setProgress(id, key, status);
         return learners.progress(id);
     }
@@ -210,6 +241,7 @@ public class MeController {
     AttemptResult attempt(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id, @RequestBody JsonNode body) {
         String key = body.path("itemKey").asString("");
         PracticeItem item = tracks.findItem(key).orElseThrow(() -> ApiExceptions.notFound("Practice item"));
+        tracks.itemLocation(key).ifPresent(loc -> checkpoints.requireUnlocked(id, loc[0], loc[1]));
         JsonNode answer = body.get("answer");
         boolean correct = Grading.isCorrect(item, answer);
         learners.recordAttempt(id, key, correct, json.writeValueAsString(answer), timeMs(body.get("timeMs")),
@@ -261,8 +293,31 @@ public class MeController {
         if (submissions.isArray() && submissions.size() > MAX_MERGE_SUBMISSIONS) {
             throw new ApiExceptions.BadRequest("At most " + MAX_MERGE_SUBMISSIONS + " submissions can be merged.");
         }
-        int[] counts = new int[6];
+        JsonNode cps = body.path("checkpoints");
+        if (cps.isArray() && cps.size() > MAX_MERGE_CHECKPOINTS) {
+            throw new ApiExceptions.BadRequest("At most " + MAX_MERGE_CHECKPOINTS + " checkpoints can be merged.");
+        }
+        int[] counts = new int[7];
         tx.executeWithoutResult(s -> {
+            // Checkpoints first: guest history is kept even for levels that are locked for this account.
+            for (JsonNode c : cps) {
+                String track = c.path("track").asString("");
+                String level = c.path("level").asString("");
+                Instant at = parseInstant(c.path("at").asString(""));
+                if (at == null || tracks.checkpoint(track, level).isEmpty()) {
+                    counts[4]++;
+                    continue;
+                }
+                try {
+                    boolean skipped = !checkpoints.unlocked(id, track, level);
+                    Checkpoints.Result r = checkpoints.grade(track, level, c.get("answers"));
+                    learners.recordCheckpoint(id, track, level, r, skipped, json.writeValueAsString(c.get("answers")),
+                            timeMs(c.get("timeMs")), at);
+                    counts[6]++;
+                } catch (ApiExceptions.BadRequest ex) {
+                    counts[4]++;
+                }
+            }
             for (Map.Entry<String, JsonNode> e : body.path("lessons").properties()) {
                 String status = e.getValue().asString("");
                 if (STATUSES.contains(status) && tracks.lessonExists(e.getKey())) {
@@ -339,7 +394,7 @@ public class MeController {
                 }
             }
         });
-        return new MergeResult(counts[0], counts[1], counts[2], counts[3], counts[4], counts[5]);
+        return new MergeResult(counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6]);
     }
 
     // ---- Export ----

@@ -39,10 +39,12 @@ public class TrackController {
 
     private final TrackStore store;
     private final SubmitRateLimiter submitLimiter;
+    private final Checkpoints checkpoints;
 
-    public TrackController(TrackStore store, SubmitRateLimiter submitLimiter) {
+    public TrackController(TrackStore store, SubmitRateLimiter submitLimiter, Checkpoints checkpoints) {
         this.store = store;
         this.submitLimiter = submitLimiter;
+        this.checkpoints = checkpoints;
     }
 
     @GetMapping("/tracks")
@@ -117,6 +119,20 @@ public class TrackController {
             @PathVariable String slug) {
         Problem p = store.getProblem(track, level, slug);
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(store.solutions(p.key()));
+    }
+
+    /** The checkpoint's questions without answers. Public, so the page can be prerendered. */
+    @GetMapping("/tracks/{track}/{level}/checkpoint")
+    Checkpoints.View checkpoint(@PathVariable String track, @PathVariable String level) {
+        return checkpoints.view(track, level);
+    }
+
+    /** Grades a guest's checkpoint without storing it. Signed-in learners use POST /api/me/checkpoints. */
+    @PostMapping("/tracks/{track}/{level}/checkpoint/grade")
+    Checkpoints.Result gradeCheckpoint(@PathVariable String track, @PathVariable String level,
+            @RequestBody tools.jackson.databind.JsonNode body, HttpServletRequest http) {
+        submitLimiter.acquire("ip:" + http.getRemoteAddr());
+        return checkpoints.grade(track, level, body.get("answers"));
     }
 
     @GetMapping("/learn/index")

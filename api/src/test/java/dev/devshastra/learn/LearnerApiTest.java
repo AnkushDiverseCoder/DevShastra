@@ -85,12 +85,20 @@ class LearnerApiTest {
         ProblemData problem = new ProblemData(doubler, List.of(new Problem.Test(1, "2\n", "4", true),
                 new Problem.Test(2, "5\n", "10", false), new Problem.Test(3, "0\n", "0", false)),
                 java.util.Map.of("python", "print(2 * int(input()))"));
+        java.util.function.Function<String, PracticeItem> pick0 = itemId -> json.readValue("""
+                {"id":"%s","type":"mcq","prompt":"Pick a","options":["a","b"],"answer":0,"explanation":"x",
+                 "docs":"https://www.postgresql.org/docs/current/","review":"verified","topic":"%s"}"""
+                .formatted(itemId, itemId.startsWith("cp-1") ? "joins" : "nulls"), PracticeItem.class);
+        TrackBundle.CheckpointData checkpoint = new TrackBundle.CheckpointData("Basic checkpoint", "", 10,
+                List.of(pick0.apply("cp-1"), pick0.apply("cp-2"), pick0.apply("cp-3"), pick0.apply("cp-4"),
+                        pick0.apply("cp-5")));
         List<LevelData> levels = List.of(
                 new LevelData(Level.BASIC, "Basic", "s", List.of(), "", List.of(lesson),
-                        List.of(new SetData("warm-up", 1, "Warm-up", "", List.of(mcq, blank))), List.of(problem)),
-                new LevelData(Level.INTERMEDIATE, "Intermediate", "s", List.of(), "", List.of(), List.of(), List.of()),
-                new LevelData(Level.ADVANCED, "Advanced", "s", List.of(), "", List.of(), List.of(), List.of()),
-                new LevelData(Level.INTERVIEW, "Interview-ready", "s", List.of(), "", List.of(), List.of(), List.of()));
+                        List.of(new SetData("warm-up", 1, "Warm-up", "", List.of(mcq, blank))), List.of(problem), checkpoint),
+                new LevelData(Level.INTERMEDIATE, "Intermediate", "s", List.of(), "", List.of(),
+                        List.of(new SetData("deeper", 1, "Deeper", "", List.of(pick0.apply("t-int")))), List.of(), null),
+                new LevelData(Level.ADVANCED, "Advanced", "s", List.of(), "", List.of(), List.of(), List.of(), null),
+                new LevelData(Level.INTERVIEW, "Interview-ready", "s", List.of(), "", List.of(), List.of(), List.of(), null));
         tx.executeWithoutResult(s -> tracks.replaceAll(List.of(new TrackData("t", 1, "Test", "", "book", 70, "r",
                 List.of(), levels))));
         jdbc.sql("delete from learner").update();
@@ -117,6 +125,61 @@ class LearnerApiTest {
         mvc.perform(get("/api/me").cookie(session)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.profile.displayName").value("Asha"))
                 .andExpect(jsonPath("$.profile.signInMethods[0]").value("google"));
+    }
+
+    @Test
+    void checkpointsGradeOnTheServerAndOpenTheNextLevel() throws Exception {
+        // The public view has the questions but no answers.
+        mvc.perform(get("/api/tracks/t/basic/checkpoint")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.questions.length()").value(5))
+                .andExpect(jsonPath("$.passMark").value(70))
+                .andExpect(jsonPath("$.questions[0].answer").doesNotExist())
+                .andExpect(jsonPath("$.questions[0].explanation").doesNotExist());
+        mvc.perform(get("/api/tracks/t")).andExpect(jsonPath("$.levels[0].checkpoint.questions").value(5))
+                .andExpect(jsonPath("$.levels[1].checkpoint").doesNotExist());
+
+        // Intermediate is locked for a signed-in learner until the Basic checkpoint is passed.
+        String intAttempt = "{\"itemKey\":\"t-int\",\"answer\":{\"choice\":0}}";
+        mvc.perform(signedIn(post("/api/me/attempts")).content(intAttempt)).andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.detail").value("This level is locked. Pass the Basic checkpoint to open it."));
+
+        // 3 of 5 (60%) fails; a missing answer counts as wrong.
+        String three = "{\"track\":\"t\",\"level\":\"basic\",\"answers\":{\"cp-1\":{\"choice\":1},"
+                + "\"cp-2\":{\"choice\":0},\"cp-3\":{\"choice\":0},\"cp-4\":{\"choice\":0}},\"timeMs\":60000}";
+        mvc.perform(signedIn(post("/api/me/checkpoints")).content(three)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.result.score").value(60)).andExpect(jsonPath("$.result.passed").value(false))
+                .andExpect(jsonPath("$.result.topics[0].topic").value("joins"))
+                .andExpect(jsonPath("$.result.topics[0].correct").value(0))
+                .andExpect(jsonPath("$.skipped").value(false));
+        mvc.perform(signedIn(post("/api/me/attempts")).content(intAttempt)).andExpect(status().isForbidden());
+
+        String all = "{\"track\":\"t\",\"level\":\"basic\",\"answers\":{\"cp-1\":{\"choice\":0},"
+                + "\"cp-2\":{\"choice\":0},\"cp-3\":{\"choice\":0},\"cp-4\":{\"choice\":0},\"cp-5\":{\"choice\":0}}}";
+        mvc.perform(signedIn(post("/api/me/checkpoints")).content(all))
+                .andExpect(jsonPath("$.result.score").value(100)).andExpect(jsonPath("$.result.passed").value(true));
+        mvc.perform(signedIn(post("/api/me/attempts")).content(intAttempt)).andExpect(status().isOk());
+        mvc.perform(get("/api/me").cookie(session)).andExpect(jsonPath("$.checkpoints['t/basic'].best").value(100))
+                .andExpect(jsonPath("$.checkpoints['t/basic'].passed").value(true))
+                .andExpect(jsonPath("$.checkpoints['t/basic'].tries").value(2));
+
+        // Guests are graded but nothing is stored, and they are never gated.
+        mvc.perform(post("/api/tracks/t/basic/checkpoint/grade").contentType(MediaType.APPLICATION_JSON)
+                .content(all)).andExpect(status().isOk()).andExpect(jsonPath("$.passed").value(true));
+        mvc.perform(post("/api/tracks/t/basic/checkpoint/grade").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"answers\":{\"cp-1\":{\"choice\":\"x\"}}}")).andExpect(status().isBadRequest());
+        mvc.perform(get("/api/tracks/t/intermediate/checkpoint")).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void guestCheckpointsMergeAndCountAsTestingOut() throws Exception {
+        String body = "{\"checkpoints\":[{\"track\":\"t\",\"level\":\"basic\",\"at\":\"2026-12-11T10:00:00Z\","
+                + "\"answers\":{\"cp-1\":{\"choice\":0},\"cp-2\":{\"choice\":0},\"cp-3\":{\"choice\":0},"
+                + "\"cp-4\":{\"choice\":0},\"cp-5\":{\"choice\":0}}},"
+                + "{\"track\":\"t\",\"level\":\"advanced\",\"at\":\"2026-12-11T10:00:00Z\",\"answers\":{}}]}";
+        mvc.perform(signedIn(post("/api/me/merge")).content(body)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.checkpoints").value(1)).andExpect(jsonPath("$.skipped").value(1));
+        mvc.perform(signedIn(post("/api/me/attempts")).content("{\"itemKey\":\"t-int\",\"answer\":{\"choice\":0}}"))
+                .andExpect(status().isOk());
     }
 
     @Test

@@ -4,7 +4,17 @@ export type LevelId = "basic" | "intermediate" | "advanced" | "interview";
 export const LEVELS: LevelId[] = ["basic", "intermediate", "advanced", "interview"];
 export type Review = "verified" | "needs-human-review";
 
-export type LevelSummary = { level: LevelId; label: string; title: string; summary: string; lessons: number; items: number; problems: number };
+export type LevelSummary = {
+  level: LevelId;
+  label: string;
+  title: string;
+  summary: string;
+  lessons: number;
+  items: number;
+  problems: number;
+  checkpoint: boolean;
+};
+export type CheckpointSummary = { title: string; summary: string; minutes: number; questions: number };
 export type TrackSummary = {
   slug: string;
   title: string;
@@ -37,6 +47,7 @@ export type LevelDetail = {
   lessons: LessonSummary[];
   sets: SetSummary[];
   problems: ProblemSummary[];
+  checkpoint: CheckpointSummary | null;
 };
 export type TrackDetail = {
   slug: string;
@@ -174,7 +185,37 @@ export type ServerState = {
   items: Record<string, ItemStat>;
   openMistakes: number;
   problems: Record<string, ProblemStat>;
+  checkpoints: Record<string, CheckpointStat>;
 };
+
+// ---- Checkpoints (Checkpoints.java) ----
+
+/** A checkpoint question as served: no answers. blanks is the number of ___ in a fill_blank prompt. */
+export type CheckpointQuestion = {
+  id: string;
+  type: Exclude<ItemType, "flashcard">;
+  prompt: string;
+  code?: string;
+  codeLang?: string;
+  options?: string[];
+  blanks?: number;
+  topic: string;
+};
+export type CheckpointView = {
+  track: string;
+  trackTitle: string;
+  level: LevelId;
+  levelLabel: string;
+  title: string;
+  summary: string;
+  minutes: number;
+  passMark: number;
+  questions: CheckpointQuestion[];
+};
+export type TopicScore = { topic: string; correct: number; total: number };
+export type CheckpointResult = { correct: number; total: number; score: number; passMark: number; passed: boolean; topics: TopicScore[] };
+/** Keyed "track/level". */
+export type CheckpointStat = { best: number; passed: boolean; tries: number; lastAt: string };
 export type Mistake = {
   itemKey: string;
   topic: string;

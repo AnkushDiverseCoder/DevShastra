@@ -13,7 +13,11 @@ public final class TrackBundle {
     }
 
     public record LevelData(Level level, String title, String summary, List<String> outcomes, String mistakesMdx,
-            List<LessonData> lessons, List<SetData> sets, List<ProblemData> problems) {
+            List<LessonData> lessons, List<SetData> sets, List<ProblemData> problems, CheckpointData checkpoint) {
+    }
+
+    /** A level's checkpoint: graded on the server, never served with its answers. Null when the level has none. */
+    public record CheckpointData(String title, String summary, int minutes, List<PracticeItem> items) {
     }
 
     /** A problem with everything the loader read: the public part, the tests and the reference solutions. */

@@ -3,6 +3,7 @@ import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
 
+import { LevelGate } from "@/components/learn/LevelGate";
 import { NoticeBar } from "@/components/learn/NoticeBar";
 import { ProblemWorkspace } from "@/components/learn/ProblemWorkspace";
 import { parseResultText, SqlResultTable } from "@/components/learn/SqlResultTable";
@@ -183,7 +184,13 @@ async function ProblemView({ params }: Pick<Props, "params">) {
               </>
             ) : null}
           </article>
-          <ProblemWorkspace problem={problem} hints={hints} approach={approach} />
+          <LevelGate
+            track={problem.track}
+            level={problem.level}
+            checkpointLevels={(track?.levels ?? []).filter((l) => l.checkpoint).map((l) => l.level)}
+          >
+            <ProblemWorkspace problem={problem} hints={hints} approach={approach} />
+          </LevelGate>
         </div>
       </div>
     </>

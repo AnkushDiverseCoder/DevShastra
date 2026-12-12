@@ -1,10 +1,11 @@
-import { BookOpen, Code2, Dumbbell, TriangleAlert } from "lucide-react";
+import { BookOpen, Code2, Dumbbell, Flag, TriangleAlert } from "lucide-react";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
 
 import { LessonsCount, LessonStatusCell, ProblemStatusCell, SetStatusCell } from "@/components/learn/LearnProgress";
+import { CheckpointStatusCell, LevelLockNotice } from "@/components/learn/LevelGate";
 import { Skeleton } from "@/components/Skeleton";
 import { AlertRow, Breadcrumbs, ButtonLink, PageHeader, Stat, StatStrip } from "@/components/ui";
 import { PLACEHOLDER } from "@/lib/api";
@@ -51,6 +52,7 @@ async function LevelView({ params }: Pick<Props, "params">) {
   const keys = level.lessons.map((l) => l.key);
   const minutes = level.lessons.reduce((n, l) => n + l.minutes, 0);
   const items = level.sets.reduce((n, s) => n + s.items, 0);
+  const checkpointLevels = track.levels.filter((l) => l.checkpoint).map((l) => l.level);
 
   return (
     <>
@@ -78,6 +80,7 @@ async function LevelView({ params }: Pick<Props, "params">) {
         </div>
       </StatStrip>
       <div className="container-ds page-body">
+        <LevelLockNotice track={track.slug} level={level.level} checkpointLevels={checkpointLevels} />
         {level.lessons.length + level.sets.length + level.problems.length === 0 ? (
           <p className="text-muted">Lessons for this level are being written. The roadmap shows what it will cover.</p>
         ) : null}
@@ -167,6 +170,34 @@ async function LevelView({ params }: Pick<Props, "params">) {
                   </Link>
                 </li>
               ))}
+            </ol>
+          </section>
+        ) : null}
+
+        {level.checkpoint ? (
+          <section aria-labelledby="checkpoint-title" className="mb-12">
+            <h2 id="checkpoint-title" className="section-heading">
+              Checkpoint
+            </h2>
+            <ol className="topic-list">
+              <li>
+                <Link href={`${base}/checkpoint`} className="topic-row" prefetch>
+                  <span className="topic-index">
+                    <Flag size={16} aria-hidden />
+                  </span>
+                  <span className="min-w-0">
+                    <span className="topic-title">{level.checkpoint.title}</span>
+                    <span className="topic-summary">
+                      {level.checkpoint.summary || `Pass ${track.passMark}% to open the next level. You can take it any time, even to skip this level.`}
+                    </span>
+                  </span>
+                  <span className="topic-cell topic-cell-wide">{level.checkpoint.questions} questions</span>
+                  <span className="topic-cell topic-cell-wide">{level.checkpoint.minutes} min</span>
+                  <span className="topic-cell">
+                    <CheckpointStatusCell track={track.slug} level={level.level} />
+                  </span>
+                </Link>
+              </li>
             </ol>
           </section>
         ) : null}

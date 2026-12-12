@@ -2,7 +2,7 @@ import "server-only";
 
 import { cacheLife, cacheTag } from "next/cache";
 
-import type { IndexEntry, LessonDetail, MistakesPage, PracticeSetDetail, Problem, TrackDetail, TrackSummary } from "./types";
+import type { CheckpointView, IndexEntry, LessonDetail, MistakesPage, PracticeSetDetail, Problem, TrackDetail, TrackSummary } from "./types";
 
 /**
  * Portal content for public pages, cached like the library (see ../api.ts).
@@ -34,6 +34,13 @@ export async function getTrack(slug: string) {
   cacheLife("max");
   cacheTag("content", "learn");
   return get<TrackDetail>(`/api/tracks/${e(slug)}`);
+}
+
+export async function getCheckpoint(track: string, level: string) {
+  "use cache";
+  cacheLife("max");
+  cacheTag("content", "learn");
+  return get<CheckpointView>(`/api/tracks/${e(track)}/${e(level)}/checkpoint`);
 }
 
 export async function getLesson(track: string, level: string, slug: string) {

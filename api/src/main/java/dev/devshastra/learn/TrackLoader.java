@@ -21,6 +21,7 @@ import org.springframework.stereotype.Component;
 
 import dev.devshastra.catalog.QualityRules;
 import dev.devshastra.common.Slugs;
+import dev.devshastra.learn.TrackBundle.CheckpointData;
 import dev.devshastra.learn.TrackBundle.DocData;
 import dev.devshastra.learn.TrackBundle.LessonData;
 import dev.devshastra.learn.TrackBundle.LevelData;
@@ -84,6 +85,12 @@ public class TrackLoader {
 
     record SqlFile(String mode, Boolean ordered, List<String> columns) {
     }
+
+    record CheckpointFile(String title, String summary, Integer minutes, List<PracticeItem> items) {
+    }
+
+    static final int MIN_CHECKPOINT_ITEMS = 5;
+    static final int MAX_CHECKPOINT_ITEMS = 40;
 
     record RestFile(String start) {
     }
@@ -197,8 +204,9 @@ public class TrackLoader {
             List<SetData> sets = loadSets(levelDir.resolve("practice"), lw, itemIds, errors);
             List<ProblemData> problems = loadProblems(levelDir.resolve("problems"), t.slug(), level, lw, errors);
             String mistakes = readText(levelDir.resolve("mistakes.mdx"));
+            CheckpointData checkpoint = loadCheckpoint(levelDir.resolve("checkpoint.yaml"), lw, itemIds, errors);
             levels.add(new LevelData(level, lf.title().strip(), lf.summary().strip(), list(lf.outcomes()), mistakes,
-                    lessons, sets, problems));
+                    lessons, sets, problems, checkpoint));
         }
         return new TrackData(t.slug(), position, nz(t.title()).strip(), nz(t.tagline()).strip(),
                 blank(t.icon()) ? "book" : t.icon().strip(), passMark, nz(detail.roadmap()).strip(), list(t.library()),
@@ -282,6 +290,37 @@ public class TrackLoader {
                     list(front.tags()), topic, docs, body));
         }
         return lessons;
+    }
+
+    /** {@code <level>/checkpoint.yaml}: title, summary, minutes (suggested time) and items. No flashcards. */
+    private CheckpointData loadCheckpoint(Path file, String where, Set<String> itemIds, List<String> errors) {
+        if (!Files.isRegularFile(file)) {
+            return null;
+        }
+        String at = where + "/checkpoint.yaml";
+        CheckpointFile cp = readYaml(file, new TypeReference<>() { }, errors);
+        if (cp == null) {
+            return null;
+        }
+        if (blank(cp.title())) {
+            errors.add(at + ": title is required");
+        }
+        if (cp.minutes() == null || cp.minutes() < 1 || cp.minutes() > 240) {
+            errors.add(at + ": minutes must be between 1 and 240");
+        }
+        List<PracticeItem> items = new ArrayList<>();
+        for (PracticeItem item : list(cp.items())) {
+            if (item != null && ItemType.FLASHCARD.id().equals(item.type())) {
+                errors.add(at + " › " + item.id() + ": a checkpoint cannot have flashcards (they are self-graded)");
+            } else if (checkItem(item, at, itemIds, errors)) {
+                items.add(item);
+            }
+        }
+        if (items.size() < MIN_CHECKPOINT_ITEMS || items.size() > MAX_CHECKPOINT_ITEMS) {
+            errors.add(at + ": a checkpoint needs " + MIN_CHECKPOINT_ITEMS + " to " + MAX_CHECKPOINT_ITEMS + " items");
+        }
+        return new CheckpointData(nz(cp.title()).strip(), nz(cp.summary()).strip(),
+                cp.minutes() == null ? 1 : cp.minutes(), items);
     }
 
     private List<SetData> loadSets(Path dir, String where, Set<String> itemIds, List<String> errors) {

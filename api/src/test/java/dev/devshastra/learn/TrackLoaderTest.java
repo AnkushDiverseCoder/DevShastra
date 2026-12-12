@@ -197,6 +197,49 @@ class TrackLoaderTest {
         assertThat(tracks.getFirst().levels().getFirst().problems().getFirst().solutions()).containsOnlyKeys("javascript", "python");
     }
 
+    private static String checkpointItem(String id, String type) {
+        return """
+                  - id: %s
+                    type: %s
+                    prompt: Pick b.
+                    options: [a, b]
+                    answer: 1
+                    back: B.
+                    explanation: Because.
+                    docs: https://www.postgresql.org/docs/current/sql-select.html
+                    review: needs-human-review
+                """.formatted(id, type);
+    }
+
+    @Test
+    void loadsACheckpointAndRejectsBrokenOnes() throws IOException {
+        validTrack();
+        StringBuilder good = new StringBuilder("title: Basic checkpoint\nminutes: 20\nitems:\n");
+        for (int n = 1; n <= 5; n++) {
+            good.append(checkpointItem("cp-" + n, "mcq"));
+        }
+        write("tracks/db/basic/checkpoint.yaml", good.toString());
+        List<String> errors = new ArrayList<>();
+        var tracks = loader.load(root, Set.of(), errors);
+        assertThat(errors).isEmpty();
+        var cp = tracks.getFirst().levels().getFirst().checkpoint();
+        assertThat(cp.title()).isEqualTo("Basic checkpoint");
+        assertThat(cp.minutes()).isEqualTo(20);
+        assertThat(cp.items()).hasSize(5);
+        assertThat(tracks.getFirst().levels().get(1).checkpoint()).isNull();
+
+        write("tracks/db/intermediate/checkpoint.yaml", "minutes: 0\nitems:\n" + checkpointItem("cp-1", "mcq")
+                + checkpointItem("cp-card", "flashcard"));
+        errors.clear();
+        loader.load(root, Set.of(), errors);
+        assertThat(String.join("\n", errors))
+                .contains("intermediate/checkpoint.yaml: title is required")
+                .contains("minutes must be between 1 and 240")
+                .contains("cp-1: item id is already used")
+                .contains("cp-card: a checkpoint cannot have flashcards")
+                .contains("a checkpoint needs 5 to 40 items");
+    }
+
     @Test
     void reportsBrokenRestProblems() throws IOException {
         validTrack();

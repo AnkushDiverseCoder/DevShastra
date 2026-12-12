@@ -9,7 +9,11 @@ public final class TrackDtos {
     }
 
     public record LevelSummary(String level, String label, String title, String summary, int lessons, int items,
-            int problems) {
+            int problems, boolean checkpoint) {
+    }
+
+    /** What the level page shows about its checkpoint. The questions come from the checkpoint endpoint. */
+    public record CheckpointSummary(String title, String summary, int minutes, int questions) {
     }
 
     public record TrackSummary(String slug, String title, String tagline, String icon, int lessons, int items,
@@ -33,7 +37,8 @@ public final class TrackDtos {
     }
 
     public record LevelDetail(String level, String label, String title, String summary, List<String> outcomes,
-            boolean hasMistakes, List<LessonSummary> lessons, List<SetSummary> sets, List<ProblemSummary> problems) {
+            boolean hasMistakes, List<LessonSummary> lessons, List<SetSummary> sets, List<ProblemSummary> problems,
+            CheckpointSummary checkpoint) {
     }
 
     public record TrackDetail(String slug, String title, String tagline, String icon, int passMark, String roadmapMdx,

@@ -44,6 +44,13 @@ public final class ApiExceptions {
     }
 
     /** 429: too many attempts. */
+    /** 403: a signed-in learner tried to use a level that is still locked behind a checkpoint. */
+    public static class Locked extends RuntimeException {
+        public Locked(String message) {
+            super(message);
+        }
+    }
+
     public static class TooManyRequests extends RuntimeException {
         public TooManyRequests(String message) {
             super(message);

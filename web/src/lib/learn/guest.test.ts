@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { addGuestAttempt, addGuestHint, addGuestSubmission, emptyGuest, guestProblemStats, hasGuestData, MAX_GUEST_ATTEMPTS, MAX_GUEST_SUBMISSIONS, mergeBody } from "./guest";
+import { addGuestAttempt, addGuestCheckpoint, addGuestHint, addGuestSubmission, emptyGuest, guestProblemStats, hasGuestData, MAX_GUEST_ATTEMPTS, MAX_GUEST_SUBMISSIONS, mergeBody } from "./guest";
 
 const at = (m: number) => new Date(Date.UTC(2026, 11, 11, 10, m)).toISOString();
 
@@ -59,5 +59,17 @@ describe("guest store", () => {
     expect(body.hints).toEqual({ "dsa/basic/p": 2 });
     for (let i = 0; i < MAX_GUEST_SUBMISSIONS + 5; i++) d = addGuestSubmission(d, sub("wrong_answer", 2));
     expect(d.submissions).toHaveLength(MAX_GUEST_SUBMISSIONS);
+  });
+});
+
+describe("guest checkpoints", () => {
+  it("keeps the best try with its answers and sends it on merge", () => {
+    let d = emptyGuest();
+    d = addGuestCheckpoint(d, "db/basic", { score: 60, passed: false, answers: { a: { choice: 1 } }, timeMs: 1000, at: "2026-12-12T10:00:00Z" });
+    d = addGuestCheckpoint(d, "db/basic", { score: 80, passed: true, answers: { a: { choice: 0 } }, timeMs: 900, at: "2026-12-12T11:00:00Z" });
+    d = addGuestCheckpoint(d, "db/basic", { score: 40, passed: false, answers: { a: { choice: 2 } }, timeMs: 800, at: "2026-12-12T12:00:00Z" });
+    expect(d.checkpoints["db/basic"]).toEqual({ best: 80, passed: true, tries: 3, lastAt: "2026-12-12T12:00:00Z", answers: { a: { choice: 0 } }, timeMs: 900 });
+    expect(hasGuestData(d)).toBe(true);
+    expect(mergeBody(d).checkpoints).toEqual([{ track: "db", level: "basic", answers: { a: { choice: 0 } }, timeMs: 900, at: "2026-12-12T12:00:00Z" }]);
   });
 });

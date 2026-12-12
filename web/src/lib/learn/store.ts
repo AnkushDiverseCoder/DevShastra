@@ -6,6 +6,7 @@ import { learnApi, LearnApiError } from "./client";
 import { isCorrect, mistakeTopic } from "./grading";
 import {
   addGuestAttempt,
+  addGuestCheckpoint,
   addGuestHint,
   addGuestSubmission,
   clearGuest,
@@ -18,6 +19,9 @@ import {
 } from "./guest";
 import type {
   Answer,
+  CheckpointResult,
+  CheckpointStat,
+  CheckpointView,
   ItemStat,
   ItemWithLocation,
   LessonStatus,
@@ -49,6 +53,8 @@ export type LearnSnapshot = {
   items: Record<string, ItemStat>;
   openMistakes: number;
   problems: Record<string, ProblemStat>;
+  /** Keyed "track/level". */
+  checkpoints: Record<string, CheckpointStat>;
   notice: string | null;
 };
 
@@ -61,6 +67,7 @@ const LOADING: LearnSnapshot = {
   items: {},
   openMistakes: 0,
   problems: {},
+  checkpoints: {},
   notice: null,
 };
 
@@ -88,6 +95,7 @@ function fromGuest(d: GuestData, notice: string | null = null): LearnSnapshot {
     items,
     openMistakes: Object.values(d.mistakes).filter((m) => !m.resolved).length,
     problems: guestProblemStats(d),
+    checkpoints: Object.fromEntries(Object.entries(d.checkpoints).map(([k, { best, passed, tries, lastAt }]) => [k, { best, passed, tries, lastAt }])),
     notice,
   };
 }
@@ -102,6 +110,7 @@ function fromServer(s: ServerState, notice: string | null = null): LearnSnapshot
     items: s.items,
     openMistakes: s.openMistakes,
     problems: s.problems ?? {},
+    checkpoints: s.checkpoints ?? {},
     notice,
   };
 }
@@ -296,6 +305,44 @@ export async function updateMistake(itemKey: string, change: { note?: string; re
 }
 
 // ---- Coding problems ----
+
+// ---- Checkpoints ----
+
+/**
+ * The server grades every checkpoint. Signed in, it is stored there (and opens the next level when passed);
+ * as a guest, the best try is kept on this device with its answers, and graded again on sign-in.
+ */
+export async function submitCheckpoint(
+  cp: CheckpointView,
+  answers: Record<string, Answer>,
+  timeMs: number,
+): Promise<{ result: CheckpointResult; skipped: boolean }> {
+  const key = `${cp.track}/${cp.level}`;
+  if (snapshot.mode === "signed-in") {
+    const r = await learnApi<{ result: CheckpointResult; skipped: boolean }>("/me/checkpoints", {
+      json: { track: cp.track, level: cp.level, answers, timeMs },
+    });
+    const prev = snapshot.checkpoints[key];
+    emit({
+      ...snapshot,
+      checkpoints: {
+        ...snapshot.checkpoints,
+        [key]: {
+          best: Math.max(prev?.best ?? 0, r.result.score),
+          passed: (prev?.passed ?? false) || r.result.passed,
+          tries: (prev?.tries ?? 0) + 1,
+          lastAt: new Date().toISOString(),
+        },
+      },
+    });
+    return r;
+  }
+  const result = await learnApi<CheckpointResult>(`/tracks/${encodeURIComponent(cp.track)}/${cp.level}/checkpoint/grade`, { json: { answers } });
+  const d = addGuestCheckpoint(readGuest(), key, { score: result.score, passed: result.passed, answers, timeMs, at: new Date().toISOString() });
+  writeGuest(d);
+  emit(fromGuest(d));
+  return { result, skipped: false };
+}
 
 const problemPath = (p: Problem) => `/tracks/${encodeURIComponent(p.track)}/${p.level}/problems/${encodeURIComponent(p.slug)}`;
 

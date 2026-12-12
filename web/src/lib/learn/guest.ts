@@ -1,6 +1,6 @@
 "use client";
 
-import type { Answer, LessonStatus, ProblemStat, RunReport, Verdict } from "./types";
+import type { Answer, CheckpointStat, LessonStatus, ProblemStat, RunReport, Verdict } from "./types";
 
 /**
  * Guest data, kept only in this browser until the learner signs in (then merged with POST /api/me/merge).
@@ -33,9 +33,12 @@ export type GuestData = {
   submissions: GuestSubmission[];
   /** Highest hint opened per problem (1 to 3). */
   hints: Record<string, number>;
+  /** Per "track/level": the best try, kept with its answers so the API can grade it again on merge. */
+  checkpoints: Record<string, GuestCheckpoint>;
 };
+export type GuestCheckpoint = CheckpointStat & { answers: Record<string, Answer>; timeMs: number };
 
-export const emptyGuest = (): GuestData => ({ lessons: {}, bookmarks: [], notes: {}, attempts: [], mistakes: {}, submissions: [], hints: {} });
+export const emptyGuest = (): GuestData => ({ lessons: {}, bookmarks: [], notes: {}, attempts: [], mistakes: {}, submissions: [], hints: {}, checkpoints: {} });
 
 export function readGuest(): GuestData {
   try {
@@ -50,6 +53,7 @@ export function readGuest(): GuestData {
       mistakes: d.mistakes && typeof d.mistakes === "object" ? d.mistakes : {},
       submissions: Array.isArray(d.submissions) ? d.submissions : [],
       hints: d.hints && typeof d.hints === "object" ? d.hints : {},
+      checkpoints: d.checkpoints && typeof d.checkpoints === "object" ? d.checkpoints : {},
     };
   } catch {
     return emptyGuest();
@@ -79,7 +83,8 @@ export function hasGuestData(d: GuestData) {
     Object.keys(d.notes).length > 0 ||
     d.attempts.length > 0 ||
     d.submissions.length > 0 ||
-    Object.keys(d.hints).length > 0
+    Object.keys(d.hints).length > 0 ||
+    Object.keys(d.checkpoints).length > 0
   );
 }
 
@@ -111,6 +116,21 @@ export function addGuestHint(d: GuestData, problemKey: string, hint: number): Gu
   return { ...d, hints: { ...d.hints, [problemKey]: Math.max(d.hints[problemKey] ?? 0, hint) } };
 }
 
+/** Keeps the best try per checkpoint (a pass beats a higher-scoring fail cannot happen: pass = score ≥ mark). */
+export function addGuestCheckpoint(
+  d: GuestData,
+  key: string,
+  t: { score: number; passed: boolean; answers: Record<string, Answer>; timeMs: number; at: string },
+): GuestData {
+  const old = d.checkpoints[key];
+  const tries = (old?.tries ?? 0) + 1;
+  const better = !old || t.score > old.best;
+  const next: GuestCheckpoint = better
+    ? { best: t.score, passed: t.passed || (old?.passed ?? false), tries, lastAt: t.at, answers: t.answers, timeMs: t.timeMs }
+    : { ...old, tries, lastAt: t.at };
+  return { ...d, checkpoints: { ...d.checkpoints, [key]: next } };
+}
+
 /** Same shape as the API's per-problem stats. */
 export function guestProblemStats(d: GuestData): Record<string, ProblemStat> {
   const out: Record<string, ProblemStat> = {};
@@ -134,5 +154,9 @@ export function mergeBody(d: GuestData) {
     attempts: d.attempts.map(({ itemKey, answer, timeMs, at }) => ({ itemKey, answer, timeMs, at })),
     submissions: d.submissions.map(({ problemKey, lang, code, results, at }) => ({ problemKey, lang, code, results, at })),
     hints: d.hints,
+    checkpoints: Object.entries(d.checkpoints).map(([key, c]) => {
+      const [track, level] = key.split("/");
+      return { track, level, answers: c.answers, timeMs: c.timeMs, at: c.lastAt };
+    }),
   };
 }
