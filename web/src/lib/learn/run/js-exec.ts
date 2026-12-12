@@ -1,11 +1,14 @@
 import { transform } from "sucrase";
 
+import { createApi, FixtureError, mockFetch, RequestLimit } from "../../../../public/runner/rest-mock.mjs";
 import { MAX_OUTPUT, type RunOutcome } from "./protocol";
 
 /**
  * Runs JavaScript or TypeScript the way a Node.js judge would, inside the browser (a Web Worker in the app).
  * Supported ways to read input: require("fs").readFileSync(0 | "/dev/stdin"), readline (events or for await),
  * and process.stdin.on("data" | "end"). Output: console.log and process.stdout.write.
+ * For REST problems (rest = true) the input is the API fixture instead of stdin, and fetch() talks to the mock API
+ * in public/runner/rest-mock.mjs.
  * The caller enforces the time limit; this function only measures.
  */
 
@@ -49,7 +52,7 @@ function describe(e: unknown): string {
   return `${e.name}: ${e.message}${where}`;
 }
 
-export async function execJs(source: string, input: string, typescript = false): Promise<RunOutcome> {
+export async function execJs(source: string, input: string, typescript = false, rest = false): Promise<RunOutcome> {
   const started = performance.now();
   const out: string[] = [];
   const err: string[] = [];
@@ -66,9 +69,21 @@ export async function execJs(source: string, input: string, typescript = false):
     timeMs: Math.round(performance.now() - started),
   });
 
+  let api: ReturnType<typeof createApi> | undefined;
+  if (rest) {
+    try {
+      api = createApi(input);
+    } catch (e) {
+      err.push(e instanceof FixtureError ? e.message : String(e));
+      return done("runtime_error");
+    }
+    input = "";
+  }
+  const fakeFetch = api ? mockFetch(api) : () => Promise.reject(new TypeError("fetch is only available in REST problems."));
+
   let fn: (...a: unknown[]) => Promise<unknown>;
   try {
-    fn = new AsyncFunction("require", "console", "process", "module", "exports", compile(source, typescript));
+    fn = new AsyncFunction("require", "console", "process", "module", "exports", "fetch", compile(source, typescript));
   } catch (e) {
     err.push(describe(e).replace(/ \(line \d+\)$/, ""));
     return done("compile_error");
@@ -150,15 +165,36 @@ export async function execJs(source: string, input: string, typescript = false):
     throw new Error(`Module "${name}" is not available here. Use fs, readline or process.stdin.`);
   };
   const mod = { exports: {} };
+  let unhandled: unknown;
+  const onRejection = (e: PromiseRejectionEvent) => {
+    e.preventDefault();
+    unhandled ??= e.reason;
+  };
+  if (api && typeof self !== "undefined" && "addEventListener" in self) self.addEventListener("unhandledrejection", onRejection);
 
   try {
-    await fn(fakeRequire, fakeConsole, fakeProcess, mod, mod.exports);
+    await fn(fakeRequire, fakeConsole, fakeProcess, mod, mod.exports, fakeFetch);
     for (let i = 0; i < later.length; i++) await later[i]();
+    if (api) {
+      // Like Node, wait for requests the program started but did not await, until a few ticks pass with none.
+      let seen = -1;
+      while (api.count !== seen) {
+        seen = api.count;
+        for (let i = 0; i < 3; i++) await new Promise((r) => setTimeout(r, 0));
+      }
+      if (unhandled) throw unhandled;
+    }
   } catch (e) {
     if (e instanceof OutputLimit) return done("output_limit");
+    if (e instanceof RequestLimit) {
+      err.push(e.message);
+      return done("runtime_error");
+    }
     if (e instanceof Exit) return done(e.code === 0 ? "ok" : "runtime_error");
     err.push(describe(e));
     return done("runtime_error");
+  } finally {
+    if (api && typeof self !== "undefined" && "removeEventListener" in self) self.removeEventListener("unhandledrejection", onRejection);
   }
   return done("ok");
 }

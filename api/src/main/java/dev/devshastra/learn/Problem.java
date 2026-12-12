@@ -15,7 +15,8 @@ import com.fasterxml.jackson.annotation.JsonInclude;
  * <li>{@code sql}: SQL on PGlite (PostgreSQL in the browser). Each test input is a data script run after
  * {@code schema}. In {@code query} mode the learner writes one read-only query and its rows are the output; in
  * {@code script} mode the learner's statements run first and the problem's check query produces the output;</li>
- * <li>{@code rest}: a program calls the REST sandbox. Each test input is the sandbox's data (JSON).</li>
+ * <li>{@code rest}: a program calls the REST sandbox (web/public/runner/rest-mock.mjs) and prints its answer. Each
+ * test input is the sandbox's data (a JSON fixture), not stdin.</li>
  * </ul>
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -23,7 +24,7 @@ public record Problem(String key, String track, String level, String slug, int p
         String summary, String difficulty, String review, List<String> tags, String statement, String inputFormat,
         String outputFormat, List<String> constraints, List<Example> examples, List<String> hints, String approach,
         Complexity complexity, int timeMs, List<TrackDtos.Doc> docs, int tests, String kind, List<String> languages,
-        Sql sql, String starter) {
+        Sql sql, String starter, Rest rest) {
 
     public static final String CODE = "code";
     public static final String SQL = "sql";
@@ -54,6 +55,11 @@ public record Problem(String key, String track, String level, String slug, int p
      */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record Sql(String mode, String schema, String check, boolean ordered, List<String> columns) {
+    }
+
+    /** REST settings: the sandbox's address and the endpoint the starter code calls first. */
+    public record Rest(String base, String start) {
+        public static final String BASE = "https://api.devshastra.test";
     }
 
     /** One hidden or example test as the loader reads it. */

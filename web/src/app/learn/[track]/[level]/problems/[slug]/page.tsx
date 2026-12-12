@@ -39,6 +39,19 @@ export default function ProblemPage(props: Props) {
   );
 }
 
+/** How the REST sandbox (public/runner/rest-mock.mjs) behaves; the same for every REST problem. */
+const REST_API = `\`https://api.devshastra.test\` is a practice API that runs in your browser. Each test gives it different data, shown as **API data** in the examples.
+
+- \`GET /<list>\` returns one page: \`{"data": [...], "next": "<URL>"}\`. \`next\` is the full URL of the next page, or \`null\` on the last one. A page can be empty.
+- \`GET /<list>?field=value\` keeps only the items whose field equals the value. \`next\` keeps the filter.
+- \`GET /<list>/<id>\` returns one item, or status 404 with \`{"error": "not found"}\`.
+- A list the problem does not mention may not exist: unknown paths answer 404 with \`{"error": "no such endpoint"}\`.
+- Some lists have sublists, \`GET /<list>/<id>/<sublist>\`, paged the same way. The problem says which.
+- It may answer 429 (with a \`Retry-After\` header) or 503. Asking again works.
+- Only \`GET\` works, no other host can be reached, and each run may send at most 2000 requests unless the problem says fewer.
+
+Use \`fetch\` with \`await\` in JavaScript or TypeScript, and \`requests\` in Python (\`get\`, \`.status_code\`, \`.json()\`, \`.headers\`, \`.raise_for_status()\`).`;
+
 async function ProblemView({ params }: Pick<Props, "params">) {
   const { track: trackSlug, level, slug } = await params;
   if (trackSlug === PLACEHOLDER) notFound();
@@ -48,7 +61,8 @@ async function ProblemView({ params }: Pick<Props, "params">) {
   const base = `/learn/${track.slug}/${level}`;
 
   const sql = problem.sql;
-  const [statement, inputFormat, outputFormat, hints, approach, examples, schema, check] = await Promise.all([
+  const rest = problem.kind === "rest";
+  const [statement, inputFormat, outputFormat, hints, approach, examples, schema, check, restApi] = await Promise.all([
     renderMarkdown(problem.statement),
     problem.inputFormat ? renderMarkdown(problem.inputFormat) : null,
     renderMarkdown(problem.outputFormat),
@@ -57,7 +71,7 @@ async function ProblemView({ params }: Pick<Props, "params">) {
     Promise.all(
       problem.examples.map(async (ex) => ({
         test: ex.test,
-        input: await renderCode(ex.input.replace(/\n+$/, ""), sql ? "sql" : "text"),
+        input: await renderCode(ex.input.replace(/\n+$/, ""), sql ? "sql" : rest ? "json" : "text"),
         output: sql ? (
           <SqlResultTable columns={sql.columns} rows={parseResultText(ex.output)} label={`Expected result of example test ${ex.test}`} />
         ) : (
@@ -68,6 +82,7 @@ async function ProblemView({ params }: Pick<Props, "params">) {
     ),
     sql ? renderCode(sql.schema, "sql") : null,
     sql?.check ? renderCode(sql.check, "sql") : null,
+    rest ? renderMarkdown(REST_API) : null,
   ]);
 
   return (
@@ -101,6 +116,12 @@ async function ProblemView({ params }: Pick<Props, "params">) {
             </p>
             <div className="prose-ds">{statement}</div>
 
+            {restApi ? (
+              <>
+                <h2 className="problem-heading">About the API</h2>
+                <div className="prose-ds">{restApi}</div>
+              </>
+            ) : null}
             {schema ? (
               <>
                 <h2 className="problem-heading">Tables</h2>
@@ -138,7 +159,7 @@ async function ProblemView({ params }: Pick<Props, "params">) {
                 <h2 id={`example-${i + 1}`} className="problem-heading">
                   Example {i + 1}
                 </h2>
-                <p className="run-label">{sql ? "Test data" : "Input"}</p>
+                <p className="run-label">{sql ? "Test data" : rest ? "API data" : "Input"}</p>
                 {ex.input}
                 <p className="run-label">{sql ? "Expected result" : "Output"}</p>
                 {ex.output}

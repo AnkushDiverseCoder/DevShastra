@@ -88,6 +88,12 @@ const draftKey = (problemKey: string, lang: Lang) => `devshastra:code:${problemK
 /** The editor's starting text: the problem's own starter (e.g. a query to fix), else a template per language. */
 function starterFor(problem: Problem, lang: Lang): string {
   if (problem.starter) return problem.starter;
+  if (problem.rest) {
+    const url = problem.rest.base + problem.rest.start;
+    return lang === "python"
+      ? `import requests\n\n# Lists come back as {"data": [...], "next": <URL of the next page> or None}.\nres = requests.get("${url}")\npage = res.json()\nprint(len(page["data"]))\n`
+      : `// Lists come back as { data: [...], next: <URL of the next page> | null }.\nconst res = await fetch("${url}");\nconst page = await res.json();\nconsole.log(page.data.length);\n`;
+  }
   if (lang === "sql") return problem.sql?.mode === "script" ? "-- Write your statements here.\n" : "-- Write one query here.\nSELECT\n";
   return STARTER[lang];
 }
@@ -125,6 +131,7 @@ export function ProblemWorkspace({ problem, hints, approach }: { problem: Proble
   const s = useLearn();
   const stat = s?.problems[problem.key];
   const isSql = problem.kind === "sql";
+  const isRest = problem.kind === "rest";
   const savedLang = useSyncExternalStore(subscribeLang, readLang, () => "javascript" as Lang);
   const lang: Lang = isSql ? "sql" : savedLang;
   const sqlSpec: SqlSpec | undefined = problem.sql
@@ -137,7 +144,7 @@ export function ProblemWorkspace({ problem, hints, approach }: { problem: Proble
   const [submitState, setSubmitState] = useState<SubmitState>({ phase: "idle" });
   const [hintsOpen, setHintsOpen] = useState(0);
   const [solutions, setSolutions] = useState<Record<string, string> | null>(null);
-  const [solutionLang, setSolutionLang] = useState(isSql ? "sql" : "java");
+  const [solutionLang, setSolutionLang] = useState(isSql ? "sql" : problem.kind === "rest" ? "javascript" : "java");
   const [solutionError, setSolutionError] = useState<string | null>(null);
   const id = useId();
   const busy = runState.phase === "running" || submitState.phase === "running";
@@ -172,7 +179,7 @@ export function ProblemWorkspace({ problem, hints, approach }: { problem: Proble
     try {
       if (slowLoad) await prepare(lang);
       setRunState({ phase: "running", note: "Running…" });
-      const outcome = await run(lang, source, input, limitMs, sqlSpec);
+      const outcome = await run(lang, source, input, limitMs, sqlSpec, isRest);
       const ex = problem.examples.find((e) => normalizeOutput(e.input) === normalizeOutput(input));
       setRunState({
         phase: "done",
@@ -199,7 +206,7 @@ export function ProblemWorkspace({ problem, hints, approach }: { problem: Proble
       let stoppedAfterTle = false;
       for (const [i, t] of tests.entries()) {
         setSubmitState({ phase: "running", note: `Running test ${i + 1} of ${tests.length}…` });
-        const o = await run(lang, source, t.input, limitMs, sqlSpec);
+        const o = await run(lang, source, t.input, limitMs, sqlSpec, isRest);
         const report: RunReport = { test: t.no, status: o.status, timeMs: o.timeMs };
         if (o.status === "ok") report.sha256 = await outputHash(o.stdout);
         reports.push(report);
@@ -289,13 +296,15 @@ export function ProblemWorkspace({ problem, hints, approach }: { problem: Proble
           ? problem.sql?.mode === "script"
             ? "Your statements run on the tables above, then the check query shows the result. Ctrl+Enter runs. Esc then Tab leaves the editor."
             : "Write one query that only reads data. It runs on the tables above with the test data below. Ctrl+Enter runs. Esc then Tab leaves the editor."
-          : "Read from standard input, print to standard output. Ctrl+Enter runs. Esc then Tab leaves the editor. Java and C++ run locally; their reference solutions unlock after a submission."}
+          : isRest
+            ? "Call the sandbox API with fetch (JavaScript) or requests (Python), then print your answer. The API data below decides what the API returns. Ctrl+Enter runs. Esc then Tab leaves the editor."
+            : "Read from standard input, print to standard output. Ctrl+Enter runs. Esc then Tab leaves the editor. Java and C++ run locally; their reference solutions unlock after a submission."}
       </p>
 
       <label className="workspace-field mt-4" htmlFor={`${id}-input`}>
-        <span>{isSql ? "Test data (SQL)" : "Custom input"}</span>
+        <span>{isSql ? "Test data (SQL)" : isRest ? "API data (JSON)" : "Custom input"}</span>
       </label>
-      <textarea id={`${id}-input`} className="textarea code-input" rows={4} value={input} spellCheck={false} onChange={(e) => setInput(e.target.value)} />
+      <textarea id={`${id}-input`} className="textarea code-input" rows={isRest ? 8 : 4} value={input} spellCheck={false} onChange={(e) => setInput(e.target.value)} />
 
       <div className="workspace-actions">
         <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => void runCustom()}>

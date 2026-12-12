@@ -6,9 +6,13 @@
 //   kind code: Java, Python, JavaScript and C++ (needs JDK 21, python3, node, g++).
 //   kind sql:  solution.sql on PGlite (what the browser runs, via web/public/runner/sql-core.mjs) and on
 //              PostgreSQL 17 through psql (needs psql and a server; PGHOST, PGUSER… as usual). Both must agree.
+//   kind rest: solution.js on Node with fetch() replaced by the REST sandbox (web/public/runner/rest-mock.mjs), and
+//              solution.py on CPython with the sandbox's requests stand-in, which reaches the same mock through a
+//              local HTTP bridge. Each test's .in is the sandbox data.
 //
 //   node scripts/verify-solutions.mjs [--write] [problem-folder-substring]
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -104,6 +108,72 @@ function verifyCode(name, dir, tests) {
     }
     return Object.entries(times).map(([k, v]) => `${k} ${Math.round(v)}ms`).join(", ");
   } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
+// ---- kind: rest ----
+
+const restMock = () => import(pathToFileURL(join(REPO, "web", "public", "runner", "rest-mock.mjs")).href);
+
+function runAsync(cmd, argv, env) {
+  return new Promise((done) => {
+    const start = performance.now();
+    execFile(cmd, argv, { env: { ...process.env, ...env }, maxBuffer: 64 * 1024 * 1024, timeout: 20000 }, (error, stdout, stderr) =>
+      done({ status: error ? (error.code ?? 1) : 0, stdout, stderr, ms: performance.now() - start }),
+    );
+  });
+}
+
+async function verifyRest(name, dir, tests) {
+  const { createApi, requestJson, REQUESTS_PY } = await restMock();
+  const work = mkdtempSync(join(tmpdir(), "ds-verify-"));
+  let api = null;
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const { method, url } = JSON.parse(body);
+      res.end(requestJson(api, method, url));
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const preload = join(work, "preload.mjs");
+    writeFileSync(
+      preload,
+      `import { readFileSync } from "node:fs";\n` +
+        `import { createApi, mockFetch } from ${JSON.stringify(pathToFileURL(join(REPO, "web", "public", "runner", "rest-mock.mjs")).href)};\n` +
+        `globalThis.fetch = mockFetch(createApi(readFileSync(process.env.DS_REST_FIXTURE, "utf8")));\n`,
+    );
+    writeFileSync(
+      join(work, "requests.py"),
+      REQUESTS_PY +
+        `\nimport os as _os, urllib.request as _urlrequest\n\n` +
+        `def _bridge(method, url):\n` +
+        `    req = _urlrequest.Request(_os.environ["DS_REST_BRIDGE"], data=_json.dumps({"method": method, "url": url}).encode(), method="POST")\n` +
+        `    with _urlrequest.urlopen(req) as r:\n        return r.read().decode("utf-8")\n\n` +
+        `_transport = _bridge\n`,
+    );
+    const bridge = `http://127.0.0.1:${server.address().port}/`;
+    const sol = join(dir, "solutions");
+    const times = { javascript: 0, python: 0 };
+    for (const t of tests) {
+      const fixture = join(dir, "tests", t);
+      const outs = {};
+      const js = await runAsync("node", ["--import", preload, join(sol, "solution.js")], { DS_REST_FIXTURE: fixture });
+      api = createApi(readFileSync(fixture, "utf8"));
+      const py = await runAsync(PYTHON, [join(sol, "solution.py")], { DS_REST_BRIDGE: bridge, PYTHONPATH: work });
+      for (const [lang, r] of [["javascript", js], ["python", py]]) {
+        times[lang] = Math.max(times[lang], r.ms);
+        if (r.status !== 0) fail(`${name} ${t} ${lang}: exit ${r.status}\n${String(r.stderr).slice(0, 500)}`);
+        outs[lang] = normalize(String(r.stdout));
+      }
+      settle(name, dir, t, outs);
+    }
+    return Object.entries(times).map(([k, v]) => `${k} ${Math.round(v)}ms`).join(", ");
+  } finally {
+    server.close();
     rmSync(work, { recursive: true, force: true });
   }
 }
@@ -212,6 +282,7 @@ try {
     let timing;
     if (m.kind === "sql") timing = await verifySql(name, dir, tests, m);
     else if (m.kind === "code") timing = verifyCode(name, dir, tests);
+    else if (m.kind === "rest") timing = await verifyRest(name, dir, tests);
     else {
       fail(`${name}: unknown kind ${m.kind}`);
       continue;

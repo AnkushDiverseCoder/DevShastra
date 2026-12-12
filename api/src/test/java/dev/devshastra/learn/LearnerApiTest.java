@@ -81,7 +81,7 @@ class LearnerApiTest {
                 "verified", List.of(), "Print 2n.", "n", "2n", List.of(), List.of(new Problem.Example(1, "2\n", "4", "")),
                 List.of("h1", "h2", "h3"), "a", new Problem.Complexity("O(1)", "O(1)"), 2000,
                 List.of(new TrackDtos.Doc("d", "https://docs.python.org/3/")), 3, Problem.CODE,
-                Problem.LANGUAGES.get(Problem.CODE), null, null);
+                Problem.LANGUAGES.get(Problem.CODE), null, null, null);
         ProblemData problem = new ProblemData(doubler, List.of(new Problem.Test(1, "2\n", "4", true),
                 new Problem.Test(2, "5\n", "10", false), new Problem.Test(3, "0\n", "0", false)),
                 java.util.Map.of("python", "print(2 * int(input()))"));

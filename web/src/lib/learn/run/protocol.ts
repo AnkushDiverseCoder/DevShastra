@@ -16,7 +16,8 @@ export type RunOutcome = { status: RunStatus; stdout: string; stderr: string; ti
 /** How an SQL problem runs: see public/runner/sql-core.mjs. */
 export type SqlSpec = { mode: "query" | "script"; schema: string; check?: string; ordered: boolean };
 
-export type RunRequest = { type: "run"; id: number; lang: Lang; code: string; input: string; sql?: SqlSpec };
+/** rest: the input is a REST sandbox fixture (public/runner/rest-mock.mjs), not stdin. */
+export type RunRequest = { type: "run"; id: number; lang: Lang; code: string; input: string; sql?: SqlSpec; rest?: boolean };
 export type WorkerMessage = { type: "ready" } | { type: "load_error"; message: string } | ({ type: "result"; id: number } & RunOutcome);
 
 /** Output above this many characters is an output-limit verdict (the API accepts up to 4 MB per test). */

@@ -30,6 +30,7 @@ import dev.devshastra.learn.TrackBundle.TrackData;
 import tools.jackson.core.JacksonException;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.dataformat.yaml.YAMLMapper;
 
 /**
@@ -44,7 +45,7 @@ import tools.jackson.dataformat.yaml.YAMLMapper;
  * content/tracks/&lt;track&gt;/&lt;level&gt;/problems/NN-slug/   problem: problem.yaml, tests/NN.in + NN.out, solutions/
  *     kind code: solutions/Main.java, solution.py, solution.js, solution.cpp
  *     kind sql:  schema.sql, solutions/solution.sql, check.sql (script mode), optional starter.sql
- *     kind rest: solutions/solution.py, solution.js
+ *     kind rest: solutions/solution.py, solution.js; tests/NN.in are sandbox fixtures (JSON); rest.start in problem.yaml
  * </pre>
  *
  * Track, level and order come from the path. Every problem is added to {@code errors}.
@@ -84,8 +85,11 @@ public class TrackLoader {
     record SqlFile(String mode, Boolean ordered, List<String> columns) {
     }
 
+    record RestFile(String start) {
+    }
+
     record ProblemFile(String title, String summary, String difficulty, String review, List<String> tags,
-            String kind, SqlFile sql, String statement, String input_format, String output_format,
+            String kind, SqlFile sql, RestFile rest, String statement, String input_format, String output_format,
             List<String> constraints, List<ExampleFile> examples, List<String> hints, String approach,
             Problem.Complexity complexity, LimitsFile limits, List<DocFile> docs) {
     }
@@ -98,6 +102,7 @@ public class TrackLoader {
     static final int MIN_TESTS = 5;
     static final long MAX_TEST_BYTES = 2L * 1024 * 1024;
 
+    private final JsonMapper json = JsonMapper.builder().build();
     private final YAMLMapper yaml = YAMLMapper.builder()
             .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
             .build();
@@ -378,6 +383,17 @@ public class TrackLoader {
             } else if (f.sql() != null) {
                 errors.add(at + "/problem.yaml: only kind: sql problems have an sql block");
             }
+            Problem.Rest rest = null;
+            if (Problem.REST.equals(kind)) {
+                String start = f.rest() == null ? null : f.rest().start();
+                if (blank(start) || !start.strip().startsWith("/")) {
+                    errors.add(at + "/problem.yaml: rest.start is the endpoint the starter code calls, such as /users");
+                } else {
+                    rest = new Problem.Rest(Problem.Rest.BASE, start.strip());
+                }
+            } else if (f.rest() != null) {
+                errors.add(at + "/problem.yaml: only kind: rest problems have a rest block");
+            }
             if (f.difficulty() == null || !DIFFICULTY.contains(f.difficulty())) {
                 errors.add(at + "/problem.yaml: difficulty must be easy, medium or hard");
             }
@@ -401,6 +417,17 @@ public class TrackLoader {
             }
 
             List<Problem.Test> tests = loadTests(pdir.resolve("tests"), at, errors);
+            if (Problem.REST.equals(kind)) {
+                for (Problem.Test t : tests) {
+                    try {
+                        if (!json.readTree(t.input()).isObject()) {
+                            errors.add(at + "/tests/%02d.in: the sandbox data must be a JSON object".formatted(t.no()));
+                        }
+                    } catch (JacksonException e) {
+                        errors.add(at + "/tests/%02d.in: the sandbox data is not valid JSON".formatted(t.no()));
+                    }
+                }
+            }
             Map<Integer, Problem.Test> byNo = new HashMap<>();
             tests.forEach(t -> byNo.put(t.no(), t));
             List<Problem.Example> examples = new ArrayList<>();
@@ -436,7 +463,7 @@ public class TrackLoader {
                     nz(f.input_format()).strip(), f.output_format().strip(), list(f.constraints()), examples, hints,
                     f.approach().strip(), f.complexity(), timeMs,
                     docs.stream().map(d -> new TrackDtos.Doc(d.title(), d.url())).toList(), marked.size(), kind,
-                    Problem.LANGUAGES.get(kind), sql, starter);
+                    Problem.LANGUAGES.get(kind), sql, starter, rest);
             problems.add(new ProblemData(problem, marked, solutions));
         }
         return problems;

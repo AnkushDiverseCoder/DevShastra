@@ -170,6 +170,49 @@ class TrackLoaderTest {
         assertThat(tracks.getFirst().levels().getFirst().problems().getFirst().solutions()).containsOnlyKeys("sql");
     }
 
+    private static final String REST_PROBLEM = PROBLEM.replace("input_format: One integer n.\n", "")
+            .replace("difficulty: easy", "difficulty: easy\nkind: rest\nrest:\n  start: /users");
+
+    private void validRestProblem(String dir) throws IOException {
+        write(dir + "/problem.yaml", REST_PROBLEM);
+        for (int i = 1; i <= 5; i++) {
+            write(String.format("%s/tests/%02d.in", dir, i), "{\"collections\": {\"users\": []}}\n");
+            write(String.format("%s/tests/%02d.out", dir, i), "0\n");
+        }
+        write(dir + "/solutions/solution.py", "print(0)");
+        write(dir + "/solutions/solution.js", "console.log(0)");
+    }
+
+    @Test
+    void loadsARestProblem() throws IOException {
+        validTrack();
+        validRestProblem("tracks/db/basic/problems/02-count-users");
+        List<String> errors = new ArrayList<>();
+        List<TrackData> tracks = loader.load(root, Set.of(), errors);
+        assertThat(errors).isEmpty();
+        Problem p = tracks.getFirst().levels().getFirst().problems().getFirst().problem();
+        assertThat(p.kind()).isEqualTo("rest");
+        assertThat(p.languages()).containsExactly("javascript", "typescript", "python");
+        assertThat(p.rest()).isEqualTo(new Problem.Rest("https://api.devshastra.test", "/users"));
+        assertThat(tracks.getFirst().levels().getFirst().problems().getFirst().solutions()).containsOnlyKeys("javascript", "python");
+    }
+
+    @Test
+    void reportsBrokenRestProblems() throws IOException {
+        validTrack();
+        String dir = "tracks/db/basic/problems/02-count-users";
+        validRestProblem(dir);
+        write(dir + "/problem.yaml", REST_PROBLEM.replace("  start: /users", "  start: users"));
+        write(dir + "/tests/02.in", "[1, 2]\n");
+        write(dir + "/tests/03.in", "{oops\n");
+        List<String> errors = new ArrayList<>();
+        loader.load(root, Set.of(), errors);
+        assertThat(String.join("\n", errors))
+                .contains("rest.start is the endpoint the starter code calls")
+                .contains("tests/02.in: the sandbox data must be a JSON object")
+                .contains("tests/03.in: the sandbox data is not valid JSON");
+    }
+
     @Test
     void reportsBrokenSqlProblems() throws IOException {
         validTrack();

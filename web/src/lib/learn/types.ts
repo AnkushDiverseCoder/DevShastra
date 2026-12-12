@@ -139,6 +139,8 @@ export type Problem = {
   sql?: { mode: "query" | "script"; schema: string; check?: string; ordered: boolean; columns: string[] };
   /** Starting code for the editor, e.g. a broken query to fix. */
   starter?: string;
+  /** REST problems: the sandbox's address and the endpoint the starter code calls. */
+  rest?: { base: string; start: string };
 };
 export type TestInput = { no: number; input: string; example: boolean };
 export type RunReport = { test: number; status: "ok" | "compile_error" | "runtime_error" | "time_limit" | "output_limit"; sha256?: string; timeMs: number };

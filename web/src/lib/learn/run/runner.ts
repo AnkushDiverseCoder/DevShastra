@@ -65,7 +65,7 @@ export function discard(lang: Lang) {
   stop(kind(lang));
 }
 
-export async function run(lang: Lang, code: string, input: string, limitMs: number, sql?: SqlSpec): Promise<RunOutcome> {
+export async function run(lang: Lang, code: string, input: string, limitMs: number, sql?: SqlSpec, rest = false): Promise<RunOutcome> {
   const k = kind(lang);
   const host = hosts.get(k) ?? start(k);
   await host.ready;
@@ -84,7 +84,7 @@ export async function run(lang: Lang, code: string, input: string, limitMs: numb
       resolve(timeMs > limitMs ? { status: "time_limit", stdout: "", stderr: "", timeMs } : { status, stdout, stderr, timeMs, table });
     };
     host.worker.addEventListener("message", onMessage);
-    const req: RunRequest = { type: "run", id, lang, code, input, sql };
+    const req: RunRequest = { type: "run", id, lang, code, input, sql, rest };
     host.worker.postMessage(req);
   });
 }
