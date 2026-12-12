@@ -1,7 +1,6 @@
 "use client";
 
-import { CheckCircle2, Circle, CircleDot, RotateCcw } from "lucide-react";
-import Link from "next/link";
+import { CheckCircle2, Circle, CircleDot } from "lucide-react";
 
 import { useLearn } from "@/lib/learn/store";
 
@@ -95,19 +94,3 @@ export function ProblemStatusCell({ problemKey }: { problemKey: string }) {
   );
 }
 
-/** "5 cards due" with a link to the revision page; nothing when no card is due. */
-export function RevisionDue() {
-  const s = useLearn();
-  if (!s || s.revisionDue === 0) return null;
-  return (
-    <p className="revision-due">
-      <RotateCcw size={16} aria-hidden />
-      <span>
-        {s.revisionDue} revision card{s.revisionDue === 1 ? "" : "s"} due today.
-      </span>
-      <Link href="/learn/revision" className="btn-secondary btn-sm">
-        Revise now
-      </Link>
-    </p>
-  );
-}

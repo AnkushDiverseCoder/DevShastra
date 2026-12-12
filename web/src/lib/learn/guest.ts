@@ -1,5 +1,6 @@
 "use client";
 
+import { isPlan, type StudyPlan } from "./plan";
 import { nextCard, quality, type SrsCard } from "./srs";
 import type { Answer, CheckpointStat, LessonStatus, ProblemStat, RunReport, Verdict } from "./types";
 
@@ -39,10 +40,11 @@ export type GuestData = {
   checkpoints: Record<string, GuestCheckpoint>;
   /** SM-2 revision cards by item key (see srs.ts). */
   srs: Record<string, SrsCard>;
+  plan: StudyPlan | null;
 };
 export type GuestCheckpoint = CheckpointStat & { answers: Record<string, Answer>; timeMs: number };
 
-export const emptyGuest = (): GuestData => ({ lessons: {}, bookmarks: [], notes: {}, attempts: [], mistakes: {}, submissions: [], hints: {}, checkpoints: {}, srs: {} });
+export const emptyGuest = (): GuestData => ({ lessons: {}, bookmarks: [], notes: {}, attempts: [], mistakes: {}, submissions: [], hints: {}, checkpoints: {}, srs: {}, plan: null });
 
 export function readGuest(): GuestData {
   try {
@@ -59,6 +61,7 @@ export function readGuest(): GuestData {
       hints: d.hints && typeof d.hints === "object" ? d.hints : {},
       checkpoints: d.checkpoints && typeof d.checkpoints === "object" ? d.checkpoints : {},
       srs: d.srs && typeof d.srs === "object" ? d.srs : {},
+      plan: isPlan(d.plan) ? d.plan : null,
     };
   } catch {
     return emptyGuest();
@@ -89,7 +92,8 @@ export function hasGuestData(d: GuestData) {
     d.attempts.length > 0 ||
     d.submissions.length > 0 ||
     Object.keys(d.hints).length > 0 ||
-    Object.keys(d.checkpoints).length > 0
+    Object.keys(d.checkpoints).length > 0 ||
+    d.plan !== null
   );
 }
 
@@ -168,5 +172,6 @@ export function mergeBody(d: GuestData) {
       const [track, level] = key.split("/");
       return { track, level, answers: c.answers, timeMs: c.timeMs, at: c.lastAt };
     }),
+    ...(d.plan ? { plan: d.plan } : {}),
   };
 }

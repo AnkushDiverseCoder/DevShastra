@@ -125,6 +125,45 @@ public class MeController {
                 learners.problemStats(id), learners.checkpointStats(id), learners.revisionCounts(id, Instant.now()).due());
     }
 
+    // ---- Study plan ----
+
+    static final int MAX_PLAN_CHARS = 300_000;
+    static final int MAX_PLAN_DAYS = 366;
+
+    /** The learner's plan as stored, or 204 when there is none. */
+    @GetMapping(path = "/plan", produces = MediaType.APPLICATION_JSON_VALUE)
+    ResponseEntity<String> plan(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id) {
+        return learners.plan(id).map(ResponseEntity::ok).orElseGet(() -> ResponseEntity.noContent().build());
+    }
+
+    @PutMapping("/plan")
+    ResponseEntity<Void> savePlan(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id, @RequestBody JsonNode body) {
+        learners.savePlan(id, checkPlan(body));
+        return ResponseEntity.noContent().build();
+    }
+
+    @DeleteMapping("/plan")
+    ResponseEntity<Void> deletePlan(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id) {
+        learners.deletePlan(id);
+        return ResponseEntity.noContent().build();
+    }
+
+    /** The plan is the learner's own data, made in the browser; the API checks its shape and size only. */
+    String checkPlan(JsonNode p) {
+        if (p == null || !p.isObject() || p.path("version").asInt(0) != 1 || !p.path("days").isArray()
+                || !p.path("leftover").isArray() || !p.path("settings").isObject()) {
+            throw new ApiExceptions.BadRequest("A plan needs version 1, settings, days and leftover.");
+        }
+        if (p.get("days").size() > MAX_PLAN_DAYS) {
+            throw new ApiExceptions.BadRequest("A plan can cover at most " + MAX_PLAN_DAYS + " days.");
+        }
+        String text = json.writeValueAsString(p);
+        if (text.length() > MAX_PLAN_CHARS) {
+            throw new ApiExceptions.BadRequest("This plan is too large to save.");
+        }
+        return text;
+    }
+
     // ---- Revision ----
 
     /** Cards due now (up to 50, oldest first), with their items. Cards whose item no longer exists are left out. */
@@ -326,8 +365,21 @@ public class MeController {
         if (cps.isArray() && cps.size() > MAX_MERGE_CHECKPOINTS) {
             throw new ApiExceptions.BadRequest("At most " + MAX_MERGE_CHECKPOINTS + " checkpoints can be merged.");
         }
+        // A guest plan is kept only when the account has none; a broken one is dropped, not an error.
+        String guestPlan = null;
+        if (body.path("plan").isObject()) {
+            try {
+                guestPlan = checkPlan(body.get("plan"));
+            } catch (ApiExceptions.BadRequest ex) {
+                guestPlan = null;
+            }
+        }
+        String planJson = guestPlan;
         int[] counts = new int[7];
         tx.executeWithoutResult(s -> {
+            if (planJson != null && learners.plan(id).isEmpty()) {
+                learners.savePlan(id, planJson);
+            }
             // Checkpoints first: guest history is kept even for levels that are locked for this account.
             for (JsonNode c : cps) {
                 String track = c.path("track").asString("");
@@ -463,6 +515,7 @@ public class MeController {
         out.put("problems", learners.problemStats(id));
         out.put("submissions", learners.submissions(id, 100_000));
         out.put("checkpoints", learners.checkpointStats(id));
+        out.put("plan", learners.plan(id).map(json::readTree).orElse(null));
         out.put("revisionCards", learners.dueCards(id, Instant.parse("9999-12-31T00:00:00Z"), 100_000));
         return ResponseEntity.ok().header(HttpHeaders.CONTENT_DISPOSITION,
                 ContentDisposition.attachment().filename("devshastra-progress.json").build().toString()).body(out);

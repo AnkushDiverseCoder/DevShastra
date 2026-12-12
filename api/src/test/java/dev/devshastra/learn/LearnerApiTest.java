@@ -183,6 +183,22 @@ class LearnerApiTest {
     }
 
     @Test
+    void studyPlansAreStoredAsGiven() throws Exception {
+        mvc.perform(get("/api/me/plan").cookie(session)).andExpect(status().isNoContent());
+        String plan = "{\"version\":1,\"createdAt\":\"2026-12-12T10:00:00Z\",\"settings\":{\"tracks\":[\"test\"],\"minutesPerDay\":60,"
+                + "\"studyDays\":[1,2,3],\"start\":\"2026-12-14\",\"target\":\"2026-12-20\"},\"days\":[{\"date\":\"2026-12-14\","
+                + "\"revision\":15,\"tasks\":[]}],\"leftover\":[]}";
+        mvc.perform(signedIn(put("/api/me/plan")).content(plan)).andExpect(status().isNoContent());
+        mvc.perform(get("/api/me/plan").cookie(session)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.settings.minutesPerDay").value(60)).andExpect(jsonPath("$.days[0].date").value("2026-12-14"));
+        mvc.perform(signedIn(put("/api/me/plan")).content("{\"version\":2}")).andExpect(status().isBadRequest());
+        mvc.perform(signedIn(put("/api/me/plan")).content("{\"version\":1,\"settings\":{},\"leftover\":[],\"days\":["
+                + "{},".repeat(400) + "{}]}")).andExpect(status().isBadRequest());
+        mvc.perform(signedIn(delete("/api/me/plan"))).andExpect(status().isNoContent());
+        mvc.perform(get("/api/me/plan").cookie(session)).andExpect(status().isNoContent());
+    }
+
+    @Test
     void failedItemsAndFlashcardsReturnInRevision() throws Exception {
         // A right first answer makes no card; a wrong one does, due a day later.
         mvc.perform(signedIn(post("/api/me/attempts")).content("{\"itemKey\":\"t-blank\",\"answer\":{\"blanks\":[\"HAVING\"]}}"))

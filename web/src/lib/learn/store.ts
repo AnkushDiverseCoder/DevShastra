@@ -4,6 +4,7 @@ import { useSyncExternalStore } from "react";
 
 import { learnApi, LearnApiError } from "./client";
 import { isCorrect, mistakeTopic } from "./grading";
+import { isPlan, type PlanTask, type StudyPlan } from "./plan";
 import {
   addGuestAttempt,
   addGuestCheckpoint,
@@ -271,6 +272,39 @@ export async function recordAttempt(item: PracticeItem, answer: Answer, timeMs: 
   writeGuest(d);
   if (snapshot.mode !== "signed-in") emit(fromGuest(d));
   return local;
+}
+
+// ---- Study plan ----
+
+/** Done means: lesson completed, every question of the set answered, problem solved, checkpoint passed. */
+export function taskDone(t: PlanTask, s: LearnSnapshot): boolean {
+  const key = t.id.slice(t.id.indexOf(":") + 1);
+  switch (t.kind) {
+    case "lesson":
+      return s.progress[key] === "completed";
+    case "practice":
+      return (t.itemKeys ?? []).every((k) => s.items[k]);
+    case "problem":
+      return s.problems[key]?.solved === true;
+    case "checkpoint":
+      return s.checkpoints[key]?.passed === true;
+  }
+}
+
+export async function loadPlan(): Promise<StudyPlan | null> {
+  if (snapshot.mode === "signed-in") {
+    const p = await learnApi<unknown>("/me/plan");
+    return isPlan(p) ? p : null;
+  }
+  return readGuest().plan;
+}
+
+export async function savePlan(plan: StudyPlan | null): Promise<void> {
+  if (snapshot.mode === "signed-in") {
+    await (plan ? learnApi<void>("/me/plan", { method: "PUT", json: plan }) : learnApi<void>("/me/plan", { method: "DELETE" }));
+    return;
+  }
+  writeGuest({ ...readGuest(), plan });
 }
 
 // ---- Revision (SM-2) ----

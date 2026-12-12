@@ -191,6 +191,23 @@ public class LearnerStore {
         }
     }
 
+    // ---- Study plan ----
+
+    public Optional<String> plan(UUID id) {
+        return jdbc.sql("select plan::text from learner_plan where learner_id = :id").param("id", id).query(String.class).optional();
+    }
+
+    public void savePlan(UUID id, String json) {
+        jdbc.sql("""
+                insert into learner_plan (learner_id, plan) values (:id, cast(:plan as jsonb))
+                on conflict (learner_id) do update set plan = excluded.plan, updated_at = now()""")
+                .param("id", id).param("plan", json).update();
+    }
+
+    public void deletePlan(UUID id) {
+        jdbc.sql("delete from learner_plan where learner_id = :id").param("id", id).update();
+    }
+
     // ---- Revision (SM-2) ----
 
     public record CardRow(String itemKey, double ease, int intervalDays, int reps, Instant dueAt, int lastQuality,
