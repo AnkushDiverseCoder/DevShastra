@@ -1,6 +1,6 @@
 # DevShastra Learning Portal — Phase 0 Plan
 
-**Status:** approved 11 Dec 2026. Phase 1 built 11 Dec 2026 (passkey and Google sign-in still to be tried by hand in a browser). Phase 2 built 11 Dec 2026 (3 DSA Basic problems). Phase 3 built 12 Dec 2026 (SQL on PGlite, Database Intermediate, REST sandbox, Java/C++ local runner, submit limits). Phase 4 built 13 Dec 2026 (checkpoints and the gate, SM-2 revision, study plan, dashboard, Cloud Basic and Intermediate, IAM evaluator). Phase 5 built 13 Dec 2026 (mock tests, composer, speed engine, aptitude track, banking mock). Phase 6 built 13 Dec 2026 except the `/seed` importer, which waits for your seed files (admin tracks and review queue, PWA, axe audit, performance pass, security fixes, export of mock attempts).
+**Status:** approved 11 Dec 2026. Phase 1 built 11 Dec 2026 (passkey and Google sign-in still to be tried by hand in a browser). Phase 2 built 11 Dec 2026 (3 DSA Basic problems). Phase 3 built 12 Dec 2026 (SQL on PGlite, Database Intermediate, REST sandbox, Java/C++ local runner, submit limits). Phase 4 built 13 Dec 2026 (checkpoints and the gate, SM-2 revision, study plan, dashboard, Cloud Basic and Intermediate, IAM evaluator). Phase 5 built 13 Dec 2026 (mock tests, composer, speed engine, aptitude track, banking mock). Phase 6 built 13 Dec 2026 (admin tracks and review queue, PWA, axe audit, performance pass, security fixes, export of mock attempts; the `/seed` importer was dropped).
 **What it is:** a practice and progress layer on top of the DevShastra library. Learners can follow tracks from Basic to Interview-ready, practise every day, get instant feedback and take timed mock tests.
 
 ---
@@ -11,7 +11,7 @@
 |---|---|---|---|
 | 1 | Where it lives | Extend DevShastra. The library stays as it is, and the portal is added as an opt-in layer. | You chose |
 | 2 | Backend | Keep the Spring Boot 4.2 API on PostgreSQL. Next.js stays the frontend. | You chose |
-| 3 | Seed files | You add the `.txt` packs and the master plan to `/seed` before Phase 6. | You chose |
+| 3 | Seed files | Dropped 13 Dec 2026: there are no seed packs. All content is written from official docs and sources; you add your own material only after you have read and checked it. | You chose |
 | 4 | Languages | Java, Python, JavaScript/TypeScript and C++ from day one. Every reference solution is run in all four. | You chose |
 | 5 | Code execution | **Browser only for now.** JavaScript/TypeScript, Python and SQL run in the browser. Java and C++ show tested reference solutions with "run it locally" steps. A server judge can be added later behind the same `Runner` interface (optional Phase 7). | You chose |
 | 6 | Accounts | Public sign-up with Google or a passkey (Windows PIN, phone, password manager). No passwords are stored, so no email service is needed. Guest mode keeps progress in the browser. | You chose |
@@ -243,7 +243,7 @@ Topic work (Java Core 5→) alternates with phases.
 **Phase 4 as built (differences from the plan):** the plan generator runs in the browser and the API only stores the plan as JSON. Streaks, the heat-map, mastery and readiness are computed in the browser from `/api/me/stats` and the targets in `content/targets.yaml`. The IAM evaluator models one IAM user in one account (no roles, sessions, RCPs or cross-account requests) and rejects what it does not model.
 
 **Phase 6 as built (differences from the plan):**
-- **Not built yet: the `/seed` importer.** No `.txt` packs or master plan are in `/seed`, and their format decides how the converter works. It is built once the files are added.
+- **Dropped: the `/seed` importer.** There are no seed packs (decided 13 Dec 2026). Content comes only from official docs and sources, written into `content/` and checked by the loaders.
 - **Admin:** tracks stay edited in git. `/admin/tracks` validates the folder (dry run), reloads tracks and mocks without a restart, and lists every item still marked `needs-human-review` with its source. There is no admin export or import of all learners' progress: learners export their own (JSON and CSV), and the database is backed up with PostgreSQL backups.
 - **PWA:** a hand-written service worker (`web/public/sw.js`) instead of Serwist, so there is no new dependency. Pages are network first with a saved copy as fallback; each level has a *Save for offline* button. Checkpoints, mocks and code runs still need the network.
 - **Audit:** axe (WCAG 2.2 AA + best practice) on one page of every type, light and dark: 0 violations. Performance measured on an emulated mid-range phone (4× CPU, slow 4G): LCP under 2.3 s, CLS under 0.1 on every page checked.
@@ -307,6 +307,6 @@ Topic work (Java Core 5→) alternates with phases.
 | end-Jan 2027 | Phase 3 + topics 8–9 |
 | mid-Feb 2027 | Phase 4 + topics 10–11 |
 | end-Feb 2027 | Phase 5 + topics 12–13 |
-| mid-Mar 2027 | Phase 6, seed import, deploy |
+| mid-Mar 2027 | Phase 6, deploy (seed import dropped) |
 
 The "Java Core sections 1–4 by 28 Dec 2026" milestone in PLAN.md moves to these dates.
