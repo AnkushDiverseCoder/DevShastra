@@ -2,6 +2,7 @@ import "server-only";
 
 import { cacheLife, cacheTag } from "next/cache";
 
+import type { MockSummary, MockView } from "./mocks";
 import type { Target } from "./stats";
 import type { CheckpointView, IndexEntry, LessonDetail, MistakesPage, PracticeSetDetail, Problem, TrackDetail, TrackSummary } from "./types";
 
@@ -84,4 +85,18 @@ export async function getLearnIndex() {
   cacheLife("max");
   cacheTag("content", "learn");
   return (await get<IndexEntry[]>("/api/learn/index")) ?? [];
+}
+
+export async function getMocks() {
+  "use cache";
+  cacheLife("max");
+  cacheTag("content", "learn");
+  return (await get<MockSummary[]>("/api/learn/mocks")) ?? [];
+}
+
+export async function getMock(slug: string) {
+  "use cache";
+  cacheLife("max");
+  cacheTag("content", "learn");
+  return get<MockView>(`/api/learn/mocks/${e(slug)}`);
 }

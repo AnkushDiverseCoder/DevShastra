@@ -6,11 +6,11 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNod
 
 import { normalizeOutput } from "@/lib/learn/grading";
 import { parseLocalRun } from "@/lib/learn/local-run";
-import { outputHash } from "@/lib/learn/run/hash";
 import { LANGS, type Lang, type RunOutcome, type SqlSpec } from "@/lib/learn/run/protocol";
 import { discard, prepare, run, TIME_FACTOR } from "@/lib/learn/run/runner";
-import { loadSolutions, loadTests, recordHint, submitSolution, useLearn } from "@/lib/learn/store";
-import type { Problem, ProblemResult, RunReport, Verdict } from "@/lib/learn/types";
+import { runAllTests, sqlSpecOf } from "@/lib/learn/run/run-tests";
+import { loadSolutions, recordHint, submitSolution, useLearn } from "@/lib/learn/store";
+import type { Problem, ProblemResult, Verdict } from "@/lib/learn/types";
 
 import { CodeEditor } from "./CodeEditor";
 import { parseResultText, SqlResultTable } from "./SqlResultTable";
@@ -87,7 +87,7 @@ function saveLang(lang: Lang) {
 const draftKey = (problemKey: string, lang: Lang) => `devshastra:code:${problemKey}:${lang}`;
 
 /** The editor's starting text: the problem's own starter (e.g. a query to fix), else a template per language. */
-function starterFor(problem: Problem, lang: Lang): string {
+export function starterFor(problem: Problem, lang: Lang): string {
   if (problem.starter) return problem.starter;
   if (problem.rest) {
     const url = problem.rest.base + problem.rest.start;
@@ -135,9 +135,7 @@ export function ProblemWorkspace({ problem, hints, approach }: { problem: Proble
   const isRest = problem.kind === "rest";
   const savedLang = useSyncExternalStore(subscribeLang, readLang, () => "javascript" as Lang);
   const lang: Lang = isSql ? "sql" : savedLang;
-  const sqlSpec: SqlSpec | undefined = problem.sql
-    ? { mode: problem.sql.mode, schema: problem.sql.schema, check: problem.sql.check, ordered: problem.sql.ordered }
-    : undefined;
+  const sqlSpec: SqlSpec | undefined = sqlSpecOf(problem);
   const [resets, setResets] = useState(0);
   const code = useRef("");
   const [input, setInput] = useState(problem.examples[0]?.input ?? "");
@@ -199,29 +197,11 @@ export function ProblemWorkspace({ problem, hints, approach }: { problem: Proble
     if (busy) return;
     const source = code.current;
     if (!source.trim()) return;
-    setSubmitState({ phase: "running", note: slowLoad ? loadNote : "Getting the tests…" });
+    setSubmitState({ phase: "running", note: "Getting the tests…" });
     try {
-      if (slowLoad) await prepare(lang);
-      const tests = await loadTests(problem);
-      const reports: RunReport[] = [];
-      const outputs: Record<number, string> = {};
-      let error: { test: number; text: string } | null = null;
-      let tle = 0;
-      let stoppedAfterTle = false;
-      for (const [i, t] of tests.entries()) {
-        setSubmitState({ phase: "running", note: `Running test ${i + 1} of ${tests.length}…` });
-        const o = await run(lang, source, t.input, limitMs, sqlSpec, isRest);
-        const report: RunReport = { test: t.no, status: o.status, timeMs: o.timeMs };
-        if (o.status === "ok") report.sha256 = await outputHash(o.stdout);
-        reports.push(report);
-        if (t.example) outputs[t.no] = o.stdout;
-        if (!error && o.stderr && o.status !== "ok") error = { test: t.no, text: o.stderr };
-        if (o.status === "compile_error") break;
-        if (o.status === "time_limit" && ++tle >= 2 && i < tests.length - 1) {
-          stoppedAfterTle = true;
-          break;
-        }
-      }
+      const { reports, outputs, error, stoppedAfterTle } = await runAllTests(problem, lang, source, (note) =>
+        setSubmitState({ phase: "running", note }),
+      );
       setSubmitState({ phase: "running", note: "Checking your answers…" });
       const result = await submitSolution(problem, lang, source, reports);
       setSubmitState({ phase: "done", result, outputs, error, stoppedAfterTle });
