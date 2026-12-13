@@ -1,0 +1,115 @@
+---
+title: "Infrastructure as code: CloudFormation, SAM and CDK"
+summary: "Templates, change sets, intrinsic functions, outputs and exports, deletion policies, drift; SAM for serverless apps and gradual Lambda deploys; CDK in code."
+estimated_minutes: 20
+review: needs-human-review
+docs:
+  - title: "CloudFormation User Guide: CloudFormation template sections"
+    url: https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/template-anatomy.html
+  - title: "CloudFormation User Guide: Update CloudFormation stacks using change sets"
+    url: https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/using-cfn-updating-stacks-changesets.html
+  - title: "CloudFormation User Guide: Understand update behaviors of stack resources"
+    url: https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/using-cfn-updating-stacks-update-behaviors.html
+  - title: "CloudFormation Template Reference: Intrinsic function reference"
+    url: https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/intrinsic-function-reference.html
+  - title: "CloudFormation User Guide: Get exported outputs from a deployed CloudFormation stack"
+    url: https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/using-cfn-stack-exports.html
+  - title: "CloudFormation User Guide: Choose how to handle failures when provisioning resources"
+    url: https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/stack-failure-options.html
+  - title: "CloudFormation Template Reference: DeletionPolicy attribute"
+    url: https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-attribute-deletionpolicy.html
+  - title: "CloudFormation User Guide: Detect unmanaged configuration changes to stacks and resources with drift detection"
+    url: https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/using-cfn-stack-drift.html
+  - title: "AWS SAM Developer Guide: AWS SAM template anatomy"
+    url: https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/sam-specification-template-anatomy.html
+  - title: "AWS SAM Developer Guide: Deploying serverless applications gradually with AWS SAM"
+    url: https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/automating-updates-to-serverless-apps.html
+  - title: "AWS SAM Developer Guide: Introduction to testing with the sam local command"
+    url: https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/using-sam-cli-local.html
+  - title: "AWS SAM Developer Guide: Introduction to using sam sync to sync to AWS Cloud"
+    url: https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/using-sam-cli-sync.html
+  - title: "AWS CDK Developer Guide: What is the AWS CDK?"
+    url: https://docs.aws.amazon.com/cdk/v2/guide/home.html
+tags: [cloudformation, sam, cdk, iac, dva-c02]
+---
+## TL;DR
+
+- A CloudFormation **template** (YAML or JSON) declares resources; a **stack** is one deployed copy. Only `Resources` is required; you will also use `Parameters`, `Mappings`, `Conditions`, `Outputs` and `Transform`.
+- A **change set** previews what an update will add, change or replace before you run it.
+- Intrinsic functions: `Ref`, `Fn::GetAtt`, `Fn::Sub`, `Fn::Join`, `Fn::FindInMap`, `Fn::ImportValue`, `Fn::If`, `Fn::Select`, `Fn::GetAZs`, `Fn::Base64`…
+- **Exports** share an output with other stacks in the same account and Region (`Fn::ImportValue`). You cannot delete or change an export while another stack imports it.
+- By default, deleting a stack deletes its resources. `DeletionPolicy: Retain` keeps one; `Snapshot` backs up databases and volumes first.
+- **SAM** is CloudFormation plus shorthand for serverless: `Transform: AWS::Serverless-2016-10-31`, `AWS::Serverless::Function`, `Globals`, and CodeDeploy-backed **gradual deployments**.
+- **CDK** writes the same infrastructure in TypeScript, Python, Java, C# or Go, and deploys it through CloudFormation.
+
+## A small template
+
+```yaml
+AWSTemplateFormatVersion: "2010-09-09"
+Parameters:
+  Stage:
+    Type: String
+    AllowedValues: [dev, prod]
+Resources:
+  Uploads:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    Properties:
+      BucketName: !Sub "notes-${Stage}-${AWS::AccountId}"
+Outputs:
+  UploadsArn:
+    Value: !GetAtt Uploads.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-UploadsArn"
+```
+
+`!Ref Uploads` gives the bucket name; `!GetAtt Uploads.Arn` gives an attribute; `!Sub` fills `${…}` placeholders, including pseudo parameters such as `AWS::AccountId` and `AWS::Region`.
+
+## Updates and failures
+
+- Run **change sets** for production updates. Some property changes **replace** the resource: CloudFormation creates a new one with a new physical ID and deletes the old one, with its data. The change set shows this before you execute it.
+- On failure CloudFormation rolls back by default. The **preserve successfully provisioned resources** option keeps what worked so you can fix the failed resource and retry.
+- **Drift detection** finds resources someone changed outside CloudFormation.
+
+## SAM
+
+```yaml
+Transform: AWS::Serverless-2016-10-31
+Globals:
+  Function:
+    Runtime: nodejs24.x
+    Timeout: 10
+Resources:
+  NotesFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: app.handler
+      AutoPublishAlias: live
+      DeploymentPreference:
+        Type: Canary10Percent5Minutes
+        Alarms: [!Ref NotesErrorsAlarm]
+        Hooks:
+          PreTraffic: !Ref PreTrafficCheckFn
+      Events:
+        Api:
+          Type: Api
+          Properties: { Path: /notes, Method: get }
+```
+
+- `AutoPublishAlias` publishes a new version on each deploy and points the `live` alias at it.
+- `DeploymentPreference` makes CodeDeploy shift traffic: **Canary** (two steps, such as 10% then all after 5 minutes), **Linear** (equal steps, such as 10% every minute) or **AllAtOnce**. A CloudWatch alarm or a failing `PreTraffic`/`PostTraffic` hook rolls back.
+
+## SAM CLI
+
+| Command | Does |
+|---|---|
+| `sam build` | Builds functions and dependencies |
+| `sam local invoke` | Runs one function locally once (needs Docker) |
+| `sam local start-api` | Serves your API on a local HTTP server |
+| `sam local generate-event` | Prints a sample event (S3, SQS, API Gateway…) for tests |
+| `sam deploy --guided` | First deploy; saves answers to `samconfig.toml` |
+| `sam sync --watch` | Fast sync for **development** stacks; use `sam deploy` or a pipeline for production |
+
+## Check yourself
+
+A team deletes a stack and loses a bucket of user uploads. What would have kept it? `DeletionPolicy: Retain` on the bucket.

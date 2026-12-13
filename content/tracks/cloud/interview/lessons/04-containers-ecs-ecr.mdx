@@ -1,0 +1,91 @@
+---
+title: "Containers: ECR, ECS and Fargate"
+summary: "Images in ECR, task definitions and services, task role versus execution role, secrets in containers, rolling deploys, and where EKS and Beanstalk fit."
+estimated_minutes: 15
+review: needs-human-review
+docs:
+  - title: "Amazon ECR User Guide: What is Amazon Elastic Container Registry?"
+    url: https://docs.aws.amazon.com/AmazonECR/latest/userguide/what-is-ecr.html
+  - title: "Amazon ECR User Guide: Private registry authentication in Amazon ECR"
+    url: https://docs.aws.amazon.com/AmazonECR/latest/userguide/registry_auth.html
+  - title: "Amazon ECR User Guide: Preventing image tags from being overwritten in Amazon ECR"
+    url: https://docs.aws.amazon.com/AmazonECR/latest/userguide/image-tag-mutability.html
+  - title: "Amazon ECS Developer Guide: Amazon ECS task definitions"
+    url: https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task_definitions.html
+  - title: "Amazon ECS Developer Guide: Amazon ECS services"
+    url: https://docs.aws.amazon.com/AmazonECS/latest/developerguide/ecs_services.html
+  - title: "Amazon ECS Developer Guide: Amazon ECS task IAM role"
+    url: https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-iam-roles.html
+  - title: "Amazon ECS Developer Guide: Amazon ECS task execution IAM role"
+    url: https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task_execution_IAM_role.html
+  - title: "Amazon ECS Developer Guide: Pass sensitive data to an Amazon ECS container"
+    url: https://docs.aws.amazon.com/AmazonECS/latest/developerguide/specifying-sensitive-data.html
+  - title: "Amazon ECS Developer Guide: Architect for AWS Fargate for Amazon ECS"
+    url: https://docs.aws.amazon.com/AmazonECS/latest/developerguide/AWS_Fargate.html
+  - title: "Amazon ECS Developer Guide: Deploy Amazon ECS services by replacing tasks"
+    url: https://docs.aws.amazon.com/AmazonECS/latest/developerguide/deployment-type-ecs.html
+  - title: "Amazon ECS Developer Guide: Automatically scale your Amazon ECS service"
+    url: https://docs.aws.amazon.com/AmazonECS/latest/developerguide/service-auto-scaling.html
+  - title: "Amazon EKS User Guide: What is Amazon EKS?"
+    url: https://docs.aws.amazon.com/eks/latest/userguide/what-is-eks.html
+  - title: "AWS Elastic Beanstalk Developer Guide: What is AWS Elastic Beanstalk?"
+    url: https://docs.aws.amazon.com/elasticbeanstalk/latest/dg/Welcome.html
+tags: [ecs, ecr, fargate, containers, dva-c02]
+---
+## TL;DR
+
+- **ECR** stores container images. Log Docker in with `aws ecr get-login-password` (a token valid 12 hours). Turn on **tag immutability** so a tag can never be overwritten.
+- An ECS **task definition** (JSON) describes containers: image, CPU, memory, ports, environment, secrets, logging, roles. A **service** keeps N copies (tasks) running, replaces failed ones, and can sit behind a load balancer.
+- **Fargate** runs tasks without servers to manage; you set CPU and memory per task. Fargate tasks use `awsvpc` networking, so ALB target groups use target type `ip`.
+- **Task role** = what your code may call (S3, DynamoDB). **Task execution role** = what the ECS agent needs: pull from ECR, write logs, fetch secrets for the task definition.
+- Rolling deploys respect `minimumHealthyPercent` and `maximumPercent`; the **deployment circuit breaker** stops a deployment whose tasks cannot start. CodeDeploy adds blue/green for ECS.
+
+## Ship an image
+
+```bash
+aws ecr get-login-password --region ap-south-1 \
+  | docker login --username AWS --password-stdin 111122223333.dkr.ecr.ap-south-1.amazonaws.com
+docker build -t notes-api:3f9c2a1 .
+docker tag notes-api:3f9c2a1 111122223333.dkr.ecr.ap-south-1.amazonaws.com/notes-api:3f9c2a1
+docker push 111122223333.dkr.ecr.ap-south-1.amazonaws.com/notes-api:3f9c2a1
+```
+
+## A task definition, trimmed
+
+```json
+{
+  "family": "notes-api",
+  "requiresCompatibilities": ["FARGATE"],
+  "networkMode": "awsvpc",
+  "cpu": "512", "memory": "1024",
+  "taskRoleArn": "arn:aws:iam::111122223333:role/notes-api-task",
+  "executionRoleArn": "arn:aws:iam::111122223333:role/notes-api-execution",
+  "containerDefinitions": [{
+    "name": "api",
+    "image": "111122223333.dkr.ecr.ap-south-1.amazonaws.com/notes-api:3f9c2a1",
+    "portMappings": [{ "containerPort": 8080 }],
+    "secrets": [{ "name": "DB_PASSWORD", "valueFrom": "arn:aws:secretsmanager:ap-south-1:111122223333:secret:notes/db" }],
+    "logConfiguration": { "logDriver": "awslogs", "options": { "awslogs-group": "/ecs/notes-api", "awslogs-region": "ap-south-1", "awslogs-stream-prefix": "api" } }
+  }]
+}
+```
+
+`secrets` injects the value as an environment variable at start; the **execution** role needs permission to read it.
+
+## Scaling and deploying
+
+- **Service auto scaling** changes the task count from CloudWatch metrics (average CPU or memory, or your own), usually with target tracking.
+- `minimumHealthyPercent` is the floor of healthy tasks during a rolling deployment and `maximumPercent` the ceiling, both as a percent of the desired count. A floor of 100 means ECS must start new tasks before it stops old ones, so the ceiling must leave room for at least one extra task.
+
+## Which compute?
+
+| Choose | When |
+|---|---|
+| Lambda | Event-driven code, spiky traffic, runs within the timeout |
+| ECS on Fargate | A long-running container (Spring Boot, Express) without managing servers |
+| EKS | You need Kubernetes itself |
+| Elastic Beanstalk | You upload code and Beanstalk provisions EC2 instances (or an EKS cluster), load balancing, health monitoring and scaling |
+
+## Check yourself
+
+A task fails with "unable to pull secrets" at start, while the same code works locally. Which role is missing a permission? The task execution role: it fetches `secrets` before your code runs.
