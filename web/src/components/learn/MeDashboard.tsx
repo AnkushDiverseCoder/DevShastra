@@ -321,6 +321,9 @@ function Account() {
             <a href="/api/me/export.csv?part=submissions" className="btn-secondary btn-sm">
               <Download size={15} aria-hidden /> Submissions CSV
             </a>
+            <a href="/api/me/export.csv?part=mocks" className="btn-secondary btn-sm">
+              <Download size={15} aria-hidden /> Mock tests CSV
+            </a>
             <button type="button" className="btn-ghost btn-sm" onClick={() => void signOut()}>
               <LogOut size={15} aria-hidden /> Sign out
             </button>

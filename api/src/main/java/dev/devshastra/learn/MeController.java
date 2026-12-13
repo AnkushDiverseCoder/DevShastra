@@ -101,9 +101,10 @@ public class MeController {
     private final JsonMapper json;
     private final SubmitRateLimiter submitLimiter;
     private final Checkpoints checkpoints;
+    private final MockStore mocks;
 
     public MeController(LearnerStore learners, TrackStore tracks, PasskeyService passkeys, LearnerSessions sessions,
-            TransactionTemplate tx, JsonMapper json, SubmitRateLimiter submitLimiter, Checkpoints checkpoints) {
+            TransactionTemplate tx, JsonMapper json, SubmitRateLimiter submitLimiter, Checkpoints checkpoints, MockStore mocks) {
         this.learners = learners;
         this.tracks = tracks;
         this.passkeys = passkeys;
@@ -112,6 +113,7 @@ public class MeController {
         this.json = json;
         this.submitLimiter = submitLimiter;
         this.checkpoints = checkpoints;
+        this.mocks = mocks;
     }
 
     // ---- Profile ----
@@ -516,12 +518,27 @@ public class MeController {
         out.put("submissions", learners.submissions(id, 100_000));
         out.put("checkpoints", learners.checkpointStats(id));
         out.put("plan", learners.plan(id).map(json::readTree).orElse(null));
+        List<Map<String, Object>> mockAttempts = new ArrayList<>();
+        for (MockStore.Attempt a : mocks.allAttempts(id)) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("mock", a.slug());
+            m.put("title", a.title());
+            m.put("startedAt", a.startedAt());
+            m.put("submittedAt", a.submittedAt());
+            m.put("autoSubmitted", a.autoSubmitted());
+            m.put("late", a.late());
+            m.put("score", a.score());
+            m.put("maxScore", a.maxScore());
+            m.put("answers", a.submission() == null ? null : json.readTree(a.submission()));
+            mockAttempts.add(m);
+        }
+        out.put("mockAttempts", mockAttempts);
         out.put("revisionCards", learners.dueCards(id, Instant.parse("9999-12-31T00:00:00Z"), 100_000));
         return ResponseEntity.ok().header(HttpHeaders.CONTENT_DISPOSITION,
                 ContentDisposition.attachment().filename("devshastra-progress.json").build().toString()).body(out);
     }
 
-    /** CSV of one part: attempts, progress, mistakes or submissions. */
+    /** CSV of one part: attempts, progress, mistakes, submissions or mocks. */
     @GetMapping(path = "/export.csv")
     ResponseEntity<byte[]> exportCsv(@RequestAttribute(LearnerSessionFilter.LEARNER) UUID id,
             @RequestParam(defaultValue = "attempts") String part) {
@@ -556,7 +573,18 @@ public class MeController {
                             .append(r.timeMs() == null ? "" : r.timeMs()).append(',').append(r.createdAt()).append('\n');
                 }
             }
-            default -> throw new ApiExceptions.BadRequest("part must be attempts, progress, mistakes or submissions.");
+            case "mocks" -> {
+                csv.append("mock,title,started_at,submitted_at,auto_submitted,late,score,max_score\n");
+                for (MockStore.Attempt a : mocks.allAttempts(id)) {
+                    csv.append(cell(a.slug())).append(',').append(cell(a.title())).append(',').append(a.startedAt())
+                            .append(',').append(a.submittedAt() == null ? "" : a.submittedAt()).append(',')
+                            .append(a.autoSubmitted()).append(',').append(a.late()).append(',')
+                            .append(a.score() == null ? "" : a.score()).append(',')
+                            .append(a.maxScore() == null ? "" : a.maxScore()).append('\n');
+                }
+            }
+            default -> throw new ApiExceptions.BadRequest(
+                    "part must be attempts, progress, mistakes, submissions or mocks.");
         }
         return ResponseEntity.ok().contentType(new MediaType("text", "csv", StandardCharsets.UTF_8))
                 .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()

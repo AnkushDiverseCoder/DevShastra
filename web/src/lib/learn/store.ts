@@ -4,6 +4,7 @@ import { useSyncExternalStore } from "react";
 
 import { learnApi, LearnApiError } from "./client";
 import { isCorrect, mistakeTopic } from "./grading";
+import { readLocalReviews } from "./mocks";
 import { isPlan, type PlanTask, type StudyPlan } from "./plan";
 import { guestStats, type Stats } from "./stats";
 import {
@@ -507,5 +508,9 @@ export async function deleteAccount() {
 
 /** Guest export: everything kept on this device, as JSON. */
 export function exportGuest(): string {
-  return JSON.stringify({ app: "devshastra", version: 1, guest: true, ...readGuest() }, null, 2);
+  return JSON.stringify(
+    { app: "devshastra", version: 1, guest: true, ...readGuest(), mockReviews: readLocalReviews() },
+    null,
+    2,
+  );
 }

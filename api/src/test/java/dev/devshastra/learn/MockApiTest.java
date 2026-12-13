@@ -2,6 +2,7 @@ package dev.devshastra.learn;
 
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -180,6 +181,14 @@ class MockApiTest {
         mvc.perform(get("/api/me/stats").cookie(session)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.speed[0].topic").value("ratio"))
                 .andExpect(jsonPath("$.speed[0].avgSeconds").value(21));
+        // The data export carries the attempt with its answers, in JSON and CSV.
+        mvc.perform(get("/api/me/export").cookie(session)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.mockAttempts[0].mock").value("sample"))
+                .andExpect(jsonPath("$.mockAttempts[0].score").value(6.5))
+                .andExpect(jsonPath("$.mockAttempts[0].answers").isMap());
+        mvc.perform(get("/api/me/export.csv?part=mocks").cookie(session)).andExpect(status().isOk())
+                .andExpect(content().string(org.hamcrest.Matchers.startsWith(
+                        "mock,title,started_at,submitted_at,auto_submitted,late,score,max_score\nsample,")));
     }
 
     @Test

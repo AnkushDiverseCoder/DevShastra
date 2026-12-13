@@ -130,6 +130,19 @@ public class MockStore {
                 .list();
     }
 
+    /** Every attempt of a learner with its stored answers, oldest first, for the data export. */
+    public List<Attempt> allAttempts(UUID learner) {
+        return jdbc.sql("""
+                select id, learner_id, mock_slug, title, started_at, submitted_at, auto_submitted, late, submission,
+                       score, max_score
+                from mock_attempt where learner_id = :l order by started_at""")
+                .param("l", learner).query((rs, n) -> new Attempt(rs.getLong(1), (UUID) rs.getObject(2),
+                        rs.getString(3), rs.getString(4), rs.getTimestamp(5).toInstant(),
+                        rs.getTimestamp(6) == null ? null : rs.getTimestamp(6).toInstant(), rs.getBoolean(7),
+                        rs.getBoolean(8), rs.getString(9), num(rs.getBigDecimal(10)), num(rs.getBigDecimal(11))))
+                .list();
+    }
+
     public void submit(long id, Mock.Review review, String submission, Instant at) {
         jdbc.sql("""
                 update mock_attempt set submitted_at = :at, auto_submitted = :auto, late = :late,
