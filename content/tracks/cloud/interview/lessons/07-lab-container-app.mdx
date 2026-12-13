@@ -1,0 +1,91 @@
+---
+title: "Lab 3: a container app on ECS Fargate with RDS"
+summary: "Run a Spring Boot or Node.js API on Fargate behind an Application Load Balancer, with PostgreSQL on RDS, the password in Secrets Manager, chained security groups, rolling deploys and cleanup."
+estimated_minutes: 120
+review: needs-human-review
+docs:
+  - title: "Amazon ECS Developer Guide: Learn how to create an Amazon ECS Linux task for Fargate"
+    url: https://docs.aws.amazon.com/AmazonECS/latest/developerguide/getting-started-fargate.html
+  - title: "Amazon ECS Developer Guide: Amazon ECS task networking options for Fargate"
+    url: https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-task-networking.html
+  - title: "Amazon ECS Developer Guide: Use an Application Load Balancer for Amazon ECS"
+    url: https://docs.aws.amazon.com/AmazonECS/latest/developerguide/alb.html
+  - title: "Amazon ECS Developer Guide: Pass Secrets Manager secrets through Amazon ECS environment variables"
+    url: https://docs.aws.amazon.com/AmazonECS/latest/developerguide/secrets-envvar-secrets-manager.html
+  - title: "Amazon ECS Developer Guide: Amazon ECS task execution IAM role"
+    url: https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task_execution_IAM_role.html
+  - title: "Amazon RDS User Guide: Password management with Amazon RDS and AWS Secrets Manager"
+    url: https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-secrets-manager.html
+  - title: "AWS Secrets Manager User Guide: JSON structure of AWS Secrets Manager secrets"
+    url: https://docs.aws.amazon.com/secretsmanager/latest/userguide/reference_secret_json_structure.html#reference_secret_json_structure_rds
+  - title: "Amazon RDS User Guide: Scenarios for accessing a DB instance in a VPC"
+    url: https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_VPC.Scenarios.html
+  - title: "Elastic Load Balancing User Guide: Health checks for Application Load Balancer target groups"
+    url: https://docs.aws.amazon.com/elasticloadbalancing/latest/application/target-group-health-checks.html
+  - title: "Amazon ECS Developer Guide: Deploy Amazon ECS services by replacing tasks"
+    url: https://docs.aws.amazon.com/AmazonECS/latest/developerguide/deployment-type-ecs.html
+tags: [lab, ecs, fargate, rds, alb, secrets-manager]
+---
+## What you build
+
+```text
+internet ─HTTPS─▶ ALB (sg-alb) ─8080─▶ Fargate tasks (sg-app) ─5432─▶ RDS PostgreSQL (sg-db)
+```
+
+Any HTTP container works: a Spring Boot jar or an Express app listening on 8080 with a `/health` route. RDS and the load balancer cost money by the hour, so do this lab in one sitting and clean up the same day. The zero-spend budget from Lab 1 will warn you.
+
+## 1. Network and security groups
+
+Use the default VPC or one with public and private subnets in two Availability Zones. Create three security groups and chain them by **group ID**, not IP ranges:
+
+| Group | Inbound |
+|---|---|
+| `sg-alb` | 443 (and 80) from `0.0.0.0/0` |
+| `sg-app` | 8080 from `sg-alb` only |
+| `sg-db` | 5432 from `sg-app` only |
+
+## 2. Database
+
+Create an RDS for PostgreSQL instance in private subnets with `sg-db`, no public access, and **Manage master credentials in AWS Secrets Manager** (`--manage-master-user-password`). RDS creates the secret and rotates it every seven days by default. Its value is JSON with keys such as `username` and `password`.
+
+## 3. Image
+
+Build and push to ECR with a commit tag, as in the containers lesson. Turn on tag immutability for the repository.
+
+## 4. Roles
+
+- **Task execution role:** the managed `AmazonECSTaskExecutionRolePolicy` (pull from ECR, write logs) plus `secretsmanager:GetSecretValue` on the database secret.
+- **Task role:** only what the code calls, for example `s3:PutObject` on one bucket. Leave it empty if the app calls no AWS API.
+
+## 5. Task definition
+
+As in the containers lesson, plus two secrets that pick single JSON keys from the RDS secret:
+
+```json
+"secrets": [
+  { "name": "DB_USER",     "valueFrom": "arn:aws:secretsmanager:ap-south-1:111122223333:secret:rds!db-abc123:username::" },
+  { "name": "DB_PASSWORD", "valueFrom": "arn:aws:secretsmanager:ap-south-1:111122223333:secret:rds!db-abc123:password::" }
+],
+"environment": [{ "name": "DB_URL", "value": "jdbc:postgresql://notes-db.xxxx.ap-south-1.rds.amazonaws.com:5432/notes" }]
+```
+
+Secrets are read when the container starts. After a rotation, running tasks keep the old value until you start new tasks, for example by forcing a new deployment of the service.
+
+## 6. Load balancer and service
+
+1. Create a target group with target type **`ip`** (Fargate uses `awsvpc` networking), port 8080, health check path `/health`.
+2. Create an internet-facing ALB in the public subnets with `sg-alb`, an HTTPS listener with an ACM certificate (in this Region), and an HTTP listener that redirects to HTTPS.
+3. Create an ECS service on Fargate: 2 tasks, `sg-app`, the target group, deployment circuit breaker on. Tasks in private subnets need a NAT gateway to pull images; tasks in public subnets need a public IP.
+4. Open the ALB's DNS name (or a Route 53 alias to it).
+
+## 7. Deploy a change
+
+Push a new image tag, register a new task definition revision, and update the service. ECS replaces tasks within `minimumHealthyPercent` and `maximumPercent`; a revision whose tasks fail health checks is stopped by the circuit breaker.
+
+## Clean up
+
+Set the service's desired count to 0 and delete it; delete the ALB and target group; delete the RDS instance (skip or keep the final snapshot); delete the ECR images; delete a NAT gateway if you created one.
+
+## Check yourself
+
+The service shows tasks starting and stopping in a loop with "health checks failed". Name two likely causes. The app is not listening on 8080 or `/health` fails (for example the database login fails), or `sg-app` does not allow 8080 from `sg-alb`.

@@ -1,0 +1,108 @@
+---
+title: "Lab 4: deploy from GitHub with OIDC, no stored keys"
+summary: "Let GitHub Actions assume an IAM role through OpenID Connect, deploy the Lab 1 site and the Lab 2 API on every push to main, and keep the role least-privilege."
+estimated_minutes: 60
+review: needs-human-review
+docs:
+  - title: "IAM User Guide: Create an OpenID Connect (OIDC) identity provider in IAM"
+    url: https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_create_oidc.html
+  - title: "IAM User Guide: Create a role for OpenID Connect federation (console)"
+    url: https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_create_for-idp_oidc.html#idp_oidc_Create_GitHub
+  - title: "GitHub Docs: Configuring OpenID Connect in Amazon Web Services"
+    url: https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws#adding-permissions-settings
+  - title: "AWS CLI Command Reference: sync"
+    url: https://docs.aws.amazon.com/cli/latest/reference/s3/sync.html
+  - title: "AWS CLI Command Reference: create-invalidation"
+    url: https://docs.aws.amazon.com/cli/latest/reference/cloudfront/create-invalidation.html
+  - title: "AWS SAM Developer Guide: sam deploy"
+    url: https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/sam-cli-command-reference-sam-deploy.html
+  - title: "AWS CodePipeline User Guide: CodePipeline concepts"
+    url: https://docs.aws.amazon.com/codepipeline/latest/userguide/concepts.html
+tags: [lab, ci-cd, github-actions, oidc, iam]
+---
+## Why OIDC
+
+An access key stored as a repository secret is a long-lived credential. With OIDC, each workflow run gets a signed token from GitHub and swaps it through `sts:AssumeRoleWithWebIdentity` for short-lived credentials. No AWS secret is stored in GitHub.
+
+## 1. Trust GitHub in IAM
+
+In IAM → Identity providers, add an **OpenID Connect** provider with URL `https://token.actions.githubusercontent.com` and audience `sts.amazonaws.com`.
+
+## 2. A role only your repository can assume
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": { "Federated": "arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com" },
+    "Action": "sts:AssumeRoleWithWebIdentity",
+    "Condition": {
+      "StringEquals": {
+        "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+        "token.actions.githubusercontent.com:sub": "repo:your-org/notes:ref:refs/heads/main"
+      }
+    }
+  }]
+}
+```
+
+The `sub` condition is the important line. Without it, workflows in other people's repositories could assume your role.
+
+Give the role only what the deploy does:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Effect": "Allow", "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::my-site-abc123" },
+    { "Effect": "Allow", "Action": ["s3:PutObject", "s3:DeleteObject"], "Resource": "arn:aws:s3:::my-site-abc123/*" },
+    { "Effect": "Allow", "Action": "cloudfront:CreateInvalidation", "Resource": "arn:aws:cloudfront::111122223333:distribution/E123EXAMPLE" }
+  ]
+}
+```
+
+Deploying the SAM stack needs more (CloudFormation, Lambda, API Gateway, IAM for the function role). Start from the errors the first run reports and add only what is missing.
+
+## 3. The workflow
+
+```yaml
+# .github/workflows/deploy.yml
+name: deploy
+on:
+  push:
+    branches: [main]
+permissions:
+  id-token: write   # lets the job request the OIDC token
+  contents: read
+jobs:
+  site:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: npm ci && npm test && npm run build
+      - uses: aws-actions/configure-aws-credentials@<commit SHA of a release>
+        with:
+          role-to-assume: arn:aws:iam::111122223333:role/notes-deploy
+          aws-region: ap-south-1
+      - run: aws s3 sync ./out s3://my-site-abc123/ --delete
+      - run: aws cloudfront create-invalidation --distribution-id E123EXAMPLE --paths "/index.html"
+```
+
+Pin third-party actions to a full commit SHA, as GitHub's own example does. For the API, add a job that runs `sam build` and `sam deploy --no-confirm-changeset --no-fail-on-empty-changeset`.
+
+## 4. Prove it
+
+Push a change to `main`: the run should go green and the site should update. Push from another branch: the assume-role step must fail, because the `sub` does not match.
+
+## The AWS-native route
+
+The same flow in **CodePipeline**: a Source stage connected to the GitHub repository, a Build stage running CodeBuild with your `buildspec.yml`, an **approval** action before production, and a Deploy stage. Use it when the exam scenario says "AWS-managed pipeline".
+
+## Clean up
+
+Delete the role and the OIDC provider if you no longer deploy from GitHub.
+
+## Check yourself
+
+What stops a workflow in someone else's repository from assuming this role? The trust policy's `token.actions.githubusercontent.com:sub` condition, which allows only `repo:your-org/notes` on `main`.

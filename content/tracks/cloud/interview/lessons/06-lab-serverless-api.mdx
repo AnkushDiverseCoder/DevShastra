@@ -1,0 +1,168 @@
+---
+title: "Lab 2: a serverless notes API with SAM, DynamoDB and Cognito"
+summary: "Build, test locally, deploy and secure a REST API: API Gateway, Lambda, a DynamoDB table, a Cognito authorizer, least-privilege policies, a canary deploy, and cleanup."
+estimated_minutes: 90
+review: needs-human-review
+docs:
+  - title: "AWS SAM Developer Guide: Tutorial: Deploy a Hello World application with AWS SAM"
+    url: https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/serverless-getting-started-hello-world.html
+  - title: "AWS SAM Developer Guide: AWS::Serverless::Function"
+    url: https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/sam-resource-function.html
+  - title: "AWS SAM Developer Guide: AWS::Serverless::SimpleTable"
+    url: https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/sam-resource-simpletable.html
+  - title: "AWS SAM Developer Guide: AWS SAM policy template list"
+    url: https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/serverless-policy-template-list.html
+  - title: "AWS SAM Developer Guide: Amazon Cognito user pool example for AWS SAM"
+    url: https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/serverless-controlling-access-to-apis-cognito-user-pool.html
+  - title: "AWS SAM Developer Guide: Introduction to testing with the sam local command"
+    url: https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/using-sam-cli-local.html
+  - title: "AWS SAM Developer Guide: Deploying serverless applications gradually with AWS SAM"
+    url: https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/automating-updates-to-serverless-apps.html
+  - title: "AWS SAM Developer Guide: sam delete"
+    url: https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/sam-cli-command-reference-sam-delete.html
+  - title: "Amazon Cognito Developer Guide: Authentication flows"
+    url: https://docs.aws.amazon.com/cognito/latest/developerguide/amazon-cognito-user-pools-authentication-flow-methods.html
+  - title: "API Gateway Developer Guide: Lambda proxy integrations in API Gateway"
+    url: https://docs.aws.amazon.com/apigateway/latest/developerguide/set-up-lambda-proxy-integrations.html#api-gateway-simple-proxy-for-lambda-input-format
+  - title: "AWS SAM Developer Guide: Introduction to testing with sam local generate-event"
+    url: https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/using-sam-cli-local-generate-event.html
+  - title: "AWS CLI Command Reference: sign-up"
+    url: https://docs.aws.amazon.com/cli/latest/reference/cognito-idp/sign-up.html
+  - title: "AWS CLI Command Reference: admin-confirm-sign-up"
+    url: https://docs.aws.amazon.com/cli/latest/reference/cognito-idp/admin-confirm-sign-up.html
+  - title: "AWS CLI Command Reference: initiate-auth"
+    url: https://docs.aws.amazon.com/cli/latest/reference/cognito-idp/initiate-auth.html
+tags: [lab, sam, lambda, api-gateway, dynamodb, cognito]
+---
+## What you build
+
+```text
+client ─JWT─▶ API Gateway (Cognito authorizer) ─▶ Lambda ─▶ DynamoDB "notes" (pk = userId, sk = noteId)
+```
+
+Each signed-in user can create and list only their own notes. You need the AWS CLI, the SAM CLI, Docker (for local runs) and Node.js. Keep the zero-spend budget from Lab 1.
+
+## 1. The template
+
+```yaml
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Globals:
+  Function:
+    Runtime: nodejs24.x
+    Timeout: 10
+    MemorySize: 512
+    Environment:
+      Variables:
+        TABLE: !Ref Notes
+Resources:
+  Notes:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+  Users:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UsernameAttributes: [email]
+  UsersClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref Users
+      ExplicitAuthFlows: [ALLOW_USER_PASSWORD_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+  Api:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: dev
+      Auth:
+        DefaultAuthorizer: Cognito
+        Authorizers:
+          Cognito:
+            UserPoolArn: !GetAtt Users.Arn
+  NotesFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: notes.handler
+      AutoPublishAlias: live
+      DeploymentPreference:
+        Type: Canary10Percent5Minutes
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref Notes }
+      Events:
+        List:   { Type: Api, Properties: { RestApiId: !Ref Api, Path: /notes, Method: get } }
+        Create: { Type: Api, Properties: { RestApiId: !Ref Api, Path: /notes, Method: post } }
+Outputs:
+  ApiUrl:   { Value: !Sub "https://${Api}.execute-api.${AWS::Region}.amazonaws.com/dev" }
+  ClientId: { Value: !Ref UsersClient }
+  PoolId:   { Value: !Ref Users }
+```
+
+`DynamoDBCrudPolicy` is a SAM policy template scoped to this one table: least privilege without writing IAM JSON.
+
+## 2. The handler
+
+```js
+// src/notes.mjs
+import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import { DynamoDBDocumentClient, PutCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
+import { randomUUID } from "node:crypto";
+
+const doc = DynamoDBDocumentClient.from(new DynamoDBClient({})); // once per environment
+const json = (statusCode, body) => ({ statusCode, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+
+export const handler = async (event) => {
+  const userId = event.requestContext.authorizer.claims.sub;   // set by the Cognito authorizer
+  if (event.httpMethod === "GET") {
+    const out = await doc.send(new QueryCommand({
+      TableName: process.env.TABLE,
+      KeyConditionExpression: "pk = :u",
+      ExpressionAttributeValues: { ":u": userId },
+    }));
+    return json(200, out.Items);
+  }
+  const { text } = JSON.parse(event.body ?? "{}");
+  if (typeof text !== "string" || text.length === 0 || text.length > 2000) return json(400, { error: "text is required (1–2000 characters)" });
+  const item = { pk: userId, sk: new Date().toISOString() + "#" + randomUUID(), text };
+  await doc.send(new PutCommand({ TableName: process.env.TABLE, Item: item, ConditionExpression: "attribute_not_exists(sk)" }));
+  return json(201, item);
+};
+```
+
+The user ID comes from the verified token, never from the request body, so one user cannot write into another's partition.
+
+## 3. Test before you deploy
+
+- Unit-test the handler with a fake event and a mocked DynamoDB client, in your usual test runner.
+- Print a sample API Gateway proxy event with `sam local generate-event apigateway` (its `--help` lists the event names) into `event.json`, add `requestContext.authorizer.claims.sub`, then run `sam build && sam local invoke NotesFn -e event.json`.
+
+## 4. Deploy and call it
+
+```bash
+sam build && sam deploy --guided            # answers saved to samconfig.toml
+aws cognito-idp sign-up --client-id <ClientId> --username you@example.com --password '<a strong password>'
+aws cognito-idp admin-confirm-sign-up --user-pool-id <PoolId> --username you@example.com
+aws cognito-idp initiate-auth --client-id <ClientId> --auth-flow USER_PASSWORD_AUTH \
+  --auth-parameters USERNAME=you@example.com,PASSWORD='<a strong password>'
+curl -H "Authorization: <IdToken>" <ApiUrl>/notes
+curl -X POST -H "Authorization: <IdToken>" -d '{"text":"hello"}' <ApiUrl>/notes
+```
+
+Without the header the API answers 401 before Lambda runs. `USER_PASSWORD_AUTH` sends the password itself and is handy for a CLI test; Cognito calls the SRP flow more secure because it sends no password over the network.
+
+## 5. Ship a change safely
+
+Change the handler and run `sam deploy` again. `AutoPublishAlias` publishes a version and CodeDeploy sends 10% of traffic to it for 5 minutes, then the rest. Add an alarm on the alias's `Errors` metric to `DeploymentPreference.Alarms` and a failing canary rolls back by itself.
+
+## Clean up
+
+`sam delete` removes the stack: API, function, table, user pool and the CodeDeploy resources. Check CloudWatch Logs for leftover log groups.
+
+## Check yourself
+
+Why read `userId` from `requestContext.authorizer.claims` and not from the body? The claims come from a token API Gateway has verified; the body is whatever the caller typed.
