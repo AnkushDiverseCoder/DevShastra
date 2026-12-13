@@ -229,12 +229,12 @@ Every project, no matter how small, meets this checklist. The scale target fits 
 ## 6. Architecture
 
 ```
- Browser ──► Next.js "web" (Dokploy app #1, Dockerfile web/Dockerfile)
+ Browser ──► Next.js "web" (in the one app container, root Dockerfile)
               - public pages: static, cached with 'use cache' + tags
               - /admin console (client app, JWT)
               - /api/* proxy ──────────────┐
                                            ▼
-             Spring Boot "api" (Dokploy app #2, Dockerfile api/Dockerfile)
+             Spring Boot "api" (same container, 127.0.0.1:8080)
               - public read API, search, ZIP downloads
               - admin API (JWT), validation, publish rules
               - after every admin change: revalidate web cache + warm pages
@@ -256,9 +256,9 @@ Every project, no matter how small, meets this checklist. The scale target fits 
 - API: indexed queries, no N+1, virtual threads, GZIP; search uses Postgres full-text GIN indexes.
 
 ### Deployment on Dokploy
-- **App 1 — api:** Application → GitHub repo → Build type **Dockerfile**, Dockerfile path `api/Dockerfile`, context `.` (repo root, so the `content/` seed is included).
-- **App 2 — web:** same repo, Dockerfile path `web/Dockerfile`, context `web`.
-- **Database:** Dokploy PostgreSQL service; its internal URL goes into the api's env.
+- **One app container** (changed 13 Dec 2026, following the ANKUSH ONE setup): Application → GitHub repo → Build type **Dockerfile**, Dockerfile `Dockerfile` at the repo root, context `.`. `docker/start.sh` runs the API and the site together; only port 3000 is exposed. No Docker Compose.
+- **Database:** a separate container, the Dokploy PostgreSQL service; its internal URL goes into the app's env.
+- Step-by-step: [DEPLOY.md](DEPLOY.md).
 - Push to GitHub → Dokploy rebuilds (code changes only). Content changes never need a rebuild.
 - Full steps and env vars: `DEPLOY.md`.
 - **Progress** is stored in the browser (no login). Export/import as a JSON file to move it to another device.
@@ -272,14 +272,14 @@ Every project, no matter how small, meets this checklist. The scale target fits 
 | Database | PostgreSQL (source of truth) with `tsvector` full-text search |
 | Frontend | Next.js 16.5 (App Router, Cache Components), TypeScript, Tailwind CSS 4, MDX, Shiki, Mermaid |
 | Build | Playwright for PDFs; GitHub Actions |
-| Dev | Local PostgreSQL or Docker Compose |
-| Deploy | Dokploy on an Ubuntu VPS (Application → GitHub → Dockerfile) |
+| Dev | Local PostgreSQL |
+| Deploy | Dokploy on an Ubuntu VPS: one app container (root `Dockerfile`) plus a PostgreSQL container |
 
 ### Repository layout
 ```
 Ankush Personal Project/
 ├── PLAN.md  README.md  CONTRIBUTING.md  LICENSE
-├── docker-compose.yml
+├── Dockerfile  docker/start.sh   # one container: API + site
 ├── api/                         # Spring Boot
 │   └── src/main/java/dev/devshastra/
 │       ├── section/ topic/ question/ project/ breakdown/
@@ -365,4 +365,4 @@ Ankush Personal Project/
 - **Topic:** complete from basics to internals, 10–20 min read, cheat sheet, 50 questions (15/20/15) with answers and docs links
 - **Breakdown:** all 9 parts, with an architecture diagram and sequence diagrams
 - **Project:** meets every row of the production standard; tests and load test pass; ZIP downloads correctly
-- **Platform:** `docker compose up` + `./mvnw spring-boot:run` + `npm run dev` brings up the whole site
+- **Platform:** a local PostgreSQL + `./mvnw spring-boot:run` + `npm run dev` brings up the whole site

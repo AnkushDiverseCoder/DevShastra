@@ -9,6 +9,8 @@ Plans: [PLAN.md](PLAN.md) for the library, [PORTAL-PLAN.md](PORTAL-PLAN.md) for 
 Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─▶ api (Spring Boot 4.2, Java 21) ─▶ PostgreSQL 17
 ```
 
+In production web and api run in **one container** (root `Dockerfile`, `docker/start.sh`): only port 3000 is exposed, the API listens on `127.0.0.1:8080`, and both programs get their `PORT` from `start.sh`. PostgreSQL is a separate container. See DEPLOY.md.
+
 - **content/** in git is the seed. On first start (empty DB) the API imports it, and `POST /api/admin/content/import?confirm=REPLACE` re-imports it. After that, PostgreSQL is the source of truth for the library.
 - **Portal tracks are the exception:** `TrackSync` re-reads `content/tracks/` on every API start and replaces the track tables (invalid content is logged and the stored tracks are kept). Tracks are not editable in the admin console yet.
 - **The API owns every rule.** `ContentLoader` parses and validates content. The publish rules (15/20/15 questions, docs links) live in `QualityRules`. Practice grading lives in `learn/Grading.java`, and it is authoritative: the server re-grades every attempt.
@@ -76,6 +78,7 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
 | Lint | `cd web && npm run lint` |
 | Type-check | `cd web && npm run typecheck` |
 | Build | `cd web && npm run build` and `cd api && ./mvnw -DskipTests package` |
+| Docker image | `docker build -t devshastra .` (repo root): API and site in one container, `docker/start.sh` starts both. The database is a separate container. No Compose. Docker is not installed on this Mac |
 | Content validation | `npm run content:validate` (repo root). It runs `ContentValidationTest`, which loads `content/` with the real loader |
 | Git cheat sheet | `npm run git:verify` (repo root; needs git man pages, gh, network; `--no-links` skips links). Not in CI |
 | Reference solutions | `npm run solutions:verify` (repo root; needs JDK 21 on PATH, python3, node, g++, perl, psql with a PostgreSQL 17 server, and `npm install` in `web/`). `--write` fills missing `.out` files only when every runner agrees |

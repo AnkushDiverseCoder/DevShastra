@@ -64,7 +64,7 @@ cd web && npm install && npm run dev
 
 Open http://localhost:3000, and http://localhost:3000/admin for the admin console. Use `localhost`, not `127.0.0.1`: browsers only allow passkeys on HTTPS sites and on `localhost`.
 
-With Docker instead: copy `.env.example` to `.env`, fill it in, and run `docker compose up --build`.
+To deploy, build one image with the `Dockerfile` at the root (the API and the site run together in one container) and run PostgreSQL in its own container. [DEPLOY.md](DEPLOY.md) has the Dokploy steps and the plain `docker build` / `docker run` steps.
 
 ### Checks
 
