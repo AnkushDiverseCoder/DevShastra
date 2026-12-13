@@ -54,7 +54,13 @@ REVALIDATE_SECRET=<secret shared with web>
 WEB_INTERNAL_URL=http://<web app name>:3000
 SITE_URL=https://<your domain>
 SHOW_DRAFTS=false
+GOOGLE_CLIENT_ID=<optional, for learner Google sign-in>
+GOOGLE_CLIENT_SECRET=<optional>
 ```
+
+Google sign-in for learners is on only when both `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are set; leave them out and learners sign in with passkeys only. To set it up, create an OAuth client of type *Web application* in Google Cloud Console (APIs & Services → Credentials) with the authorised redirect URI `https://<your domain>/api/auth/google/callback`. DevShastra asks Google for `openid profile` only.
+
+Optional API settings with safe defaults: `DB_POOL_SIZE` (10), `SEED_IF_EMPTY` (true: import `content/` into an empty database), `PORT` (8080). `CONTENT_DIR` is set by the Dockerfile.
 
 `SITE_URL` must be the exact public address (scheme and host, no path). Admin passkeys are tied to that host name: if the domain changes later, passkeys saved for the old one stop working and you add new ones (the password still works).
 
