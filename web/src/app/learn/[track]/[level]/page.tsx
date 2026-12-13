@@ -6,6 +6,7 @@ import { Suspense } from "react";
 
 import { LessonsCount, LessonStatusCell, ProblemStatusCell, SetStatusCell } from "@/components/learn/LearnProgress";
 import { CheckpointStatusCell, LevelLockNotice } from "@/components/learn/LevelGate";
+import { SaveOffline } from "@/components/learn/SaveOffline";
 import { Skeleton } from "@/components/Skeleton";
 import { AlertRow, Breadcrumbs, ButtonLink, PageHeader, Stat, StatStrip } from "@/components/ui";
 import { PLACEHOLDER } from "@/lib/api";
@@ -81,6 +82,15 @@ async function LevelView({ params }: Pick<Props, "params">) {
       </StatStrip>
       <div className="container-ds page-body">
         <LevelLockNotice track={track.slug} level={level.level} checkpointLevels={checkpointLevels} />
+        <SaveOffline
+          label="this level"
+          urls={[
+            base,
+            ...level.lessons.map((l) => `${base}/${l.slug}`),
+            ...level.sets.map((st) => `${base}/practice/${st.slug}`),
+            ...(level.hasMistakes ? [`${base}/mistakes`] : []),
+          ]}
+        />
         {level.lessons.length + level.sets.length + level.problems.length === 0 ? (
           <p className="text-muted">Lessons for this level are being written. The roadmap shows what it will cover.</p>
         ) : null}

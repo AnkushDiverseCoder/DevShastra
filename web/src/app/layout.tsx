@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { JetBrains_Mono, Onest } from "next/font/google";
 
+import { ServiceWorker } from "@/components/ServiceWorker";
 import { SiteFooter, SiteHeader } from "@/components/SiteHeader";
 import { SITE } from "@/lib/labels";
 
@@ -14,6 +15,8 @@ export const metadata: Metadata = {
   title: { default: `${SITE.name} · ${SITE.tagline}`, template: `%s · ${SITE.name}` },
   description: SITE.description,
   openGraph: { siteName: SITE.name, type: "website" },
+  icons: { apple: "/icons/apple-touch-icon.png" },
+  appleWebApp: { capable: true, title: SITE.name, statusBarStyle: "black-translucent" },
 };
 
 // Browser bar matches the lavender canvas (light) or the near-black canvas (dark).
@@ -48,6 +51,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
           </main>
           <SiteFooter />
         </div>
+        <ServiceWorker />
       </body>
     </html>
   );
