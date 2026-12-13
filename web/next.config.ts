@@ -22,6 +22,16 @@ const nextConfig: NextConfig = {
           { key: "X-Content-Type-Options", value: "nosniff" },
           { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
           { key: "X-Frame-Options", value: "DENY" },
+          // Scripts stay unrestricted (prerendered pages carry inline scripts and the code runners use workers
+          // and WebAssembly); these directives block framing, plugins, <base> tricks and foreign form posts.
+          {
+            key: "Content-Security-Policy",
+            value: "frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'",
+          },
+          { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=(), payment=(), usb=()" },
+          { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
+          // Ignored over plain HTTP (local development); enforced once the site is served over HTTPS.
+          { key: "Strict-Transport-Security", value: "max-age=31536000" },
         ],
       },
       {
