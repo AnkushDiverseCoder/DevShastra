@@ -126,7 +126,7 @@ A level may have a `checkpoint.yaml` (title, summary, minutes, 5 to 40 items, no
 
 Wrong answers and flashcards go into an SM-2 revision queue (`/learn/revision`). `/learn/plan` builds a day-by-day study plan from hours per day, tracks and a target date. `/me` shows activity, streaks, mastery, readiness and weak topics.
 
-Cloud Training (`cloud`) covers AWS Basic and Intermediate from the AWS docs. A practice item can carry an `iam:` scenario (a request plus identity policies, and optionally a permissions boundary, SCPs and a resource policy); the loader checks its answer with the IAM evaluator, which learners can also use at `/learn/iam-evaluator`.
+Cloud Training (`cloud`) covers AWS from the AWS docs, in four levels. Advanced and Interview-ready follow the AWS Certified Developer - Associate (DVA-C02) exam guide, and Interview-ready ends with four labs that build and deploy real apps (a static site, a serverless API, a container app with a database, and CI/CD from GitHub) plus a 40-question exam-style checkpoint. A practice item can carry an `iam:` scenario (a request plus identity policies, and optionally a permissions boundary, SCPs and a resource policy); the loader checks its answer with the IAM evaluator, which learners can also use at `/learn/iam-evaluator`.
 
 Tracks are re-read from `content/` every time the API starts. Run `npm run content:validate` to check them.
 
