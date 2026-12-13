@@ -178,7 +178,7 @@ public class MockLoader {
             questions += items.size();
             problems += probs.size();
             sections.add(new Mock.Section(s.title().strip(), s.minutes(),
-                    items.isEmpty() ? 0 : round(marks / items.size()), seconds, items, List.copyOf(probs), problemMarks));
+                    items.isEmpty() ? 0 : marks / items.size(), seconds, items, List.copyOf(probs), problemMarks));
         }
         if (questions > MAX_QUESTIONS) {
             errors.add(at + ": a mock can have at most " + MAX_QUESTIONS + " questions");
