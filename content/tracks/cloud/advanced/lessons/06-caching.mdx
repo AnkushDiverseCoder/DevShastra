@@ -1,0 +1,67 @@
+---
+title: "Caching: ElastiCache and CloudFront"
+summary: "Lazy loading, write-through and TTLs in ElastiCache; cache keys, TTLs, invalidation and origin access control in CloudFront."
+estimated_minutes: 14
+review: needs-human-review
+docs:
+  - title: "Amazon ElastiCache User Guide: Caching strategies for Memcached"
+    url: https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Strategies.html
+  - title: "Amazon ElastiCache User Guide: Comparing node-based Valkey, Memcached, and Redis OSS clusters"
+    url: https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/SelectEngine.html
+  - title: "Amazon CloudFront Developer Guide: Understand cache policies"
+    url: https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/cache-key-understand-cache-policy.html
+  - title: "Amazon CloudFront Developer Guide: Manage how long content stays in the cache (expiration)"
+    url: https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/Expiration.html
+  - title: "Amazon CloudFront Developer Guide: Invalidate files to remove content"
+    url: https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/Invalidation.html
+  - title: "Amazon CloudFront Developer Guide: Restrict access to an Amazon S3 origin"
+    url: https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-restricting-access-to-s3.html
+tags: [caching, elasticache, cloudfront, dva-c02]
+---
+## TL;DR
+
+- **Lazy loading (cache-aside):** read the cache; on a miss, read the database and fill the cache. Only requested data is cached, but a miss costs three trips and data can go stale.
+- **Write-through:** write the cache every time you write the database. The cache is never stale, but a new node starts empty and the cache fills with data nobody reads.
+- Add a **TTL** to every key to get most of both: stale data expires and unused data leaves.
+- **CloudFront** caches at the edge. A **cache policy** decides which query strings, headers and cookies form the cache key; fewer values mean a higher hit ratio.
+- Change a file with **versioned names** (`app.3f9c.js`) or an **invalidation**. Lock an S3 origin to CloudFront with **origin access control (OAC)**.
+
+## Lazy loading with a TTL
+
+```js
+async function getProduct(id) {
+  const hit = await cache.get(`product:${id}`);
+  if (hit) return JSON.parse(hit);                    // 1 trip
+  const row = await db.findProduct(id);                // miss: cache, then database
+  await cache.set(`product:${id}`, JSON.stringify(row), { EX: 300 }); // then fill, with a TTL
+  return row;
+}
+```
+
+When a node fails and is replaced, lazy loading keeps working, only slower, because each miss goes to the database.
+
+## Write-through
+
+```js
+async function updateProduct(p) {
+  await db.saveProduct(p);
+  await cache.set(`product:${p.id}`, JSON.stringify(p), { EX: 300 });
+}
+```
+
+Every write is now two trips. Users accept slower writes more readily than slower reads.
+
+## Which engine?
+
+ElastiCache offers Valkey, Redis OSS and Memcached. Memcached is the simplest model. Valkey and Redis OSS add complex data types, replication and persistence options. For the DAX cache in front of DynamoDB, see the DynamoDB lesson.
+
+## CloudFront caching
+
+- The **cache key** is the URL plus whatever the cache policy adds. If you vary on a header such as `Accept-Language`, CloudFront stores one copy per value.
+- **TTL:** the cache policy's minimum, default and maximum TTLs work with the origin's `Cache-Control` (`max-age`, `s-maxage`) and `Expires` headers. Without a cache policy the default TTL is 24 hours.
+- **Updating a file:** invalidate the path (`/index.html` or `/*`), or deploy files under new names and point the HTML at them. Versioned names also update browsers' caches and let you roll back.
+- **OAC:** CloudFront signs requests to a private S3 bucket, and the bucket policy allows only that distribution. AWS recommends OAC over the older origin access identity (OAI).
+
+## Check yourself
+
+A dashboard reads the same product 1,000 times a minute and products change about once a day. Which strategy? Lazy loading with a TTL of a few minutes: almost every read hits, and a change shows up within one TTL.

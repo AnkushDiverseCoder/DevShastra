@@ -1,0 +1,101 @@
+---
+title: "DynamoDB for developers"
+summary: "Partition key design, query versus scan, GSIs and LSIs, capacity units, conditional writes, transactions, TTL, Streams and DAX."
+estimated_minutes: 20
+review: needs-human-review
+docs:
+  - title: "DynamoDB Developer Guide: Designing partition keys to distribute your workload in DynamoDB"
+    url: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-uniform-load.html
+  - title: "DynamoDB Developer Guide: Querying tables in DynamoDB"
+    url: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Query.html
+  - title: "DynamoDB Developer Guide: Filter expressions for the Query operation in DynamoDB"
+    url: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Query.FilterExpression.html
+  - title: "DynamoDB Developer Guide: Paginating table query results in DynamoDB"
+    url: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Query.Pagination.html
+  - title: "DynamoDB Developer Guide: Scanning tables in DynamoDB"
+    url: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Scan.html#Scan.ParallelScan
+  - title: "DynamoDB Developer Guide: Improving data access with secondary indexes in DynamoDB"
+    url: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/SecondaryIndexes.html
+  - title: "DynamoDB Developer Guide: DynamoDB throughput capacity"
+    url: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/capacity-mode.html
+  - title: "DynamoDB Developer Guide: DynamoDB provisioned capacity mode"
+    url: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/provisioned-capacity-mode.html#read-write-capacity-units
+  - title: "DynamoDB Developer Guide: Optimistic locking with version number"
+    url: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/BestPractices_OptimisticLocking.html
+  - title: "DynamoDB Developer Guide: Amazon DynamoDB Transactions: How it works"
+    url: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis.html#transaction-capacity-handling
+  - title: "DynamoDB Developer Guide: Using time to live (TTL) in DynamoDB"
+    url: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/TTL.html
+  - title: "DynamoDB Developer Guide: Change data capture for DynamoDB Streams"
+    url: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Streams.html
+  - title: "DynamoDB Developer Guide: In-memory acceleration with DynamoDB Accelerator (DAX)"
+    url: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/DAX.html
+tags: [dynamodb, nosql, dva-c02]
+---
+## TL;DR
+
+- Pick a **high-cardinality** partition key that spreads traffic evenly: user ID is good, a status code or today's date is bad.
+- **Query** reads one partition key value (plus an optional sort key condition). **Scan** reads every item. Prefer Query.
+- A **filter expression** runs after the read: it trims the result but not the capacity used.
+- Results come in pages of at most **1 MB**; keep calling with `ExclusiveStartKey = LastEvaluatedKey` until it is absent.
+- **GSI:** any keys, add or remove any time, eventual reads only, its own capacity. **LSI:** same partition key, another sort key, created with the table only, strong reads allowed.
+- **RCU:** one strongly consistent read per second of up to 4 KB (or two eventually consistent). **WCU:** one write per second of up to 1 KB.
+- **On-demand** mode is the default and needs no capacity planning; **provisioned** mode with auto scaling suits steady traffic.
+
+## Access patterns first
+
+DynamoDB has no joins. List the questions the app asks ("orders of a customer, newest first"), then choose keys and indexes that answer each with one Query.
+
+```js
+import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import { DynamoDBDocumentClient, QueryCommand } from "@aws-sdk/lib-dynamodb";
+const doc = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+
+// Orders of one customer in 2026, newest first, all pages.
+let ExclusiveStartKey, items = [];
+do {
+  const page = await doc.send(new QueryCommand({
+    TableName: "Orders",
+    KeyConditionExpression: "customerId = :c AND begins_with(orderDate, :y)",
+    ExpressionAttributeValues: { ":c": "C42", ":y": "2026" },
+    ScanIndexForward: false,
+    ExclusiveStartKey,
+  }));
+  items.push(...page.Items);
+  ExclusiveStartKey = page.LastEvaluatedKey;
+} while (ExclusiveStartKey);
+```
+
+The Document client converts between plain JavaScript values and DynamoDB's typed attributes (`{ S: "C42" }`) in both directions: this is the "serialize and deserialize" skill in the exam guide.
+
+## Indexes
+
+| | Global secondary index | Local secondary index |
+|---|---|---|
+| Key | Any partition key, optional sort key | Table's partition key, different sort key |
+| When | Any time | Only when the table is created |
+| Consistency | Eventual only | Eventual or strong |
+| Capacity | Its own | The table's |
+| Limit | 20 per table (default) | 5 per table; 10 GB per partition key value |
+
+## Capacity math
+
+- 80 strongly consistent reads per second of 3 KB items: 3 / 4 rounds up to 1 RCU each, so **80 RCU**. Eventually consistent: **40 RCU**.
+- 100 writes per second of 512-byte items: 0.5 rounds up to 1 WCU each, so **100 WCU**.
+- Transactions do two underlying operations per item (prepare and commit), so they use **twice** the capacity, even when cancelled.
+
+## Writing safely
+
+- **Condition expressions** make a write happen only if a test passes, such as `attribute_not_exists(pk)` for "create only". A failed test throws `ConditionalCheckFailedException`.
+- **Optimistic locking:** keep a `version` attribute and update with `ConditionExpression: "version = :expected"`, then increment it. A concurrent writer loses and retries.
+- **Transactions** (`TransactWriteItems`) group up to 100 actions, all or nothing, across tables in one account and Region. A client token makes retries idempotent. `BatchWriteItem` is not atomic: some writes may succeed and others not.
+
+## Data lifecycle and change capture
+
+- **TTL:** store an expiry as a Number in Unix epoch **seconds**. DynamoDB deletes expired items, typically within a few days, without using write capacity. Filter out expired items in reads until then.
+- **Streams:** a time-ordered log of item changes kept for **24 hours**; each record appears exactly once. Choose the view (`KEYS_ONLY`, `NEW_IMAGE`, `OLD_IMAGE`, `NEW_AND_OLD_IMAGES`) when you enable it. A Lambda event source mapping on the stream reacts to changes.
+- **DAX:** an in-memory cache, API-compatible with DynamoDB, that cuts eventually consistent reads from milliseconds to microseconds.
+
+## Check yourself
+
+A query with a filter returns 3 items but uses as much capacity as reading 500. Why? The filter runs after the read; put the condition into the key or an index instead.

@@ -1,0 +1,95 @@
+---
+title: "Lambda functions: handler, settings and lifecycle"
+summary: "How a Lambda function runs, the settings you control, cold starts, and the limits you must design around."
+estimated_minutes: 18
+review: needs-human-review
+docs:
+  - title: "AWS Lambda Developer Guide: What is AWS Lambda?"
+    url: https://docs.aws.amazon.com/lambda/latest/dg/welcome.html
+  - title: "AWS Lambda Developer Guide: Understanding the Lambda execution environment lifecycle"
+    url: https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtime-environment.html#cold-start-latency
+  - title: "AWS Lambda Developer Guide: Configure Lambda Event Function memory"
+    url: https://docs.aws.amazon.com/lambda/latest/dg/configuration-memory.html
+  - title: "AWS Lambda Developer Guide: Configure Lambda Event Function timeout"
+    url: https://docs.aws.amazon.com/lambda/latest/dg/configuration-timeout.html
+  - title: "AWS Lambda Developer Guide: Working with Lambda environment variables"
+    url: https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars.html
+  - title: "AWS Lambda Developer Guide: Giving Lambda Event Functions access to resources in an Amazon VPC"
+    url: https://docs.aws.amazon.com/lambda/latest/dg/configuration-vpc.html#configuration-vpc-internet-access
+  - title: "AWS Lambda Developer Guide: Lambda quotas"
+    url: https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html
+  - title: "AWS Lambda Developer Guide: Best practices for working with AWS Lambda Event Functions"
+    url: https://docs.aws.amazon.com/lambda/latest/dg/best-practices.html
+tags: [lambda, serverless, dva-c02]
+---
+## TL;DR
+
+- You write a **handler**; a trigger (API Gateway, S3, SQS, EventBridge…) calls it. Lambda runs, scales and patches the servers.
+- AWS now calls this classic kind an **Event Function**, next to Web Functions and MicroVMs. The API is unchanged (`CreateFunction`, `Invoke`), and the exam's "Lambda function" means this kind.
+- Settings you control: **memory** (128 MB to 10,240 MB; CPU grows with it), **timeout** (default 3 s, up to 1,800 s = 30 min), **environment variables** (4 KB in total), **layers** (up to 5), **/tmp** (512 MB to 10,240 MB), the runtime, handler and architecture.
+- The first request on a new execution environment pays a **cold start**. Later requests reuse it, so create SDK clients and database connections **outside** the handler.
+
+## How an invocation runs
+
+1. **Init:** Lambda downloads your code, starts the runtime, and runs the code outside the handler.
+2. **Invoke:** it runs the handler with the event.
+3. The environment is **frozen** and kept for a while. A new request for the same function may reuse it and skip Init.
+
+Cold starts happen in under 1% of invocations and last from under 100 ms to over a second. You are charged for Init time. Provisioned concurrency (next lesson) keeps environments warm.
+
+```js
+// Node.js: the client is created once per execution environment, not once per request.
+import { DynamoDBClient, GetItemCommand } from "@aws-sdk/client-dynamodb";
+const db = new DynamoDBClient({});
+
+export const handler = async (event) => {
+  const id = event.pathParameters.id;
+  const out = await db.send(new GetItemCommand({ TableName: process.env.TABLE, Key: { pk: { S: id } } }));
+  return { statusCode: out.Item ? 200 : 404, body: JSON.stringify(out.Item ?? {}) };
+};
+```
+
+## Memory, CPU and time
+
+Lambda gives CPU in proportion to memory. At 1,769 MB a function has the equivalent of one vCPU. A CPU-bound function often gets faster, and sometimes cheaper, with more memory, because you pay for memory × time.
+
+The timeout stops a run that takes too long. When a function reads from SQS, raise the queue's **visibility timeout** before you raise the function timeout, or a message can reappear while it is still being processed.
+
+## Environment variables and configuration
+
+- Use them for settings that differ per stage: table names, log level, feature flags.
+- Lambda encrypts them at rest. You can choose your own KMS key (`KMSKeyARN`) or encrypt values on the client side.
+- Real secrets belong in Secrets Manager or Parameter Store (see the secrets lesson), read at Init and cached.
+
+## Packaging
+
+| Package | Limit |
+|---|---|
+| .zip uploaded through the API or console | 50 MB zipped (larger through S3) |
+| .zip unzipped, with layers | 250 MB |
+| Container image | 10 GB uncompressed |
+
+A **layer** is a .zip of shared libraries or a custom runtime that several functions use. A function can use up to 5.
+
+## Payload limits
+
+| Invocation | Request and response |
+|---|---|
+| Synchronous | 6 MB each |
+| Asynchronous | 1 MB |
+
+Bigger data goes to S3; pass its key in the event.
+
+## Lambda in a VPC
+
+By default a function can reach the internet but not your private subnets. Attach it to a VPC (subnets and security groups) to reach an RDS database or ElastiCache. Lambda then creates **Hyperplane ENIs**, and the execution role needs permission to manage network interfaces. Once attached, the function only reaches what the VPC reaches: for the internet it needs a NAT gateway route, like any private subnet.
+
+## Habits from the best practices
+
+- Initialise clients outside the handler and reuse connections.
+- Pass settings through environment variables.
+- Avoid functions that invoke themselves: a loop can run up cost fast.
+
+## Check yourself
+
+A function in a private subnet must call a public payment API. It times out. Why? A VPC-attached function only has the VPC's routes; the subnet needs a route to a NAT gateway.

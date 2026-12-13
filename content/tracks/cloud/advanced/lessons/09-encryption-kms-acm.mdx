@@ -1,0 +1,93 @@
+---
+title: "Encryption: KMS, S3 and TLS certificates"
+summary: "KMS key types, envelope encryption with data keys, rotation, cross-account keys, S3 encryption options, client-side encryption, and ACM."
+estimated_minutes: 18
+review: needs-human-review
+docs:
+  - title: "AWS KMS Developer Guide: AWS KMS keys"
+    url: https://docs.aws.amazon.com/kms/latest/developerguide/concepts.html#key-mgmt
+  - title: "AWS KMS Developer Guide: AWS KMS cryptography essentials"
+    url: https://docs.aws.amazon.com/kms/latest/developerguide/kms-cryptography.html
+  - title: "AWS KMS API Reference: Encrypt"
+    url: https://docs.aws.amazon.com/kms/latest/APIReference/API_Encrypt.html
+  - title: "AWS KMS API Reference: GenerateDataKey"
+    url: https://docs.aws.amazon.com/kms/latest/APIReference/API_GenerateDataKey.html
+  - title: "AWS KMS Developer Guide: Rotate AWS KMS keys"
+    url: https://docs.aws.amazon.com/kms/latest/developerguide/rotate-keys.html
+  - title: "AWS KMS Developer Guide: Allowing users in other accounts to use a KMS key"
+    url: https://docs.aws.amazon.com/kms/latest/developerguide/key-policy-modifying-external-accounts.html
+  - title: "AWS KMS Developer Guide: Request quotas"
+    url: https://docs.aws.amazon.com/kms/latest/developerguide/requests-per-second.html
+  - title: "Amazon S3 User Guide: Protecting data with server-side encryption"
+    url: https://docs.aws.amazon.com/AmazonS3/latest/userguide/serv-side-encryption.html
+  - title: "Amazon S3 User Guide: Using server-side encryption with AWS KMS keys (SSE-KMS)"
+    url: https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingKMSEncryption.html
+  - title: "Amazon S3 User Guide: Reducing the cost of SSE-KMS with Amazon S3 Bucket Keys"
+    url: https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-key.html
+  - title: "Amazon S3 User Guide: Using server-side encryption with customer-provided keys (SSE-C)"
+    url: https://docs.aws.amazon.com/AmazonS3/latest/userguide/ServerSideEncryptionCustomerKeys.html
+  - title: "Amazon S3 User Guide: Protecting data by using client-side encryption"
+    url: https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingClientSideEncryption.html
+  - title: "Amazon S3 User Guide: Security best practices for Amazon S3"
+    url: https://docs.aws.amazon.com/AmazonS3/latest/userguide/security-best-practices.html#security-best-practices-prevent
+  - title: "AWS Certificate Manager User Guide: What is AWS Certificate Manager?"
+    url: https://docs.aws.amazon.com/acm/latest/userguide/acm-overview.html
+  - title: "AWS Certificate Manager User Guide: Managed certificate renewal in AWS Certificate Manager"
+    url: https://docs.aws.amazon.com/acm/latest/userguide/managed-renewal.html
+  - title: "Amazon CloudFront Developer Guide: Requirements for using SSL/TLS certificates with CloudFront"
+    url: https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/cnames-and-https-requirements.html#https-requirements-aws-region
+  - title: "AWS Private CA User Guide: What is AWS Private CA?"
+    url: https://docs.aws.amazon.com/privateca/latest/userguide/PcaWelcome.html
+tags: [kms, encryption, s3, acm, dva-c02]
+---
+## TL;DR
+
+- KMS `Encrypt` takes at most **4,096 bytes**. For anything larger use **envelope encryption**: `GenerateDataKey` returns a data key in plaintext and encrypted; encrypt the data locally with the plaintext key, erase it from memory, and store the encrypted key next to the data.
+- **Customer managed keys:** you control the key policy, rotation and deletion, and pay a monthly fee. **AWS managed keys** (`aws/s3`, …) rotate every year and their policy is the service's. **AWS owned keys** are invisible to you.
+- **Automatic rotation** makes new key material every year by default (or a period you set). KMS decrypts with the material that encrypted the data, so old data still decrypts.
+- **Cross-account use** needs both the **key policy** in the key's account and an **IAM policy** in the caller's account.
+- S3 encrypts every new object with **SSE-S3** by default. **SSE-KMS** adds key control and CloudTrail records; it needs `kms:GenerateDataKey` to upload and `kms:Decrypt` to download. **SSE-C** is now blocked on new buckets unless you turn it on.
+- **ACM** issues free public TLS certificates and renews DNS-validated ones automatically. A certificate for **CloudFront** must be in **us-east-1**.
+
+## Envelope encryption
+
+```text
+GenerateDataKey(KeyId=alias/app)  ->  { Plaintext: 32 bytes, CiphertextBlob }
+encrypt(file, Plaintext)          ->  file.enc        (on your machine, AES)
+store file.enc + CiphertextBlob; forget Plaintext
+
+later: Decrypt(CiphertextBlob)    ->  Plaintext  ->  decrypt(file.enc)
+```
+
+Only the small data key travels to KMS; the data itself never does.
+
+KMS has request-rate quotas per account and Region, shared by `Encrypt`, `Decrypt` and `GenerateDataKey`. Exceeding them returns `ThrottlingException`. Heavy SSE-KMS traffic to one bucket is a classic cause; **S3 Bucket Keys** cut S3's calls to KMS by up to 99 percent.
+
+## Client-side vs server-side
+
+| | Server-side (SSE) | Client-side |
+|---|---|---|
+| Who encrypts | S3, after it receives the object | Your code, before upload |
+| Data in transit to S3 | Protected by TLS only | Already encrypted |
+| Tool | Bucket default or request headers | Amazon S3 Encryption Client |
+
+## S3 options
+
+| Option | Keys | Notes |
+|---|---|---|
+| SSE-S3 | Managed by S3 | Default for all new objects since 5 January 2023 |
+| SSE-KMS | A KMS key | Key policy control, audit in CloudTrail |
+| DSSE-KMS | A KMS key, two layers | For rules that demand dual-layer encryption |
+| SSE-C | You send the key with each request | HTTPS only; blocked by default on new buckets since April 2026 |
+
+Require encryption with a bucket policy condition such as `s3:x-amz-server-side-encryption-aws-kms-key-id`. Changing the bucket default does not re-encrypt existing objects.
+
+## TLS in transit
+
+- **ACM** creates, stores and renews certificates for CloudFront, load balancers and API Gateway. Use DNS validation so renewal is automatic.
+- **AWS Private CA** runs your own private CA hierarchy, whose certificates encrypt internal TLS and authenticate users, devices and API endpoints.
+- Enforce HTTPS: for S3, a bucket policy that denies requests where `aws:SecureTransport` is false.
+
+## Check yourself
+
+A Lambda function must encrypt 2 MB reports with KMS. `Encrypt` fails. Why, and what is the fix? `Encrypt` takes at most 4,096 bytes; call `GenerateDataKey` and encrypt the report locally with the data key.

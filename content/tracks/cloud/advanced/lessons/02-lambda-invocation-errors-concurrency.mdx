@@ -1,0 +1,86 @@
+---
+title: "Lambda invocation, errors and concurrency"
+summary: "Synchronous, asynchronous and event source mapping calls; retries, destinations and DLQs; reserved and provisioned concurrency; versions and aliases."
+estimated_minutes: 20
+review: needs-human-review
+docs:
+  - title: "AWS Lambda Developer Guide: Understanding retry behavior in Lambda Event Functions"
+    url: https://docs.aws.amazon.com/lambda/latest/dg/invocation-retries.html
+  - title: "AWS Lambda Developer Guide: Configuring error handling settings for Lambda asynchronous invocations"
+    url: https://docs.aws.amazon.com/lambda/latest/dg/invocation-async-configuring.html
+  - title: "AWS Lambda Developer Guide: Capturing records of Lambda asynchronous invocations"
+    url: https://docs.aws.amazon.com/lambda/latest/dg/invocation-async-retain-records.html#invocation-async-destinations
+  - title: "AWS Lambda Developer Guide: How Lambda processes records from stream and queue-based event sources"
+    url: https://docs.aws.amazon.com/lambda/latest/dg/invocation-eventsourcemapping.html#invocation-eventsourcemapping-batching
+  - title: "AWS Lambda Developer Guide: Handling errors for an SQS event source in Lambda"
+    url: https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-errorhandling.html#services-sqs-batchfailurereporting
+  - title: "AWS Lambda Developer Guide: Understanding Lambda Event Function scaling"
+    url: https://docs.aws.amazon.com/lambda/latest/dg/lambda-concurrency.html#reserved-and-provisioned
+  - title: "AWS Lambda API Reference: Invoke"
+    url: https://docs.aws.amazon.com/lambda/latest/api/API_Invoke.html
+  - title: "AWS Lambda Developer Guide: Manage Lambda Event Function versions"
+    url: https://docs.aws.amazon.com/lambda/latest/dg/configuration-versions.html
+  - title: "AWS Lambda Developer Guide: Create an alias for a Lambda Event Function"
+    url: https://docs.aws.amazon.com/lambda/latest/dg/configuration-aliases.html
+tags: [lambda, concurrency, error-handling, dva-c02]
+---
+## TL;DR
+
+| Invocation | Who calls | Retries on error |
+|---|---|---|
+| **Synchronous** | API Gateway, the SDK `Invoke` (RequestResponse) | The caller decides |
+| **Asynchronous** | S3, SNS, EventBridge, `Invoke` with Event | Lambda retries up to **2** times |
+| **Event source mapping** | Lambda polls SQS, Kinesis, DynamoDB Streams | Depends on the source (below) |
+
+- For async failures keep the event with an **on-failure destination** (SQS, SNS, S3, another function, or EventBridge) or a **dead-letter queue** (SQS or SNS).
+- **Concurrency** = requests per second × average duration in seconds. The account default is **1,000** per Region, shared by all functions.
+- **Reserved** concurrency guarantees a share and caps the function; it is free. **Provisioned** concurrency keeps environments initialised to remove cold starts; it costs extra.
+- A **version** is an immutable snapshot; an **alias** is a movable pointer to a version, optionally split by weight between two versions.
+
+## Asynchronous invocation
+
+Lambda puts the event on an internal queue and returns success at once. A separate process runs the function. If it fails, Lambda retries. You tune two settings:
+
+- **Retry attempts:** 0 to 2.
+- **Maximum age of event:** up to 6 hours in the queue.
+
+After the last retry, or when the event is too old, Lambda discards it unless you keep it:
+
+- **Destinations** get a JSON record with the request and response. You can set one **on success** and one **on failure**. S3 is supported for failures only.
+- A **dead-letter queue** does the same job for failures only, is set on the function (not per version), and keeps just the event.
+
+## Event source mappings
+
+Lambda's pollers read the queue or stream and call your function with **batches**. Tune `BatchSize` and `MaximumBatchingWindowInSeconds` (default 0 s for SQS, Kinesis and DynamoDB).
+
+- **SQS:** if the function fails, the whole batch becomes visible again after the visibility timeout. Turn on **`ReportBatchItemFailures`** and return the failed message IDs, so only those come back. Use the queue's redrive policy to move poison messages to a DLQ.
+- **Kinesis and DynamoDB Streams:** a failing batch is retried and **blocks that shard** until it succeeds or the records expire. Watch the `IteratorAge` metric.
+
+```js
+// SQS partial batch response
+export const handler = async (event) => {
+  const batchItemFailures = [];
+  for (const record of event.Records) {
+    try { await process(JSON.parse(record.body)); }
+    catch { batchItemFailures.push({ itemIdentifier: record.messageId }); }
+  }
+  return { batchItemFailures };
+};
+```
+
+## Concurrency
+
+100 requests per second at 0.5 s each needs a concurrency of 50. When all 1,000 are in use, new requests are **throttled**: the `Invoke` API answers `TooManyRequestsException` (HTTP 429).
+
+- **Reserved concurrency** on a critical function guarantees it can always scale to that number, and also caps it there. Setting it to **0** stops the function from running at all, a quick off switch.
+- **Provisioned concurrency** pre-initialises environments on a version or alias. It takes a minute or two to come online and is billed while configured.
+
+## Versions and aliases
+
+- `$LATEST` is the editable code. **Publish** to create version `1`, `2`, … Code and most settings of a version are frozen.
+- An **alias** such as `prod` points to a version. Callers use the alias ARN, so promoting a release is one update.
+- A **weighted alias** sends, say, 90% to version 4 and 10% to version 5: a canary. CodeDeploy and SAM automate this (Interview-ready level).
+
+## Check yourself
+
+S3 invokes a function, which fails three times in a row. Where is the event? Discarded, unless the function has an on-failure destination or a DLQ.
