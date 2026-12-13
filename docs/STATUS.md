@@ -18,7 +18,7 @@ Counted from `content/` on 13 Dec 2026. Rerun the counts before trusting this pa
 | Area | Complete | Partly done | Not started |
 |---|---|---|---|
 | Library sections (12) | — | Java Core: 5 of 29 planned topics | the other 11 sections |
-| Portal tracks (15) | Cloud (all 4 levels) | Database, English, Aptitude, DSA, Backend | Foundations, OOP & LLD, Languages, Frontend, Tools & Ops, CS Fundamentals, System Design, Banking pack, Interview skills |
+| Portal tracks (16) | Cloud (all 4 levels) | Database, English, Aptitude, DSA, Backend, Linux | Foundations, OOP & LLD, Languages, Frontend, Tools & Ops, CS Fundamentals, System Design, Banking pack, Interview skills |
 | Mock tests | 2 mocks | — | — |
 | Library extras | — | 1 entry each in breakdowns, compare, errors, internals; 4 projects (all drafts) | — |
 
@@ -66,9 +66,18 @@ A level is **complete** when it has notes, practice, a mistakes page and a check
 | Level | Lessons | Practice | Mistakes | Checkpoint | Problems | Missing |
 |---|---|---|---|---|---|---|
 | Basic | 6 | 30 | yes | 15 | 4 SQL | — complete |
-| Intermediate | 7 | 30 | yes | **none** | 5 SQL | checkpoint |
+| Intermediate | 7 | 30 | yes | 15 | 5 SQL | — complete |
 | Advanced | — | — | — | — | — | everything (indexes, EXPLAIN, transactions, MVCC, locking…) |
 | Interview-ready | — | — | — | — | — | everything (replication, pooling, NoSQL, Redis…) |
+
+**Linux** (new track; Linux moved out of Tools and Operations)
+
+| Level | Lessons | Practice | Mistakes | Checkpoint | Missing |
+|---|---|---|---|---|---|
+| Basic | 6 | 36 | yes | 15 | — complete |
+| Intermediate | — | — | — | — | everything (permissions, users, pipes, grep/find, processes, environment) |
+| Advanced | — | — | — | — | everything (scripts, systemd, apt, networking, SSH, cron) |
+| Interview-ready | — | — | — | — | everything (troubleshooting scenarios) |
 
 **English for Work and Exams**
 
@@ -88,9 +97,9 @@ A level is **complete** when it has notes, practice, a mistakes page and a check
 | Advanced | 18 | lessons, mistakes, checkpoint |
 | Interview-ready | — | everything |
 
-**DSA**: Basic has 3 coding problems only (Java, Python, JS, C++ solutions; 12–14 tests each). Missing: Basic lessons, practice, mistakes and checkpoint, and all of Intermediate, Advanced and Interview-ready.
+**DSA**: Basic has 3 coding problems only (its card on `/learn` now opens) (Java, Python, JS, C++ solutions; 12–14 tests each). Missing: Basic lessons, practice, mistakes and checkpoint, and all of Intermediate, Advanced and Interview-ready.
 
-**Backend and REST APIs**: Intermediate has 4 REST problems only (JS and Python solutions). Missing: Basic, Intermediate lessons/practice/mistakes/checkpoint, Advanced, Interview-ready.
+**Backend and REST APIs**: Intermediate has 4 REST problems only (its card on `/learn` now opens) (JS and Python solutions). Missing: Basic, Intermediate lessons/practice/mistakes/checkpoint, Advanced, Interview-ready.
 
 ### Not started (track page exists, no levels)
 
@@ -112,4 +121,4 @@ Programming Foundations · OOP and Low-Level Design · Language Deep Dives · Fr
 | Git pages (`/git`, visualizer) | built |
 | Google and passkey learner sign-in | built, not yet tried by hand in a browser |
 | Phase 7: server judge (Java/C++ on the site, in mocks) | not started; needs a host |
-| Deployment: one container + PostgreSQL on Dokploy | built; database connection fixed, first full start pending |
+| Deployment: one container + PostgreSQL on Dokploy | built; connects to the database through Docker's DNS |
