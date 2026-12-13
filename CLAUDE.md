@@ -40,6 +40,11 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
   - Composed mocks are not stored: the id is `c-` + base64url(spec with a seed), and the server rebuilds the same questions from it.
   - The runner (`MockRunner.tsx`) keeps the attempt in `localStorage` (`devshastra:mock-run:<slug>`), so a reload resumes it; section and total clocks come from timestamps, and the mock submits itself at zero. Signed in: `POST /api/me/mocks/{slug}/start` then `…/attempts/{id}/submit`; a guest's review is kept on the device (`devshastra:mocks:v1`).
   - Problems in mocks run in the browser only (JS, TS, Python, SQL, REST).
+- **Ship** (Phase 6):
+  - `/admin/tracks` (`AdminTracksController`): counts per level, the `needs-human-review` queue, `POST /api/admin/content/validate` (dry run) and `/api/admin/tracks/sync` (`TrackSync.syncWithReport`).
+  - PWA: `web/src/app/manifest.ts`, `web/public/sw.js` (hand-written; pages network first, `/_next/static` cache first, `/api` and `/admin` never cached), `SaveOffline` on level pages, `/offline`. The worker registers in production builds only. Bump `VERSION` in `sw.js` when its caching rules change. The in-app browser pane cannot register service workers; test it in headless Chrome.
+  - `RequestSizeLimitFilter`: API bodies over 2 MB (16 MB for `/api/me/merge`) get 413 before parsing.
+  - The learner export (`/api/me/export`, `export.csv?part=`) includes mock attempts.
 - **Speed engine:** `content/speed.yaml` sets seconds per question by topic. Mock answers and timed practice attempts feed `speed` in `/api/me/stats`; `/me` shows the slow topics and `/learn/speed` drills one topic against its target (`GET /api/learn/speed/drill`).
 
 ## Folders
@@ -105,7 +110,7 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
 ## Conventions
 
 - Java: records for DTOs, `JdbcClient` for portal tables, `ApiExceptions` for errors (problem+json), constructor injection.
-- TypeScript: server components by default, small client islands, design tokens from `web/DESIGN.md` (no one-off colours). Coloured small text uses the `-ink` tokens (`--green-ink`, `--rose-ink`, …), which pass 4.5:1.
+- TypeScript: server components by default, small client islands, design tokens from `web/DESIGN.md` (no one-off colours). Coloured small text uses the `-ink` tokens (`--green-ink`, `--rose-ink`, `--sky-ink`, `--orange-ink`, …), which pass 4.5:1; `--faint` is for decoration only, never for text that carries meaning.
 - Don't name classes after Tailwind utilities (`ring`, `shadow`, `border`…): Tailwind styles them too.
 - Read `web/AGENTS.md` before writing Next.js code. This Next.js version differs from older ones.
 - Accessibility: semantic HTML, labelled controls, visible focus, keyboard-only flows must work.

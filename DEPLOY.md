@@ -105,6 +105,9 @@ The image is built without the API (Dokploy builds cannot reach it), so on start
 - **Load content from git:** commit to `content/`, redeploy the API, then Admin → Import / export → *Replace all content*. This replaces everything in the database, so export first if you edited anything in the admin console.
 - **Auto deploy:** turn on *Autodeploy* for both applications so a push to `main` redeploys them.
 - **After deploying a new web version:** nothing to do; the start-up fill rebuilds the cache. *Refresh all pages* in the admin console does the same on demand.
+- **Portal tracks and mocks** come from `content/` in git and are reloaded on every API start. After a content-only change you can also use Admin → **Tracks & review** → *Reload tracks and mocks* (if the folder has errors, the stored tracks are kept and the errors are listed). *Validate the folder* checks it without storing anything.
+- **Reviewing content:** Admin → **Tracks & review** lists, per track, everything still marked `needs-human-review` with its source link. Set `review: verified` in the file, commit, and reload.
+- **Back up learner data:** learners can export their own data (JSON and CSV on `/me`), but there is no admin export of everyone's progress. Back up the database with Dokploy's scheduled PostgreSQL backups (or `pg_dump`).
 
 ## Notes
 
@@ -113,3 +116,6 @@ The image is built without the API (Dokploy builds cannot reach it), so on start
 - `/internal/revalidate` only accepts requests with the right `REVALIDATE_SECRET`. Admin sign-in is limited to 5 failed attempts per 15 minutes per IP. Graded submissions are limited to 30 per 5 minutes, per learner or, for guests, per IP.
 - Those IP limits read the client address from `X-Forwarded-For`. The router in front of web must set it and drop any value the client sent; Traefik, Dokploy's router, ignores forwarded headers from clients it does not trust. Without such a router, every guest shares one limit.
 - If you lose the admin password, set a new `DEVSHASTRA_ADMIN_PASSWORD` in the API's environment and redeploy.
+- The API refuses request bodies over 2 MB (16 MB for `/api/me/merge`) with 413, before parsing them. Admin uploads use the multipart limit (25 MB).
+- Web sends security headers on every response: a CSP that forbids framing, plugins and foreign form posts, `Permissions-Policy`, COOP, and HSTS (one year). HSTS only takes effect over HTTPS, so serve the site over HTTPS only.
+- **Offline (PWA):** `public/sw.js` is the service worker. It must reach browsers fresh, so it is sent with `Cache-Control: no-cache`; do not let a CDN cache it. Pages are fetched network first, so a deploy reaches online visitors at once. If you change the worker's caching rules, bump `VERSION` in it so old caches are dropped. `/api` and `/admin` are never cached.
