@@ -1,0 +1,323 @@
+## TL;DR
+
+- A `String` **never changes**. Every "change" (`toUpperCase`, `concat`, `replace`) returns a new string, and the old one stays as it was.
+- Compare text with **`equals`**, never `==`. `==` compares references, and whether two equal strings are the same object depends on how they were made.
+- String literals and **constant expressions** are interned: they share one object from the string pool. Strings built at run time are new objects.
+- `+` in one expression is fine. `+=` in a loop copies the whole string every time; use a **`StringBuilder`**.
+- A `String` is a sequence of **UTF-16 code units**, not characters. An emoji is two `char`s, so `length()` counts it as 2.
+- Many methods are **locale-sensitive** (`toUpperCase`, `String.format`) or take a **regex** (`split`, `replaceAll`, `matches`). Both are common sources of production bugs.
+
+## The idea
+
+The `String` Javadoc puts it in one line: "Strings are constant; their values cannot be changed after they are created." Because they can't change, they can be shared. One `"OK"` object can be used by a thousand callers, cached in a pool, used as a `HashMap` key and passed between threads without any copying or locking.
+
+The rest of this topic follows from that one rule:
+
+| Fact | Consequence |
+|---|---|
+| Strings can't change | Literals can be pooled and shared (`==` sometimes "works") |
+| Every edit makes a new string | Building text in a loop needs a `StringBuilder` |
+| Contents are UTF-16 code units | `length()`, `charAt` and `substring` can split a character in two |
+| Case and number formatting follow the default locale | Code that passes on your laptop fails on a server in Turkey or Germany |
+
+## Under the hood
+
+### 1. Immutability, and why it matters
+
+`String` is a `final` class, its fields are `final`, and no method writes to its characters. So:
+
+```java
+String s = "hello";
+s.toUpperCase();   // result thrown away
+s.concat("!");     // result thrown away
+System.out.println(s);   // hello
+```
+
+The JLS explains why this matters for security (§17.5, Example 17.5-2). `String` operations don't synchronize, so if `String`'s fields were not `final`, another thread could briefly see a half-built string: a path that is checked as `"/tmp"` and later read as `"/usr"`. In the JLS's words, "many security features of the Java programming language depend upon String objects being perceived as truly immutable".
+
+Immutability gives you:
+
+- **Safe sharing.** The pool, caches and constants all hand out the same object.
+- **Safe map keys.** A key's hash code can't change after you put it in a `HashMap`.
+- **Thread safety** without locks.
+- **A cached hash code.** `String` keeps its hash in a field (JEP 192 lists `private int hash`), so a long key is hashed once, not on every lookup.
+
+The cost: building a string piece by piece creates many short-lived objects. That is what `StringBuilder` is for.
+
+### 2. `==`, `equals` and the string pool
+
+The JLS (§3.10.5) says string literals, and more generally "strings that are the values of constant expressions", are **interned**: all equal ones share one `String` instance. That holds across classes and packages. Strings computed at run time "are newly created and therefore distinct".
+
+```java
+String hello = "Hello";
+final String fin = "Hel";   // a constant variable
+String var = "Hel";         // not final, so not a constant
+
+hello == "Hel" + "lo"          // true: folded at compile time
+hello == fin + "lo"            // true: fin is a constant, so this is a constant expression
+hello == var + "lo"            // false: concatenated at run time, a new object
+hello == (var + "lo").intern() // true: intern() returns the pooled instance
+hello == new String("Hello")   // false: new always creates an object
+```
+
+A local `final String late; late = "Hel";` is **not** a constant variable, because it isn't initialized in its declaration, so `hello == late + "lo"` is `false`.
+
+`intern()` returns the pooled string equal to this one, adding this one to the pool if there isn't one yet. Its Javadoc guarantees that `s.intern() == t.intern()` exactly when `s.equals(t)`.
+
+The pool is a heap structure in HotSpot (see the JVM Memory topic), and interned strings that nobody uses any more are garbage collected. You rarely need `intern()` by hand; when many equal strings fill the heap, string deduplication (section 10) usually does the job with no code change.
+
+**The rule:** use `equals` for text, and `Objects.equals(a, b)` when either side may be `null`. `"literal".equals(input)` is also null-safe, because the literal is never `null`.
+
+### 3. What `+` really does
+
+`+` is string concatenation when either operand is a `String`. The other operand goes through **string conversion** (JLS §5.1.11): primitives become their text, `null` becomes `"null"`, and objects call `toString()`.
+
+`+` is **left-associative**, whatever the types. The JLS's own example: `1 + 2 + " fiddlers"` is `"3 fiddlers"`, but `"fiddlers " + 1 + 2` is `"fiddlers 12"`.
+
+```java
+1 + 2 + "a" + 1 + 2    // "3a12"
+'a' + 'b' + "c"        // "195c": char + char is int addition
+"" + 'a' + 'b'         // "ab"
+"a" + null             // "anull"
+String n = null; n += "x";   // n is "nullx", no exception
+```
+
+**How it compiles.** Before Java 9, javac turned `a + "(" + b + ")"` into a `StringBuilder` chain. Since Java 9 (JEP 280) it emits one `invokedynamic` call to `StringConcatFactory.makeConcatWithConstants`, with a recipe such as `\u0001(\u0001)` (each `\u0001` is an argument). The JDK picks the concatenation strategy at run time, so old bytecode gets faster on newer JVMs. `javap -c` on JDK 21 shows it:
+
+```text
+0: aload_0
+1: iload_1
+2: invokedynamic #7,  0   // InvokeDynamic #0:makeConcatWithConstants:(Ljava/lang/String;I)Ljava/lang/String;
+7: areturn
+```
+
+**The loop trap.** Each `+=` is a separate expression, so it builds a brand-new string and copies every character so far:
+
+```java
+String csv = "";
+for (String row : rows) csv += row + "\n";   // copies 1 + 2 + ... + n rows: O(n²)
+```
+
+With 100,000 rows that's billions of character copies. Use a `StringBuilder` (one growing buffer), `String.join` or `Collectors.joining`.
+
+### 4. `StringBuilder` and `StringBuffer`
+
+`StringBuilder` is a mutable sequence of characters. `append` and `insert` change it in place, and `toString()` makes the final `String`.
+
+| | `StringBuilder` | `StringBuffer` |
+|---|---|---|
+| Since | Java 5 | Java 1.0 |
+| Synchronized | No | Yes |
+| Use | Almost always (one thread builds the text) | Only when several threads append to the same buffer |
+
+The Javadoc recommends `StringBuilder` "in preference to `StringBuffer` as it will be faster under most implementations".
+
+**Capacity.** A builder has a buffer bigger than its contents. The default is 16 characters, and `new StringBuilder("abc")` starts at 3 + 16 = 19. When it fills up, `ensureCapacity` grows it to "the larger of: the `minimumCapacity` argument; twice the old capacity, plus 2". On JDK 21, appending 17 characters to an empty builder gives capacity 34. If you know the final size, pass it to the constructor to skip the copying.
+
+Things that surprise people:
+
+- **No `equals`.** `StringBuilder` inherits `Object.equals`, so two builders with the same text are not equal. Compare `toString()`s, or use `"a".contentEquals(sb)`. Since Java 11 it implements `Comparable<StringBuilder>`, and the Javadoc warns that this ordering "is inconsistent with equals".
+- **Bad map key.** Since `equals` and `hashCode` are identity-based, `map.get(new StringBuilder("id"))` won't find a key you put in with another builder.
+- **Not thread-safe.** On JDK 21, four threads each appending 100,000 characters to one shared `StringBuilder` lost most of them (about 104,000 left) and threw `ArrayIndexOutOfBoundsException`. With `StringBuffer` the length was exactly 400,000.
+- **`reverse()` keeps emoji intact.** It treats surrogate pairs as single characters. A hand-written loop that reverses `char`s does not (next section).
+
+### 5. UTF-16, code points and compact strings
+
+The Javadoc: "A String represents a string in the UTF-16 format in which supplementary characters are represented by surrogate pairs." Indexes count **`char` code units**, "so a supplementary character uses two positions in a String".
+
+```java
+String smile = "😀";               // U+1F600
+smile.length()                     // 2: two UTF-16 code units
+smile.codePointCount(0, smile.length())   // 1: one character
+(int) smile.charAt(0)              // 55357: the high surrogate, not a character
+smile.codePointAt(0)               // 128512 (0x1F600)
+smile.chars().count()              // 2
+smile.codePoints().count()         // 1
+```
+
+So `substring`, `charAt` and a `char`-by-`char` loop can cut a character in half. Reversing `"ab😀"` `char` by `char` swaps the two surrogates and gives a broken string; `new StringBuilder("ab😀").reverse()` gives `"😀ba"`. When text can contain anything users type, work with code points (`codePoints()`, `codePointAt`, `Character.charCount`).
+
+**Two strings that look equal may not be.** `"é"` can be one code point (U+00E9) or `e` followed by a combining accent (U+0301). They print the same, but `equals` is `false` and the lengths are 1 and 2. `java.text.Normalizer.normalize(s, Normalizer.Form.NFC)` brings both to the same form; normalize user input before you compare or store it.
+
+**Compact strings (JEP 254, Java 9).** Before Java 9 a `String` held a `char[]`, two bytes per character. JEP 254 changed it to a `byte[]` plus an encoding flag: **Latin-1** (one byte per character) when every character fits, otherwise **UTF-16** (two bytes each). The JEP's data showed "most String objects contain only Latin-1 characters". The change is invisible to your code; `-XX:-CompactStrings` turns it off. Latin-1 includes accented Western letters such as `é`, so `"héllo"` is still compact. One character outside Latin-1 (Devanagari, an emoji) makes the whole string UTF-16.
+
+**Bytes and charsets.** `getBytes()` and `new String(bytes)` without a charset use the default charset, which is **UTF-8 by default since Java 18** (JEP 400). Name the charset anyway (`StandardCharsets.UTF_8`) so the code says what it means. Decoding bytes with the wrong charset doesn't throw: `"héllo"` encoded as ISO-8859-1 and decoded as UTF-8 becomes `h�llo`.
+
+### 6. Comparing, case and locale
+
+- `compareTo` compares `char` values. At the first difference it returns `this.charAt(k) - other.charAt(k)`; if one string is a prefix of the other, it returns the difference in lengths. So `"apple".compareTo("banana")` is -1, `"a".compareTo("abc")` is -2, and `"B".compareTo("a")` is -31, because all capital letters come before all small ones.
+- That makes `Collections.sort` give `[Zack, adam, zoe, Émile, élan]`. For text that people read, sort with a `Collator`: `Collator.getInstance(Locale.FRANCE)` gives `[adam, élan, Émile, Zack, zoe]`.
+- `equalsIgnoreCase` compares code point by code point, so it is locale-independent, and the Javadoc warns it "will result in unsatisfactory results for certain locales". `"ß".toUpperCase()` is `"SS"` (the length changes), yet `"ß".equalsIgnoreCase("SS")` is `false`.
+
+**The Turkish I.** `toUpperCase()` and `toLowerCase()` with no argument use the default locale. The Javadoc's own example: in a Turkish locale, `"title".toUpperCase()` is `"TİTLE"` (`TİTLE`, with a dotted capital I). Code that upper-cases keys, header names or enum names then fails to match. For anything that isn't text shown to a person, use `toUpperCase(Locale.ROOT)`.
+
+The same applies to `String.format`: with the default locale set to Turkish or German, `String.format("%.2f", 1234.5)` gives `1234,50`. Pass a `Locale` when the output is read by a program (CSV, JSON, logs that get parsed).
+
+### 7. Empty, blank and whitespace
+
+| Method | What it treats as space |
+|---|---|
+| `trim()` (1.0) | Any `char` ≤ U+0020: space and the ASCII control characters |
+| `strip()`, `stripLeading()`, `stripTrailing()` (11) | Unicode white space, as `Character.isWhitespace` defines it |
+| `isEmpty()` (6) | Only checks `length() == 0` |
+| `isBlank()` (11) | Empty, or only white space |
+
+`trim()` doesn't remove an em space (U+2003); `strip()` does. Neither removes a **non-breaking space** (U+00A0): `Character.isWhitespace` excludes non-breaking spaces on purpose. So `" ".isBlank()` is `false`, and a name pasted from a web page can still have one. Replace ` ` first if your input may contain it.
+
+### 8. `split`, `replaceAll` and regex
+
+`split`, `replaceAll`, `replaceFirst` and `matches` take a **regular expression**. `replace(CharSequence, CharSequence)` does not: it replaces text literally.
+
+```java
+"1.2.3".split(".")           // []: "." matches every character, and the empty strings are dropped
+"1.2.3".split("\\.")         // [1, 2, 3]
+"a|b".split("|")             // [a, |, b]: an empty pattern matches between every character
+"a.b.c".replaceAll(".", "-") // "-----"
+"a.b.c".replace(".", "-")    // "a-b-c"
+```
+
+Use `Pattern.quote(s)` to match a string literally.
+
+**Trailing empty strings vanish.** With no limit (or limit 0), `split` discards trailing empty strings:
+
+```java
+"a,b,,c,,".split(",")        // [a, b, , c]: 4 elements
+"a,b,,c,,".split(",", -1)    // 6 elements, trailing empties kept
+"a,b,,c,,".split(",", 2)     // [a, "b,,c,,"]: at most 2
+"".split(",")                // [""]: one element, the input itself
+",a".split(",")              // [, a]: a leading empty string is kept
+```
+
+For CSV-like data, always pass `-1`. Java 21 added `splitWithDelimiters`, which also returns the separators: `"boo:::and::foo".splitWithDelimiters(":+", 0)` is `[boo, :::, and, ::, foo]`.
+
+**`$` and `\` in replacements.** In `replaceAll`, `$1` means "group 1". So `"price: X".replaceAll("X", "$5")` throws `IndexOutOfBoundsException: No group 5`, and a lone `"$"` throws `IllegalArgumentException: Illegal group reference: group index is missing`. If the replacement is data (a price, a user's name), wrap it in `Matcher.quoteReplacement`, or use `replace`, which is literal.
+
+**Hot paths.** `str.replaceAll(regex, repl)` is defined as `Pattern.compile(regex).matcher(str).replaceAll(repl)`, so it compiles the pattern on every call. In a loop, compile it once into a `static final Pattern` (a `Pattern` is immutable and safe to share between threads).
+
+### 9. Text blocks
+
+A text block (final in Java 15, JEP 378) is a multi-line literal between `"""` delimiters. The opening `"""` must be followed by a line break. The compiler then (JLS §3.10.6):
+
+1. normalizes line endings to `\n`;
+2. removes **incidental** indentation, as `String.stripIndent()` would: the smallest indentation of the non-blank lines and the closing-delimiter line, plus all trailing spaces on every line;
+3. interprets escape sequences, as `String.translateEscapes()` would.
+
+```java
+String html = """
+    <p>
+      Hello
+    </p>
+    """;
+// "<p>\n  Hello\n</p>\n": relative indentation kept, a final \n because """ is on its own line
+```
+
+Where the closing `"""` sits matters. Moving it left keeps more indentation: with the content at 8 spaces and `"""` at 4, each line keeps 4 spaces. Putting `"""` at the end of the last line means there's no final `\n`.
+
+Two escapes exist for text blocks:
+
+- `\<line break>` joins two lines (no `\n` in the string);
+- `\s` is one space that is never stripped, useful to keep a trailing space.
+
+`"` and `""` need no escaping inside a text block; only `"""` does (`\"""`). A text block is a constant expression like any literal, so it is interned.
+
+### 10. Joining, formatting and the newer methods
+
+| Need | Use |
+|---|---|
+| Join with a separator | `String.join(", ", list)`, `Collectors.joining(", ", "[", "]")`, `StringJoiner` (with `setEmptyValue`) |
+| Format | `String.format(Locale, ...)` or `"%s is %d".formatted(name, age)` (15) |
+| Repeat | `"ab".repeat(3)` (11); `StringBuilder.repeat` (21) |
+| Lines | `lines()` (11): `\n`, `\r` or `\r\n`; no empty line after a final terminator |
+| Indentation | `indent(n)` (12), `stripIndent()` (15) |
+| Search a range | `indexOf(ch, begin, end)` (21) |
+| Characters as a stream | `chars()` gives an `IntStream` of `char` values, not `Stream<Character>` |
+
+### 11. Strings in memory
+
+Strings are often the biggest part of a Java heap. JEP 192 measured about 25% of live data as `String`s, and about half of those were duplicates. Three tools:
+
+- **Compact strings** (section 5) halve Latin-1 text. On by default.
+- **String deduplication**, `-XX:+UseStringDeduplication`: the GC finds equal strings and makes them share one backing array. The `String` objects stay distinct, so `==` doesn't change; JEP 192 says deduplicating the objects themselves "cannot be done safely". It started in G1 (Java 8u20). Since JDK 18 Serial, Parallel and ZGC support it too; the JDK 21 `java` manual page still says G1 is required, but on JDK 21 `-Xlog:stringdedup` shows it working with Serial and Parallel.
+- **The StringTable** (the intern pool): `-XX:+PrintStringTableStatistics` prints its size at exit (65,536 buckets by default on JDK 21).
+
+**Limits.** A class file stores each string constant as a `CONSTANT_Utf8` entry with a 2-byte length (JVMS §4.4.7), so a literal can't exceed 65,535 bytes of modified UTF-8. On JDK 21, javac rejects a 65,535-character ASCII literal with `error: constant string too long` (65,534 compiles). Text with 2-byte characters hits `UTF8 representation for string ... is too long for the constant pool` sooner. Strings built at run time have no such limit; load big text from a resource file.
+
+**Passwords.** The JCA Reference Guide says strings are "unsuitable for storing security sensitive information such as user passwords", because you can't zero out a `String` after use. Keep secrets in a `char[]` and clear it with `Arrays.fill(pw, '\0')`; `PBEKeySpec` takes a `char[]` for this reason.
+
+## Code
+
+A safe key normalizer for lookups (header names, enum names, usernames):
+
+```java
+import java.text.Normalizer;
+import java.util.Locale;
+
+static String normalizeKey(String raw) {
+    if (raw == null) return null;
+    String s = raw.replace(' ', ' ').strip();       // strip() misses non-breaking spaces
+    s = Normalizer.normalize(s, Normalizer.Form.NFC);     // one form for "é"
+    return s.toLowerCase(Locale.ROOT);                    // never the default locale
+}
+```
+
+Building text in a loop:
+
+```java
+static String toCsv(List<List<String>> rows) {
+    StringBuilder sb = new StringBuilder(rows.size() * 32);   // a rough size avoids regrowth
+    for (List<String> row : rows) {
+        sb.append(String.join(",", row)).append('\n');
+    }
+    return sb.toString();
+}
+```
+
+Parsing a line where empty fields matter, with a precompiled pattern:
+
+```java
+private static final Pattern SEMICOLON = Pattern.compile(";");
+
+String[] fields = SEMICOLON.split(line, -1);   // -1 keeps trailing empty fields
+```
+
+Replacing with user data:
+
+```java
+String template = "Dear NAME, your total is TOTAL.";
+String out = template
+        .replace("NAME", customerName)                       // literal, no regex
+        .replace("TOTAL", "$" + amount);                     // "$" is safe with replace()
+// With a regex: template.replaceAll("TOTAL", Matcher.quoteReplacement("$" + amount))
+```
+
+## Gotchas
+
+- **`==` on strings** works for literals and constants and fails for strings read from input, built with `+` at run time, or made with `new`.
+- **Ignoring the return value**: `s.trim();` and `s.toUpperCase();` do nothing to `s`.
+- **`+=` in a loop** is O(n²). Use `StringBuilder`.
+- **`'a' + 'b'`** is the number 195, not `"ab"`.
+- **`"a" + null`** is `"anull"`. `String.valueOf((Object) null)` is `"null"`, but `String.valueOf(null)` picks the `char[]` overload and throws `NullPointerException`.
+- **`switch` on a `null` string** throws `NullPointerException` (it calls `hashCode()`).
+- **`split(".")`**, **`split("|")`** and **`replaceAll(".", …)`**: the argument is a regex.
+- **`split` drops trailing empty strings** unless the limit is negative.
+- **`$` in a `replaceAll` replacement** is a group reference.
+- **`length()` counts UTF-16 units**, not characters.
+- **Default locale**: `toUpperCase()`, `toLowerCase()` and `String.format` change with it. Use `Locale.ROOT` for machine text.
+- **`trim()` vs `strip()`**: neither removes U+00A0.
+- **`StringBuilder` has no `equals`**, and it isn't thread-safe.
+- **`substring(begin, end)`**: `end` is exclusive, and a bad range throws `StringIndexOutOfBoundsException: Range [6, 5) out of bounds for length 5`.
+
+## What changed
+
+- **Java 1.4:** `split`, `replaceAll`, `matches` (regex).
+- **Java 5:** `StringBuilder`; `contains`, `replace(CharSequence, CharSequence)`, `String.format`; code point methods.
+- **Java 6:** `isEmpty()`.
+- **Java 7:** `switch` on strings; the string pool moved to the heap (see JVM Memory).
+- **Java 8:** `String.join`, `StringJoiner`, `chars()`, `codePoints()`. HashMap bins with many colliding keys become balanced trees (JEP 180). G1 string deduplication arrived in 8u20 (JEP 192).
+- **Java 9:** compact strings (JEP 254); `+` compiled to `invokedynamic` (JEP 280).
+- **Java 11:** `strip`, `isBlank`, `lines`, `repeat`; `StringBuilder` is `Comparable`; `CharSequence.compare`.
+- **Java 12:** `indent`, `transform`.
+- **Java 15:** text blocks final (JEP 378); `formatted`, `stripIndent`, `translateEscapes`.
+- **Java 18:** UTF-8 is the default charset (JEP 400); deduplication in Serial, Parallel and ZGC.
+- **Java 21:** `indexOf(ch, begin, end)`, `splitWithDelimiters`, `StringBuilder.repeat`. String templates (`STR."..."`) arrived as a preview (JEP 430).
+- **Java 23:** string templates were withdrawn after a second preview in Java 22 (JEP 459, JEP 465). There is no string interpolation in Java today.
