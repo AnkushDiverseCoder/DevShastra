@@ -28,7 +28,14 @@ export function MeDashboard({
   const s = useLearn();
   const titles = useMemo(() => new Map(index.map((e) => [e.key, e])), [index]);
 
-  if (!s || s.mode === "loading") return <p className="text-muted">Loading your progress…</p>;
+  // The dashboard is taller than a screen; holding that space while it loads keeps the footer from jumping.
+  if (!s || s.mode === "loading") {
+    return (
+      <p className="min-h-[100svh] text-muted" role="status">
+        Loading your progress…
+      </p>
+    );
+  }
 
   const completed = Object.values(s.progress).filter((v) => v === "completed").length;
   const answered = Object.keys(s.items).length;

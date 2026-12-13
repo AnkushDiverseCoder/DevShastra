@@ -96,6 +96,9 @@ export function CodeEditor({
           theme,
           syntaxHighlighting(highlight),
           EditorView.contentAttributes.of({
+            // Already focusable (contenteditable); the explicit tab stop lets checkers see that the
+            // scrolling editor can be reached by keyboard.
+            tabindex: "0",
             "aria-labelledby": labelledBy,
             ...(describedBy ? { "aria-describedby": describedBy } : {}),
           }),

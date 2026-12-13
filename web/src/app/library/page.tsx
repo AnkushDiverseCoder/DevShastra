@@ -33,7 +33,7 @@ export default async function LibraryPage() {
         <Stat label="Sources" value="Official" foot="every entry links to the docs" />
       </StatStrip>
       <div className="container-ds page-body">
-        <LibraryGrid count={count} />
+        <LibraryGrid count={count} headingLevel={2} />
       </div>
     </>
   );

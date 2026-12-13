@@ -34,7 +34,25 @@ const components = {
       <table {...props} />
     </div>
   ),
+  // A blank corner cell in a comparison table still needs a name for screen readers.
+  th: ({ children, ...rest }: ComponentProps<"th">) => (
+    <th {...rest}>{isBlank(children) ? <span className="sr-only">Aspect</span> : children}</th>
+  ),
+  // GitHub task lists render disabled checkboxes; give each a state a screen reader can announce.
+  input: (props: ComponentProps<"input">) =>
+    props.type === "checkbox" ? (
+      <input {...props} aria-label={props.checked ? "Done" : "Not done"} />
+    ) : (
+      <input {...props} />
+    ),
 };
+
+function isBlank(children: ReactNode): boolean {
+  if (children == null || children === false) return true;
+  if (typeof children === "string") return children.trim() === "";
+  if (Array.isArray(children)) return children.every(isBlank);
+  return false;
+}
 
 async function compile(source: string, format: "mdx" | "md") {
   const highlighter = await getHighlighter();

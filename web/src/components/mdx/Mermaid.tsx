@@ -99,7 +99,7 @@ export function Mermaid({ chart }: { chart: string }) {
   }
   return (
     <figure className="mermaid-figure">
-      <div ref={ref} className="mermaid-diagram" aria-label="Diagram">
+      <div ref={ref} className="mermaid-diagram">
         <pre className="mermaid-source">{chart}</pre>
       </div>
     </figure>

@@ -5,7 +5,9 @@ import { SectionIcon } from "@/components/SectionIcon";
 import { LIBRARIES } from "@/lib/labels";
 import { ENTRY_KINDS } from "@/lib/types";
 
-export function LibraryGrid({ count }: { count: Map<string, number> }) {
+/** headingLevel: 2 where the grid sits right under the page title, 3 under a section heading. */
+export function LibraryGrid({ count, headingLevel = 3 }: { count: Map<string, number>; headingLevel?: 2 | 3 }) {
+  const Heading = headingLevel === 2 ? "h2" : "h3";
   const extras = [
     { href: "/visualizer", label: "DSA visualizer", blurb: "Watch algorithms run step by step with the Java line highlighted.", Icon: PlayCircle },
     { href: "/tricky-code", label: "Tricky code", blurb: "Predict-the-output puzzles from every topic, in one place.", Icon: Code2 },
@@ -23,7 +25,7 @@ export function LibraryGrid({ count }: { count: Map<string, number> }) {
                 <span className="section-icon">
                   <SectionIcon name={LIBRARIES[k].icon} />
                 </span>
-                <h3 className="section-title">{LIBRARIES[k].label}</h3>
+                <Heading className="section-title">{LIBRARIES[k].label}</Heading>
               </div>
               <p className="section-tagline">{LIBRARIES[k].blurb}</p>
               <div className="card-foot">
@@ -47,7 +49,7 @@ export function LibraryGrid({ count }: { count: Map<string, number> }) {
               <span className="section-icon">
                 <Icon size={22} aria-hidden />
               </span>
-              <h3 className="section-title">{label}</h3>
+              <Heading className="section-title">{label}</Heading>
             </div>
             <p className="section-tagline">{blurb}</p>
             <div className="card-foot">

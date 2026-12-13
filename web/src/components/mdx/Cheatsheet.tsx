@@ -12,7 +12,7 @@ export function Card({ title, color = "saffron", children }: { title?: string; c
   const tone = COLORS.has(color) ? color : "saffron";
   return (
     <section className={`sheet-card tone-${tone}`}>
-      {title ? <h3 className="sheet-card-title">{title}</h3> : null}
+      {title ? <h2 className="sheet-card-title">{title}</h2> : null}
       <div className="sheet-card-body">{children}</div>
     </section>
   );
