@@ -32,15 +32,19 @@ public class TrackSync implements ApplicationRunner {
 
     private final TrackLoader loader;
     private final TrackStore store;
+    private final MockLoader mockLoader;
+    private final MockStore mockStore;
     private final JdbcClient jdbc;
     private final TransactionTemplate tx;
     private final ApplicationEventPublisher events;
     private final Path contentDir;
 
-    public TrackSync(TrackLoader loader, TrackStore store, JdbcClient jdbc, TransactionTemplate tx,
-            ApplicationEventPublisher events, DevShastraProperties props) {
+    public TrackSync(TrackLoader loader, TrackStore store, MockLoader mockLoader, MockStore mockStore, JdbcClient jdbc,
+            TransactionTemplate tx, ApplicationEventPublisher events, DevShastraProperties props) {
         this.loader = loader;
         this.store = store;
+        this.mockLoader = mockLoader;
+        this.mockStore = mockStore;
         this.jdbc = jdbc;
         this.tx = tx;
         this.events = events;
@@ -60,6 +64,8 @@ public class TrackSync implements ApplicationRunner {
         List<String> errors = new ArrayList<>();
         var tracks = loader.load(contentDir, topicKeys, errors);
         var targets = loader.loadTargets(contentDir, tracks, errors);
+        var mocks = mockLoader.load(contentDir, tracks, errors);
+        var speed = mockLoader.loadSpeed(contentDir, tracks, mocks, errors);
         if (!errors.isEmpty()) {
             log.error("Track content is invalid; keeping the stored tracks:\n  - {}", String.join("\n  - ", errors));
             return -1;
@@ -67,6 +73,7 @@ public class TrackSync implements ApplicationRunner {
         tx.executeWithoutResult(s -> {
             store.replaceAll(tracks);
             store.replaceTargets(targets);
+            mockStore.replaceAll(mocks, speed);
         });
         events.publishEvent(new ContentChanged(Set.of("learn"), Set.of("/learn")));
         log.info("Synced {} portal tracks from {}", tracks.size(), contentDir.toAbsolutePath());

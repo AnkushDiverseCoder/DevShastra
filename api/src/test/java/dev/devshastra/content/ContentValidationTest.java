@@ -17,7 +17,7 @@ class ContentValidationTest {
 
     @Test
     void contentFolderIsValid() {
-        ContentLoader loader = new ContentLoader(new TrackLoader());
+        ContentLoader loader = new ContentLoader(new TrackLoader(), new dev.devshastra.learn.MockLoader());
         try {
             ContentBundle bundle = loader.load(Path.of("../content"));
             System.out.printf("content: %d sections, %d topics, %d questions, %d projects, %d entries, %d tracks, %d practice items, %d problems, %d checkpoints%n",

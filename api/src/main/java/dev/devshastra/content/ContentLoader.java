@@ -39,6 +39,7 @@ import dev.devshastra.content.ContentFiles.QuestionFile;
 import dev.devshastra.content.ContentFiles.SectionFile;
 import dev.devshastra.content.ContentFiles.TopicMetaFile;
 import dev.devshastra.learn.TrackBundle.TrackData;
+import dev.devshastra.learn.MockLoader;
 import dev.devshastra.learn.TrackLoader;
 import tools.jackson.core.JacksonException;
 import tools.jackson.core.type.TypeReference;
@@ -59,8 +60,10 @@ public class ContentLoader {
             .build();
 
     private final TrackLoader trackLoader;
+    private final MockLoader mockLoader;
 
-    public ContentLoader(TrackLoader trackLoader) {
+    public ContentLoader(TrackLoader trackLoader, MockLoader mockLoader) {
+        this.mockLoader = mockLoader;
         this.trackLoader = trackLoader;
     }
 
@@ -107,6 +110,8 @@ public class ContentLoader {
         sections.forEach(s -> s.topics().forEach(t -> topicKeys.add(s.slug() + "/" + t.slug())));
         List<TrackData> tracks = trackLoader.load(root, topicKeys, errors);
         trackLoader.loadTargets(root, tracks, errors); // validated here; TrackSync stores them
+        var mocks = mockLoader.load(root, tracks, errors);
+        mockLoader.loadSpeed(root, tracks, mocks, errors);
 
         if (!errors.isEmpty()) {
             throw new ContentValidationException(errors);
@@ -375,7 +380,8 @@ public class ContentLoader {
     private void checkUnlistedFolders(Path root, Set<String> sectionSlugs, List<String> errors) {
         for (Path dir : listDirs(root)) {
             String name = dir.getFileName().toString();
-            if (!name.equals("projects") && !name.equals("library") && !name.equals("tracks") && !name.startsWith(".")
+            if (!name.equals("projects") && !name.equals("library") && !name.equals("tracks") && !name.equals("mocks")
+                    && !name.startsWith(".")
                     && !sectionSlugs.contains(name)) {
                 errors.add(name + "/: folder is not listed in sections.yaml");
             }

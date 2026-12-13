@@ -39,7 +39,11 @@ public class StatsController {
     public record TopicStat(String topic, int tries, int right) {
     }
 
-    public record Stats(String timeZone, List<Day> days, List<TopicStat> topics) {
+    /** Answered questions with a time, per topic: practice attempts and mock answers together. */
+    public record SpeedStat(String topic, int answered, int avgSeconds) {
+    }
+
+    public record Stats(String timeZone, List<Day> days, List<TopicStat> topics, List<SpeedStat> speed) {
     }
 
     private final JdbcClient jdbc;
@@ -82,7 +86,7 @@ public class StatsController {
                 id, zoneId, from);
         List<Day> days = new ArrayList<>();
         byDay.forEach((d, v) -> days.add(new Day(d, (int) v[0], (int) v[1], (int) v[2], (int) v[3], (int) v[4], v[5] / 1000)));
-        return new Stats(zoneId, days, topics(id));
+        return new Stats(zoneId, days, topics(id), speed(id));
     }
 
     private void add(Map<LocalDate, long[]> byDay, String sql, UUID id, String tz, LocalDate from) {
@@ -111,5 +115,37 @@ public class StatsController {
         }
         return perTopic.entrySet().stream().map(e -> new TopicStat(e.getKey(), e.getValue()[0], e.getValue()[1]))
                 .sorted(Comparator.comparing(TopicStat::topic)).toList();
+    }
+
+    /** Times over 10 minutes are left out: the learner was away, not slow. */
+    private List<SpeedStat> speed(UUID id) {
+        Map<String, long[]> perItem = new TreeMap<>();
+        jdbc.sql("""
+                select item_key, count(*), sum(time_ms) from attempt
+                where learner_id = :id and time_ms between 1 and 600000 group by 1""")
+                .param("id", id)
+                .query(rs -> {
+                    perItem.put(rs.getString(1), new long[] { rs.getLong(2), rs.getLong(3) });
+                });
+        Map<String, long[]> perTopic = new TreeMap<>();
+        for (ItemWithLocation i : tracks.findItems(perItem.keySet())) {
+            long[] src = perItem.get(i.item().id());
+            long[] t = perTopic.computeIfAbsent(i.item().mistakeTopic(), k -> new long[2]);
+            t[0] += src[0];
+            t[1] += src[1];
+        }
+        jdbc.sql("""
+                select m.topic, count(*), sum(m.time_ms) from mock_answer m join mock_attempt a on a.id = m.attempt_id
+                where a.learner_id = :id and m.answered and m.time_ms between 1 and 600000 group by 1""")
+                .param("id", id)
+                .query(rs -> {
+                    long[] t = perTopic.computeIfAbsent(rs.getString(1), k -> new long[2]);
+                    t[0] += rs.getLong(2);
+                    t[1] += rs.getLong(3);
+                });
+        return perTopic.entrySet().stream().filter(e -> e.getValue()[0] > 0)
+                .map(e -> new SpeedStat(e.getKey(), (int) e.getValue()[0],
+                        Math.round(e.getValue()[1] / 1000f / e.getValue()[0])))
+                .toList();
     }
 }
