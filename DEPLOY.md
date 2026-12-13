@@ -51,6 +51,7 @@ GOOGLE_CLIENT_SECRET=
 ```
 
 - `DB_URL` holds the host and database name only, no user or password.
+- Use the database's Internal Host name, not its IP address. On a server with Tailscale MagicDNS, Docker copies the host's search domain into every container, and the container's own lookup can't find Dokploy database names. The API handles this: when the system can't resolve the database host, it asks Docker's DNS (`127.0.0.11`) for exactly that name on each new connection, and logs `found through Docker's DNS` once (`DockerDnsSocketFactory`, set in `org/postgresql/driverconfig.properties`). `DEVSHASTRA_DNS_SERVER` changes that server; you shouldn't need it.
 - `SITE_URL` must be the address people type. Admin and learner passkeys are tied to that host name, and sign-in requests must come from it.
 - Google sign-in is on only when both Google variables are set. Create an OAuth client of type *Web application* in Google Cloud Console (APIs & Services → Credentials) with the authorised redirect URI `https://<your domain>/api/auth/google/callback`. DevShastra asks Google for `openid profile` only.
 - Optional, with safe defaults: `DB_POOL_SIZE` (10), `SEED_IF_EMPTY` (true: import `content/` into an empty database).

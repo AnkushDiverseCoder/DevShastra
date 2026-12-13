@@ -9,7 +9,7 @@ Plans: [PLAN.md](PLAN.md) for the library, [PORTAL-PLAN.md](PORTAL-PLAN.md) for 
 Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─▶ api (Spring Boot 4.2, Java 21) ─▶ PostgreSQL 17
 ```
 
-In production web and api run in **one container** (root `Dockerfile`, `docker/start.sh`): only port 3000 is exposed, the API listens on `127.0.0.1:8080`, and both programs get their `PORT` from `start.sh`. PostgreSQL is a separate container. See DEPLOY.md.
+In production web and api run in **one container** (root `Dockerfile`, `docker/start.sh`): only port 3000 is exposed, the API listens on `127.0.0.1:8080`, and both programs get their `PORT` from `start.sh`. PostgreSQL is a separate container. See DEPLOY.md. If the system can't resolve the database host (Tailscale MagicDNS on the server breaks lookups of Dokploy names inside containers), `common/DockerDnsSocketFactory` asks Docker's DNS `127.0.0.11` directly; it is the driver's default socket factory via `org/postgresql/driverconfig.properties`.
 
 - **content/** in git is the seed. On first start (empty DB) the API imports it, and `POST /api/admin/content/import?confirm=REPLACE` re-imports it. After that, PostgreSQL is the source of truth for the library.
 - **Portal tracks are the exception:** `TrackSync` re-reads `content/tracks/` on every API start and replaces the track tables (invalid content is logged and the stored tracks are kept). Tracks are not editable in the admin console yet.
