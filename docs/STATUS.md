@@ -85,7 +85,7 @@ A level is **complete** when it has notes, practice, a mistakes page and a check
 |---|---|---|---|---|---|
 | Basic (grammar) | 7 | 136 (100 word cards) | yes | 15 | — complete |
 | Intermediate (reading) | 6 | 246 (200 word cards) | yes | 15 | — complete |
-| Advanced (writing) | 7 | 230 (200 word cards) | yes | **none** | checkpoint |
+| Advanced (writing) | 7 | 230 (200 word cards) | yes | 15 | — complete |
 | Interview-ready | — | — | — | — | everything |
 
 **Aptitude and Verbal**
