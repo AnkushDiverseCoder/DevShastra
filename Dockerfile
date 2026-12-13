@@ -34,11 +34,14 @@ RUN npm run build
 # ---- Run both ----
 FROM eclipse-temurin:21-jre
 # tini starts both programs and passes stop signals to them; curl is for the health check.
+# libatomic1: the Node binary links libatomic.so.1 (Node's own Debian image installs it too).
 RUN apt-get update \
- && apt-get install -y --no-install-recommends tini curl \
+ && apt-get install -y --no-install-recommends tini curl libatomic1 \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --user-group app
 COPY --from=web /usr/local/bin/node /usr/local/bin/node
+# Fail the build, not the running container, if Node is missing a shared library.
+RUN node --version
 WORKDIR /app
 COPY --from=api /extracted ./api/
 # Library seed (imported when the database is empty) and portal tracks (re-read on every start).
