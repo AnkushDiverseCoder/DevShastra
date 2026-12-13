@@ -11,6 +11,7 @@ import { SectionIcon } from "@/components/SectionIcon";
 import { Skeleton } from "@/components/Skeleton";
 import { PageHeader, Stat, StatStrip } from "@/components/ui";
 import { getLearnIndex, getTracks } from "@/lib/learn/api";
+import { countsLine, hasContent } from "@/lib/learn/counts";
 
 export const metadata: Metadata = {
   title: "Learn",
@@ -66,13 +67,13 @@ async function LearnView() {
                 <span className="section-tagline">{t.tagline}</span>
                 <span className="track-levels">
                   {t.levels.map((l) => (
-                    <span key={l.level} className={`level-chip ${l.lessons + l.items > 0 ? "has-content" : ""}`}>
+                    <span key={l.level} className={`level-chip ${hasContent(l) ? "has-content" : ""}`}>
                       {l.label}
                     </span>
                   ))}
                 </span>
                 <span className="card-foot">
-                  {t.lessons > 0 ? `${t.lessons} lessons · ${t.items} questions` : "Roadmap ready, lessons coming"}
+                  {countsLine(t)}
                 </span>
               </Link>
             </li>

@@ -10,6 +10,7 @@ import { Skeleton } from "@/components/Skeleton";
 import { Breadcrumbs, ButtonLink, PageHeader, Stat, StatStrip } from "@/components/ui";
 import { PLACEHOLDER } from "@/lib/api";
 import { getTrack, getTracks } from "@/lib/learn/api";
+import { countsLine, hasContent } from "@/lib/learn/counts";
 import { renderMdx } from "@/lib/mdx";
 
 type Props = PageProps<"/learn/[track]">;
@@ -82,7 +83,12 @@ async function TrackView({ params }: Pick<Props, "params">) {
           <div className="prose-ds mb-8 max-w-3xl">{roadmap}</div>
           <ol className="level-grid stagger">
             {track.levels.map((l, i) => {
-              const ready = l.lessons.length + l.sets.length > 0;
+              const counts = {
+                lessons: l.lessons.length,
+                items: l.sets.reduce((n, s) => n + s.items, 0),
+                problems: l.problems.length,
+              };
+              const ready = hasContent(counts) || l.checkpoint !== null;
               const body = (
                 <>
                   <span className="level-step">
@@ -98,7 +104,7 @@ async function TrackView({ params }: Pick<Props, "params">) {
                     ))}
                   </ul>
                   <span className="card-foot">
-                    {ready ? `${l.lessons.length} lessons · ${l.sets.reduce((n, s) => n + s.items, 0)} questions` : "Lessons coming"}
+                    {countsLine(counts, "Lessons coming")}
                   </span>
                 </>
               );
