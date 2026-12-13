@@ -243,3 +243,43 @@ export const splitLines = (s: string) =>
     .split("\n")
     .map((x) => x.trim())
     .filter(Boolean);
+
+// ---- Tracks (read-only: edited in git) ----
+
+export type TrackLevelSummary = {
+  level: string;
+  title: string;
+  lessons: number;
+  lessonsToReview: number;
+  items: number;
+  itemsToReview: number;
+  problems: number;
+  problemsToReview: number;
+  checkpointItems: number;
+  checkpointToReview: number;
+};
+
+export type TrackSummary = { slug: string; title: string; levels: TrackLevelSummary[] };
+
+export type ReviewEntry = {
+  kind: "lesson" | "item" | "checkpoint" | "problem";
+  level: string;
+  key: string;
+  text: string;
+  docs: string;
+  href: string;
+};
+
+export type ValidationReport = {
+  ok: boolean;
+  errors: string[];
+  sections: number;
+  topics: number;
+  questions: number;
+  tracks: number;
+  practiceItems: number;
+  problems: number;
+  checkpoints: number;
+};
+
+export type TrackSyncResult = { tracks: number; mocks: number; errors: string[] };

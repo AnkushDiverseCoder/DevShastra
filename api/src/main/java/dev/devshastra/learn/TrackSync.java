@@ -56,8 +56,17 @@ public class TrackSync implements ApplicationRunner {
         sync();
     }
 
+    /** What a sync did: the tracks stored, or the problems that kept the stored tracks. */
+    public record Result(int tracks, int mocks, List<String> errors) {
+    }
+
     /** Returns the number of tracks stored, or -1 when the folder has errors. */
     public int sync() {
+        Result r = syncWithReport();
+        return r.errors().isEmpty() ? r.tracks() : -1;
+    }
+
+    public Result syncWithReport() {
         Set<String> topicKeys = new HashSet<>(jdbc.sql(
                 "select s.slug || '/' || t.slug from topic t join section s on s.id = t.section_id")
                 .query(String.class).list());
@@ -68,7 +77,7 @@ public class TrackSync implements ApplicationRunner {
         var speed = mockLoader.loadSpeed(contentDir, tracks, mocks, errors);
         if (!errors.isEmpty()) {
             log.error("Track content is invalid; keeping the stored tracks:\n  - {}", String.join("\n  - ", errors));
-            return -1;
+            return new Result(0, 0, List.copyOf(errors));
         }
         tx.executeWithoutResult(s -> {
             store.replaceAll(tracks);
@@ -77,6 +86,6 @@ public class TrackSync implements ApplicationRunner {
         });
         events.publishEvent(new ContentChanged(Set.of("learn"), Set.of("/learn")));
         log.info("Synced {} portal tracks from {}", tracks.size(), contentDir.toAbsolutePath());
-        return tracks.size();
+        return new Result(tracks.size(), mocks.size(), List.of());
     }
 }
