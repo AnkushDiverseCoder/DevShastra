@@ -4,7 +4,22 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 
 import { addDays, isoDay, parseDay } from "@/lib/learn/plan";
-import { activity, heatGrid, levelMastery, readiness, secondsBetween, streaks, weakTopics, type MasteryTrack, type Stats, type Target } from "@/lib/learn/stats";
+import { fetchSpeedTargets } from "@/lib/learn/mock-client";
+import type { SpeedTarget } from "@/lib/learn/mocks";
+import {
+  activity,
+  heatGrid,
+  levelMastery,
+  readiness,
+  secondsBetween,
+  speedRows,
+  streaks,
+  weakTopics,
+  type MasteryTrack,
+  type SpeedStat,
+  type Stats,
+  type Target,
+} from "@/lib/learn/stats";
 import { loadStats, useLearn } from "@/lib/learn/store";
 import { LEVELS } from "@/lib/learn/types";
 
@@ -136,6 +151,7 @@ export function ProgressPanels({ mastery, targets }: { mastery: MasteryTrack[]; 
       </section>
 
       {stats ? <Topics stats={stats} /> : null}
+      {stats?.speed && stats.speed.length > 0 ? <Speed speed={stats.speed} /> : null}
     </>
   );
 }
@@ -230,6 +246,74 @@ function Topics({ stats }: { stats: Stats }) {
                   <th scope="row">{t.topic}</th>
                   <td>{t.tries}</td>
                   <td>{pct(t.right / t.tries)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </section>
+  );
+}
+
+/** Seconds per question by topic, against the targets in content/speed.yaml. */
+function Speed({ speed }: { speed: SpeedStat[] }) {
+  const [targets, setTargets] = useState<SpeedTarget[]>([]);
+  useEffect(() => {
+    let live = true;
+    fetchSpeedTargets().then(
+      (t) => live && setTargets(t),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, []);
+  const rows = speedRows(speed, targets);
+  const slow = rows.filter((r) => r.slow);
+  return (
+    <section className="me-section" aria-labelledby="speed-title">
+      <h2 id="speed-title" className="section-heading">
+        Speed by topic
+      </h2>
+      {slow.length > 0 ? (
+        <p>
+          Slower than the target:{" "}
+          {slow.slice(0, 5).map((r, i) => (
+            <span key={r.topic}>
+              {i > 0 ? ", " : ""}
+              <strong>{r.label}</strong> ({r.avgSeconds} s, target {r.target} s)
+            </span>
+          ))}
+          . <Link href="/learn/speed">Drill a topic</Link>.
+        </p>
+      ) : (
+        <p className="text-muted">
+          {targets.length > 0 ? "Every topic with a target is on pace." : "Your average time per question, by topic."}{" "}
+          <Link href="/learn/speed">Speed drill</Link>
+        </p>
+      )}
+      <details className="mt-2">
+        <summary>All {rows.length} topics</summary>
+        <div className="table-scroll" tabIndex={0} role="region" aria-label="Speed by topic">
+          <table className="topic-table">
+            <thead>
+              <tr>
+                <th scope="col">Topic</th>
+                <th scope="col">Answers</th>
+                <th scope="col">Seconds per question</th>
+                <th scope="col">Target</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={r.topic} className={r.slow ? "weak" : ""}>
+                  <th scope="row">{r.label}</th>
+                  <td>{r.answered}</td>
+                  <td>
+                    {r.avgSeconds} s{r.slow ? " (slow)" : ""}
+                  </td>
+                  <td>{r.target === null ? "–" : `${r.target} s`}</td>
                 </tr>
               ))}
             </tbody>

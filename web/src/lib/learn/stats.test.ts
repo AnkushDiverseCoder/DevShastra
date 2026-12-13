@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { emptyGuest } from "./guest";
-import { guestStats, heatGrid, levelMastery, readiness, streaks, weakTopics, type Day, type Learner, type MasteryTrack } from "./stats";
+import { guestStats, heatGrid, levelMastery, readiness, speedRows, streaks, weakTopics, type Day, type Learner, type MasteryTrack } from "./stats";
 
 const day = (date: string, attempts = 1): Day => ({ date, attempts, correct: 0, submissions: 0, lessons: 0, checkpoints: 0, seconds: 0 });
 const empty: Learner = { progress: {}, items: {}, problems: {}, checkpoints: {} };
@@ -60,5 +60,39 @@ describe("dashboard stats", () => {
     const s = guestStats(g);
     expect(s.days).toEqual([{ date: "2026-12-12", attempts: 2, correct: 1, submissions: 0, lessons: 0, checkpoints: 0, seconds: 6 }]);
     expect(s.topics).toEqual([{ topic: "joins", tries: 2, right: 1 }]);
+  });
+});
+
+describe("speed", () => {
+  it("puts topics with a target first, slowest against the target first", () => {
+    const rows = speedRows(
+      [
+        { topic: "a", answered: 9, avgSeconds: 30 },
+        { topic: "b", answered: 2, avgSeconds: 90 },
+        { topic: "c", answered: 5, avgSeconds: 20 },
+      ],
+      [
+        { topic: "b", label: "B", seconds: 60 },
+        { topic: "c", label: "C", seconds: 40 },
+      ],
+    );
+    expect(rows.map((r) => [r.label, r.slow])).toEqual([
+      ["B", true],
+      ["C", false],
+      ["a", false],
+    ]);
+  });
+
+  it("counts guest answers with a time, but not flashcards", () => {
+    const g = {
+      ...emptyGuest(),
+      attempts: [
+        { itemKey: "x", answer: { choice: 1 }, correct: true, timeMs: 10_000, at: "2026-12-01T10:00:00Z", topic: "ratio" },
+        { itemKey: "y", answer: { choice: 0 }, correct: false, timeMs: 20_000, at: "2026-12-01T10:01:00Z", topic: "ratio" },
+        { itemKey: "z", answer: { knew: true }, correct: true, timeMs: 5_000, at: "2026-12-01T10:02:00Z", topic: "ratio" },
+        { itemKey: "w", answer: { choice: 0 }, correct: true, timeMs: 900_000, at: "2026-12-01T10:03:00Z", topic: "ratio" },
+      ],
+    };
+    expect(guestStats(g).speed).toEqual([{ topic: "ratio", answered: 2, avgSeconds: 15 }]);
   });
 });

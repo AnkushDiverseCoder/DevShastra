@@ -2,6 +2,8 @@ package dev.devshastra.learn;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 
@@ -12,6 +14,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import dev.devshastra.common.ApiExceptions;
@@ -69,6 +72,29 @@ public class MockController {
     @GetMapping("/api/learn/speed-targets")
     List<Mock.SpeedTarget> speedTargets() {
         return store.speedTargets();
+    }
+
+    /**
+     * A speed drill: up to {@code count} random graded items on one topic, with answers (like a practice set),
+     * so the browser can give instant feedback. Attempts are recorded as usual, with their time.
+     */
+    @GetMapping("/api/learn/speed/drill")
+    ResponseEntity<Drill> drill(@RequestParam String topic, @RequestParam(defaultValue = "10") int count) {
+        if (count < 1 || count > 30) {
+            throw new ApiExceptions.BadRequest("count must be between 1 and 30.");
+        }
+        List<PracticeItem> pool = new ArrayList<>(store.topicPool(topic));
+        if (pool.isEmpty()) {
+            throw ApiExceptions.notFound("Topic");
+        }
+        Collections.shuffle(pool);
+        int target = store.speedTargets().stream().filter(t -> t.topic().equals(topic)).mapToInt(Mock.SpeedTarget::seconds)
+                .findFirst().orElse(60);
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(new Drill(topic, target, pool.subList(0, Math.min(count, pool.size()))));
+    }
+
+    public record Drill(String topic, int targetSeconds, List<PracticeItem> items) {
     }
 
     // ---- Signed in ----

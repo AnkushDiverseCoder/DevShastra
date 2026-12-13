@@ -80,6 +80,17 @@ public class MockStore {
                 .param("track", track).param("level", level == null ? "" : level).query(String.class).list();
     }
 
+    /** Graded items whose topic (or, without one, first tag) is this topic: the speed drill's pool. */
+    public List<PracticeItem> topicPool(String topic) {
+        return jdbc.sql("""
+                select payload::text from practice_item
+                where item_type <> 'flashcard'
+                  and coalesce(payload->>'topic', payload->'tags'->>0, 'general') = :topic
+                order by item_key""")
+                .param("topic", topic)
+                .query((rs, n) -> json.readValue(rs.getString(1), PracticeItem.class)).list();
+    }
+
     // ---- Attempts ----
 
     public record Attempt(long id, UUID learner, String slug, String title, Instant startedAt, Instant submittedAt,

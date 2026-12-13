@@ -9,7 +9,9 @@ import type { CheckpointStat, ItemStat, LessonStatus, LevelId, ProblemStat } fro
 
 export type Day = { date: string; attempts: number; correct: number; submissions: number; lessons: number; checkpoints: number; seconds: number };
 export type TopicStat = { topic: string; tries: number; right: number };
-export type Stats = { timeZone: string; days: Day[]; topics: TopicStat[] };
+/** Seconds per answered question, by topic (practice and mocks; flashcards and answers over 10 minutes left out). */
+export type SpeedStat = { topic: string; answered: number; avgSeconds: number };
+export type Stats = { timeZone: string; days: Day[]; topics: TopicStat[]; speed?: SpeedStat[] };
 
 export const activity = (d: Day) => d.attempts + d.submissions + d.lessons + d.checkpoints;
 
@@ -23,7 +25,14 @@ export function guestStats(g: GuestData): Stats {
     return d;
   };
   const topics = new Map<string, TopicStat>();
+  const speed = new Map<string, { n: number; ms: number }>();
   for (const a of g.attempts) {
+    if (!("knew" in a.answer) && a.timeMs > 0 && a.timeMs <= 600_000) {
+      const sp = speed.get(a.topic) ?? { n: 0, ms: 0 };
+      sp.n++;
+      sp.ms += a.timeMs;
+      speed.set(a.topic, sp);
+    }
     const d = day(a.at);
     d.attempts++;
     if (a.correct) d.correct++;
@@ -43,7 +52,26 @@ export function guestStats(g: GuestData): Stats {
     timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     days: [...days.values()].sort((a, b) => a.date.localeCompare(b.date)),
     topics: [...topics.values()].sort((a, b) => a.topic.localeCompare(b.topic)),
+    speed: [...speed.entries()]
+      .map(([topic, v]) => ({ topic, answered: v.n, avgSeconds: Math.round(v.ms / 1000 / v.n) }))
+      .sort((a, b) => a.topic.localeCompare(b.topic)),
   };
+}
+
+export type SpeedRow = SpeedStat & { label: string; target: number | null; slow: boolean };
+
+/**
+ * Speed against the targets: topics with a target first, slowest against their target first, then the rest
+ * by number of answers. A topic is slow when its average is over the target.
+ */
+export function speedRows(speed: SpeedStat[], targets: { topic: string; label: string; seconds: number }[]): SpeedRow[] {
+  const byTopic = new Map(targets.map((t) => [t.topic, t]));
+  const rows = speed.map((s) => {
+    const t = byTopic.get(s.topic);
+    return { ...s, label: t?.label ?? s.topic, target: t?.seconds ?? null, slow: t !== undefined && s.avgSeconds > t.seconds };
+  });
+  const ratio = (r: SpeedRow) => (r.target ? r.avgSeconds / r.target : 0);
+  return rows.sort((a, b) => Number(b.target !== null) - Number(a.target !== null) || ratio(b) - ratio(a) || b.answered - a.answered);
 }
 
 /** Current streak counts back from today, or from yesterday when today has nothing yet. */

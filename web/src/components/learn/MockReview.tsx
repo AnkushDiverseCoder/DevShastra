@@ -64,7 +64,7 @@ export function MockReviewView({
           </p>
         ) : null}
 
-        <div className="table-scroll mt-4">
+        <div className="table-scroll mt-4" tabIndex={0} role="region" aria-label="Sections">
           <table className="topic-table">
             <caption className="mock-caption">Sections</caption>
             <thead>
@@ -95,7 +95,7 @@ export function MockReviewView({
         </div>
 
         {review.topics.length > 0 ? (
-          <div className="table-scroll mt-4">
+          <div className="table-scroll mt-4" tabIndex={0} role="region" aria-label="Speed by topic">
             <table className="topic-table">
               <caption className="mock-caption">Speed by topic</caption>
               <thead>

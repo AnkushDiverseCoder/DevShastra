@@ -129,6 +129,9 @@ public class StatsController {
                 });
         Map<String, long[]> perTopic = new TreeMap<>();
         for (ItemWithLocation i : tracks.findItems(perItem.keySet())) {
+            if (i.item().itemType() == ItemType.FLASHCARD) {
+                continue; // self-graded recall, not a timed answer
+            }
             long[] src = perItem.get(i.item().id());
             long[] t = perTopic.computeIfAbsent(i.item().mistakeTopic(), k -> new long[2]);
             t[0] += src[0];

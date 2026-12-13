@@ -125,6 +125,14 @@ class MockApiTest {
                 .andExpect(jsonPath("$.sections[1].problems[0].key").value("mt/basic/doubler"));
         mvc.perform(get("/api/learn/mocks/nope")).andExpect(status().isNotFound());
         mvc.perform(get("/api/learn/speed-targets")).andExpect(jsonPath("$[0].topic").value("ratio"));
+        mvc.perform(get("/api/learn/speed/drill?topic=speed&count=5")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.items.length()").value(2))
+                .andExpect(jsonPath("$.targetSeconds").value(60))
+                .andExpect(jsonPath("$.items[0].answer").exists());
+        mvc.perform(get("/api/learn/speed/drill?topic=ratio&count=1")).andExpect(jsonPath("$.items.length()").value(1))
+                .andExpect(jsonPath("$.targetSeconds").value(20));
+        mvc.perform(get("/api/learn/speed/drill?topic=none")).andExpect(status().isNotFound());
+        mvc.perform(get("/api/learn/speed/drill?topic=ratio&count=99")).andExpect(status().isBadRequest());
     }
 
     @Test

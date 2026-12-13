@@ -53,3 +53,9 @@ export function loadLocalReview(id: string): MockReview | null {
 export function checkProblem(p: Problem, results: RunReport[]): Promise<ProblemResult> {
   return learnApi<ProblemResult>(`/tracks/${e(p.track)}/${p.level}/problems/${e(p.slug)}/check`, { json: { results } });
 }
+
+export type Drill = { topic: string; targetSeconds: number; items: import("./types").PracticeItem[] };
+
+export function fetchDrill(topic: string, count: number): Promise<Drill> {
+  return learnApi<Drill>(`/learn/speed/drill?topic=${e(topic)}&count=${count}`);
+}

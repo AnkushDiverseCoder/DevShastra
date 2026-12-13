@@ -74,7 +74,7 @@ export function MockHistory() {
       ) : rows.length === 0 ? (
         <p className="mt-1 text-sm text-muted">{signedIn && server === null ? "Loading…" : "None yet. Your results and reviews show here."}</p>
       ) : (
-        <div className="table-scroll mt-2">
+        <div className="table-scroll mt-2" tabIndex={0} role="region" aria-label="Past mock tests">
           <table className="topic-table">
             <caption className="sr-only">Past mock tests</caption>
             <thead>
