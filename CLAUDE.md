@@ -34,6 +34,13 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
   - **Study plan:** generated in the browser (`plan.ts`), stored as JSON by `PUT /api/me/plan`. `/learn/plan`; "Today" shows on `/learn` and `/me`.
   - **Dashboard:** `GET /api/me/stats?tz=` returns activity per day and accuracy per topic. Streaks, heat-map, mastery and readiness are computed in the browser (`stats.ts`); readiness weights come from `content/targets.yaml`.
 - **IAM evaluator:** `IamPolicy.java` and `web/src/lib/learn/iam.ts` decide one IAM user's request in one account (explicit deny, SCPs, resource policy, identity policy plus boundary), checked by `shared/iam-vectors.json`. A practice item with an `iam:` scenario must be an mcq with options `[Allowed, Denied]`; the loader rejects an answer the evaluator disagrees with. `/learn/iam-evaluator` is the playground.
+- **Mock tests** (Phase 5):
+  - `content/mocks/NN-slug.yaml`: sections of `{ref: <item id>}` (practice or checkpoint items, no flashcards) or inline items, plus problem keys (`track/level/slug`). Sections are all timed or none (then the mock has `minutes`). `MockLoader` validates, `MockStore` stores (V11), `Mocks` builds views without answers and grades.
+  - Marks: right +question marks, wrong −`negative` × question marks, blank 0; a problem earns its marks × tests passed / total. A submission more than 2 minutes past the time limit is flagged late.
+  - Composed mocks are not stored: the id is `c-` + base64url(spec with a seed), and the server rebuilds the same questions from it.
+  - The runner (`MockRunner.tsx`) keeps the attempt in `localStorage` (`devshastra:mock-run:<slug>`), so a reload resumes it; section and total clocks come from timestamps, and the mock submits itself at zero. Signed in: `POST /api/me/mocks/{slug}/start` then `…/attempts/{id}/submit`; a guest's review is kept on the device (`devshastra:mocks:v1`).
+  - Problems in mocks run in the browser only (JS, TS, Python, SQL, REST).
+- **Speed engine:** `content/speed.yaml` sets seconds per question by topic. Mock answers and timed practice attempts feed `speed` in `/api/me/stats`; `/me` shows the slow topics and `/learn/speed` drills one topic against its target (`GET /api/learn/speed/drill`).
 
 ## Folders
 
@@ -46,6 +53,8 @@ Browser ─▶ web (Next.js 16, App Router, Cache Components) ─/api/* proxy─
 | `content/<section>/NN-topic/` | Library topics: `meta.yaml`, `lesson.mdx`, `questions.yaml`, `cheatsheet.mdx` |
 | `content/tracks.yaml`, `content/tracks/<track>/` | Portal tracks: `track.yaml`, then `<level>/lessons/NN-slug.mdx`, `<level>/practice/NN-slug.yaml`, `<level>/mistakes.mdx`, `<level>/checkpoint.yaml`, `<level>/problems/NN-slug/` (`problem.yaml`, `tests/`, `solutions/`) |
 | `content/targets.yaml` | Readiness targets: weighted tracks up to a level |
+| `content/mocks/`, `content/speed.yaml` | Mock tests and speed targets by topic |
+| `scripts/gen-aptitude.py` | Generates the aptitude practice sets and the bank mock's Quant and Reasoning items (fixed seed: rerun gives the same files) |
 | `scripts/verify-solutions.mjs` | Runs every reference solution on every test: Java, Python, JS, C++ for code; PGlite and psql for SQL; JS and CPython against the mock for REST |
 | `web/src/lib/git/` | Git pages: `cheatsheet.ts` (`/git`), and for `/git/visualizer` the pure engine `engine.ts`, graph `layout.ts`, lessons `scenarios.ts` |
 | `scripts/verify-git-cheatsheet.mjs` | Checks every cheat sheet flag against `man git-<cmd>` / `gh … --help`, and every link by title |

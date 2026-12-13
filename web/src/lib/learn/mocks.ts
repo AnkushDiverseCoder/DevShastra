@@ -244,7 +244,11 @@ export function buildSubmission(view: MockView, save: RunSave, now: number, auto
   }
   const problems: Record<string, ProblemRun> = {};
   for (const [k, r] of Object.entries(save.problems)) problems[k] = { lang: r.lang, results: r.results };
-  const sectionMs = view.sections.map((_, i) => Math.max(0, Math.round(save.sectionMs[i] ?? 0)));
+  // Timed sections have their own clock; with one clock, a section's time is the time on its questions.
+  const list = entries(view);
+  const sectionMs = view.sections.map((_, i) =>
+    Math.max(0, Math.round(view.timed ? (save.sectionMs[i] ?? 0) : list.filter((e) => e.section === i).reduce((n, e) => n + (save.timesMs[entryId(e)] ?? 0), 0))),
+  );
   return { answers, timesMs: save.timesMs, problems, sectionMs, totalMs: Math.max(0, now - save.startedAt), autoSubmitted };
 }
 

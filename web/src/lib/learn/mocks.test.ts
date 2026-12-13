@@ -81,7 +81,7 @@ describe("mock answers", () => {
     expect(sub.answers).toEqual({ a1: { choice: 1 } });
     expect(sub.totalMs).toBe(9000);
     expect(sub.autoSubmitted).toBe(true);
-    expect(sub.sectionMs).toEqual([0, 0]);
+    expect(sub.sectionMs).toEqual([5000, 0]);
   });
 
   it("treats empty fill-blank and output answers as blank", () => {

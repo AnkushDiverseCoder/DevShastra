@@ -36,7 +36,8 @@ async function MockPageView({ params }: Pick<Props, "params">) {
   if (slug === PLACEHOLDER || slug.startsWith("c-")) notFound();
   const view = await getMock(slug);
   if (!view) notFound();
-  const questions = view.sections.reduce((n, s) => n + s.questions.length + s.problems.length, 0);
+  const questions = view.sections.reduce((n, s) => n + s.questions.length, 0);
+  const problems = view.sections.reduce((n, s) => n + s.problems.length, 0);
   return (
     <>
       <PageHeader
@@ -50,7 +51,7 @@ async function MockPageView({ params }: Pick<Props, "params">) {
           />
         }
         title={view.title}
-        lead={`${questions} questions · ${view.minutes} min · ${marksText(view.maxScore)} marks`}
+        lead={`${questions} questions${problems ? ` + ${problems} problems` : ""} · ${view.minutes} min · ${marksText(view.maxScore)} marks`}
       />
       <div className="container-ds page-body">
         <NoticeBar />

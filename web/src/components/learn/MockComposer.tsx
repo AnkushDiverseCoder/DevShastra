@@ -22,7 +22,7 @@ const NEGATIVE = [
 export function MockComposer({ tracks }: { tracks: TrackOption[] }) {
   const router = useRouter();
   const id = useId();
-  const first = tracks[0]?.slug ?? "";
+  const first = (tracks.find((t) => t.levels.some((l) => l.items > 0)) ?? tracks[0])?.slug ?? "";
   const [rows, setRows] = useState<Row[]>([{ track: first, level: "", questions: 10, problems: 0, minutes: 10 }]);
   const [timing, setTiming] = useState<"sections" | "one">("sections");
   const [minutes, setMinutes] = useState(30);

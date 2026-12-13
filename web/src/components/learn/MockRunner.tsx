@@ -75,6 +75,12 @@ export function MockRunner({ view }: { view: MockView }) {
   const [now, setNow] = useState(0);
   const [shownAt, setShownAt] = useState(0);
   const [confirm, setConfirm] = useState<"submit" | "section" | null>(null);
+  const finishRef = useRef<HTMLButtonElement>(null);
+  // Closing the confirm puts the finish button back, so focus goes back to it.
+  const cancelConfirm = () => {
+    setConfirm(null);
+    requestAnimationFrame(() => finishRef.current?.focus());
+  };
   const [announce, setAnnounce] = useState("");
   const saveRef = useRef<RunSave | null>(null);
   const shownRef = useRef(0);
@@ -112,8 +118,7 @@ export function MockRunner({ view }: { view: MockView }) {
       submitting.current = true;
       const at = wallClock();
       let s = account(s0, at);
-      if (!view.timed) s = { ...s, sectionMs: [at - s.startedAt] };
-      else if ((s.sectionMs[s.section] ?? 0) === 0) s = finishSection(view, s, at).save;
+      if (view.timed && (s.sectionMs[s.section] ?? 0) === 0) s = finishSection(view, s, at).save;
       commit(s);
       setConfirm(null);
       setPhase({ name: "submitting" });
@@ -134,6 +139,7 @@ export function MockRunner({ view }: { view: MockView }) {
   useEffect(() => {
     if (phase.name !== "running") return;
     let last = wallClock();
+    let ticks = 0;
     const tick = () => {
       const s = saveRef.current;
       if (!s) return;
@@ -154,6 +160,8 @@ export function MockRunner({ view }: { view: MockView }) {
         setAnnounce(`Time is up for ${view.sections[s.section].title}. ${view.sections[next.section].title} is open.`);
         return;
       }
+      // Save the time on the current question now and then, so a reload loses at most a few seconds.
+      if (++ticks % 5 === 0) commit(account(next, t));
       const left = clockOf(view, next, t).leftMs;
       for (const mark of [300_000, 60_000]) {
         if (before > mark && left <= mark) setAnnounce(`${mark / 60_000} minute${mark > 60_000 ? "s" : ""} left${view.timed ? " in this section" : ""}.`);
@@ -483,14 +491,21 @@ export function MockRunner({ view }: { view: MockView }) {
             </li>
           </ul>
           {confirm ? (
-            <div className="mock-confirm" role="alertdialog" aria-labelledby={`${id}-confirm`}>
+            <div
+              className="mock-confirm"
+              role="alertdialog"
+              aria-labelledby={`${id}-confirm`}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") cancelConfirm();
+              }}
+            >
               <p id={`${id}-confirm`} className="text-sm">
                 {confirm === "section"
                   ? `Close ${section.title}? ${unanswered ? `${unanswered} unanswered. ` : ""}You cannot come back to it.`
                   : `Submit the mock? ${unanswered ? `${unanswered} unanswered (no marks lost for those).` : "Every question has an answer."}`}
               </p>
               <div className="mt-2 flex flex-wrap gap-2">
-                <button type="button" className="btn btn-secondary" onClick={() => setConfirm(null)}>
+                <button type="button" className="btn btn-secondary" onClick={cancelConfirm}>
                   Keep going
                 </button>
                 <button
@@ -506,6 +521,7 @@ export function MockRunner({ view }: { view: MockView }) {
             </div>
           ) : (
             <button
+              ref={finishRef}
               type="button"
               className="btn btn-dark w-full"
               disabled={phase.name === "submitting"}
@@ -635,9 +651,9 @@ function MockProblem({ slug, problem, run, onRun }: { slug: string; problem: Pro
             <MiniMarkdown text={problem.outputFormat} />
           </>
         ) : null}
-        {problem.examples.slice(0, 2).map((ex) => (
+        {problem.examples.slice(0, 2).map((ex, n) => (
           <div key={ex.test}>
-            <h3>Example {ex.test}</h3>
+            <h3>Example {n + 1}</h3>
             <MiniMarkdown text={fence(ex.input, "text")} />
             <MiniMarkdown text={fence(ex.output, "text")} />
           </div>
