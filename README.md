@@ -120,7 +120,7 @@ A problem's `kind` is `code` (the default), `sql` or `rest`:
 
 `npm run solutions:verify` needs `psql` with a local PostgreSQL 17 (set `PG*` variables if it is not the default) and `npm install` in `web/` for PGlite. Write missing `.out` files with `node scripts/verify-solutions.mjs --write <problem>`; it fills them only when all four languages agree.
 
-The English track (`english`) teaches how grammar works, passage reading and critical reasoning, and descriptive writing for bank and government exams and the workplace, with 500 vocabulary flashcards (daily, exam, corporate). Its sources are Purdue OWL, the Microsoft Style Guide, Digital.gov and the official SBI and IBPS notices; every word links to its Oxford Learner's Dictionaries entry.
+The English track (`english`) teaches how grammar works, passage reading and critical reasoning, descriptive writing for bank and government exams and the workplace, timed letter-and-essay papers and structured spoken interview answers, with 500 vocabulary flashcards (daily, exam, corporate). Its sources are Purdue OWL, the Microsoft Style Guide, Digital.gov, the official SBI and IBPS notices, and the MIT and University of Washington career centres for interview answers; every word links to its Oxford Learner's Dictionaries entry.
 
 A level may have a `checkpoint.yaml` (title, summary, minutes, 5 to 40 items, no flashcards). Signed-in learners must pass it to open the next level. `content/targets.yaml` lists readiness targets (weighted tracks up to a level) for the dashboard.
 

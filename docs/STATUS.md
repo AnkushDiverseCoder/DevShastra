@@ -18,7 +18,7 @@ Counted from `content/` on 13 Dec 2026. Rerun the counts before trusting this pa
 | Area | Complete | Partly done | Not started |
 |---|---|---|---|
 | Library sections (12) | — | Java Core: 5 of 29 planned topics | the other 11 sections |
-| Portal tracks (16) | Cloud, Linux (all 4 levels) | Database, English, Aptitude, DSA, Backend | Foundations, OOP & LLD, Languages, Frontend, Tools & Ops, CS Fundamentals, System Design, Banking pack, Interview skills |
+| Portal tracks (16) | Cloud, Linux, English (all 4 levels) | Database, Aptitude, DSA, Backend | Foundations, OOP & LLD, Languages, Frontend, Tools & Ops, CS Fundamentals, System Design, Banking pack, Interview skills |
 | Mock tests | 2 mocks | — | — |
 | Library extras | — | 1 entry each in breakdowns, compare, errors, internals; 4 projects (all drafts) | — |
 
@@ -86,7 +86,7 @@ A level is **complete** when it has notes, practice, a mistakes page and a check
 | Basic (grammar) | 7 | 136 (100 word cards) | yes | 15 | — complete |
 | Intermediate (reading) | 6 | 246 (200 word cards) | yes | 15 | — complete |
 | Advanced (writing) | 7 | 230 (200 word cards) | yes | 15 | — complete |
-| Interview-ready | — | — | — | — | everything |
+| Interview-ready (timed papers, speaking) | 6 | 35 | yes | 15 | — complete |
 
 **Aptitude and Verbal**
 
