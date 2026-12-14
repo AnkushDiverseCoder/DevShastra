@@ -1,0 +1,92 @@
+---
+title: "Scheduling jobs: cron and systemd timers"
+summary: "The five crontab fields, what is different in cron's environment, and the systemd timer alternative."
+estimated_minutes: 12
+review: needs-human-review
+docs:
+  - title: "crontab(5): the cron table format"
+    url: https://man7.org/linux/man-pages/man5/crontab.5.html#DESCRIPTION
+  - title: "crontab(1)"
+    url: https://man7.org/linux/man-pages/man1/crontab.1.html#OPTIONS
+  - title: "systemd.timer(5)"
+    url: https://man7.org/linux/man-pages/man5/systemd.timer.5.html#OPTIONS
+  - title: "systemd.time(7): calendar events"
+    url: https://man7.org/linux/man-pages/man7/systemd.time.7.html#CALENDAR_EVENTS
+  - title: "systemctl(1): list-timers"
+    url: https://man7.org/linux/man-pages/man1/systemctl.1.html#COMMANDS
+tags: [cron, crontab, systemd-timers, scheduling]
+---
+## TL;DR
+
+- `crontab -e` edits your scheduled jobs, `crontab -l` lists them, `crontab -r` removes them **all**.
+- Each line is five time fields, then the command: **minute hour day-of-month month day-of-week**.
+- `*` means every value, `1-5` a range, `*/15` every 15th, `1,15` a list. `@daily`, `@hourly` and `@reboot` are shortcuts.
+- cron runs the command with `/bin/sh` and a small environment, not your interactive shell: use full paths and redirect output to a log.
+- `%` in the command means a newline; write `\%` (as in `date +\%F`).
+- systemd timers do the same job with journal logging and catch-up runs (`Persistent=true`).
+
+## The fields
+
+```text
+# m   h   dom  mon  dow   command
+  30  2   *    *    *     /opt/backup/run.sh >> /var/log/backup.log 2>&1
+  */15 *  *    *    *     /usr/local/bin/check-health
+  0   9   *    *    1-5   /opt/report/send.sh
+  @reboot                 /opt/notes/start-cache.sh
+```
+
+| Field | Values |
+|---|---|
+| minute | 0–59 |
+| hour | 0–23 |
+| day of month | 1–31 |
+| month | 1–12 or names |
+| day of week | 0–7 (0 and 7 are Sunday) or names |
+
+The lines above run at 02:30 every day, every 15 minutes, and at 09:00 Monday to Friday. If **both** day of month and day of week are restricted (neither is `*`), the job runs when **either** matches.
+
+## Why jobs work by hand but not in cron
+
+- cron uses `/bin/sh`, with `HOME` and `LOGNAME` from `/etc/passwd`. Your `~/.bashrc`, aliases and PATH additions are not there. Use absolute paths, or set `PATH=...` on its own line at the top of the crontab (crontabs accept `name = value` lines).
+- Don't rely on the current folder: `cd /opt/app && ./run.sh`, or use absolute paths inside the script.
+- Output goes nowhere you will see (or to local mail). Append `>> /var/log/job.log 2>&1`.
+- An unescaped `%` ends the command: `date +%F` must be written `date +\%F`.
+
+## systemd timers
+
+Two units with the same name: the service says **what**, the timer says **when**.
+
+`/etc/systemd/system/backup.service`:
+
+```ini
+[Unit]
+Description=Nightly database backup
+
+[Service]
+Type=oneshot
+User=backup
+ExecStart=/opt/backup/run.sh
+```
+
+`/etc/systemd/system/backup.timer`:
+
+```ini
+[Unit]
+Description=Run backup.service every night
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now backup.timer
+systemctl list-timers                 # when each timer runs next
+journalctl -u backup.service          # output of past runs
+```
+
+`OnCalendar=daily` means `*-*-* 00:00:00`; `weekly` means Monday at 00:00. `Persistent=true` runs a missed job as soon as the timer starts again, for example after the machine was off at 02:30.

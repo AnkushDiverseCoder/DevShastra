@@ -76,7 +76,7 @@ A level is **complete** when it has notes, practice, a mistakes page and a check
 |---|---|---|---|---|---|
 | Basic | 6 | 36 | yes | 15 | — complete |
 | Intermediate | 7 | 40 | yes | 15 | — complete |
-| Advanced | — | — | — | — | everything (scripts, systemd, apt, networking, SSH, cron) |
+| Advanced | 8 | 46 | yes | 15 | — complete |
 | Interview-ready | — | — | — | — | everything (troubleshooting scenarios) |
 
 **English for Work and Exams**
