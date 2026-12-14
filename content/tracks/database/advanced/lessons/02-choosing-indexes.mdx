@@ -1,0 +1,187 @@
+---
+title: "Choosing the right index"
+summary: "Multicolumn order, expression, partial, covering and GIN indexes, and building one on a live table."
+estimated_minutes: 18
+review: needs-human-review
+docs:
+  - title: "PostgreSQL 17: 11.3 Multicolumn Indexes"
+    url: https://www.postgresql.org/docs/17/indexes-multicolumn.html
+  - title: "PostgreSQL 17: 11.7 Indexes on Expressions"
+    url: https://www.postgresql.org/docs/17/indexes-expressional.html
+  - title: "PostgreSQL 17: 11.8 Partial Indexes"
+    url: https://www.postgresql.org/docs/17/indexes-partial.html
+  - title: "PostgreSQL 17: 11.9 Index-Only Scans and Covering Indexes"
+    url: https://www.postgresql.org/docs/17/indexes-index-only-scans.html
+  - title: "PostgreSQL 17: 11.2.5 GIN"
+    url: https://www.postgresql.org/docs/17/indexes-types.html#INDEXES-TYPES-GIN
+  - title: "PostgreSQL 17: 8.14.4 jsonb Indexing"
+    url: https://www.postgresql.org/docs/17/datatype-json.html#JSON-INDEXING
+  - title: "PostgreSQL 17: CREATE INDEX (Building Indexes Concurrently)"
+    url: https://www.postgresql.org/docs/17/sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY
+prerequisites: [database/advanced/how-indexes-work]
+tags: [multicolumn-index, expression-index, partial-index, covering-index, gin, concurrently]
+---
+## TL;DR
+
+| Query shape | Index |
+|---|---|
+| `where a = ? and b > ?` | Multicolumn `(a, b)`: equality columns first |
+| `where lower(email) = ?` | Expression index on `(lower(email))` |
+| Queries that only touch a small subset, e.g. `status = 'pending'` | Partial index `… where status = 'pending'` |
+| Query reads only a few columns | Covering index `(key) include (other)` for an index-only scan |
+| Array or `jsonb` contains a value: `tags @> array['gift']` | GIN index |
+| Adding any index to a busy table | `create index concurrently` |
+
+These examples use the practice database from [How indexes work](/learn/database/advanced/how-indexes-work), with `orders_customer_id_idx` already created.
+
+## Multicolumn indexes: order matters
+
+```sql
+create index orders_status_placed_idx on orders (status, placed_at);
+
+explain select * from orders
+where status = 'pending' and placed_at >= '2026-03-01';
+```
+
+```text
+ Bitmap Heap Scan on orders  (cost=47.86..2142.09 rows=1506 width=48)
+   Recheck Cond: ((status = 'pending'::text) AND (placed_at >= '2026-03-01 00:00:00+05:30'::timestamp with time zone))
+   ->  Bitmap Index Scan on orders_status_placed_idx  (cost=0.00..47.48 rows=1506 width=0)
+         Index Cond: ((status = 'pending'::text) AND (placed_at >= '2026-03-01 00:00:00+05:30'::timestamp with time zone))
+```
+
+Both conditions are in `Index Cond`. Now leave out `status`:
+
+```sql
+explain select * from orders
+where placed_at >= '2026-03-01' and placed_at < '2026-03-02';
+```
+
+```text
+ Gather  (cost=1000.00..5010.01 rows=653 width=48)
+   Workers Planned: 1
+   ->  Parallel Seq Scan on orders  (cost=0.00..3944.71 rows=384 width=48)
+         Filter: ((placed_at >= …) AND (placed_at < …))
+```
+
+The index is sorted by `status` first, so one day's orders are spread across three separate parts of it. The rule from the docs: equality conditions on the leading columns, plus a range condition on the next column, limit how much of a B-tree is scanned. Conditions on later columns are only checked inside that range.
+
+So put columns compared with `=` first and the range column last. Keep multicolumn indexes to two or three columns.
+
+## Indexes on expressions
+
+An index on `email` can't help `where lower(email) = …`:
+
+```sql
+explain select * from customers where lower(email) = 'user42@example.com';
+```
+
+```text
+ Seq Scan on customers  (cost=0.00..491.00 rows=100 width=45)
+   Filter: (lower(email) = 'user42@example.com'::text)
+```
+
+Index the expression itself, then run `ANALYZE` so the planner gets statistics about it:
+
+```sql
+create index customers_lower_email_idx on customers (lower(email));
+analyze customers;
+explain select * from customers where lower(email) = 'user42@example.com';
+```
+
+```text
+ Index Scan using customers_lower_email_idx on customers  (cost=0.29..8.30 rows=1 width=45)
+   Index Cond: (lower(email) = 'user42@example.com'::text)
+```
+
+Before `ANALYZE` the planner guessed 100 matching rows. After it, 1. The query must use the same expression, `lower(email)`, as the index.
+
+A **unique** expression index enforces a rule a plain `UNIQUE` constraint can't, such as "no two emails that differ only in case":
+
+```sql
+create unique index customers_email_ci_key on customers (lower(email));
+insert into customers values (20001, 'Dup', 'Pune', 'USER42@example.com');
+```
+
+```text
+ERROR:  duplicate key value violates unique constraint "customers_email_ci_key"
+DETAIL:  Key (lower(email))=(user42@example.com) already exists.
+```
+
+## Partial indexes
+
+Only 2,000 of 200,000 orders are pending, and the pending queue is what the app reads all day. Index just those rows:
+
+```sql
+create index orders_pending_idx on orders (placed_at) where status = 'pending';
+
+explain select id, placed_at from orders
+where status = 'pending' order by placed_at limit 20;
+```
+
+```text
+ Limit  (cost=0.28..1.16 rows=20 width=12)
+   ->  Index Scan using orders_pending_idx on orders  (cost=0.28..84.88 rows=1907 width=12)
+```
+
+No sort step: the index returns rows in `placed_at` order. It is also small: 64 kB, against 1856 kB for the full `customer_id` index. It is only used when the query's `WHERE` implies the index's condition, so `where status = 'pending'` must be in the query.
+
+A **partial unique** index allows "at most one of these per group":
+
+```sql
+-- many closed tickets per customer, at most one open one
+create unique index tickets_one_open on tickets (customer_id) where status = 'open';
+```
+
+## Covering indexes and index-only scans
+
+A normal index scan still visits the table for every row. If the index holds every column the query needs, PostgreSQL can skip the table: an **index-only scan**. `INCLUDE` adds columns that are stored but not searched on:
+
+```sql
+create index orders_customer_total_idx on orders (customer_id) include (total);
+vacuum orders;
+explain analyze select customer_id, total from orders where customer_id = 42;
+```
+
+```text
+ Index Only Scan using orders_customer_total_idx on orders  (cost=0.42..4.59 rows=10 width=10) (actual time=0.043..0.045 rows=10 loops=1)
+   Index Cond: (customer_id = 42)
+   Heap Fetches: 0
+```
+
+`Heap Fetches: 0` means no table visits. Index entries carry no visibility information, so PostgreSQL still has to check the table for rows on pages not yet marked all-visible. `VACUUM` sets those marks, which is why it ran first. On a table that changes constantly, index-only scans help less.
+
+Only B-tree always supports index-only scans. Add `INCLUDE` columns sparingly: they make the index bigger.
+
+## GIN for arrays and jsonb
+
+A B-tree compares whole values. For "does this array contain `express`?", use a **GIN** (inverted) index, which keeps an entry per element:
+
+```sql
+create index orders_tags_idx on orders using gin (tags);
+explain select count(*) from orders where tags @> array['express'];
+```
+
+```text
+ Aggregate  (cost=2544.18..2544.19 rows=1 width=8)
+   ->  Bitmap Heap Scan on orders  (cost=131.28..2505.37 rows=15527 width=0)
+         Recheck Cond: (tags @> '{express}'::text[])
+         ->  Bitmap Index Scan on orders_tags_idx  (cost=0.00..127.40 rows=15527 width=0)
+               Index Cond: (tags @> '{express}'::text[])
+```
+
+GIN serves `@>`, `<@`, `&&` and `=` for arrays. For `jsonb`, the default GIN index serves `@>`, `?`, `?|`, `?&`, `@?` and `@@`. GIN can't do index-only scans or return rows in sorted order.
+
+## Building an index on a live table
+
+Plain `CREATE INDEX` blocks `INSERT`, `UPDATE` and `DELETE` on the table until it finishes. On a big production table that can be minutes. Use:
+
+```sql
+create index concurrently orders_placed_at_idx on orders (placed_at);
+```
+
+It allows writes while it builds, but:
+
+- it scans the table twice and waits for older transactions, so it takes longer;
+- it can't run inside a transaction block (`BEGIN … COMMIT`);
+- if it fails (say, a duplicate in a unique index), it leaves an **INVALID** index behind. `\d orders` shows it. Drop it and try again.

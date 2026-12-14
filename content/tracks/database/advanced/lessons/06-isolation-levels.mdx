@@ -1,0 +1,163 @@
+---
+title: "Isolation levels and their anomalies"
+summary: "Read Committed, Repeatable Read and Serializable in PostgreSQL, the anomalies each allows, lost updates, write skew and retries."
+estimated_minutes: 20
+review: needs-human-review
+docs:
+  - title: "PostgreSQL 17: 13.2 Transaction Isolation"
+    url: https://www.postgresql.org/docs/17/transaction-iso.html
+  - title: "PostgreSQL 17: 13.2.1 Read Committed Isolation Level"
+    url: https://www.postgresql.org/docs/17/transaction-iso.html#XACT-READ-COMMITTED
+  - title: "PostgreSQL 17: 13.2.2 Repeatable Read Isolation Level"
+    url: https://www.postgresql.org/docs/17/transaction-iso.html#XACT-REPEATABLE-READ
+  - title: "PostgreSQL 17: 13.2.3 Serializable Isolation Level"
+    url: https://www.postgresql.org/docs/17/transaction-iso.html#XACT-SERIALIZABLE
+  - title: "PostgreSQL 17: 13.5 Serialization Failure Handling"
+    url: https://www.postgresql.org/docs/17/mvcc-serialization-failure-handling.html
+  - title: "PostgreSQL 17: SET TRANSACTION"
+    url: https://www.postgresql.org/docs/17/sql-set-transaction.html
+  - title: "Oracle Database Concepts: Data Concurrency and Consistency"
+    url: https://docs.oracle.com/en/database/oracle/oracle-database/23/cncpt/data-concurrency-and-consistency.html
+prerequisites: [database/advanced/mvcc-and-vacuum]
+tags: [isolation, read-committed, repeatable-read, serializable, lost-update, write-skew]
+---
+## TL;DR
+
+| Level | Snapshot taken | Anomalies still possible in PostgreSQL |
+|---|---|---|
+| Read Committed (**default**) | At the start of **each statement** | Nonrepeatable read, phantom read, serialization anomaly |
+| Repeatable Read | At the first statement of the **transaction** | Serialization anomaly (e.g. write skew) |
+| Serializable | Same as Repeatable Read, plus conflict checks | None |
+
+- No level in PostgreSQL shows you another transaction's uncommitted data (no dirty reads). Read Uncommitted behaves like Read Committed.
+- Repeatable Read and Serializable can fail with **SQLSTATE 40001** (`serialization_failure`). Your code must retry the **whole** transaction.
+- The classic bug, the **lost update**, happens at the default level when you read a value, compute in the app, then write it back.
+
+Oracle also defaults to Read Committed and offers Serializable.
+
+## The four phenomena
+
+| Phenomenon | What happens |
+|---|---|
+| Dirty read | You read data another transaction hasn't committed |
+| Nonrepeatable read | You read a row twice and get different values, because another transaction committed a change in between |
+| Phantom read | You run the same `WHERE` twice and get a different set of rows |
+| Serialization anomaly | The committed result matches **no** order of running the transactions one at a time |
+
+## Setup
+
+These examples use two `psql` sessions, A and B, and the `accounts` table from [Transactions and ACID](/learn/database/advanced/transactions-and-acid). Before each one, reset it:
+
+```sql
+update accounts set balance = 500 where id = 1;
+update accounts set balance = 100 where id = 2;
+```
+
+## Read Committed: a new snapshot per statement
+
+| Session A | Session B |
+|---|---|
+| `begin;` | |
+| `select balance from accounts where id = 1;` → **500.00** | |
+| | `update accounts set balance = 400 where id = 1;` (commits) |
+| `select balance from accounts where id = 1;` → **400.00** | |
+| `commit;` | |
+
+Same query, same transaction, different answer: a nonrepeatable read. Each statement sees what was committed when that statement began.
+
+## The lost update
+
+Two requests each withdraw 30 from Ben's 100. The app reads the balance, subtracts in code, and writes the result:
+
+| Session A | Session B |
+|---|---|
+| `begin;` | `begin;` |
+| `select balance … where id = 2;` → 100.00 | `select balance … where id = 2;` → 100.00 |
+| `update accounts set balance = 70 where id = 2;` | |
+| `commit;` | `update accounts set balance = 70 where id = 2;` |
+| | `commit;` |
+
+Final balance: **70.00**. It should be 40.00. B's write silently replaced A's. Three fixes:
+
+1. **Let the database do the arithmetic.** `update accounts set balance = balance - 30 where id = 2;` When B's update finds the row changed by A, it waits for A to commit, then re-reads the new row and applies its change to that. Result: 40.00.
+2. **Lock the row when you read it.** `select balance from accounts where id = 2 for update;` B's `SELECT … FOR UPDATE` waits until A commits, then returns **70.00**, the new value. With both sessions written this way, the final balance is 40.00.
+3. **Use Repeatable Read** and retry on error, as below.
+
+## Repeatable Read: one snapshot per transaction
+
+| Session A | Session B |
+|---|---|
+| `begin isolation level repeatable read;` | |
+| `select balance from accounts where id = 1;` → **500.00** | |
+| | `update accounts set balance = 400 where id = 1;` (commits) |
+| `select balance from accounts where id = 1;` → **500.00** | |
+| `update accounts set balance = balance - 10 where id = 1;` | |
+
+A keeps seeing 500: its snapshot was taken at its first query. But A's update fails:
+
+```text
+ERROR:  could not serialize access due to concurrent update
+```
+
+A Repeatable Read transaction can't change a row that another transaction changed after it started. It must roll back and start again. The second attempt sees 400 and works.
+
+PostgreSQL's Repeatable Read also prevents phantom reads, which the SQL standard would allow at this level.
+
+## Write skew: what Repeatable Read misses
+
+A hospital rule: at least one doctor must stay on call.
+
+```sql
+create table on_call (doctor text primary key, on_duty boolean not null);
+insert into on_call values ('Rao', true), ('Sen', true);
+```
+
+Each doctor's app checks the count, then signs that doctor off:
+
+| Session A (Rao) | Session B (Sen) |
+|---|---|
+| `begin isolation level repeatable read;` | `begin isolation level repeatable read;` |
+| `select count(*) from on_call where on_duty;` → 2 | `select count(*) from on_call where on_duty;` → 2 |
+| `update on_call set on_duty = false where doctor = 'Rao';` | `update on_call set on_duty = false where doctor = 'Sen';` |
+| `commit;` | `commit;` |
+
+Both commit. Nobody is on call. Each transaction changed a **different** row, so there was no write conflict to detect. Yet run one after the other, the second would have seen a count of 1 and stopped. This is a serialization anomaly, called **write skew**.
+
+Run the same thing with `begin isolation level serializable;` and B's commit fails:
+
+```text
+ERROR:  could not serialize access due to read/write dependencies among transactions
+DETAIL:  Reason code: Canceled on identification as a pivot, during write.
+HINT:  The transaction might succeed if retried.
+```
+
+Rao is off, Sen stays on call. On retry, B's count is 1 and the app refuses.
+
+## Serializable
+
+Serializable works like Repeatable Read but also tracks what each transaction read. If the committed result could not come from some one-at-a-time order, one transaction fails with 40001. It doesn't add blocking, only some overhead and more retries. In return, if a transaction is correct when run alone, it is correct among any mix of Serializable transactions.
+
+Tips from the docs: declare read-only transactions `READ ONLY`, keep transactions short, and don't leave sessions idle in a transaction.
+
+## Retrying
+
+Retry the **complete** transaction, including the reads and the code that decided what to write. Retry on:
+
+| SQLSTATE | Name | When |
+|---|---|---|
+| `40001` | `serialization_failure` | Repeatable Read or Serializable conflict |
+| `40P01` | `deadlock_detected` | A deadlock (next lesson) |
+
+A retry can fail again under heavy contention, so loop a few times with a short pause. PostgreSQL doesn't retry for you.
+
+## Choosing a level
+
+```sql
+begin isolation level serializable;
+-- or, as the first statement inside a transaction:
+set transaction isolation level repeatable read;
+```
+
+- **Read Committed** for most work, with atomic updates (`set x = x - 1`), constraints and `FOR UPDATE` where needed.
+- **Repeatable Read** for reports that must see one consistent picture across many queries.
+- **Serializable** when correctness depends on what you read (check-then-act rules like the on-call example) and you can retry.

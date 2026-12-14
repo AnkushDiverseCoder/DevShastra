@@ -1,6 +1,6 @@
 # DevShastra content status
 
-Counted from `content/` on 13 Dec 2026. Rerun the counts before trusting this page later.
+Counted from `content/` on 14 Dec 2026. Rerun the counts before trusting this page later.
 
 **Words used here**
 - **Notes** = lessons (portal) or lesson + cheat sheet (library).
@@ -59,17 +59,6 @@ A level is **complete** when it has notes, practice, a mistakes page and a check
 | Advanced | 10 | 81 | yes | 25 | |
 | Interview-ready | 9 (4 are labs) | 64 | yes | 40 | labs not yet run on a real AWS account |
 
-### Partly done
-
-**Database Training**
-
-| Level | Lessons | Practice | Mistakes | Checkpoint | Problems | Missing |
-|---|---|---|---|---|---|---|
-| Basic | 6 | 30 | yes | 15 | 4 SQL | — complete |
-| Intermediate | 7 | 30 | yes | 15 | 5 SQL | — complete |
-| Advanced | — | — | — | — | — | everything (indexes, EXPLAIN, transactions, MVCC, locking…) |
-| Interview-ready | — | — | — | — | — | everything (replication, pooling, NoSQL, Redis…) |
-
 **Linux** (new track; Linux moved out of Tools and Operations)
 
 | Level | Lessons | Practice | Mistakes | Checkpoint | Missing |
@@ -87,6 +76,17 @@ A level is **complete** when it has notes, practice, a mistakes page and a check
 | Intermediate (reading) | 6 | 246 (200 word cards) | yes | 15 | — complete |
 | Advanced (writing) | 7 | 230 (200 word cards) | yes | 15 | — complete |
 | Interview-ready (timed papers, speaking) | 6 | 35 | yes | 15 | — complete |
+
+### Partly done
+
+**Database Training**
+
+| Level | Lessons | Practice | Mistakes | Checkpoint | Problems | Missing |
+|---|---|---|---|---|---|---|
+| Basic | 6 | 30 | yes | 15 | 4 SQL | — complete |
+| Intermediate | 7 | 30 | yes | 15 | 5 SQL | — complete |
+| Advanced | 7 | 48 | yes | 15 | 3 SQL | — complete |
+| Interview-ready | — | — | — | — | — | everything (replication, pooling, NoSQL, Redis…) |
 
 **Aptitude and Verbal**
 

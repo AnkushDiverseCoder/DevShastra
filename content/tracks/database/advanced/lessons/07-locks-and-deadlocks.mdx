@@ -1,0 +1,170 @@
+---
+title: "Locks and deadlocks"
+summary: "Table and row locks, FOR UPDATE, NOWAIT and SKIP LOCKED, lock queues behind ALTER TABLE, and how to read and prevent a deadlock."
+estimated_minutes: 18
+review: needs-human-review
+docs:
+  - title: "PostgreSQL 17: 13.3 Explicit Locking"
+    url: https://www.postgresql.org/docs/17/explicit-locking.html
+  - title: "PostgreSQL 17: 13.3.1 Table-Level Locks"
+    url: https://www.postgresql.org/docs/17/explicit-locking.html#LOCKING-TABLES
+  - title: "PostgreSQL 17: 13.3.2 Row-Level Locks"
+    url: https://www.postgresql.org/docs/17/explicit-locking.html#LOCKING-ROWS
+  - title: "PostgreSQL 17: 13.3.4 Deadlocks"
+    url: https://www.postgresql.org/docs/17/explicit-locking.html#LOCKING-DEADLOCKS
+  - title: "PostgreSQL 17: SELECT (The Locking Clause)"
+    url: https://www.postgresql.org/docs/17/sql-select.html#SQL-FOR-UPDATE-SHARE
+  - title: "PostgreSQL 17: 19.11.1 lock_timeout"
+    url: https://www.postgresql.org/docs/17/runtime-config-client.html#GUC-LOCK-TIMEOUT
+  - title: "PostgreSQL 17: 19.12 deadlock_timeout"
+    url: https://www.postgresql.org/docs/17/runtime-config-locks.html#GUC-DEADLOCK-TIMEOUT
+  - title: "PostgreSQL 17: 9.27 System Information Functions (pg_blocking_pids)"
+    url: https://www.postgresql.org/docs/17/functions-info.html#FUNCTIONS-INFO-SESSION
+prerequisites: [database/advanced/isolation-levels]
+tags: [locks, row-locks, for-update, skip-locked, deadlock, lock-timeout]
+---
+## TL;DR
+
+- Every statement takes **table-level** locks automatically. Most never conflict: `SELECT` and `INSERT`/`UPDATE`/`DELETE` run side by side.
+- Only `ACCESS EXCLUSIVE` blocks a plain `SELECT`. `DROP TABLE`, `TRUNCATE`, `VACUUM FULL` and many `ALTER TABLE` forms take it.
+- Writers lock the **rows** they change until the transaction ends. A second writer of the same row waits.
+- `SELECT … FOR UPDATE` locks rows you're about to change. `NOWAIT` fails instead of waiting; `SKIP LOCKED` skips locked rows (job queues).
+- A **deadlock** is two transactions each waiting for a lock the other holds. PostgreSQL detects it after `deadlock_timeout` (1 s) and aborts one with SQLSTATE `40P01`.
+- Prevent deadlocks by taking locks in the **same order** everywhere. Retry the one that still happens.
+
+## Table-level locks
+
+The names are historical: all of these lock whole tables, even the ones called "row".
+
+| Mode | Taken by | Conflicts with (most important) |
+|---|---|---|
+| `ACCESS SHARE` | `SELECT` | only `ACCESS EXCLUSIVE` |
+| `ROW SHARE` | `SELECT … FOR UPDATE / FOR SHARE` | `EXCLUSIVE`, `ACCESS EXCLUSIVE` |
+| `ROW EXCLUSIVE` | `INSERT`, `UPDATE`, `DELETE`, `MERGE` | `SHARE` and stronger |
+| `SHARE UPDATE EXCLUSIVE` | `VACUUM`, `ANALYZE`, `CREATE INDEX CONCURRENTLY` | itself and stronger |
+| `SHARE` | `CREATE INDEX` | `ROW EXCLUSIVE`, so it blocks writes |
+| `ACCESS EXCLUSIVE` | `DROP TABLE`, `TRUNCATE`, `VACUUM FULL`, `REINDEX`, many `ALTER TABLE` forms | everything |
+
+A lock is held until the transaction ends (or until you roll back to a savepoint set before it).
+
+## The lock queue behind ALTER TABLE
+
+Waiting requests queue up. A request that conflicts with one already **waiting** waits too. Three sessions:
+
+1. A: `begin; select count(*) from accounts;` and the transaction stays open. A holds `ACCESS SHARE`.
+2. B: `alter table accounts add column note text;` needs `ACCESS EXCLUSIVE`, so it waits for A.
+3. C: `select count(*) from accounts;` just a read, but it conflicts with B's queued request, so it waits behind B.
+
+A fourth session shows the chain:
+
+```sql
+select pid, wait_event_type, state, pg_blocking_pids(pid) as blocked_by, left(query, 40) as query
+from pg_stat_activity
+where datname = current_database() and pid <> pg_backend_pid();
+```
+
+```text
+  pid  | wait_event_type | state  | blocked_by |                  query
+-------+-----------------+--------+------------+------------------------------------------
+ 82835 | Timeout         | active | {}         | select pg_sleep(3);
+ 82836 | Lock            | active | {82835}    | alter table accounts add column note tex
+ 82838 | Lock            | active | {82836}    | select count(*) from accounts;
+```
+
+C waited about 2 seconds for a two-row `count(*)`. In production, one long transaction plus one migration can stall every query on a table. Run migrations with a short lock timeout and retry them:
+
+```sql
+set lock_timeout = '2s';
+alter table accounts add column note text;
+-- ERROR:  canceling statement due to lock timeout   (if it had to wait longer)
+```
+
+## Row-level locks
+
+`UPDATE` and `DELETE` lock each row they change until the transaction ends. Row locks never block plain reads; they only block other writers and lockers of the same row. You can take them on purpose:
+
+| Clause | Blocks others' | Use |
+|---|---|---|
+| `FOR UPDATE` | updates, deletes, all other `FOR …` locks | You'll update or delete the row |
+| `FOR NO KEY UPDATE` | the same, except `FOR KEY SHARE` | Taken by `UPDATE`s that don't change a key column |
+| `FOR SHARE` | updates, deletes, `FOR UPDATE`, `FOR NO KEY UPDATE` | The row must not change while you work |
+| `FOR KEY SHARE` | deletes, key changes, `FOR UPDATE` | The row must not be deleted or have its key changed |
+
+## NOWAIT and SKIP LOCKED
+
+A job queue with several workers:
+
+```sql
+create table jobs (id integer primary key, payload text not null, done boolean not null default false);
+insert into jobs (id, payload) select g, 'job ' || g from generate_series(1, 5) g;
+```
+
+Each worker claims one job:
+
+```sql
+begin;
+select id from jobs where not done order by id limit 1 for update skip locked;
+-- … do the job, set done = true …
+commit;
+```
+
+While worker A holds job 1, worker B's identical query returns **2** instead of waiting. That's what `SKIP LOCKED` is for. It gives an inconsistent view, so use it only for queue-like tables.
+
+`NOWAIT` errors at once instead:
+
+```sql
+select id from jobs where id = 1 for update nowait;
+```
+
+```text
+ERROR:  could not obtain lock on row in relation "jobs"
+```
+
+`lock_timeout` is the middle ground: wait, but not forever.
+
+```text
+ERROR:  canceling statement due to lock timeout
+CONTEXT:  while updating tuple (0,1) in relation "jobs"
+```
+
+## A deadlock, step by step
+
+Two transfers between accounts 1 and 2, in opposite directions:
+
+| Session A | Session B |
+|---|---|
+| `begin;` | |
+| `update accounts set balance = balance - 10 where id = 1;` (locks row 1) | |
+| | `begin;` |
+| | `update accounts set balance = balance - 20 where id = 2;` (locks row 2) |
+| `update accounts set balance = balance + 10 where id = 2;` waits for B | |
+| | `update accounts set balance = balance + 20 where id = 1;` waits for A |
+
+Neither can move. After `deadlock_timeout` (default 1 second) PostgreSQL checks, finds the cycle, and aborts one:
+
+```text
+ERROR:  deadlock detected
+DETAIL:  Process 82169 waits for ShareLock on transaction 4676; blocked by process 82170.
+Process 82170 waits for ShareLock on transaction 4675; blocked by process 82169.
+HINT:  See server log for query details.
+CONTEXT:  while updating tuple (0,8) in relation "accounts"
+```
+
+A was rolled back. B's second update then went through and B committed. Reading the message:
+
+- each process waits for a lock on the other's **transaction** (that's how a row lock wait shows up);
+- `CONTEXT` names the table and row where the victim was stuck;
+- the server log has both sessions' statements.
+
+## Preventing deadlocks
+
+- **Same order everywhere.** If every transfer updates the lower account id first, A and B queue on row 1 and nobody deadlocks. Sort the ids in your code, or lock both at once: `select … from accounts where id in (1, 2) order by id for update;`
+- **Take the strongest lock first.** Don't read with `FOR SHARE` and later upgrade to an update on the same row.
+- **Keep transactions short**, so there is less time to collide.
+- **Retry on `40P01`.** The aborted transaction did nothing; run it again.
+
+Without a deadlock, a lock wait lasts forever unless `lock_timeout` or `statement_timeout` is set. Don't hold transactions open while waiting on users or other services.
+
+## Advisory locks
+
+`pg_advisory_lock(key)` and `pg_advisory_xact_lock(key)` lock a number you choose, not a row. PostgreSQL doesn't enforce what they protect; your code agrees on the meaning. Useful for "only one worker runs the nightly job". The `_xact_` form is released at the end of the transaction; the session form is held until you unlock it or disconnect, even if the transaction rolls back.

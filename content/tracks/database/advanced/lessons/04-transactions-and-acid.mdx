@@ -1,0 +1,137 @@
+---
+title: "Transactions and ACID"
+summary: "BEGIN, COMMIT and ROLLBACK, what each ACID letter promises, savepoints, and the aborted-transaction state."
+estimated_minutes: 14
+review: needs-human-review
+docs:
+  - title: "PostgreSQL 17: 3.4 Transactions"
+    url: https://www.postgresql.org/docs/17/tutorial-transactions.html
+  - title: "PostgreSQL 17: Glossary (ACID)"
+    url: https://www.postgresql.org/docs/17/glossary.html#GLOSSARY-ACID
+  - title: "PostgreSQL 17: SAVEPOINT"
+    url: https://www.postgresql.org/docs/17/sql-savepoint.html
+  - title: "PostgreSQL 17: 13.2 Transaction Isolation"
+    url: https://www.postgresql.org/docs/17/transaction-iso.html
+  - title: "PostgreSQL 17: 28.3 Write-Ahead Logging (WAL)"
+    url: https://www.postgresql.org/docs/17/wal-intro.html
+prerequisites: [database/basic/tables-and-constraints]
+tags: [transaction, acid, rollback, savepoint, autocommit]
+---
+## TL;DR
+
+- A transaction makes several statements **all or nothing**: `BEGIN`, the statements, then `COMMIT` (keep) or `ROLLBACK` (undo).
+- Without `BEGIN`, every statement is its own transaction and commits straight away.
+- **ACID**: Atomicity, Consistency, Isolation, Durability.
+- After an error inside a transaction, every later statement fails until you end it. `COMMIT` at that point rolls back.
+- A **savepoint** lets you undo part of a transaction and carry on.
+- Sequence values (`serial`, `identity`) are **not** rolled back, so gaps in ids are normal.
+
+## Setup
+
+```sql
+create table accounts (
+  id      integer primary key,
+  owner   text not null,
+  balance numeric(12,2) not null check (balance >= 0)
+);
+insert into accounts values (1, 'Asha', 500), (2, 'Ben', 100);
+```
+
+## All or nothing
+
+A transfer is two updates. If only one of them happened, money would appear or vanish:
+
+```sql
+begin;
+update accounts set balance = balance - 100 where id = 1;
+update accounts set balance = balance + 100 where id = 2;
+commit;
+```
+
+Until `COMMIT`, other sessions don't see either change. If anything goes wrong before it, `ROLLBACK` undoes both.
+
+PostgreSQL runs every statement in a transaction. If you don't write `BEGIN`, each statement gets its own and commits when it succeeds. Many client libraries and ORMs open transactions for you, so check what yours does.
+
+## ACID, letter by letter
+
+| Letter | Promise | In PostgreSQL |
+|---|---|---|
+| **A**tomicity | All the transaction's changes happen, or none do, even after a crash | `ROLLBACK`, or any failure before `COMMIT`, discards everything |
+| **C**onsistency | Committed data satisfies every constraint | A `CHECK`, `UNIQUE` or foreign key violation makes the statement fail |
+| **I**solation | A transaction's changes are invisible to others until it commits | How much one transaction sees of others depends on the isolation level (a later lesson) |
+| **D**urability | Once `COMMIT` returns, the change survives a crash | The change is recorded in the write-ahead log (WAL) on permanent storage before `COMMIT` reports success, so a crash can be recovered from the log. (Turning on asynchronous commit trades this away for speed.) |
+
+## An error poisons the transaction
+
+```sql
+begin;
+update accounts set balance = balance - 50 where id = 1;
+select 1/0;
+select * from accounts;
+commit;
+```
+
+```text
+BEGIN
+UPDATE 1
+ERROR:  division by zero
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ROLLBACK
+```
+
+After the error, PostgreSQL refuses every statement until the transaction ends. Notice the last line: `psql` sent `COMMIT`, and the server answered `ROLLBACK`. The update to Asha's balance is gone. Your application must check for errors and roll back; don't assume a `COMMIT` saved anything.
+
+The same happens with a constraint violation:
+
+```sql
+begin;
+update accounts set balance = balance - 300 where id = 2;
+rollback;
+```
+
+```text
+ERROR:  new row for relation "accounts" violates check constraint "accounts_balance_check"
+DETAIL:  Failing row contains (2, Ben, -100.00).
+```
+
+After the transfer Ben has 200, so the check fails and the transaction is aborted until the `rollback`.
+
+## Savepoints
+
+A savepoint marks a point you can roll back to without losing the earlier work:
+
+```sql
+begin;
+update accounts set balance = balance - 50 where id = 1;
+savepoint before_bonus;
+update accounts set balance = balance - 1000 where id = 2;   -- fails the CHECK
+rollback to savepoint before_bonus;
+update accounts set balance = balance + 50 where id = 2;
+commit;
+```
+
+The failed update is undone, the transaction is usable again, and the first and last updates commit: Asha 350, Ben 250. `ROLLBACK TO` is the only way to recover from an error without abandoning the whole transaction.
+
+## Sequences don't roll back
+
+```sql
+create table notes (id serial primary key, body text);
+begin;
+insert into notes (body) values ('rolled back');
+rollback;
+insert into notes (body) values ('kept');
+select * from notes;
+```
+
+```text
+ id | body
+----+------
+  2 | kept
+(1 row)
+```
+
+The rolled-back insert still used up id 1. Sequence changes are visible to everyone at once and never undone, so ids can have gaps. Never use them to count rows or to number invoices without gaps.
+
+## Keep transactions short
+
+A transaction holds its row locks until it ends, and an old open transaction stops `VACUUM` from cleaning up (next lesson). Never wait for user input, an HTTP call or a slow job inside a transaction. `pg_stat_activity` shows sessions in the state `idle in transaction`; those are usually bugs.

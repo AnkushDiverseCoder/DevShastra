@@ -1,0 +1,202 @@
+---
+title: "Reading EXPLAIN and EXPLAIN ANALYZE"
+summary: "Plan trees, costs, estimated and actual rows, loops and buffers, and how to find the slow step."
+estimated_minutes: 18
+review: needs-human-review
+docs:
+  - title: "PostgreSQL 17: 14.1 Using EXPLAIN"
+    url: https://www.postgresql.org/docs/17/using-explain.html
+  - title: "PostgreSQL 17: 14.1.2 EXPLAIN ANALYZE"
+    url: https://www.postgresql.org/docs/17/using-explain.html#USING-EXPLAIN-ANALYZE
+  - title: "PostgreSQL 17: 14.1.3 Caveats"
+    url: https://www.postgresql.org/docs/17/using-explain.html#USING-EXPLAIN-CAVEATS
+  - title: "PostgreSQL 17: EXPLAIN"
+    url: https://www.postgresql.org/docs/17/sql-explain.html
+  - title: "PostgreSQL 17: 24.1.3 Updating Planner Statistics"
+    url: https://www.postgresql.org/docs/17/routine-vacuuming.html#VACUUM-FOR-STATISTICS
+prerequisites: [database/advanced/how-indexes-work]
+tags: [explain, explain-analyze, query-plan, statistics, performance]
+---
+## TL;DR
+
+- `EXPLAIN` shows the plan and the planner's **estimates**. `EXPLAIN ANALYZE` also **runs** the query and adds what really happened.
+- A plan is a tree. Read it from the most indented line outwards: children feed their parent.
+- `cost=A..B` is in arbitrary units, not milliseconds. A parent's cost includes its children.
+- `rows` is the number of rows a node **outputs**. Compare estimated and actual rows: a big gap usually means stale statistics.
+- `actual time` and `rows` are **per loop**. Multiply by `loops` for the total.
+- `EXPLAIN ANALYZE` really runs `UPDATE` and `DELETE`. Wrap it in `BEGIN … ROLLBACK`.
+
+## Reading one line
+
+```text
+ Seq Scan on orders  (cost=0.00..4680.00 rows=10 width=48) (actual time=0.263..11.124 rows=10 loops=1)
+```
+
+| Part | Meaning |
+|---|---|
+| `Seq Scan on orders` | The node type and the table |
+| `cost=0.00..4680.00` | Estimated start-up cost .. total cost |
+| `rows=10` (first) | Estimated rows this node outputs |
+| `width=48` | Estimated average row size in bytes |
+| `actual time=0.263..11.124` | Real ms to the first row .. to the last row, per loop |
+| `rows=10` (second) | Real rows output, per loop |
+| `loops=1` | How many times this node ran |
+
+Start-up cost is the work before the first row comes out. For a sort, that is the whole sort.
+
+## Common node types
+
+| Node | What it does |
+|---|---|
+| Seq Scan | Reads every row of the table |
+| Index Scan | Walks the index, fetches each matching row from the table |
+| Index Only Scan | Answers from the index alone (`Heap Fetches` counts table visits it still needed) |
+| Bitmap Index Scan + Bitmap Heap Scan | Collects matching row locations first, then reads them in table order |
+| Nested Loop | For each outer row, runs the inner side once |
+| Hash Join | Builds a hash table from one input, probes it with the other |
+| Merge Join | Walks two inputs already sorted on the join key |
+| Sort, Incremental Sort | Sorts rows (`Sort Method` says in memory or on disk) |
+| HashAggregate, GroupAggregate | `GROUP BY` |
+| Limit | Stops after N rows |
+| Gather, Gather Merge | Combine rows from parallel workers |
+
+## A join, read bottom-up
+
+Using the practice database from [How indexes work](/learn/database/advanced/how-indexes-work), with the indexes from the last two lessons:
+
+```sql
+explain analyze
+select c.city, count(*) as orders, sum(o.total) as value
+from orders o
+join customers c on c.id = o.customer_id
+where o.status = 'pending'
+group by c.city;
+```
+
+```text
+ HashAggregate  (cost=745.19..745.25 rows=5 width=46) (actual time=10.671..10.673 rows=1 loops=1)
+   Group Key: c.city
+   Batches: 1  Memory Usage: 24kB
+   ->  Hash Join  (cost=641.28..730.89 rows=1907 width=12) (actual time=5.559..10.244 rows=2000 loops=1)
+         Hash Cond: (o.customer_id = c.id)
+         ->  Index Scan using orders_pending_idx on orders o  (cost=0.28..84.88 rows=1907 width=10) (actual time=0.055..4.177 rows=2000 loops=1)
+         ->  Hash  (cost=391.00..391.00 rows=20000 width=10) (actual time=5.449..5.450 rows=20000 loops=1)
+               Buckets: 32768  Batches: 1  Memory Usage: 1116kB
+               ->  Seq Scan on customers c  (cost=0.00..391.00 rows=20000 width=10) (actual time=0.016..2.793 rows=20000 loops=1)
+ Planning Time: 2.374 ms
+ Execution Time: 10.805 ms
+```
+
+1. The partial index `orders_pending_idx` finds the 2,000 pending orders (estimated 1,907: close enough).
+2. All 20,000 customers are read and put into a hash table (1116 kB, one batch, so it fit in memory).
+3. The hash join matches each pending order to its customer.
+4. `HashAggregate` groups by city. Only 1 group came out, not the 5 estimated: every pending order's customer happens to be in the same city. The planner can't know that, and here it doesn't matter.
+
+## Loops
+
+```sql
+explain analyze
+select o.id, c.name
+from orders o join customers c on c.id = o.customer_id
+where o.id <= 5;
+```
+
+```text
+ Nested Loop  (cost=0.71..50.03 rows=5 width=18) (actual time=0.009..0.026 rows=5 loops=1)
+   ->  Index Scan using orders_pkey on orders o  (cost=0.42..8.51 rows=5 width=8) (actual time=0.002..0.003 rows=5 loops=1)
+         Index Cond: (id <= 5)
+   ->  Index Scan using customers_pkey on customers c  (cost=0.29..8.30 rows=1 width=18) (actual time=0.004..0.004 rows=1 loops=5)
+         Index Cond: (id = o.customer_id)
+```
+
+The inner index scan ran 5 times (`loops=5`), once per order, returning 1 row and taking 0.004 ms **each time**. Its total is 5 rows and about 0.02 ms. A Nested Loop over 5 rows is fast; over 500,000 outer rows the same inner node would run 500,000 times.
+
+## Estimates that are wrong
+
+The planner picks a plan from **estimated** row counts, which come from statistics gathered by `ANALYZE`. Load data and forget to analyze, and the estimates go wrong:
+
+```sql
+create table events (id integer, kind text);
+insert into events select g, 'sale' from generate_series(1, 100000) g;
+analyze events;
+insert into events select g, 'refund' from generate_series(100001, 150000) g;
+
+explain analyze select * from events where kind = 'refund';
+```
+
+```text
+ Seq Scan on events  (cost=0.00..2684.85 rows=1 width=9) (actual time=5.009..8.908 rows=50000 loops=1)
+   Filter: (kind = 'refund'::text)
+   Rows Removed by Filter: 100000
+```
+
+Estimated 1 row, got 50,000. The statistics still say no row is a refund. Here a Seq Scan is the only option anyway, but in a join an estimate of 1 can make the planner choose a Nested Loop that then runs 50,000 times. After `analyze events;` the estimate is `rows=50210`.
+
+Autovacuum runs `ANALYZE` for you as tables change, but after a bulk load, run it yourself.
+
+## Finding the slow step
+
+```sql
+explain analyze select * from orders order by placed_at desc limit 10;
+```
+
+```text
+ Limit  (cost=6958.31..6959.46 rows=10 width=48) (actual time=17.899..18.757 rows=10 loops=1)
+   ->  Gather Merge  (cost=6958.31..20624.22 rows=118834 width=48) (actual time=17.898..18.755 rows=10 loops=1)
+         Workers Planned: 1
+         Workers Launched: 1
+         ->  Sort  (cost=5958.30..6255.39 rows=118834 width=48) (actual time=13.711..13.711 rows=6 loops=2)
+               Sort Key: placed_at DESC
+               Sort Method: top-N heapsort  Memory: 27kB
+               ->  Parallel Seq Scan on orders  (cost=0.00..3390.34 rows=118834 width=48) (actual time=0.003..5.198 rows=100000 loops=2)
+ Execution Time: 18.771 ms
+```
+
+Look for the node where time jumps. The scan finished by 5.2 ms, but the Sort's first row came at 13.7 ms: reading and sorting 200,000 rows (two workers, 100,000 each) to keep 10. An index on `placed_at` gives the rows already in order:
+
+```sql
+create index orders_placed_at_idx on orders (placed_at);
+explain analyze select * from orders order by placed_at desc limit 10;
+```
+
+```text
+ Limit  (cost=0.42..0.79 rows=10 width=48) (actual time=0.015..0.016 rows=10 loops=1)
+   ->  Index Scan Backward using orders_placed_at_idx on orders  (cost=0.42..7409.42 rows=200000 width=48) (actual time=0.014..0.015 rows=10 loops=1)
+ Execution Time: 0.031 ms
+```
+
+The index is read backwards for `DESC` and stops after 10 rows. The Index Scan's cost and `rows=200000` are shown as if it ran to the end; the Limit stopped it early. That gap is expected, not a bad estimate.
+
+## BUFFERS
+
+```sql
+explain (analyze, buffers) select count(*) from orders where customer_id between 100 and 199;
+```
+
+```text
+ Aggregate  (cost=28.48..28.49 rows=1 width=8) (actual time=0.103..0.104 rows=1 loops=1)
+   Buffers: shared hit=2 read=2
+   ->  Index Only Scan using orders_customer_id_idx on orders  (cost=0.29..26.23 rows=897 width=0) (actual time=0.023..0.065 rows=1000 loops=1)
+         Index Cond: ((customer_id >= 100) AND (customer_id <= 199))
+         Heap Fetches: 0
+         Buffers: shared hit=2 read=2
+```
+
+Counts are in blocks (pages). A `hit` was found already in PostgreSQL's shared cache; a `read` was not, so it had to be read in. The nodes with the most buffers do the most I/O.
+
+## EXPLAIN ANALYZE changes data
+
+`EXPLAIN ANALYZE` executes the statement. For a data change, roll it back:
+
+```sql
+begin;
+explain analyze update orders set status = 'delivered' where status = 'pending';
+rollback;
+```
+
+After the `rollback`, all 2,000 orders are still pending.
+
+## Caveats
+
+- Timings include the cost of measuring and exclude sending rows to the client.
+- Don't judge a plan on a tiny test table. With a few rows, a Seq Scan wins whatever indexes exist.

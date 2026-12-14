@@ -1,0 +1,136 @@
+---
+title: "MVCC and VACUUM"
+summary: "Row versions, snapshots, why readers never wait for writers, dead rows, and what VACUUM and autovacuum do about them."
+estimated_minutes: 16
+review: needs-human-review
+docs:
+  - title: "PostgreSQL 17: 13.1 Introduction (Concurrency Control)"
+    url: https://www.postgresql.org/docs/17/mvcc-intro.html
+  - title: "PostgreSQL 17: 5.6 System Columns"
+    url: https://www.postgresql.org/docs/17/ddl-system-columns.html
+  - title: "PostgreSQL 17: 24.1.2 Recovering Disk Space"
+    url: https://www.postgresql.org/docs/17/routine-vacuuming.html#VACUUM-FOR-SPACE-RECOVERY
+  - title: "PostgreSQL 17: 24.1.5 Preventing Transaction ID Wraparound Failures"
+    url: https://www.postgresql.org/docs/17/routine-vacuuming.html#VACUUM-FOR-WRAPAROUND
+  - title: "PostgreSQL 17: 24.1.6 The Autovacuum Daemon"
+    url: https://www.postgresql.org/docs/17/routine-vacuuming.html#AUTOVACUUM
+  - title: "PostgreSQL 17: VACUUM"
+    url: https://www.postgresql.org/docs/17/sql-vacuum.html
+prerequisites: [database/advanced/transactions-and-acid]
+tags: [mvcc, snapshot, vacuum, autovacuum, dead-tuples, bloat]
+---
+## TL;DR
+
+- **MVCC** (multiversion concurrency control): an `UPDATE` writes a **new version** of the row; a `DELETE` marks the old one as deleted. Old versions stay until cleaned up.
+- Each statement reads a **snapshot**: the versions committed when it (or its transaction) started. So reading never blocks writing, and writing never blocks reading.
+- Old versions nobody can see any more are **dead rows**. `VACUUM` frees their space for reuse; **autovacuum** runs it for you.
+- One transaction left open for hours keeps every dead row created since it began. Tables and indexes **bloat**.
+- `VACUUM FULL` shrinks a table, but rewrites it under an `ACCESS EXCLUSIVE` lock: nothing else can even read it meanwhile.
+
+## Row versions you can see
+
+Every row has hidden system columns. `xmin` is the id of the transaction that inserted this version; `xmax` the one that deleted it (0 if none); `ctid` its physical location. Using the `accounts` table from [Transactions and ACID](/learn/database/advanced/transactions-and-acid):
+
+```sql
+select xmin, xmax, ctid, id, owner from accounts order by id;
+update accounts set owner = 'Asha K' where id = 1;
+select xmin, xmax, ctid, id, owner from accounts order by id;
+```
+
+```text
+ xmin | xmax | ctid  | id | owner
+------+------+-------+----+-------
+ 4779 |    0 | (0,6) |  1 | Asha
+ 4780 |    0 | (0,7) |  2 | Ben
+
+ xmin | xmax | ctid  | id | owner
+------+------+-------+----+--------
+ 4784 |    0 | (0,8) |  1 | Asha K
+ 4780 |    0 | (0,7) |  2 | Ben
+```
+
+Your transaction ids will differ. The point: Asha's row now has a new `xmin` and a new `ctid`. The update wrote a whole new version at `(0,8)`. The old one at `(0,6)` is still in the table, marked deleted. That is also why you must never use `ctid` as a row id.
+
+`pg_stat_user_tables` counts the leftovers:
+
+```sql
+select n_live_tup, n_dead_tup from pg_stat_user_tables where relname = 'accounts';
+```
+
+```text
+ n_live_tup | n_dead_tup
+------------+------------
+          2 |          6
+```
+
+Two live rows, six dead versions: one for each row update so far, including the one that was rolled back. The updates that failed their CHECK wrote nothing. These counters are statistics and can lag a little.
+
+## Readers don't wait for writers
+
+Session A changes Ben's balance and keeps the transaction open:
+
+```sql
+-- session A
+begin;
+update accounts set balance = 0 where id = 2;
+```
+
+Session B reads it at the same time:
+
+```sql
+-- session B
+select balance from accounts where id = 2;
+```
+
+```text
+ balance
+---------
+  250.00
+```
+
+B answered at once with the last committed value. It didn't wait for A's lock, and it can't see A's uncommitted 0. Only another **writer** of that row would wait for A. This is what MVCC buys: plain `SELECT`s never block and are never blocked by `INSERT`, `UPDATE` or `DELETE`.
+
+## VACUUM
+
+A dead version can't be removed while some transaction might still need it. Once none can, `VACUUM` removes it and marks the space free for new rows in that table. Plain `VACUUM` does not give the space back to the operating system (except empty pages at the very end of the table), and it runs alongside normal reads and writes.
+
+| Command | What it does | Lock |
+|---|---|---|
+| `VACUUM` | Removes dead versions, frees space for reuse, updates the visibility map | Allows reads and writes |
+| `VACUUM ANALYZE` | The same, plus fresh planner statistics | Allows reads and writes |
+| `VACUUM FULL` | Rewrites the whole table without dead space; returns it to the OS | `ACCESS EXCLUSIVE`: blocks everything |
+
+**Autovacuum** is on by default. It watches how many rows each table has inserted, updated or deleted and runs `VACUUM` and `ANALYZE` when needed. Leave it on. The goal is steady-state size, not minimum size: regular plain vacuums mean you never need `VACUUM FULL`.
+
+To empty a whole table, `TRUNCATE` is better than `DELETE`: it frees the space at once with nothing left to vacuum.
+
+## The old transaction problem
+
+```sql
+create table notes (id int primary key, body text);
+insert into notes select g, 'x' from generate_series(1, 1000) g;
+```
+
+Session A starts a repeatable read transaction, reads, and stays open. Session B then deletes half the rows and vacuums:
+
+```sql
+-- session B, while A is still open
+delete from notes where id <= 500;
+vacuum (verbose) notes;
+```
+
+```text
+tuples: 0 removed, 1000 remain, 500 are dead but not yet removable
+```
+
+Nothing was removed. A's snapshot predates the delete, so A could still read those 500 rows. After A commits, the same `VACUUM` reports:
+
+```text
+tuples: 500 removed, 500 remain, 0 are dead but not yet removable
+```
+
+On a busy table, one session left `idle in transaction` overnight lets dead rows pile up, and both the table and its indexes grow. Find such sessions in `pg_stat_activity` and end them; `idle_in_transaction_session_timeout` can do it automatically.
+
+## Transaction id wraparound
+
+Transaction ids are 32-bit numbers, so they wrap around after about 4 billion. MVCC compares them to decide what is "in the past", so old rows would suddenly look like they're in the future and vanish. `VACUUM` prevents this by **freezing** old rows, marking them visible to everyone. Autovacuum does this even on tables that nobody updates, and it does it whether or not you disabled it for that table. This is the main reason never to turn autovacuum off for good.
