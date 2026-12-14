@@ -1,0 +1,83 @@
+---
+title: "When the disk is full"
+summary: "Find what fills a file system, the inode case, deleted files that still use space, and safe ways to free it."
+estimated_minutes: 14
+review: needs-human-review
+docs:
+  - title: "df(1)"
+    url: https://man7.org/linux/man-pages/man1/df.1.html#OPTIONS
+  - title: "du(1)"
+    url: https://man7.org/linux/man-pages/man1/du.1.html#DESCRIPTION
+  - title: "unlink(2): open files stay until closed"
+    url: https://man7.org/linux/man-pages/man2/unlink.2.html#DESCRIPTION
+  - title: "lsof(8): +L1 lists unlinked open files"
+    url: https://man7.org/linux/man-pages/man8/lsof.8.html#OPTIONS
+  - title: "journalctl(1): --disk-usage and --vacuum-size"
+    url: https://man7.org/linux/man-pages/man1/journalctl.1.html#COMMANDS
+  - title: "truncate(1)"
+    url: https://man7.org/linux/man-pages/man1/truncate.1.html#DESCRIPTION
+  - title: "logrotate(8)"
+    url: https://man7.org/linux/man-pages/man8/logrotate.8.html#DESCRIPTION
+  - title: "apt-get(8): clean (Debian trixie)"
+    url: https://manpages.debian.org/trixie/apt/apt-get.8.en.html#DESCRIPTION
+  - title: "errno(3): ENOSPC"
+    url: https://man7.org/linux/man-pages/man3/errno.3.html#DESCRIPTION
+tags: [disk, df, du, lsof, logs]
+---
+## TL;DR
+
+- "No space left on device" is the error `ENOSPC`. `df -h` shows which file system is full.
+- `df -i` checks **inodes**. A disk can have free space but no free inodes, when there are millions of tiny files.
+- `sudo du -xh --max-depth=1 / | sort -h` shows which folder is big. `-x` stays on one file system; `sort -h` sorts sizes like 200M and 1.5G correctly.
+- A deleted file still uses space while a process keeps it open. `sudo lsof +L1` lists them; restart that process to release the space.
+- Free space safely: `journalctl --vacuum-size=500M`, `apt-get clean`, compress or remove **old** logs. Then fix the cause with log rotation.
+
+## Find it
+
+```bash
+df -h                                  # which file system? look at Use%
+df -i                                  # inodes: IUse% at 100% is also "full"
+sudo du -xh --max-depth=1 / | sort -h  # biggest top-level folders last
+sudo du -xh --max-depth=1 /var | sort -h
+sudo find /var -xdev -type f -size +500M -exec ls -lh {} +
+```
+
+Repeat `du` one level deeper each time until you reach the culprit. Usual suspects: `/var/log`, the journal, caches, backups written to the wrong disk, and a log file that never rotates.
+
+`sort -n` is the wrong tool here: it reads `1.5G` as 1.5 and `200M` as 200. Use `sort -h`.
+
+## df says full, du can't find it
+
+`unlink` (what `rm` does) removes the **name**. If a process still has the file open, the data stays until the last descriptor is closed. A classic: someone deleted a 20 GB log while the app was still writing it.
+
+```bash
+sudo lsof +L1                 # open files with no name left (link count 0)
+sudo systemctl restart app    # closes the file and frees the space
+```
+
+## Free space safely
+
+```bash
+journalctl --disk-usage
+sudo journalctl --vacuum-size=500M     # delete the oldest archived journal files
+sudo apt-get clean                     # downloaded .deb files in /var/cache/apt/archives
+sudo truncate -s 0 /var/log/app/huge.log   # empty a live log without deleting it
+```
+
+Truncating keeps the file (and the app's open descriptor) valid, so the space comes back at once. Deleting a live log doesn't.
+
+## Make it not happen again
+
+`logrotate` rotates, compresses and removes old logs, usually once a day from a timer or cron job. A rule in `/etc/logrotate.d/app`:
+
+```text
+/var/log/app/*.log {
+    daily
+    rotate 14
+    compress
+    missingok
+    copytruncate
+}
+```
+
+`copytruncate` copies the log and empties the original in place, for apps that can't be told to reopen their log file (a few lines written during the copy may be lost). For the journal, set `SystemMaxUse=` in `journald.conf`.

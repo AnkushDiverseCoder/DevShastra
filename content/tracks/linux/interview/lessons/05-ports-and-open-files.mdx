@@ -1,0 +1,71 @@
+---
+title: "Ports and open files"
+summary: "Find what holds a port or a file, and fix \"Address already in use\" and \"Too many open files\"."
+estimated_minutes: 12
+review: needs-human-review
+docs:
+  - title: "bind(2): EADDRINUSE"
+    url: https://man7.org/linux/man-pages/man2/bind.2.html#ERRORS
+  - title: "ss(8): options and filter expressions"
+    url: https://man7.org/linux/man-pages/man8/ss.8.html#EXPRESSION
+  - title: "lsof(8): options (-i, -p, +L1)"
+    url: https://man7.org/linux/man-pages/man8/lsof.8.html#OPTIONS
+  - title: "fuser(1)"
+    url: https://man7.org/linux/man-pages/man1/fuser.1.html#DESCRIPTION
+  - title: "proc_pid_fd(5)"
+    url: https://man7.org/linux/man-pages/man5/proc_pid_fd.5.html#DESCRIPTION
+  - title: "proc_pid_limits(5)"
+    url: https://man7.org/linux/man-pages/man5/proc_pid_limits.5.html#DESCRIPTION
+  - title: "errno(3): EMFILE"
+    url: https://man7.org/linux/man-pages/man3/errno.3.html#DESCRIPTION
+  - title: "getrlimit(2): RLIMIT_NOFILE"
+    url: https://man7.org/linux/man-pages/man2/getrlimit.2.html#DESCRIPTION
+  - title: "systemd.exec(5): LimitNOFILE="
+    url: https://man7.org/linux/man-pages/man5/systemd.exec.5.html#PROCESS_PROPERTIES
+  - title: "bash(1): ulimit"
+    url: https://man7.org/linux/man-pages/man1/bash.1.html#SHELL_BUILTIN_COMMANDS
+tags: [ports, lsof, fuser, file-descriptors]
+---
+## TL;DR
+
+- "Address already in use" (`EADDRINUSE`) means another socket already has that address and port. Often it's an old copy of your own app.
+- `sudo ss -tlnp 'sport = :8080'` or `sudo lsof -i :8080` shows the process holding the port.
+- `sudo lsof /var/log/app.log` or `sudo fuser -v /var/log/app.log` shows who has a file open. `fuser -vm /mnt/data` does it for a whole mounted file system, for example before unmounting it.
+- "Too many open files" (`EMFILE`) means a process hit its limit on file descriptors (`RLIMIT_NOFILE`). Count them in `/proc/PID/fd`; raise the limit with `LimitNOFILE=` in the unit, after checking for a leak.
+
+## Who holds the port?
+
+```bash
+sudo ss -tlnp 'sport = :8080'
+# LISTEN 0 100 0.0.0.0:8080 0.0.0.0:* users:(("java",pid=4121,fd=12))
+sudo lsof -i :8080
+ps -o pid,ppid,etime,cmd -p 4121       # what it is, its parent, how long it has run
+```
+
+Then choose: stop the old copy properly (`systemctl stop`, not `kill -9` first), or run your app on another port. If the old copy belongs to a service with `Restart=`, killing it by hand may just make systemd start it again.
+
+## Who holds the file?
+
+```bash
+sudo lsof /var/log/app/app.log
+sudo fuser -v /var/log/app/app.log
+sudo fuser -vm /mnt/data        # everything using the mounted file system
+sudo lsof -p 4121               # every file one process has open
+```
+
+## Too many open files
+
+Every open file, socket and pipe uses a file descriptor. Each process has a limit.
+
+```bash
+sudo ls /proc/4121/fd | wc -l          # how many it has open now
+grep 'open files' /proc/4121/limits    # its limit
+ulimit -n                              # this shell's limit
+```
+
+If the count keeps climbing under steady traffic, it's a leak (connections or files never closed); a higher limit only delays the error. If the app really needs more, raise it in the service unit and restart:
+
+```ini
+[Service]
+LimitNOFILE=65536
+```
