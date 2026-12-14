@@ -258,8 +258,9 @@ function psqlRun({ schema, data, code, mode, check }) {
   const r = spawnSync("psql", ["-X", "-q", "-A", "-t", "-F", "\t", "-P", "null=NULL", "-v", "ON_ERROR_STOP=1", "-d", PSQL_DB], {
     input: script,
     encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
   });
-  return { ok: r.status === 0, out: r.stdout, err: r.stderr };
+  return { ok: r.status === 0, out: r.stdout, err: r.stderr || r.error?.message || "" };
 }
 
 const rawLines = (text, ordered) => {

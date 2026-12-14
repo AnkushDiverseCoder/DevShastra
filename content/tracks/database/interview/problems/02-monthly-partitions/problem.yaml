@@ -1,0 +1,82 @@
+title: "Monthly partitions"
+summary: "Move a growing readings table into a table partitioned by month, with a catch-all partition and a primary key PostgreSQL accepts."
+difficulty: medium
+review: needs-human-review
+tags: [partitioning, range-partition, primary-key, migration]
+kind: sql
+sql:
+  mode: script
+  ordered: false
+  columns: [item, result]
+statement: |
+  Sensor readings pile up in `readings_old`. Old months will soon be archived a month at a time, so the team wants the data partitioned by month.
+
+  Write the statements that:
+
+  1. create `readings` with the same four columns, **range-partitioned on `taken_at`**;
+  2. create one partition per month for January, February and March 2026, named `readings_2026_01`, `readings_2026_02` and `readings_2026_03`, with months in **UTC**;
+  3. create `readings_default` for every other time, so no insert ever fails for lack of a partition;
+  4. give `readings` a **primary key** that contains `id`, using as few columns as PostgreSQL allows on this table;
+  5. copy every row of `readings_old` into `readings`, then drop `readings_old`.
+
+  After your statements, the check describes `readings`, counts the rows in each partition, then inserts the rows in `probes` one at a time and reports which partition each landed in, or `rejected`.
+output_format: |
+  Nothing to return. The check lists: whether `readings_old` was dropped, the kind of table `readings` is, its primary key columns (in alphabetical order), the row count of each partition, and where each probe went.
+constraints:
+  - "Up to 200000 rows in `readings_old`; `(id, taken_at)` is never repeated there"
+  - "Times can be written with any offset; a month starts at midnight UTC"
+  - "The script runs with the session time zone set to UTC"
+examples:
+  - test: 1
+    explanation: "Readings 1 and 2 are in January (23:59:59 on the 31st is still January), reading 3 at exactly midnight on 1 February goes to February, and reading 5 in December 2025 goes to the default partition. Probe 2 (April) also lands in the default. Probe 3 repeats reading 3's id and time, so the primary key rejects it, while probe 4 has the same id at another time and is accepted."
+hints:
+  - "`CREATE TABLE readings (…) PARTITION BY RANGE (taken_at);`, then `CREATE TABLE readings_2026_01 PARTITION OF readings FOR VALUES FROM (…) TO (…);`. The lower bound is included and the upper bound excluded."
+  - "`PRIMARY KEY (id)` fails: a unique constraint on a partitioned table must include every partition key column, because each partition only checks its own rows."
+  - "`PRIMARY KEY (id, taken_at)`, a `PARTITION OF readings DEFAULT` for everything else, then `INSERT INTO readings SELECT … FROM readings_old;` and `DROP TABLE readings_old;`."
+approach: |
+  ```sql
+  CREATE TABLE readings (
+    id       integer     NOT NULL,
+    sensor   text        NOT NULL,
+    taken_at timestamptz NOT NULL,
+    value    numeric     NOT NULL,
+    PRIMARY KEY (id, taken_at)
+  ) PARTITION BY RANGE (taken_at);
+
+  CREATE TABLE readings_2026_01 PARTITION OF readings
+    FOR VALUES FROM ('2026-01-01 00:00+00') TO ('2026-02-01 00:00+00');
+  CREATE TABLE readings_2026_02 PARTITION OF readings
+    FOR VALUES FROM ('2026-02-01 00:00+00') TO ('2026-03-01 00:00+00');
+  CREATE TABLE readings_2026_03 PARTITION OF readings
+    FOR VALUES FROM ('2026-03-01 00:00+00') TO ('2026-04-01 00:00+00');
+  CREATE TABLE readings_default PARTITION OF readings DEFAULT;
+
+  INSERT INTO readings (id, sensor, taken_at, value)
+  SELECT id, sensor, taken_at, value FROM readings_old;
+
+  DROP TABLE readings_old;
+  ```
+
+  **Bounds.** A range partition includes its lower bound and excludes its upper bound, so consecutive months share the boundary value without overlapping: midnight on 1 February belongs to February only.
+
+  **Time zones.** Writing the bounds with `+00` pins them to UTC whatever the session's time zone is. Written as plain `'2026-02-01'`, they would be read in the session's zone: from an IST session, February would start at 18:30 UTC on 31 January.
+
+  **The default partition** takes every row that fits no other partition. Without it, the December 2025 rows would make the whole `INSERT … SELECT` fail with "no partition of relation … found for row", and nothing would be copied.
+
+  **The primary key.** Each partition is its own table with its own index, so PostgreSQL can only enforce uniqueness that every partition can check alone. The key must contain the partition key: `(id, taken_at)`. The price is that the same `id` at two different times is now allowed, which the check shows with probe 4.
+
+  Archiving a month later is `ALTER TABLE readings DETACH PARTITION readings_2026_01;`: no bulk `DELETE`, and no `VACUUM` afterwards.
+complexity:
+  time: "One pass over readings_old to copy the rows"
+  space: "A second copy of the data until readings_old is dropped"
+limits:
+  time_ms: 5000
+docs:
+  - title: "PostgreSQL 17: 5.12.2 Declarative Partitioning"
+    url: https://www.postgresql.org/docs/17/ddl-partitioning.html#DDL-PARTITIONING-DECLARATIVE
+  - title: "PostgreSQL 17: 5.12.2.3 Limitations"
+    url: https://www.postgresql.org/docs/17/ddl-partitioning.html#DDL-PARTITIONING-DECLARATIVE-LIMITATIONS
+  - title: "PostgreSQL 17: CREATE TABLE (PARTITION OF)"
+    url: https://www.postgresql.org/docs/17/sql-createtable.html
+  - title: "PostgreSQL 17: 8.5.1.3 Time Stamps"
+    url: https://www.postgresql.org/docs/17/datatype-datetime.html#DATATYPE-DATETIME-INPUT-TIME-STAMPS

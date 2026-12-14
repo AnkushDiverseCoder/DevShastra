@@ -1,0 +1,174 @@
+---
+title: "The N+1 query problem"
+summary: "How lazy loading in an ORM turns one page into dozens of queries, how to spot it, and the fixes: join fetch, entity graphs and batch fetching, run on Hibernate 7 and PostgreSQL."
+estimated_minutes: 15
+review: needs-human-review
+docs:
+  - title: "A Short Guide to Hibernate 7: 8.4 Association fetching"
+    url: https://docs.hibernate.org/orm/7.0/introduction/html_single/Hibernate_Introduction.html#association-fetching
+  - title: "A Short Guide to Hibernate 7: 8.5 Batch fetching and subselect fetching"
+    url: https://docs.hibernate.org/orm/7.0/introduction/html_single/Hibernate_Introduction.html#batch-subselect-fetch
+  - title: "A Short Guide to Hibernate 7: 8.6 Join fetching"
+    url: https://docs.hibernate.org/orm/7.0/introduction/html_single/Hibernate_Introduction.html#join-fetch
+  - title: "Spring Data JPA: Configuring Fetch- and LoadGraphs"
+    url: https://docs.spring.io/spring-data/jpa/reference/jpa/query-methods.html#jpa.entity-graph
+  - title: "PostgreSQL 17: F.32 pg_stat_statements"
+    url: https://www.postgresql.org/docs/17/pgstatstatements.html
+  - title: "PostgreSQL 17: 9.25.3 ANY/SOME (array)"
+    url: https://www.postgresql.org/docs/17/functions-comparisons.html#FUNCTIONS-COMPARISONS-ANY-SOME
+prerequisites: [database/basic/joins]
+tags: [n-plus-1, orm, hibernate, jpa, join-fetch, batch-fetching]
+---
+## TL;DR
+
+- **N+1**: one query loads N rows, then the code runs **one more query per row** to load something related. 100 orders → 101 queries.
+- ORMs cause it through **lazy loading**: touching `author.getPosts()` quietly runs a query.
+- Hibernate's guide calls it the most common cause of slow data access code in Java.
+- Fix: say up front what you need. **Join fetch** (or an **entity graph**) gets it in one query. **Batch fetching** cuts N queries to N ÷ batch size.
+- Spot it by logging SQL and counting statements per request.
+
+## The setup
+
+Two tables and two entities. Each post has one author; each author has many posts.
+
+```sql
+create table author (id bigint primary key, name text not null);
+create table post (
+  id        bigint primary key,
+  title     text not null,
+  author_id bigint not null references author
+);
+insert into author values (1, 'Asha'), (2, 'Ben'), (3, 'Chen');
+insert into post values
+  (10, 'Indexes', 1), (11, 'MVCC', 1), (12, 'Locks', 2),
+  (13, 'Joins', 3), (14, 'Views', 3);
+```
+
+```java
+@Entity
+public class Author {
+    @Id Long id;
+    String name;
+    @OneToMany(mappedBy = "author")
+    List<Post> posts = new ArrayList<>();
+}
+
+@Entity
+public class Post {
+    @Id Long id;
+    String title;
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "author_id")
+    Author author;
+}
+```
+
+A `@OneToMany` collection is lazy by default: Hibernate loads it the first time you use it.
+
+## The problem, run for real
+
+Hibernate 7.4 on PostgreSQL 17, with `hibernate.show_sql` on and statistics counting statements:
+
+```java
+List<Author> authors = session
+    .createSelectionQuery("from Author a order by a.id", Author.class)
+    .getResultList();
+for (Author a : authors) {
+    System.out.println(a.getName() + ": " + a.getPosts().size() + " posts");
+}
+```
+
+```text
+Hibernate: select a1_0.id,a1_0.name from Author a1_0 order by a1_0.id
+Hibernate: select p1_0.author_id,p1_0.id,p1_0.title from Post p1_0 where p1_0.author_id=?
+Asha: 2 posts
+Hibernate: select p1_0.author_id,p1_0.id,p1_0.title from Post p1_0 where p1_0.author_id=?
+Ben: 1 posts
+Hibernate: select p1_0.author_id,p1_0.id,p1_0.title from Post p1_0 where p1_0.author_id=?
+Chen: 2 posts
+statements: 4
+```
+
+One query for the authors, then one per author: 1 + 3. With 500 authors on a page it would be 501 round trips. Each is fast on its own, which is why it hides in development and hurts in production.
+
+The Hibernate guide stresses this isn't a Hibernate bug. Hand-written JDBC code that loops and queries has the same problem.
+
+## Fix 1: join fetch
+
+Ask for the posts in the same query:
+
+```java
+session.createSelectionQuery(
+    "select distinct a from Author a left join fetch a.posts order by a.id",
+    Author.class)
+```
+
+```text
+Hibernate: select distinct a1_0.id,a1_0.name,p1_0.author_id,p1_0.id,p1_0.title from Author a1_0 left join Post p1_0 on a1_0.id=p1_0.author_id order by a1_0.id
+Asha: 2 posts
+Ben: 1 posts
+Chen: 2 posts
+statements: 1
+```
+
+One statement. Use `left join fetch` so authors with no posts still appear; a plain `join fetch` would drop them.
+
+The Hibernate guide recommends join fetching most of the time.
+
+## Fix 2: an entity graph
+
+An entity graph lists the associations to load with a query, without changing the query text:
+
+```java
+var graph = session.createEntityGraph(Author.class);
+graph.addAttributeNodes("posts");
+session.createSelectionQuery("from Author a order by a.id", Author.class)
+    .setEntityGraph(graph, GraphSemantic.FETCH)
+```
+
+It ran the same single `left join` query. In Spring Data JPA you put `@EntityGraph(attributePaths = "posts")` on a repository method.
+
+## Fix 3: batch fetching
+
+Set `hibernate.default_batch_fetch_size` (or `@BatchSize` on the association). The posts still load lazily, but for many authors at once:
+
+```text
+Hibernate: select a1_0.id,a1_0.name from Author a1_0 order by a1_0.id
+Hibernate: select p1_0.author_id,p1_0.id,p1_0.title from Post p1_0 where p1_0.author_id = any (?)
+Asha: 2 posts
+Ben: 1 posts
+Chen: 2 posts
+statements: 2
+```
+
+On PostgreSQL, Hibernate passes the batch of ids as an array: `= any (?)`. With a batch size of 16 and 500 authors that's about 1 + 32 queries instead of 501.
+
+The guide's verdict: batch fetching softens N+1 but doesn't solve it. Its main use is when you need **two collections** of the same entity. Join-fetching both in one query multiplies the rows (a cartesian product); fetching one with a join and the other with a batch or subselect avoids that.
+
+## Don't fix it with EAGER
+
+`@OneToMany(fetch = FetchType.EAGER)` everywhere looks like a fix. The guide calls mapping associations eager by default a terrible idea: every load of an author would drag in all their posts, on every page, needed or not. It also says collections are not usually mapped `EAGER`, because that leads to poor performance and unnecessary data.
+
+Its advice:
+
+- map associations **lazy** by default;
+- in each query, **fetch explicitly** what that use case needs.
+
+## Spotting it
+
+- Log SQL in development (`hibernate.show_sql`) and watch for the same `select … where x = ?` repeating.
+- Count statements per request (Hibernate statistics), and fail a test if a page exceeds its budget.
+- In production, the same short query at the top of `pg_stat_statements` by call count is a tell.
+- A `LazyInitializationException` means code touched a lazy association after the session ended. The fix is the same: fetch what that code needs in the query, while the session is open.
+
+## The same problem without an ORM
+
+An API that loads a list of orders, then calls `GET /customers/{id}` for each, is N+1 over HTTP. The fix is the same idea: fetch in bulk, with `where id = any(?)` or a join.
+
+## What interviewers ask
+
+**"What is the N+1 problem?"** One query for a list, then one query per item for related data. Lazy loading in ORMs is the usual cause.
+
+**"How do you fix it in JPA?"** `join fetch` in JPQL, or `@EntityGraph`. Batch fetching as a fallback, especially for a second collection.
+
+**"Why not make everything EAGER?"** The Hibernate guide: eager collections usually mean poor performance and fetching data nobody needs. Map lazy, and fetch per use case.

@@ -1,0 +1,152 @@
+---
+title: "Scaling a database"
+summary: "Connection pools, read replicas, table partitioning and sharding: what each one fixes and what it costs."
+estimated_minutes: 18
+review: needs-human-review
+docs:
+  - title: "PostgreSQL 17: 50.2 How Connections Are Established"
+    url: https://www.postgresql.org/docs/17/connect-estab.html
+  - title: "PostgreSQL 17: 19.3.1 max_connections"
+    url: https://www.postgresql.org/docs/17/runtime-config-connection.html#GUC-MAX-CONNECTIONS
+  - title: "HikariCP: README (maximumPoolSize)"
+    url: https://github.com/brettwooldridge/HikariCP
+  - title: "Spring Boot: SQL Databases (Supported Connection Pools)"
+    url: https://docs.spring.io/spring-boot/reference/data/sql.html#data.sql.datasource.connection-pool
+  - title: "Amazon RDS: Working with DB instance read replicas"
+    url: https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_ReadRepl.html
+  - title: "PostgreSQL 17: 5.12 Table Partitioning"
+    url: https://www.postgresql.org/docs/17/ddl-partitioning.html
+  - title: "PostgreSQL 17: 5.12.2.3 Limitations"
+    url: https://www.postgresql.org/docs/17/ddl-partitioning.html#DDL-PARTITIONING-DECLARATIVE-LIMITATIONS
+  - title: "PostgreSQL 17: 5.12.4 Partition Pruning"
+    url: https://www.postgresql.org/docs/17/ddl-partitioning.html#DDL-PARTITION-PRUNING
+  - title: "MongoDB: Sharding Introduction and Architecture"
+    url: https://www.mongodb.com/docs/manual/sharding/
+  - title: "MongoDB: Choose a Shard Key"
+    url: https://www.mongodb.com/docs/manual/core/sharding-choose-a-shard-key/
+prerequisites: [database/interview/replication-and-failover]
+tags: [scaling, connection-pool, read-replica, partitioning, sharding]
+---
+## TL;DR
+
+- First find the bottleneck with `EXPLAIN ANALYZE` and the slow-query list. A missing index is cheaper than any of what follows.
+- **Connection pool**: reuse a few connections instead of opening one per request. PostgreSQL runs one process per connection.
+- **Read replicas**: move reads off the primary. Writes still go to one server, and replicas lag.
+- **Partitioning**: split one huge table into pieces inside one server. Old data is dropped in an instant, and queries skip pieces they don't need.
+- **Sharding**: split data across several servers by a **shard key**. It scales writes, but queries that don't include the key hit every shard.
+
+## Scale up, then out
+
+**Vertical scaling** (scaling up) is a bigger server: more CPU, memory, faster disks. No code changes, but there is a largest machine.
+
+**Horizontal scaling** (scaling out) adds servers. Reads scale out easily with replicas. Writes are harder: they need sharding.
+
+Before either, fix the queries. One missing index can be worth a server ten times the size.
+
+## Connection pooling
+
+The PostgreSQL docs: it uses a "process per user" model. A supervisor process starts a new **backend process for every connection**. Each one costs memory and start-up time, and `max_connections` (typically 100 by default) caps them.
+
+An application that opens a connection per request runs out quickly. A **pool** keeps a few connections open and lends them out:
+
+- Spring Boot picks HikariCP when it is available, and the JDBC and JPA starters bring it in. Its `maximumPoolSize` defaults to **10**. When all 10 are busy, `getConnection()` waits up to `connectionTimeout` and then fails.
+- Ten app servers with a pool of 10 each = 100 connections, the whole default limit. Count pools across every instance.
+- A bigger pool isn't automatically faster. The HikariCP docs link a write-up on why fewer connections often do better.
+
+Long transactions hold a pooled connection the whole time. A slow external call inside a transaction can drain the pool.
+
+## Read replicas
+
+Send read-only queries to standbys (lesson 1). Amazon RDS describes a read replica as a read-only copy, updated **asynchronously**, for read-heavy workloads.
+
+Good fit: dashboards, search, reports. Bad fit: "show the row I just saved" (replica lag), and anything write-heavy. Every write still lands on the primary and on every replica.
+
+## Partitioning
+
+Partitioning splits one logical table into smaller physical tables inside **one** server. The docs list the gains:
+
+- queries that touch only recent rows read one partition, and its indexes are more likely to fit in memory;
+- removing old data is `DROP TABLE` or `DETACH PARTITION` on a partition, far faster than a bulk `DELETE` and with no `VACUUM` afterwards;
+- rarely used partitions can move to cheaper storage.
+
+The docs' rule of thumb: it's worth it when the table would be bigger than the server's memory.
+
+PostgreSQL has **range**, **list** and **hash** partitioning. Monthly ranges, run with `TimeZone` set to UTC:
+
+```sql
+create table events (
+  id          bigint generated always as identity,
+  happened_at timestamptz not null,
+  kind        text not null
+) partition by range (happened_at);
+
+create table events_2026_11 partition of events
+  for values from ('2026-11-01') to ('2026-12-01');
+create table events_2026_12 partition of events
+  for values from ('2026-12-01') to ('2027-01-01');
+
+insert into events (happened_at, kind)
+values ('2026-11-30 23:00', 'login'), ('2026-12-01 00:00', 'click');
+
+select tableoid::regclass as partition, kind from events;
+```
+
+```text
+   partition    | kind
+----------------+-------
+ events_2026_11 | login
+ events_2026_12 | click
+```
+
+The lower bound is included, the upper bound excluded, so midnight on 1 December goes to December.
+
+**Partition pruning**: a query on December skips November entirely.
+
+```text
+explain (costs off) select count(*) from events
+where happened_at >= '2026-12-01' and happened_at < '2027-01-01';
+
+ Aggregate
+   ->  Seq Scan on events_2026_12 events
+         Filter: (...)
+```
+
+A filter that doesn't use the partition key (`where kind = 'login'`) scans every partition.
+
+What goes wrong:
+
+```text
+insert into events (happened_at, kind) values ('2027-01-05', 'login');
+ERROR:  no partition of relation "events" found for row
+DETAIL:  Partition key of the failing row contains (happened_at) = (2027-01-05 00:00:00+00).
+```
+
+Create next month's partition ahead of time, or add a catch-all `create table events_default partition of events default;`.
+
+```text
+create unique index on events (id);
+ERROR:  unique constraint on partitioned table must include all partitioning columns
+DETAIL:  UNIQUE constraint on table "events" lacks column "happened_at" which is part of the partition key.
+```
+
+Each partition has its own indexes, so uniqueness can only be checked per partition. A primary key must include the partition key: `primary key (id, happened_at)`.
+
+## Sharding
+
+Sharding spreads one dataset over **several servers**. MongoDB, as an example, splits a collection across shards by a **shard key**, in ranges called chunks:
+
+- a query that includes the shard key goes to one shard (a **targeted** query);
+- a query without it is **broadcast** to every shard;
+- writes scale because each shard takes its share.
+
+Choosing the key is the whole game. Look for many distinct values, spread evenly, that most queries filter on (often a tenant or user id). A key that only grows, like a timestamp or a counter, sends every new insert to the same chunk, and that shard becomes the write bottleneck.
+
+Sharding adds moving parts: a query router, a balancer that moves chunks, and queries that fan out across shards. That is why it comes last.
+
+## What interviewers ask
+
+**"The database is slow. What do you do?"** Measure first: which queries, `EXPLAIN ANALYZE`, missing indexes. Then pooling, caching, read replicas for reads. Partition huge tables. Shard last.
+
+**"Partitioning vs sharding?"** Partitioning splits a table inside one server. Sharding splits data across servers.
+
+**"Why not raise max_connections to 5000?"** Each connection is a process with its own memory. Use a pool and keep it small.

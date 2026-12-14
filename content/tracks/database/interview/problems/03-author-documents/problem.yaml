@@ -1,0 +1,81 @@
+title: "Author documents"
+summary: "Build one JSON document per author, with a post count and only the three newest posts embedded: the document-store subset pattern, in SQL."
+difficulty: hard
+review: needs-human-review
+tags: [jsonb, aggregation, lateral, subset-pattern, top-n-per-group]
+kind: sql
+sql:
+  mode: query
+  ordered: true
+  columns: [author_id, doc]
+statement: |
+  An author page needs each author as one document, like a MongoDB document with a **bounded** embedded array: the author's name, how many posts they have, and only their **three newest** posts. All posts are still in `posts`; only three are embedded.
+
+  For every author, return `author_id` and `doc`, a **`jsonb`** value with exactly these keys:
+
+  - `name`: the author's name;
+  - `post_count`: how many posts they have (a number);
+  - `latest`: an array of up to 3 objects `{"id": …, "title": …}` for their newest posts, newest first. Newest means latest `published_at`; when two posts share a time, the higher `id` is newer.
+
+  An author with no posts has `post_count` 0 and `latest` `[]`. Return one row per author, ordered by `author_id`.
+output_format: |
+  Two columns: `author_id`, and `doc` as `jsonb` (PostgreSQL prints its keys in its own order; that is expected). Ordered by `author_id`.
+constraints:
+  - "Up to 3000 authors and 100000 posts"
+  - "Titles and names can contain quotes, backslashes and any Unicode"
+  - "`doc` must be of type jsonb, not json"
+  - "Your query runs in a read-only transaction"
+examples:
+  - test: 1
+    explanation: "Asha has 4 posts; the 3 newest are Vacuum (12 March), Locks and MVCC. Indexes is counted but not embedded. Chen has no posts, so post_count is 0 and latest is an empty array."
+hints:
+  - "`jsonb_build_object('name', a.name, 'post_count', …, 'latest', …)` builds the document. Scalar subqueries can fill in the count and the array for each author."
+  - "To keep only three posts, take them first (`ORDER BY published_at DESC, id DESC LIMIT 3` in a subquery), then aggregate them with `jsonb_agg(… ORDER BY …)`: an aggregate's own `ORDER BY` decides the order inside the array."
+  - "`jsonb_agg` over no rows returns NULL, not `[]`. Wrap it: `COALESCE(…, '[]'::jsonb)`."
+approach: |
+  ```sql
+  SELECT a.id AS author_id,
+         jsonb_build_object(
+           'name', a.name,
+           'post_count', (SELECT count(*) FROM posts p WHERE p.author_id = a.id),
+           'latest', COALESCE(
+             (SELECT jsonb_agg(jsonb_build_object('id', l.id, 'title', l.title)
+                               ORDER BY l.published_at DESC, l.id DESC)
+              FROM (SELECT p.id, p.title, p.published_at
+                    FROM posts p
+                    WHERE p.author_id = a.id
+                    ORDER BY p.published_at DESC, p.id DESC
+                    LIMIT 3) l),
+             '[]'::jsonb)
+         ) AS doc
+  FROM authors a
+  ORDER BY a.id;
+  ```
+
+  This is the **subset pattern** from document databases: embed a small, bounded slice of a big one-to-many relationship (the three newest posts) and keep the count, while the full list stays in its own table. The document stays small however many posts an author writes.
+
+  Three details decide whether the output matches:
+
+  - **Limit before aggregating.** `jsonb_agg` collects every row it sees, so the `LIMIT 3` must happen in a subquery underneath it. A window function (`row_number() … <= 3`) with `FILTER` works too.
+  - **Order inside the array** comes from the aggregate's own `ORDER BY`, not from the outer query. The tie-break on `id` makes it deterministic.
+  - **No posts.** `jsonb_agg` over no rows is NULL, which would make `latest` a JSON `null` instead of `[]`. `count(*)` over no rows is already 0.
+
+  `jsonb` stores objects with its own key order and prints them with a space after `:` and `,`, so two queries that build the same document print the same text. `json` keeps the text as built, which is why the problem asks for `jsonb`.
+
+  The index on `(author_id, published_at DESC, id DESC)` lets each author's three newest posts be read straight from the index.
+complexity:
+  time: "One index range scan per author for the newest posts, plus one count per author"
+  space: "Three posts per author in the result"
+limits:
+  time_ms: 4000
+docs:
+  - title: "PostgreSQL 17: 9.16.1 Processing and Creating JSON Data"
+    url: https://www.postgresql.org/docs/17/functions-json.html#FUNCTIONS-JSON-PROCESSING
+  - title: "PostgreSQL 17: 9.21 Aggregate Functions (jsonb_agg)"
+    url: https://www.postgresql.org/docs/17/functions-aggregate.html
+  - title: "PostgreSQL 17: 4.2.7 Aggregate Expressions"
+    url: https://www.postgresql.org/docs/17/sql-expressions.html#SYNTAX-AGGREGATES
+  - title: "PostgreSQL 17: 8.14 JSON Types"
+    url: https://www.postgresql.org/docs/17/datatype-json.html
+  - title: "MongoDB: Avoid Unbounded Arrays"
+    url: https://www.mongodb.com/docs/manual/data-modeling/design-antipatterns/unbounded-arrays/

@@ -1,0 +1,154 @@
+---
+title: "Backups and point-in-time recovery"
+summary: "RPO and RTO, pg_dump and pg_restore, physical base backups, WAL archiving, and restoring to the moment before a mistake."
+estimated_minutes: 18
+review: needs-human-review
+docs:
+  - title: "PostgreSQL 17: Chapter 25 Backup and Restore"
+    url: https://www.postgresql.org/docs/17/backup.html
+  - title: "PostgreSQL 17: 25.1 SQL Dump"
+    url: https://www.postgresql.org/docs/17/backup-dump.html
+  - title: "PostgreSQL 17: 25.2 File System Level Backup"
+    url: https://www.postgresql.org/docs/17/backup-file.html
+  - title: "PostgreSQL 17: 25.3 Continuous Archiving and Point-in-Time Recovery (PITR)"
+    url: https://www.postgresql.org/docs/17/continuous-archiving.html
+  - title: "PostgreSQL 17: 25.3.5 Recovering Using a Continuous Archive Backup"
+    url: https://www.postgresql.org/docs/17/continuous-archiving.html#BACKUP-PITR-RECOVERY
+  - title: "PostgreSQL 17: pg_dump"
+    url: https://www.postgresql.org/docs/17/app-pgdump.html
+  - title: "PostgreSQL 17: pg_restore"
+    url: https://www.postgresql.org/docs/17/app-pgrestore.html
+  - title: "PostgreSQL 17: 19.5.6 Recovery Target"
+    url: https://www.postgresql.org/docs/17/runtime-config-wal.html#RUNTIME-CONFIG-WAL-RECOVERY-TARGET
+  - title: "AWS whitepaper: Recovery objectives (RTO and RPO)"
+    url: https://docs.aws.amazon.com/whitepapers/latest/disaster-recovery-workloads-on-aws/business-continuity-plan-bcp.html#recovery-objectives-rto-and-rpo
+prerequisites: [database/interview/replication-and-failover]
+tags: [backup, pg-dump, pitr, wal-archiving, rpo, rto]
+---
+## TL;DR
+
+- **RPO** (recovery point objective): how much data you can afford to lose, measured in time. **RTO** (recovery time objective): how long you can be down.
+- **`pg_dump`** makes a logical backup of one database: SQL, or an archive for `pg_restore`. Portable across versions, but only as fresh as the moment it ran.
+- **Base backup + WAL archive** is a physical backup of the whole server. Replaying the archived WAL brings it to **any moment** after the backup: point-in-time recovery (PITR).
+- A backup you have never restored is a hope, not a backup. Test restores.
+
+## RPO and RTO
+
+The AWS disaster recovery whitepaper defines them:
+
+- **RTO**: the maximum acceptable delay between the interruption of service and restoring it.
+- **RPO**: the maximum acceptable time since the last data recovery point, so the data you can lose.
+
+A nightly `pg_dump` gives an RPO of up to 24 hours: a crash at 23:59 loses the day. WAL archiving cuts that to minutes or less. A warm standby cuts the RTO to the time it takes to promote it.
+
+Lower RPO and RTO cost more. The business decides what each system needs.
+
+## Three ways to back up PostgreSQL
+
+The docs name three fundamentally different approaches:
+
+| | SQL dump (`pg_dump`) | File system copy | Continuous archiving |
+|---|---|---|---|
+| What | Logical: commands that rebuild the data | The whole data directory, copied with the server shut down or from a consistent volume snapshot | Base backup + every WAL file since |
+| Scope | One database (roles not included) | Whole server | Whole server |
+| Restore to | The moment the dump started | The moment of the copy | **Any moment** after the base backup |
+| Newer major version | Yes | No | No |
+
+## pg_dump and pg_restore
+
+```bash
+pg_dump -Fc -f shop.dump shop        # custom format archive
+createdb shop_copy
+pg_restore -d shop_copy shop.dump    # restore everything
+```
+
+- `-Fc` writes a compressed archive for `pg_restore`. Plain `pg_dump shop > shop.sql` writes SQL you replay with `psql`.
+- The dump is **consistent**: a snapshot of the database when `pg_dump` began. It doesn't block normal reads and writes while it runs.
+- From an archive you can restore **one table**: `pg_restore -d shop_copy -t customers shop.dump`.
+- `pg_dump` skips **roles and tablespaces**, which belong to the whole server. Dump those with `pg_dumpall --globals-only`.
+- After restoring, run `ANALYZE` so the planner has statistics.
+
+Restoring a plain SQL dump with `psql` carries on after errors by default, leaving a half-restored database. Use `psql -X --set ON_ERROR_STOP=on` or `--single-transaction`.
+
+## Continuous archiving
+
+The server already writes every change to the WAL in `pg_wal/`, to survive crashes. Keep a copy of each finished WAL file and you can replay history.
+
+On the primary:
+
+```text
+wal_level = replica
+archive_mode = on
+archive_command = 'test ! -f /archive/%f && cp %p /archive/%f'
+```
+
+`%p` is the WAL file's path, `%f` its name. The `test ! -f` part refuses to overwrite a file already in the archive. In production the archive is another machine or object storage, not the same disk.
+
+Then take a base backup:
+
+```bash
+pg_basebackup -D base -X stream -c fast
+```
+
+`pg_dump` output can't be used here. The docs: dumps are logical and don't hold enough for WAL replay.
+
+## Point-in-time recovery, run for real
+
+The timeline of the test:
+
+1. Base backup taken. Table `orders` has 3 rows.
+2. Row 5 inserted. Time noted: `2026-12-14 16:15:33.275085+05:30`.
+3. A second later: `drop table orders;` Oops.
+
+To get `orders` back, restore the base backup into a new directory and tell it where to stop:
+
+```text
+restore_command = 'cp /archive/%f %p'
+recovery_target_time = '2026-12-14 16:15:33.275085+05:30'
+recovery_target_action = 'promote'
+```
+
+Create an empty `recovery.signal` file in the data directory and start the server. Its log:
+
+```text
+LOG:  starting point-in-time recovery to 2026-12-14 16:15:33.275085+05:30
+LOG:  consistent recovery state reached at 0/4000120
+LOG:  recovery stopping before commit of transaction 742, time 2026-12-14 16:15:34.314163+05:30
+LOG:  selected new timeline ID: 2
+LOG:  archive recovery complete
+```
+
+Transaction 742 is the `DROP`. Recovery stopped just before its commit:
+
+```text
+select * from orders order by id;
+ id | item
+----+------
+  1 | pen
+  2 | ink
+  3 | pad
+  5 | clip
+```
+
+Row 5, inserted after the base backup, came back from the WAL. The original server still has no `orders` table. Copy the table back with `pg_dump -t orders` from the recovered copy, or switch to the recovered server.
+
+Notes from the docs:
+
+- You need **every** WAL file from the start of the base backup to the target. One missing file and recovery stops there.
+- The target must be after the base backup **finished**.
+- The stop point can be a time, a named restore point (`pg_create_restore_point('before-migration')`), or a transaction id.
+- The recovered server starts a new **timeline**, so its WAL doesn't collide with the old history.
+
+## Retention and testing
+
+- Keep several base backups and all WAL since the oldest one. Delete WAL only together with the base backups that need it.
+- Restore regularly to a scratch server and run a query. That is the only proof the backup works, and it tells you the real RTO.
+- Back up roles (`pg_dumpall --globals-only`) and configuration too.
+
+## What interviewers ask
+
+**"How would you recover a table someone dropped at 3:14 pm?"** Restore the last base backup to a new server, set `recovery_target_time` to just before 3:14, replay the WAL archive, then copy the table back.
+
+**"pg_dump or base backups?"** `pg_dump` for small databases, moving data between versions, or copying one table. Base backups plus WAL for a production server that needs a small RPO.
+
+**"What's the RPO of nightly dumps?"** Up to a day.

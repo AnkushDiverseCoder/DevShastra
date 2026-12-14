@@ -1,0 +1,197 @@
+---
+title: "Caching with Redis"
+summary: "Lazy loading and write-through, TTLs, invalidating on writes, eviction when memory runs out, simple locks with SET NX, and what Redis keeps after a restart."
+estimated_minutes: 16
+review: needs-human-review
+docs:
+  - title: "Amazon ElastiCache: Caching strategies"
+    url: https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Strategies.html
+  - title: "Redis: SET"
+    url: https://redis.io/docs/latest/commands/set/
+  - title: "Redis: TTL"
+    url: https://redis.io/docs/latest/commands/ttl/
+  - title: "Redis: EXPIRE"
+    url: https://redis.io/docs/latest/commands/expire/
+  - title: "Redis: INCR"
+    url: https://redis.io/docs/latest/commands/incr/
+  - title: "Redis: Key eviction"
+    url: https://redis.io/docs/latest/develop/reference/eviction/
+  - title: "Redis: Redis persistence"
+    url: https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/
+prerequisites: [database/interview/sql-or-nosql]
+tags: [redis, cache, ttl, eviction, cache-aside, write-through]
+---
+## TL;DR
+
+- A cache keeps copies of data in memory so most reads skip the database.
+- **Lazy loading** (cache-aside): read the cache; on a miss, read the database and store the result. Only requested data is cached, but data can go **stale**.
+- **Write-through**: update the cache whenever you write the database. Fresh, but caches data nobody reads.
+- Give cached keys a **TTL** so stale or unused data expires. A plain `SET` removes an existing TTL.
+- Set `maxmemory` and an **eviction policy**: with `noeviction` a full Redis refuses writes; with `allkeys-lru` it drops the least recently used keys.
+- A cache holds **copies**. The database stays the source of truth.
+
+Every output below was run on Redis 8.12 with `redis-cli`.
+
+## The basic commands
+
+```text
+> GET product:42
+(nil)
+> SET product:42 '{"id":42,"name":"Pen","price":20}' EX 300
+OK
+> GET product:42
+"{\"id\":42,\"name\":\"Pen\",\"price\":20}"
+> TTL product:42
+(integer) 300
+```
+
+- `GET` returns `(nil)` for a missing key: a **cache miss**.
+- `EX 300` sets a time to live of 300 seconds (`PX` takes milliseconds). After that the key is gone.
+- `TTL` shows the seconds left. It returns `-1` if the key has no expiry, and `-2` if the key doesn't exist.
+
+```text
+> INCR visits
+(integer) 1
+```
+
+`INCR` adds one atomically, so two app servers counting at once don't lose updates. The Redis docs show it for counters and rate limiters.
+
+## Lazy loading (cache-aside)
+
+From the AWS caching guide, in pseudocode:
+
+```text
+get_customer(id):
+    record = cache.get(id)
+    if record is null:
+        record = db.query("SELECT * FROM customers WHERE id = ?", id)
+        cache.set(id, record, ttl = 300)
+    return record
+```
+
+| Good | Bad |
+|---|---|
+| Only data someone asks for is cached | Each miss costs three trips: cache, database, cache |
+| An empty or replaced cache node only makes things slower, not broken | Data in the cache goes **stale** when the database changes |
+
+## Write-through
+
+Write the cache every time you write the database:
+
+```text
+save_customer(id, values):
+    record = db.query("UPDATE customers ... WHERE id = ?", id, values)
+    cache.set(id, record, ttl = 300)
+```
+
+| Good | Bad |
+|---|---|
+| The cache is never stale | Every write costs two trips |
+| | Most written data is never read, wasting memory |
+| | A new, empty node misses data until it is written again |
+
+AWS suggests combining them: lazy loading together with write-through, and a **TTL on every write** so nothing stays stale for long.
+
+## Keeping the cache honest
+
+**Write the database first, then the cache.** If you update the cache and the database write fails, the cache now holds data that never existed.
+
+**Deleting is often simpler than updating.** After the database write, `DEL product:42`. The next read misses and loads the fresh row.
+
+```text
+> DEL product:42
+(integer) 1
+> EXISTS product:42
+(integer) 0
+```
+
+**Watch the TTL when you update.** The Redis docs: a successful `SET` discards any previous time to live.
+
+```text
+> SET product:42 v1 EX 300
+OK
+> SET product:42 v2
+OK
+> TTL product:42
+(integer) -1
+```
+
+The key now lives forever. Pass `EX` again on every `SET`, or use `KEEPTTL` to keep the old expiry.
+
+**Measure.** `INFO stats` reports `keyspace_hits` and `keyspace_misses`. Hit rate = hits ÷ (hits + misses).
+
+## When memory runs out
+
+`maxmemory` caps the memory Redis uses for data. On 64-bit systems the default is `0`: no limit at all. What happens at the cap depends on `maxmemory-policy`. On this Redis 8.12, started without a config file:
+
+```text
+> CONFIG GET maxmemory-policy
+1) "maxmemory-policy"
+2) "noeviction"
+```
+
+With a small `maxmemory` and the default `noeviction`, writes start failing once it is full:
+
+```text
+> SET one-more value
+(error) OOM command not allowed when used memory > 'maxmemory'.
+```
+
+Reads still work. Switch to `allkeys-lru` and Redis makes room by evicting old keys:
+
+```text
+> CONFIG SET maxmemory-policy allkeys-lru
+OK
+> SET one-more value
+OK
+```
+
+`INFO stats` then showed `evicted_keys:3577` after a few thousand more writes.
+
+The main policies, from the Redis docs:
+
+| Policy | Evicts |
+|---|---|
+| `noeviction` | Nothing; new writes get an error |
+| `allkeys-lru` | Least recently used keys. The docs' suggested default for a cache |
+| `allkeys-lfu` | Least frequently used keys |
+| `volatile-lru` | Least recently used keys **that have a TTL** |
+| `volatile-ttl` | Keys with a TTL, shortest remaining TTL first |
+
+The `volatile-*` policies behave like `noeviction` when no key has a TTL.
+
+## A simple lock with SET NX
+
+```text
+> SET lock:order:7 worker-a NX EX 30
+OK
+> SET lock:order:7 worker-b NX EX 30
+(nil)
+```
+
+`NX` sets the key only if it doesn't exist, so only one worker gets `OK`. `EX 30` releases the lock if the holder crashes.
+
+The Redis docs add two warnings:
+
+- release it only if the value is still yours (a script that checks the value, then deletes). Otherwise a slow worker whose lock already expired deletes someone else's;
+- they discourage this simple pattern in favour of the Redlock algorithm, which tolerates failures better.
+
+For work that lives in PostgreSQL anyway, `SELECT … FOR UPDATE SKIP LOCKED` or an advisory lock may be simpler (Database Advanced).
+
+## Does Redis keep data after a restart?
+
+It depends on configuration:
+
+- **RDB**: point-in-time snapshots at intervals. A crash loses changes since the last snapshot.
+- **AOF**: logs every write and replays it at start-up. With the default `appendfsync everysec`, a disaster can lose about one second of writes.
+- Neither: a pure cache that starts empty.
+
+Treat a cache as disposable. If losing it loses data, it isn't a cache.
+
+## What interviewers ask
+
+**"How do you keep the cache in sync with the database?"** Write the database, then delete or update the key. Put a TTL on every key so anything missed expires.
+
+**"What's the difference between cache-aside and write-through?"** Cache-aside fills the cache on reads that miss; write-through fills it on writes.
+
+**"Redis is full. What happens?"** With `noeviction`, writes fail with an OOM error. For a cache, set `maxmemory-policy allkeys-lru`.

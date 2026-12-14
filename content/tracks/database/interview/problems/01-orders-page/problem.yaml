@@ -1,0 +1,82 @@
+title: "Orders page in one query"
+summary: "Load everything an orders page shows in one query instead of one per order, without double counting."
+difficulty: medium
+review: needs-human-review
+tags: [n-plus-1, aggregation, left-join, fan-out]
+kind: sql
+sql:
+  mode: query
+  ordered: true
+  columns: [pos, order_id, customer, items, total_paise, paid_paise]
+statement: |
+  The orders page used to run one query for the page, then three more **per order**: the customer, the lines, and the payments. With 50 orders that's 151 queries. Replace them all with **one** query.
+
+  `page` holds the orders on the current page and their position. For each of them, return:
+
+  - `pos` and `order_id`;
+  - `customer`: the customer's name, or NULL for a guest order (`customer_id` is NULL);
+  - `items`: the total quantity over the order's lines;
+  - `total_paise`: the sum of `qty × price_paise` over its lines;
+  - `paid_paise`: the sum of its payments.
+
+  An order with no lines has 0 items and a total of 0. An order with no payments has paid 0. Return the rows in `pos` order.
+output_format: |
+  Six columns: `pos`, `order_id`, `customer`, `items`, `total_paise`, `paid_paise`, ordered by `pos`. No rows for an empty page.
+constraints:
+  - "Up to 30000 orders, 100000 lines and 100000 payments"
+  - "Up to 2000 orders on a page; every `page.order_id` exists in `orders`"
+  - "Your query runs in a read-only transaction"
+examples:
+  - test: 1
+    explanation: "Order 101 has 3 lines (2 + 1 + 3 = 6 items; 2×2000 + 9000 + 3×1500 = 17500) and two payments (10000 + 7500). Order 104 has no lines or payments, so 0, 0, 0. Order 103 is a guest order, so its customer is NULL."
+hints:
+  - "Start from `page`, join `orders`, and use a LEFT JOIN to `customers` so guest orders aren't dropped."
+  - "Joining `order_lines` and `payments` to the same order in one go pairs every line with every payment. An order with 3 lines and 2 payments gives 6 rows, and every sum comes out multiplied."
+  - "Aggregate each child table on its own first, in a subquery grouped by `order_id`, then LEFT JOIN those one-row-per-order results and wrap the sums in `COALESCE(…, 0)`."
+approach: |
+  This is the N+1 fix written by hand: fetch everything for the page in one round trip.
+
+  ```sql
+  SELECT p.pos,
+         o.id                 AS order_id,
+         c.name               AS customer,
+         COALESCE(l.items, 0) AS items,
+         COALESCE(l.total, 0) AS total_paise,
+         COALESCE(y.paid, 0)  AS paid_paise
+  FROM page p
+  JOIN orders o         ON o.id = p.order_id
+  LEFT JOIN customers c ON c.id = o.customer_id
+  LEFT JOIN (
+    SELECT order_id, sum(qty) AS items, sum(qty * price_paise) AS total
+    FROM order_lines
+    WHERE order_id IN (SELECT order_id FROM page)
+    GROUP BY order_id
+  ) l ON l.order_id = o.id
+  LEFT JOIN (
+    SELECT order_id, sum(amount_paise) AS paid
+    FROM payments
+    WHERE order_id IN (SELECT order_id FROM page)
+    GROUP BY order_id
+  ) y ON y.order_id = o.id
+  ORDER BY p.pos;
+  ```
+
+  The trap is the **fan-out**. `order_lines` and `payments` are both "many" sides of an order. Join both directly and each order becomes lines × payments rows: 3 lines and 2 payments give 6 rows, so `sum(qty)` counts every line twice and `sum(amount_paise)` every payment three times. It also makes the result huge for big orders. This is the same cartesian product the Hibernate guide warns about when join-fetching two collections at once.
+
+  Aggregating each child separately gives one row per order from each side, so the final joins are one-to-one. The `WHERE order_id IN (SELECT order_id FROM page)` filter keeps the aggregates to the page's orders, using the primary key on `order_lines` and the index on `payments`.
+
+  `LEFT JOIN` plus `COALESCE` keeps orders with no lines or payments; an inner join would drop them, and a plain `sum` over no rows is NULL, not 0.
+complexity:
+  time: "Index lookups for the page's orders, lines and payments; no work for orders off the page"
+  space: "One aggregate row per page order"
+limits:
+  time_ms: 3000
+docs:
+  - title: "PostgreSQL 17: 7.2.1.1 Joined Tables"
+    url: https://www.postgresql.org/docs/17/queries-table-expressions.html#QUERIES-JOIN
+  - title: "PostgreSQL 17: 7.2.1.3 Subqueries"
+    url: https://www.postgresql.org/docs/17/queries-table-expressions.html#QUERIES-SUBQUERIES
+  - title: "PostgreSQL 17: 9.21 Aggregate Functions"
+    url: https://www.postgresql.org/docs/17/functions-aggregate.html
+  - title: "A Short Guide to Hibernate 7: 8.6 Join fetching"
+    url: https://docs.hibernate.org/orm/7.0/introduction/html_single/Hibernate_Introduction.html#join-fetch

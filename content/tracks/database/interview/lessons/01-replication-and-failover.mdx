@@ -1,0 +1,191 @@
+---
+title: "Replication and failover"
+summary: "Streaming replication, synchronous vs asynchronous commits, read-only standbys, replication lag, and promoting a standby when the primary fails."
+estimated_minutes: 18
+review: needs-human-review
+docs:
+  - title: "PostgreSQL 17: 26.1 Comparison of Different Solutions"
+    url: https://www.postgresql.org/docs/17/different-replication-solutions.html
+  - title: "PostgreSQL 17: 26.2.5 Streaming Replication"
+    url: https://www.postgresql.org/docs/17/warm-standby.html#STREAMING-REPLICATION
+  - title: "PostgreSQL 17: 26.2.8 Synchronous Replication"
+    url: https://www.postgresql.org/docs/17/warm-standby.html#SYNCHRONOUS-REPLICATION
+  - title: "PostgreSQL 17: 26.4 Hot Standby"
+    url: https://www.postgresql.org/docs/17/hot-standby.html
+  - title: "PostgreSQL 17: pg_basebackup"
+    url: https://www.postgresql.org/docs/17/app-pgbasebackup.html
+  - title: "PostgreSQL 17: pg_stat_replication"
+    url: https://www.postgresql.org/docs/17/monitoring-stats.html#MONITORING-PG-STAT-REPLICATION-VIEW
+  - title: "PostgreSQL 17: 9.28.4 Recovery Control Functions"
+    url: https://www.postgresql.org/docs/17/functions-admin.html#FUNCTIONS-RECOVERY-CONTROL
+  - title: "PostgreSQL 17: Chapter 29 Logical Replication"
+    url: https://www.postgresql.org/docs/17/logical-replication.html
+  - title: "PostgreSQL 17: 32.1.2 target_session_attrs"
+    url: https://www.postgresql.org/docs/17/libpq-connect.html#LIBPQ-CONNECT-TARGET-SESSION-ATTRS
+  - title: "PostgreSQL 17: pg_rewind"
+    url: https://www.postgresql.org/docs/17/app-pgrewind.html
+  - title: "Amazon RDS: Working with DB instance read replicas"
+    url: https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_ReadRepl.html
+prerequisites: [database/advanced/transactions-and-acid]
+tags: [replication, standby, failover, wal, read-replica]
+---
+## TL;DR
+
+- **Replication** keeps copies of the database on other servers. One **primary** takes writes; **standbys** replay its changes.
+- PostgreSQL's built-in **streaming replication** sends the write-ahead log (WAL) to standbys as it is written.
+- It is **asynchronous by default**: a commit returns before the standby has it, so a crash of the primary can lose the last few commits.
+- **Synchronous** replication makes each commit wait for a standby. No data loss if one server dies, but slower commits, and commits hang if the standby is down.
+- A **hot standby** answers read-only queries. Its data lags slightly behind the primary.
+- **Failover** = promote a standby to primary (`pg_promote()` or `pg_ctl promote`) and point the application at it.
+
+## Why replicate
+
+| Goal | How replication helps |
+|---|---|
+| High availability | If the primary dies, a standby that is almost current takes over in seconds |
+| Read scaling | Send reports and read-only pages to standbys |
+| Disaster recovery | Keep a standby in another data centre or region |
+
+Replication is **not** a backup. A `DROP TABLE` or a bad `UPDATE` replicates to every standby within a second. You still need backups (next lesson).
+
+## The kinds of replication
+
+The PostgreSQL docs compare several designs. The two built in:
+
+| | Physical (streaming) | Logical |
+|---|---|---|
+| What is sent | WAL records: changes to disk blocks | Row changes, decoded from the WAL |
+| Granularity | The whole server | Chosen tables (a publication) |
+| Standby | Read-only, same major version | A normal server; can run a different major version |
+| Typical use | High availability, read replicas | Upgrades, moving some tables, feeding other systems |
+
+This lesson is about streaming replication, the usual HA setup. Managed services use the engine's own replication too: Amazon RDS copies changes to a read replica **asynchronously**.
+
+## Setting up a standby
+
+Run on a laptop with PostgreSQL 17: a primary on port 5541 and a standby on 5542.
+
+The primary needs `wal_level = replica` (the default). Take a copy of it with `pg_basebackup`:
+
+```bash
+pg_basebackup -h /path/to/socket -p 5541 -U postgres -D standby -R -X stream -c fast
+```
+
+- `-D standby`: the new data directory.
+- `-X stream`: also copy the WAL written while the backup runs.
+- `-R`: write `standby.signal` and a `primary_conninfo` setting, so the copy starts as a standby of this server.
+
+Start it on another port and it connects to the primary and streams.
+
+## Watching it work
+
+On the primary, insert a row and look at `pg_stat_replication`:
+
+```sql
+insert into orders values (3, 'pad');
+select application_name, state, sync_state, sent_lsn, replay_lsn from pg_stat_replication;
+```
+
+```text
+ application_name |   state   | sync_state | sent_lsn  | replay_lsn
+------------------+-----------+------------+-----------+------------
+ walreceiver      | streaming | async      | 0/30001B0 | 0/3000000
+```
+
+- `state = streaming`: the standby has caught up and follows live.
+- `sync_state = async`: commits don't wait for it.
+- `sent_lsn` is ahead of `replay_lsn`: at that instant the standby had received the change but not applied it yet. That gap is **replication lag**.
+
+A second later, on the standby:
+
+```sql
+select pg_is_in_recovery();   -- t: this server is a standby
+select * from orders order by id;
+```
+
+```text
+ id | item
+----+------
+  1 | pen
+  2 | ink
+  3 | pad
+```
+
+Writes are refused:
+
+```text
+insert into orders values (4, 'tape');
+ERROR:  cannot execute INSERT in a read-only transaction
+```
+
+On a standby, `select now() - pg_last_xact_replay_timestamp();` shows roughly how far behind it is.
+
+## Asynchronous vs synchronous
+
+The docs: streaming replication is asynchronous by default, with a delay "typically under one second". If the primary crashes, commits it had not sent yet are lost.
+
+To make commits wait, set `synchronous_standby_names` on the primary. Then each commit waits until a standby has written it to disk. `synchronous_commit` chooses how far the standby must get:
+
+| `synchronous_commit` | Commit returns when the standby has… |
+|---|---|
+| `remote_write` | received it and handed it to its operating system |
+| `on` (default) | flushed it to disk |
+| `remote_apply` | replayed it, so a read on the standby sees it |
+
+The costs:
+
+- every commit waits for a network round trip;
+- the docs warn that commits **may never complete** if a synchronous standby crashes. Name more than one candidate (for example `ANY 1 (s1, s2)`) so another can take over.
+
+Read-only transactions and rollbacks don't wait.
+
+## Read-your-own-writes
+
+A standby is **eventually consistent**: the docs say the same query on the primary and a standby, run at almost the same moment, can return different results.
+
+The classic bug: a user saves their profile (write to the primary), the page reloads and reads from a replica, and the old name comes back. Fixes:
+
+- read from the primary for a short time after that user writes;
+- or use `remote_apply` for writes that must be visible on standbys at once;
+- or send only reads that can be a little stale (reports, search) to replicas.
+
+## Failover
+
+The primary stops:
+
+```bash
+pg_ctl -D primary -m fast stop
+```
+
+Promote the standby:
+
+```sql
+select pg_promote();       -- t
+select pg_is_in_recovery(); -- f: now a primary
+create table t (x int);    -- writes work
+```
+
+The standby's log:
+
+```text
+LOG:  received promote request
+LOG:  selected new timeline ID: 2
+LOG:  database system is ready to accept connections
+```
+
+The new **timeline** marks where its history split from the old primary's.
+
+PostgreSQL itself doesn't decide *when* to fail over. Something outside does: a managed database service, or a cluster manager you run. That tool must also make sure the old primary stays down. Two primaries taking writes ("split brain") gives two histories that can't be merged.
+
+After a failover:
+
+- the application must connect to the new primary (a DNS name, a proxy, or a list of hosts with `target_session_attrs=read-write`);
+- the old primary can't simply rejoin. Rebuild it as a standby (a new base backup, or `pg_rewind`).
+
+## What interviewers ask
+
+**"Async or sync replication?"** Async: fast commits, but a crash can lose the last commits. Sync: no loss if one server dies, slower commits, and you need two or more standby candidates so a dead standby doesn't stop all writes.
+
+**"Why did a user not see their own update?"** The read went to a replica that hadn't replayed the change yet.
+
+**"Is a replica a backup?"** No. Mistakes replicate too. Backups let you go back in time.
