@@ -75,7 +75,7 @@ A level is **complete** when it has notes, practice, a mistakes page and a check
 | Level | Lessons | Practice | Mistakes | Checkpoint | Missing |
 |---|---|---|---|---|---|
 | Basic | 6 | 36 | yes | 15 | — complete |
-| Intermediate | — | — | — | — | everything (permissions, users, pipes, grep/find, processes, environment) |
+| Intermediate | 7 | 40 | yes | 15 | — complete |
 | Advanced | — | — | — | — | everything (scripts, systemd, apt, networking, SSH, cron) |
 | Interview-ready | — | — | — | — | everything (troubleshooting scenarios) |
 
