@@ -15,6 +15,8 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
+import com.fasterxml.jackson.annotation.Nulls;
+
 import org.springframework.stereotype.Component;
 
 import dev.devshastra.catalog.ContentStatus;
@@ -57,6 +59,7 @@ public class ContentLoader {
 
     private final YAMLMapper yaml = YAMLMapper.builder()
             .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+            .changeDefaultNullHandling(h -> h.withContentNulls(Nulls.FAIL)) // an unquoted null in a list is a mistake
             .build();
 
     private final TrackLoader trackLoader;

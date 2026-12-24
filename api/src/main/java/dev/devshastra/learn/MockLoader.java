@@ -13,6 +13,8 @@ import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.stream.Stream;
 
+import com.fasterxml.jackson.annotation.Nulls;
+
 import org.springframework.stereotype.Component;
 
 import dev.devshastra.learn.TrackBundle.TrackData;
@@ -52,6 +54,7 @@ public class MockLoader {
     }
 
     private final YAMLMapper yaml = YAMLMapper.builder().enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+            .changeDefaultNullHandling(h -> h.withContentNulls(Nulls.FAIL)) // an unquoted null in a list is a mistake
             .build();
 
     public List<Mock.Definition> load(Path root, List<TrackData> tracks, List<String> errors) {

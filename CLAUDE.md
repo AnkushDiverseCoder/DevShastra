@@ -108,6 +108,7 @@ In production web and api run in **one container** (root `Dockerfile`, `docker/s
   - quote any plain scalar containing `: `;
   - never start a value with `"` unless the whole value is quoted;
   - no `: ` inside list items.
+  - quote the word `"null"` in lists; unquoted it is an empty value and the loader rejects it.
 - **Mermaid:** diagrams render lazily, so scroll to a diagram before judging it broken. Keep LR flowcharts to about 4 boxes.
 - **Style:** short, plain sentences. Keep the text under page titles to a minimum.
 

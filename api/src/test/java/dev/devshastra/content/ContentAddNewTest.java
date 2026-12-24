@@ -1,6 +1,7 @@
 package dev.devshastra.content;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -99,6 +100,15 @@ class ContentAddNewTest {
         assertThat(importer.addNewFromFolder().added()).isEmpty();
         jdbc.sql("delete from topic where slug = 'one'").update();
         assertThat(importer.addNewFromFolder().added()).isEmpty();
+    }
+
+    @Test
+    void anUnquotedNullInAListIsRejected() throws IOException {
+        write("add-new/01-one/meta.yaml", "title: One\nsummary: A summary.\ntags: [null, strings]\n");
+        assertThatThrownBy(importer::addNewFromFolder).isInstanceOfSatisfying(ContentValidationException.class,
+                e -> assertThat(e.errors()).singleElement().asString().contains("tags"));
+        write("add-new/01-one/meta.yaml", "title: One\nsummary: A summary.\ntags: [\"null\", strings]\n");
+        assertThat(importer.addNewFromFolder().added()).contains("topic:add-new/one");
     }
 
     private static void topic(String folder, String title) throws IOException {
