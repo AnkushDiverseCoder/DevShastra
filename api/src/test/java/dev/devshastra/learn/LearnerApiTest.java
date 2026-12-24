@@ -69,16 +69,16 @@ class LearnerApiTest {
     void setUp() {
         PracticeItem mcq = json.readValue("""
                 {"id":"t-mcq","type":"mcq","prompt":"Pick b","options":["a","b"],"answer":1,"explanation":"x",
-                 "docs":"https://www.postgresql.org/docs/current/","review":"verified","tags":["select"]}""",
+                 "docs":"https://www.postgresql.org/docs/current/","tags":["select"]}""",
                 PracticeItem.class);
         PracticeItem blank = json.readValue("""
                 {"id":"t-blank","type":"fill_blank","prompt":"Use ___.","blanks":[["HAVING"]],"explanation":"x",
-                 "docs":"https://www.postgresql.org/docs/current/","review":"verified","topic":"grouping"}""",
+                 "docs":"https://www.postgresql.org/docs/current/","topic":"grouping"}""",
                 PracticeItem.class);
-        LessonData lesson = new LessonData("first", 1, "First", "s", 5, "verified", List.of(), List.of(), null,
+        LessonData lesson = new LessonData("first", 1, "First", "s", 5, List.of(), List.of(), null,
                 List.of(), "body");
         Problem doubler = new Problem("t/basic/doubler", "t", "basic", "doubler", 1, "Doubler", "s", "easy",
-                "verified", List.of(), "Print 2n.", "n", "2n", List.of(), List.of(new Problem.Example(1, "2\n", "4", "")),
+                List.of(), "Print 2n.", "n", "2n", List.of(), List.of(new Problem.Example(1, "2\n", "4", "")),
                 List.of("h1", "h2", "h3"), "a", new Problem.Complexity("O(1)", "O(1)"), 2000,
                 List.of(new TrackDtos.Doc("d", "https://docs.python.org/3/")), 3, Problem.CODE,
                 Problem.LANGUAGES.get(Problem.CODE), null, null, null);
@@ -87,7 +87,7 @@ class LearnerApiTest {
                 java.util.Map.of("python", "print(2 * int(input()))"));
         java.util.function.Function<String, PracticeItem> pick0 = itemId -> json.readValue("""
                 {"id":"%s","type":"mcq","prompt":"Pick a","options":["a","b"],"answer":0,"explanation":"x",
-                 "docs":"https://www.postgresql.org/docs/current/","review":"verified","topic":"%s"}"""
+                 "docs":"https://www.postgresql.org/docs/current/","topic":"%s"}"""
                 .formatted(itemId, itemId.startsWith("cp-1") ? "joins" : "nulls"), PracticeItem.class);
         TrackBundle.CheckpointData checkpoint = new TrackBundle.CheckpointData("Basic checkpoint", "", 10,
                 List.of(pick0.apply("cp-1"), pick0.apply("cp-2"), pick0.apply("cp-3"), pick0.apply("cp-4"),

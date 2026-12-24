@@ -34,7 +34,7 @@ public final class TrackBundle {
     public record DocData(String title, String url) {
     }
 
-    public record LessonData(String slug, int position, String title, String summary, int minutes, String review,
+    public record LessonData(String slug, int position, String title, String summary, int minutes,
             List<String> prerequisites, List<String> tags, String libraryTopic, List<DocData> docs, String bodyMdx) {
     }
 

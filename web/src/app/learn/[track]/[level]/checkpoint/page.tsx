@@ -5,9 +5,10 @@ import { Suspense } from "react";
 import { CheckpointRunner, type RenderedQuestion } from "@/components/learn/CheckpointRunner";
 import { NoticeBar } from "@/components/learn/NoticeBar";
 import { Skeleton } from "@/components/Skeleton";
+import { SourcesNote } from "@/components/SourcesNote";
 import { Breadcrumbs, PageHeader } from "@/components/ui";
 import { PLACEHOLDER } from "@/lib/api";
-import { getCheckpoint, getTrack, getTracks } from "@/lib/learn/api";
+import { getCheckpoint, getLevelSources, getTrack, getTracks } from "@/lib/learn/api";
 import { LEVELS, type CheckpointQuestion } from "@/lib/learn/types";
 import { renderMarkdown } from "@/lib/mdx";
 
@@ -73,6 +74,7 @@ async function CheckpointPageView({ params }: Pick<Props, "params">) {
       <div className="container-ds page-body">
         <NoticeBar />
         <CheckpointRunner view={cp} rendered={rendered} levelHref={`${base}/${cp.level}`} nextLevelHref={next ? `${base}/${next.level}` : null} />
+        <SourcesNote sources={await getLevelSources(cp.track, cp.level)} />
       </div>
     </>
   );

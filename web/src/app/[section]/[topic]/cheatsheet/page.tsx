@@ -5,6 +5,7 @@ import { Suspense } from "react";
 
 import { PrintButton } from "@/components/PrintButton";
 import { Skeleton } from "@/components/Skeleton";
+import { SourcesNote } from "@/components/SourcesNote";
 import { Breadcrumbs, ButtonLink, PageHeader } from "@/components/ui";
 import { getCheatsheet, getSitemap, PLACEHOLDER } from "@/lib/api";
 import { SITE } from "@/lib/labels";
@@ -80,19 +81,7 @@ async function CheatsheetView({ params }: Pick<Props, "params">) {
         </p>
       </header>
       <div className="prose-ds sheet-prose">{body}</div>
-      {sheet.docs.length > 0 ? (
-        <footer className="sheet-footer">
-          Official docs:{" "}
-          {sheet.docs.map((d, i) => (
-            <span key={d.url}>
-              {i > 0 ? " · " : ""}
-              <a href={d.url} target="_blank" rel="noopener noreferrer">
-                {d.title}
-              </a>
-            </span>
-          ))}
-        </footer>
-      ) : null}
+      <SourcesNote sources={sheet.docs} />
     </div>
     </>
   );

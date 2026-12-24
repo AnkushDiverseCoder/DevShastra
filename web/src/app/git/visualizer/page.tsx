@@ -4,6 +4,7 @@ import { Suspense } from "react";
 
 import { GitVisualizer } from "@/components/git/GitVisualizer";
 import { Skeleton } from "@/components/Skeleton";
+import { SourcesNote } from "@/components/SourcesNote";
 import { Breadcrumbs, ButtonLink, PageHeader } from "@/components/ui";
 
 export const metadata: Metadata = {
@@ -33,6 +34,12 @@ export default function GitVisualizerPage() {
         <Suspense fallback={<Skeleton />}>
           <GitVisualizer />
         </Suspense>
+        <SourcesNote
+          sources={[
+            { title: "Git reference", url: "https://git-scm.com/docs" },
+            { title: "GitHub CLI manual", url: "https://cli.github.com/manual/" },
+          ]}
+        />
       </div>
     </>
   );

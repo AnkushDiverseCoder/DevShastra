@@ -53,7 +53,7 @@ public class Entry {
 
     @Enumerated(EnumType.STRING)
     @Column(nullable = false)
-    private ContentStatus status = ContentStatus.DRAFT;
+    private ContentStatus status = ContentStatus.PUBLISHED;
 
     @Column(name = "body_mdx", nullable = false)
     private String bodyMdx = "";

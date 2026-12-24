@@ -3,10 +3,12 @@ import { notFound } from "next/navigation";
 import { Suspense } from "react";
 
 import { Skeleton } from "@/components/Skeleton";
+import { SourcesNote } from "@/components/SourcesNote";
 import { Breadcrumbs, PageHeader } from "@/components/ui";
 import { PLACEHOLDER } from "@/lib/api";
-import { getMistakesPage, getTrack, getTracks } from "@/lib/learn/api";
+import { getLevelSources, getMistakesPage, getTrack, getTracks } from "@/lib/learn/api";
 import { renderMdx } from "@/lib/mdx";
+import { linksIn } from "@/lib/sources";
 
 type Props = PageProps<"/learn/[track]/[level]/mistakes">;
 
@@ -39,6 +41,9 @@ async function MistakesView({ params }: Pick<Props, "params">) {
   const page = await getMistakesPage(track, level);
   if (!page) notFound();
   const body = await renderMdx(page.mdx);
+  // Some pages link each fact; the others rest on the docs of the level's lessons.
+  const linked = linksIn(page.mdx);
+  const sources = linked.length > 0 ? linked : await getLevelSources(page.track, page.level);
   return (
     <>
       <PageHeader
@@ -57,6 +62,7 @@ async function MistakesView({ params }: Pick<Props, "params">) {
       />
       <div className="container-ds page-body">
         <div className="prose-ds max-w-3xl">{body}</div>
+        <SourcesNote sources={sources} />
       </div>
     </>
   );

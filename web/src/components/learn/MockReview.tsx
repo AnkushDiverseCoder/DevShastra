@@ -275,7 +275,6 @@ function QuestionCard({ q, no, section }: { q: QuestionReview; no: number; secti
           Source <ExternalLink size={12} aria-hidden className="inline" />
           <span className="sr-only"> (opens in a new tab)</span>
         </a>
-        {item.review === "needs-human-review" ? <span className="text-muted"> · not yet reviewed by a person</span> : null}
       </p>
     </article>
   );

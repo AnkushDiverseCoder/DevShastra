@@ -28,8 +28,7 @@ public final class TrackDtos {
     public record TestInput(int no, String input, boolean example) {
     }
 
-    public record LessonSummary(String slug, String key, int position, String title, String summary, int minutes,
-            String review) {
+    public record LessonSummary(String slug, String key, int position, String title, String summary, int minutes) {
     }
 
     public record SetSummary(String slug, String key, int position, String title, String summary, int items,
@@ -49,7 +48,7 @@ public final class TrackDtos {
     }
 
     public record LessonDetail(String track, String trackTitle, String level, String levelLabel, String slug,
-            String key, String title, String summary, int minutes, String review, List<String> prerequisites,
+            String key, String title, String summary, int minutes, List<String> prerequisites,
             List<String> tags, String libraryTopic, List<Doc> docs, String bodyMdx, LessonSummary prev,
             LessonSummary next) {
     }

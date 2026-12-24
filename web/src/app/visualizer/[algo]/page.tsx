@@ -4,6 +4,7 @@ import { notFound } from "next/navigation";
 import { Suspense } from "react";
 
 import { Skeleton } from "@/components/Skeleton";
+import { SourcesNote } from "@/components/SourcesNote";
 import { Breadcrumbs, PageHeader, Stat, StatStrip } from "@/components/ui";
 import { Visualizer } from "@/components/visualizer/Visualizer";
 import { renderCode } from "@/lib/mdx";
@@ -62,6 +63,7 @@ async function AlgorithmView({ params }: Pick<Props, "params">) {
       </StatStrip>
       <div className="container-ds page-body">
         <Visualizer slug={algo.slug} code={code} />
+        <SourcesNote sources={algo.docs ? [algo.docs] : []} />
       </div>
     </>
   );

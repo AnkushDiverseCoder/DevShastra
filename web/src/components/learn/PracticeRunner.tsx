@@ -214,7 +214,6 @@ export function ItemCard({
     >
       <p className="practice-type" tabIndex={-1} ref={headingRef}>
         {TYPE_LABEL[item.type]}
-        {item.review === "needs-human-review" ? <span className="review-badge ml-2 normal-case">Needs review</span> : null}
       </p>
 
       {item.type === "fill_blank" ? (

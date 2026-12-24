@@ -75,7 +75,7 @@ function Editor({ topic, onSaved }: { topic: AdminTopic; onSaved: (t: AdminTopic
       });
       onSaved(saved);
       setDraft(toDraft(saved));
-      toast("ok", saved.status === "PUBLISHED" ? "Saved. Live on the site now." : "Saved (draft).");
+      toast("ok", saved.status === "PUBLISHED" ? "Saved. Live on the site now." : "Saved. The page is hidden.");
     } catch (e) {
       setError(e);
     } finally {
@@ -111,7 +111,7 @@ function Editor({ topic, onSaved }: { topic: AdminTopic; onSaved: (t: AdminTopic
     try {
       const saved = await api<AdminTopic>(`/topics/${topic.id}/status`, { json: { status } });
       onSaved(saved);
-      toast("ok", status === "PUBLISHED" ? "Published. Live on the site now." : "Moved back to draft.");
+      toast("ok", status === "PUBLISHED" ? "Live on the site now." : "Hidden from the site.");
     } catch (e) {
       setError(e);
     }
@@ -149,11 +149,11 @@ function Editor({ topic, onSaved }: { topic: AdminTopic; onSaved: (t: AdminTopic
         <div className="flex flex-wrap gap-2">
           {topic.status === "DRAFT" ? (
             <button type="button" className="btn-secondary" onClick={() => setStatus("PUBLISHED")}>
-              Publish
+              Show on the site
             </button>
           ) : (
             <button type="button" className="btn-secondary" onClick={() => setStatus("DRAFT")}>
-              Unpublish
+              Hide
             </button>
           )}
           <button type="button" className="btn-primary" onClick={save} disabled={!dirty || busy}>
@@ -165,7 +165,7 @@ function Editor({ topic, onSaved }: { topic: AdminTopic; onSaved: (t: AdminTopic
       <ErrorBox error={error} />
       {topic.issues.length > 0 && !error ? (
         <div className="callout callout-info text-sm">
-          <div className="callout-title">Before it can be published</div>
+          <div className="callout-title">Still missing</div>
           <ul className="list-disc pl-5">
             {topic.issues.map((i) => (
               <li key={i}>{i}</li>
@@ -266,7 +266,7 @@ function Editor({ topic, onSaved }: { topic: AdminTopic; onSaved: (t: AdminTopic
             <button type="button" className="btn-danger" onClick={remove}>
               <Trash2 size={14} aria-hidden /> Delete topic
             </button>
-            <span className="ml-3 text-xs text-muted">Unpublish first. Deletes its questions too.</span>
+            <span className="ml-3 text-xs text-muted">Hide it first. Deletes its questions too.</span>
           </div>
         </div>
       ) : null}

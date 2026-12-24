@@ -78,6 +78,7 @@ public class ContentLoader {
             throw new ContentValidationException(errors);
         }
 
+        List<String> incomplete = new ArrayList<>(); // QualityRules: reported, never a reason to refuse an import
         List<SectionData> sections = new ArrayList<>();
         Set<String> sectionSlugs = new HashSet<>();
         for (SectionFile s : sectionFiles) {
@@ -97,14 +98,14 @@ public class ContentLoader {
             if (blank(s.title())) {
                 errors.add(where + ": title is required");
             }
-            List<TopicData> topics = loadTopics(root.resolve(s.slug()), s.slug(), errors);
+            List<TopicData> topics = loadTopics(root.resolve(s.slug()), s.slug(), errors, incomplete);
             sections.add(new SectionData(s.slug(), nz(s.title()), nz(s.tagline()),
                     blank(s.icon()) ? "book" : s.icon(), topics));
         }
 
         checkUnlistedFolders(root, sectionSlugs, errors);
-        List<ProjectData> projects = loadProjects(root.resolve("projects"), errors);
-        List<EntryData> entries = loadEntries(root.resolve("library"), errors);
+        List<ProjectData> projects = loadProjects(root.resolve("projects"), errors, incomplete);
+        List<EntryData> entries = loadEntries(root.resolve("library"), errors, incomplete);
         checkReferences(sections, projects, entries, errors);
         Set<String> topicKeys = new HashSet<>();
         sections.forEach(s -> s.topics().forEach(t -> topicKeys.add(s.slug() + "/" + t.slug())));
@@ -116,10 +117,11 @@ public class ContentLoader {
         if (!errors.isEmpty()) {
             throw new ContentValidationException(errors);
         }
-        return new ContentBundle(sections, projects, entries, tracks);
+        return new ContentBundle(sections, projects, entries, tracks, List.copyOf(incomplete));
     }
 
-    private List<TopicData> loadTopics(Path sectionDir, String sectionSlug, List<String> errors) {
+    private List<TopicData> loadTopics(Path sectionDir, String sectionSlug, List<String> errors,
+            List<String> incomplete) {
         if (!Files.isDirectory(sectionDir)) {
             return List.of();
         }
@@ -139,7 +141,7 @@ public class ContentLoader {
                 errors.add(where + ": duplicate topic slug '" + slug + "'");
                 continue;
             }
-            TopicData topic = loadTopic(dir, where, slug, position, errors);
+            TopicData topic = loadTopic(dir, where, slug, position, errors, incomplete);
             if (topic != null) {
                 topics.add(topic);
             }
@@ -147,7 +149,8 @@ public class ContentLoader {
         return topics;
     }
 
-    private TopicData loadTopic(Path dir, String where, String slug, int position, List<String> errors) {
+    private TopicData loadTopic(Path dir, String where, String slug, int position, List<String> errors,
+            List<String> incomplete) {
         int before = errors.size();
         TopicMetaFile meta = readYaml(dir.resolve("meta.yaml"), new TypeReference<>() { }, errors);
         if (meta == null) {
@@ -159,7 +162,7 @@ public class ContentLoader {
         if (blank(meta.summary())) {
             errors.add(where + "/meta.yaml: summary is required");
         }
-        ContentStatus status = parseEnum(ContentStatus.class, meta.status() == null ? "draft" : meta.status(),
+        ContentStatus status = parseEnum(ContentStatus.class, meta.status() == null ? "published" : meta.status(),
                 where + "/meta.yaml: status", errors);
 
         List<DocData> docs = new ArrayList<>();
@@ -199,7 +202,7 @@ public class ContentLoader {
                     questions.stream().filter(q -> q.level() == Level.ADVANCED).count());
             List<DocLink> links = docs.stream().map(d -> new DocLink(d.title(), d.url())).toList();
             for (String issue : QualityRules.checkTopic(lesson, cheatsheet, links, counts)) {
-                errors.add(where + ": published topic breaks a rule: " + issue);
+                incomplete.add(where + ": " + issue);
             }
         }
 
@@ -243,7 +246,8 @@ public class ContentLoader {
                 list(q.mistakes()), nz(q.docs()).strip(), list(q.tags()));
     }
 
-    private List<ProjectData> loadProjects(Path projectsDir, List<String> errors) {
+    private List<ProjectData> loadProjects(Path projectsDir, List<String> errors,
+            List<String> incomplete) {
         if (!Files.isDirectory(projectsDir)) {
             return List.of();
         }
@@ -265,14 +269,14 @@ public class ContentLoader {
             ProjectKind kind = parseEnum(ProjectKind.class, p.kind() == null ? "project" : p.kind(),
                     where + ": kind", errors);
             Level level = parseEnum(Level.class, p.level() == null ? "hard" : p.level(), where + ": level", errors);
-            ContentStatus status = parseEnum(ContentStatus.class, p.status() == null ? "draft" : p.status(),
+            ContentStatus status = parseEnum(ContentStatus.class, p.status() == null ? "published" : p.status(),
                     where + ": status", errors);
             String readme = readText(dir.resolve("README.mdx"), true, where, errors);
             Path code = dir.resolve("code");
             byte[] zip = Files.isDirectory(code) ? ProjectZips.fromDirectory(code, slug) : null;
             if (status == ContentStatus.PUBLISHED) {
                 for (String issue : QualityRules.checkProject(p.summary(), readme, zip != null, list(p.tags()))) {
-                    errors.add(where + ": published project breaks a rule: " + issue);
+                    incomplete.add(where + ": " + issue);
                 }
             }
             projects.add(new ProjectData(slug, nz(p.title()), nz(p.summary()), kind, level, status, p.section(),
@@ -281,7 +285,8 @@ public class ContentLoader {
         return projects;
     }
 
-    private List<EntryData> loadEntries(Path libraryDir, List<String> errors) {
+    private List<EntryData> loadEntries(Path libraryDir, List<String> errors,
+            List<String> incomplete) {
         if (!Files.isDirectory(libraryDir)) {
             return List.of();
         }
@@ -309,7 +314,7 @@ public class ContentLoader {
                 if (blank(e.title())) {
                     errors.add(where + "/entry.yaml: title is required");
                 }
-                ContentStatus status = parseEnum(ContentStatus.class, e.status() == null ? "draft" : e.status(),
+                ContentStatus status = parseEnum(ContentStatus.class, e.status() == null ? "published" : e.status(),
                         where + ": status", errors);
                 List<DocData> docs = new ArrayList<>();
                 for (DocFile d : list(e.docs())) {
@@ -328,7 +333,7 @@ public class ContentLoader {
                 if (status == ContentStatus.PUBLISHED && errors.size() == before) {
                     List<DocLink> links = docs.stream().map(d -> new DocLink(d.title(), d.url())).toList();
                     for (String issue : QualityRules.checkEntry(kind, e.summary(), body, links)) {
-                        errors.add(where + ": published entry breaks a rule: " + issue);
+                        incomplete.add(where + ": " + issue);
                     }
                 }
                 entries.add(new EntryData(kind, slug, nz(e.title()), nz(e.summary()), blankToNull(e.section()),

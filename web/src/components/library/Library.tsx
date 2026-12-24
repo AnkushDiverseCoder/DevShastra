@@ -7,6 +7,7 @@ import { Suspense } from "react";
 import { PrintButton } from "@/components/PrintButton";
 import { SectionIcon } from "@/components/SectionIcon";
 import { Skeleton } from "@/components/Skeleton";
+import { SourcesNote } from "@/components/SourcesNote";
 import { Breadcrumbs, EmptyState, PageHeader, Stat, StatStrip, UnderlineTabs } from "@/components/ui";
 import { getEntry, getLibrary, getLibraryKinds, getSitemap, PLACEHOLDER } from "@/lib/api";
 import { LIBRARIES } from "@/lib/labels";
@@ -74,10 +75,9 @@ export async function LibraryListPage({ kind }: { kind: EntryKind }) {
 export function EntryCard({ entry, showKind = false }: { entry: EntrySummary; showKind?: boolean }) {
   return (
     <Link href={`/${entry.kind}/${entry.slug}`} className="project-card shine h-full" prefetch>
-      {showKind || entry.status === "DRAFT" ? (
+      {showKind ? (
         <span className="flex flex-wrap items-center gap-2">
-          {showKind ? <span className="badge badge-type">{LIBRARIES[entry.kind].label}</span> : null}
-          {entry.status === "DRAFT" ? <span className="badge badge-draft">Draft</span> : null}
+          <span className="badge badge-type">{LIBRARIES[entry.kind].label}</span>
         </span>
       ) : null}
       <span className="project-title">{entry.title}</span>
@@ -156,7 +156,6 @@ async function EntryView({ kind, params }: { kind: EntryKind; params: SlugParams
           />
         }
         title={entry.title}
-        badge={entry.status === "DRAFT" ? <span className="badge badge-draft">Draft</span> : undefined}
         lead={firstSentence(entry.summary)}
         actions={
           <div className="flex items-center gap-2 no-print">
@@ -170,7 +169,7 @@ async function EntryView({ kind, params }: { kind: EntryKind; params: SlugParams
 
       <StatStrip label="Entry details">
         <Stat label="Type" value={meta.label} foot="fixed format for every entry" />
-        <Stat label="Official docs" value={entry.docs.length} foot="linked on the right" />
+        <Stat label="Official docs" value={entry.docs.length} foot="linked at the end" />
         {entry.relatedTopics.length > 0 ? (
           <Stat label="Related topics" value={entry.relatedTopics.length} foot="read these for the full picture" />
         ) : null}
@@ -190,9 +189,10 @@ async function EntryView({ kind, params }: { kind: EntryKind; params: SlugParams
             </div>
           ) : null}
           <div className="prose-ds">{body}</div>
+          <SourcesNote sources={entry.docs} />
         </article>
         <aside className="topic-aside no-print" aria-label="Entry tools">
-          <div className="aside-block">
+          <div className="aside-block aside-docs">
             <h2 className="aside-title">Official docs</h2>
             {entry.docs.map((d) => (
               <a key={d.url} href={d.url} target="_blank" rel="noopener noreferrer" className="aside-link">

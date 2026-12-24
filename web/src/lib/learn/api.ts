@@ -2,6 +2,8 @@ import "server-only";
 
 import { cacheLife, cacheTag } from "next/cache";
 
+import { type Source, uniqueSources } from "@/lib/sources";
+
 import type { MockSummary, MockView, SpeedTarget } from "./mocks";
 import type { Target } from "./stats";
 import type { CheckpointView, IndexEntry, LessonDetail, MistakesPage, PracticeSetDetail, Problem, TrackDetail, TrackSummary } from "./types";
@@ -50,6 +52,14 @@ export async function getLesson(track: string, level: string, slug: string) {
   cacheLife("max");
   cacheTag("content", "learn");
   return get<LessonDetail>(`/api/tracks/${e(track)}/${e(level)}/lessons/${e(slug)}`);
+}
+
+/** Every docs link of a level's lessons. */
+export async function getLevelSources(track: string, level: string): Promise<Source[]> {
+  const detail = await getTrack(track);
+  const lessons = detail?.levels.find((l) => l.level === level)?.lessons ?? [];
+  const pages = await Promise.all(lessons.map((l) => getLesson(track, level, l.slug)));
+  return uniqueSources(pages.flatMap((p) => p?.docs ?? []));
 }
 
 export async function getPracticeSet(track: string, level: string, slug: string) {

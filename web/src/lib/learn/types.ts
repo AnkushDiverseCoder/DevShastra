@@ -2,7 +2,6 @@
 
 export type LevelId = "basic" | "intermediate" | "advanced" | "interview";
 export const LEVELS: LevelId[] = ["basic", "intermediate", "advanced", "interview"];
-export type Review = "verified" | "needs-human-review";
 
 export type LevelSummary = {
   level: LevelId;
@@ -26,7 +25,7 @@ export type TrackSummary = {
   levels: LevelSummary[];
 };
 
-export type LessonSummary = { slug: string; key: string; position: number; title: string; summary: string; minutes: number; review: Review };
+export type LessonSummary = { slug: string; key: string; position: number; title: string; summary: string; minutes: number };
 export type SetSummary = {
   slug: string;
   key: string;
@@ -71,7 +70,6 @@ export type LessonDetail = {
   title: string;
   summary: string;
   minutes: number;
-  review: Review;
   prerequisites: string[];
   tags: string[];
   libraryTopic: string | null;
@@ -99,7 +97,6 @@ export type PracticeItem = {
   back?: string;
   explanation?: string;
   docs: string;
-  review: Review;
   tags?: string[];
   topic?: string;
   /** An IAM scenario (request and policies); the item's code shows it as JSON. */
@@ -132,7 +129,6 @@ export type Problem = {
   title: string;
   summary: string;
   difficulty: Difficulty;
-  review: Review;
   tags: string[];
   statement: string;
   inputFormat: string;

@@ -32,7 +32,7 @@ const NAV = [
   { href: "/admin/sections", label: "Sections & topics", icon: Layers },
   { href: "/admin/library", label: "Library", icon: Library },
   { href: "/admin/projects", label: "Projects & templates", icon: Package },
-  { href: "/admin/tracks", label: "Tracks & review", icon: GraduationCap },
+  { href: "/admin/tracks", label: "Tracks", icon: GraduationCap },
   { href: "/admin/content", label: "Import / export", icon: Wrench },
   { href: "/admin/passkeys", label: "Passkeys", icon: KeyRound },
 ];

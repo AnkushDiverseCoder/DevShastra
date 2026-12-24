@@ -6,11 +6,13 @@ import { LevelGate } from "@/components/learn/LevelGate";
 import { NoticeBar } from "@/components/learn/NoticeBar";
 import { PracticeRunner, type RenderedItem } from "@/components/learn/PracticeRunner";
 import { Skeleton } from "@/components/Skeleton";
+import { SourcesNote } from "@/components/SourcesNote";
 import { Breadcrumbs, PageHeader } from "@/components/ui";
 import { PLACEHOLDER } from "@/lib/api";
-import { getPracticeSet, getTrack, getTracks } from "@/lib/learn/api";
+import { getLevelSources, getPracticeSet, getTrack, getTracks } from "@/lib/learn/api";
 import type { PracticeItem } from "@/lib/learn/types";
 import { renderMarkdown } from "@/lib/mdx";
+import { itemSources } from "@/lib/sources";
 
 type Props = PageProps<"/learn/[track]/[level]/practice/[set]">;
 
@@ -60,6 +62,7 @@ async function PracticeView({ params }: Pick<Props, "params">) {
   const rendered: Record<string, RenderedItem> = {};
   for (const item of set.items) rendered[item.id] = await renderItem(item);
   const base = `/learn/${set.track}/${set.level}`;
+  const sources = itemSources(set.items.map((i) => i.docs), await getLevelSources(set.track, set.level));
 
   return (
     <>
@@ -82,6 +85,7 @@ async function PracticeView({ params }: Pick<Props, "params">) {
         <LevelGate track={set.track} level={set.level} checkpointLevels={checkpointLevels}>
           <PracticeRunner items={set.items} rendered={rendered} backHref={base} />
         </LevelGate>
+        <SourcesNote sources={sources} />
       </div>
     </>
   );

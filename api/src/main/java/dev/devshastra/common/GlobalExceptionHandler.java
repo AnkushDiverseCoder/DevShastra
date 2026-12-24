@@ -22,7 +22,6 @@ import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExcep
 import dev.devshastra.common.ApiExceptions.BadRequest;
 import dev.devshastra.common.ApiExceptions.Conflict;
 import dev.devshastra.common.ApiExceptions.NotFound;
-import dev.devshastra.common.ApiExceptions.QualityRuleViolation;
 import dev.devshastra.common.ApiExceptions.TooManyRequests;
 import dev.devshastra.content.ContentValidationException;
 
@@ -55,13 +54,6 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
     @ExceptionHandler(TooManyRequests.class)
     ProblemDetail tooMany(TooManyRequests ex) {
         return problem(HttpStatus.TOO_MANY_REQUESTS, "Too many requests", ex.getMessage());
-    }
-
-    @ExceptionHandler(QualityRuleViolation.class)
-    ProblemDetail quality(QualityRuleViolation ex) {
-        ProblemDetail pd = problem(HttpStatus.UNPROCESSABLE_CONTENT, "Quality rules not met", ex.getMessage());
-        pd.setProperty("issues", ex.issues());
-        return pd;
     }
 
     @ExceptionHandler(ContentValidationException.class)

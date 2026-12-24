@@ -250,25 +250,12 @@ export type TrackLevelSummary = {
   level: string;
   title: string;
   lessons: number;
-  lessonsToReview: number;
   items: number;
-  itemsToReview: number;
   problems: number;
-  problemsToReview: number;
   checkpointItems: number;
-  checkpointToReview: number;
 };
 
 export type TrackSummary = { slug: string; title: string; levels: TrackLevelSummary[] };
-
-export type ReviewEntry = {
-  kind: "lesson" | "item" | "checkpoint" | "problem";
-  level: string;
-  key: string;
-  text: string;
-  docs: string;
-  href: string;
-};
 
 export type ValidationReport = {
   ok: boolean;

@@ -11,7 +11,6 @@ export function ProjectGrid({ projects }: { projects: ProjectSummary[] }) {
             <Link href={`/projects/${p.slug}`} className="project-card shine h-full" prefetch>
               <span className="flex flex-wrap items-center gap-2">
                 <span className={`badge badge-${p.level.toLowerCase()}`}>{p.level.toLowerCase()}</span>
-                {p.status === "DRAFT" ? <span className="badge badge-draft">Draft</span> : null}
               </span>
               <span className="project-title">{p.title}</span>
               <span className="text-sm text-muted">{p.summary}</span>

@@ -36,7 +36,7 @@ export default function AdminProjects() {
           version: null,
         },
       });
-      toast("ok", "Project created as a draft");
+      toast("ok", "Project created. Live on the site now.");
       router.push(`/admin/projects/${p.id}`);
     } catch (err) {
       setCreateError(err);
@@ -54,7 +54,7 @@ export default function AdminProjects() {
 
       {creating ? (
         <form onSubmit={create} className="panel admin-grid">
-          <h2 className="wide text-lg font-bold">New project (starts as a draft)</h2>
+          <h2 className="wide text-lg font-bold">New project (live as soon as you create it)</h2>
           <Field label="Title">
             <input name="title" className="input" required maxLength={200} />
           </Field>
@@ -96,7 +96,7 @@ export default function AdminProjects() {
                   <th>Project</th>
                   <th>Status</th>
                   <th>Code</th>
-                  <th>Quality</th>
+                  <th>Still missing</th>
                 </tr>
               </thead>
               <tbody>

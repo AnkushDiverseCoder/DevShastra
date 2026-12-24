@@ -1,7 +1,5 @@
 package dev.devshastra.common;
 
-import java.util.List;
-
 /** Exceptions that map to clear HTTP problems in {@link GlobalExceptionHandler}. */
 public final class ApiExceptions {
 
@@ -19,20 +17,6 @@ public final class ApiExceptions {
     public static class Conflict extends RuntimeException {
         public Conflict(String message) {
             super(message);
-        }
-    }
-
-    /** 422: the content breaks a quality rule. Carries every problem found, not just the first. */
-    public static class QualityRuleViolation extends RuntimeException {
-        private final List<String> issues;
-
-        public QualityRuleViolation(String message, List<String> issues) {
-            super(message);
-            this.issues = List.copyOf(issues);
-        }
-
-        public List<String> issues() {
-            return issues;
         }
     }
 

@@ -11,12 +11,12 @@ Run a production build (`cd web && npm run build`, then the standalone server): 
 5. Click the breadcrumb back to the level: navigation still works.
 6. Open `/git`, which was never opened: the **You're offline** page lists the saved pages.
 
-## Admin: tracks and review
+## Admin: tracks
 
-1. Sign in at `/admin`, open **Tracks & review**.
+1. Sign in at `/admin`, open **Tracks**.
 2. **Validate the folder** reports the counts (15 tracks, about 1,000 practice items) or lists every problem.
 3. **Reload tracks and mocks** reloads `content/` without restarting the API.
-4. The table shows, per track and level, how many items still need review. **Review queue** on Cloud Training lists each one with *Open on the site* and *Source* links; filter by level.
+4. The table shows how many lessons, questions and problems each track has per level.
 
 ## Export
 

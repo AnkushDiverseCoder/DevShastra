@@ -65,7 +65,7 @@ export default async function MapPage() {
       ) : null}
       <div className="container-ds page-body">
       {nodes.length === 0 ? (
-        <EmptyState icon={<GitFork size={26} className="text-[var(--primary)]" aria-hidden />} title="The map fills in as topics are published" />
+        <EmptyState icon={<GitFork size={26} className="text-[var(--primary)]" aria-hidden />} title="The map fills in as topics are added" />
       ) : (
         <>
           {edges.length > 0 ? (

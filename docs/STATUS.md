@@ -10,8 +10,8 @@ Counted from `content/` on 14 Dec 2026. Rerun the counts before trusting this pa
 - **Problems** = coding, SQL or REST assignments with hidden tests and reference solutions.
 
 **Two things apply to everything below**
-1. **Nothing is reviewed yet.** Every practice item, checkpoint item, problem and mock item is `review: needs-human-review` (0 marked `verified`). Admin → Tracks & review lists them with their source links.
-2. **The library is all drafts.** The 5 Java Core topics, the 4 library entries and the 4 projects are `status: draft`. The live site runs with `SHOW_DRAFTS=false`, so visitors don't see them until each one is published in the admin console.
+1. **Everything is live.** There are no drafts, no review flags and no approval step (since 24 Dec 2026). Every content page ends with an AI-assisted note and its source links.
+2. **No person has checked the content yet.** It was written with AI from the linked official sources; code, SQL and reference solutions were run.
 
 ## Summary
 
@@ -20,13 +20,13 @@ Counted from `content/` on 14 Dec 2026. Rerun the counts before trusting this pa
 | Library sections (12) | — | Java Core: 5 of 29 planned topics | the other 11 sections |
 | Portal tracks (16) | Cloud, Linux, English, Database (all 4 levels) | Aptitude, DSA, Backend | Foundations, OOP & LLD, Languages, Frontend, Tools & Ops, CS Fundamentals, System Design, Banking pack, Interview skills |
 | Mock tests | 2 mocks | — | — |
-| Library extras | — | 1 entry each in breakdowns, compare, errors, internals; 4 projects (all drafts) | — |
+| Library extras | — | 1 entry each in breakdowns, compare, errors, internals; 4 projects | — |
 
 ## Library (reading section)
 
 | Section | Status | Topics |
 |---|---|---|
-| Java Core | **5 of 29 done (drafts)** | each has lesson, cheat sheet and 50 questions (15 medium / 20 hard / 15 advanced) |
+| Java Core | **5 of 29 done** | each has lesson, cheat sheet and 50 questions (15 medium / 20 hard / 15 advanced) |
 | Full-Stack Java | not started (18 planned) | — |
 | OOP: The 4 Pillars | not started | — |
 | DSA in Java | not started | — |
@@ -42,7 +42,7 @@ Counted from `content/` on 14 Dec 2026. Rerun the counts before trusting this pa
 Java Core topics done: 1 How Java runs · 2 JVM memory · 3 Garbage collection · 4 Data types · 5 Strings.
 Next: 6 Operators, control flow, switch and pattern matching.
 
-Library extras (drafts): breakdown *URL shortener*, compare *ArrayList vs LinkedList*, error *LazyInitializationException*, internals *HashMap under the hood*. Projects (drafts): Concurrent LRU Cache, and three starters (Next.js + Express, Next.js full-stack, Spring Boot + PostgreSQL + Next.js).
+Library extras: breakdown *URL shortener*, compare *ArrayList vs LinkedList*, error *LazyInitializationException*, internals *HashMap under the hood*. Projects: Concurrent LRU Cache, and three starters (Next.js + Express, Next.js full-stack, Spring Boot + PostgreSQL + Next.js).
 
 ## Portal tracks (`/learn`)
 

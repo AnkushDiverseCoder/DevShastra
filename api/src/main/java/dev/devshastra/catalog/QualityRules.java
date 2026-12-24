@@ -5,8 +5,9 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * The site's motto in code: quality over quantity. A topic or project can be published only
- * when every rule here passes. Drafts may break the rules while they are being written.
+ * The site's motto in code: quality over quantity. What a finished topic, project or library entry
+ * contains. The rules never block a page from going live: the admin console lists what is missing,
+ * and content validation fails when the content/ folder breaks one.
  */
 public final class QualityRules {
 

@@ -65,14 +65,14 @@ class MockApiTest {
     private PracticeItem mcq(String id, int answer, String topic) {
         return json.readValue("""
                 {"id":"%s","type":"mcq","prompt":"Pick","options":["a","b","c","d"],"answer":%d,"explanation":"why",
-                 "docs":"https://www.postgresql.org/docs/current/","review":"verified","topic":"%s"}"""
+                 "docs":"https://www.postgresql.org/docs/current/","topic":"%s"}"""
                 .formatted(id, answer, topic), PracticeItem.class);
     }
 
     @BeforeEach
     void setUp() {
         Problem doubler = new Problem("mt/basic/doubler", "mt", "basic", "doubler", 1, "Doubler", "s", "easy",
-                "verified", List.of(), "Print 2n.", "n", "2n", List.of(), List.of(new Problem.Example(1, "2\n", "4", "")),
+                List.of(), "Print 2n.", "n", "2n", List.of(), List.of(new Problem.Example(1, "2\n", "4", "")),
                 List.of("h1", "h2", "h3"), "a", new Problem.Complexity("O(1)", "O(1)"), 2000,
                 List.of(new TrackDtos.Doc("d", "https://docs.python.org/3/")), 2, Problem.CODE,
                 Problem.LANGUAGES.get(Problem.CODE), null, null, null);

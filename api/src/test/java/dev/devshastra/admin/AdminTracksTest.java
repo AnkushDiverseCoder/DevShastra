@@ -24,7 +24,7 @@ import dev.devshastra.learn.TrackStore;
 import dev.devshastra.security.TokenIssuer;
 import tools.jackson.databind.json.JsonMapper;
 
-/** Admin track views: counts, the review queue, the dry-run validator; all need an admin token. */
+/** Admin track views: counts and the dry-run validator; all need an admin token. */
 @SpringBootTest(properties = {
         "spring.datasource.url=${TEST_DB_URL:jdbc:postgresql://localhost:5432/devshastra_test}",
         "devshastra.content.seed-if-empty=false",
@@ -47,11 +47,11 @@ class AdminTracksTest {
 
     private String bearer;
 
-    private PracticeItem mcq(String id, String review) {
+    private PracticeItem mcq(String id) {
         return json.readValue("""
                 {"id":"%s","type":"mcq","prompt":"Pick   one\\nplease","options":["a","b"],"answer":0,
-                 "explanation":"why","docs":"https://www.postgresql.org/docs/current/","review":"%s","topic":"t"}"""
-                .formatted(id, review), PracticeItem.class);
+                 "explanation":"why","docs":"https://www.postgresql.org/docs/current/","topic":"t"}"""
+                .formatted(id), PracticeItem.class);
     }
 
     @BeforeEach
@@ -59,7 +59,7 @@ class AdminTracksTest {
         List<LevelData> levels = List.of(
                 new LevelData(Level.BASIC, "Basic", "s", List.of(), "", List.of(),
                         List.of(new SetData("set-a", 1, "Set A", "",
-                                List.of(mcq("at-1", "verified"), mcq("at-2", "needs-human-review")))),
+                                List.of(mcq("at-1"), mcq("at-2")))),
                         List.of(), null),
                 new LevelData(Level.INTERMEDIATE, "Intermediate", "s", List.of(), "", List.of(), List.of(), List.of(), null),
                 new LevelData(Level.ADVANCED, "Advanced", "s", List.of(), "", List.of(), List.of(), List.of(), null),
@@ -76,23 +76,12 @@ class AdminTracksTest {
     }
 
     @Test
-    void countsAndListsItemsToReview() throws Exception {
+    void countsItemsPerLevel() throws Exception {
         mvc.perform(get("/api/admin/tracks").header("Authorization", bearer)).andExpect(status().isOk())
                 .andExpect(jsonPath("$[0].slug").value("at"))
                 .andExpect(jsonPath("$[0].levels[0].level").value("basic"))
                 .andExpect(jsonPath("$[0].levels[0].items").value(2))
-                .andExpect(jsonPath("$[0].levels[0].itemsToReview").value(1))
                 .andExpect(jsonPath("$[0].levels.length()").value(4));
-        mvc.perform(get("/api/admin/tracks/at/review").header("Authorization", bearer)).andExpect(status().isOk())
-                .andExpect(jsonPath("$.length()").value(1))
-                .andExpect(jsonPath("$[0].kind").value("item"))
-                .andExpect(jsonPath("$[0].key").value("at-2"))
-                .andExpect(jsonPath("$[0].text").value("Pick one please"))
-                .andExpect(jsonPath("$[0].href").value("/learn/at/basic/practice/set-a"));
-        mvc.perform(get("/api/admin/tracks/at/review?level=intermediate").header("Authorization", bearer))
-                .andExpect(jsonPath("$.length()").value(0));
-        mvc.perform(get("/api/admin/tracks/nope/review").header("Authorization", bearer))
-                .andExpect(status().isNotFound());
     }
 
     @Test

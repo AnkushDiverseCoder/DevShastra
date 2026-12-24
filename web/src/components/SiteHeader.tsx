@@ -80,7 +80,7 @@ export function SiteFooter() {
           <a href="https://creativecommons.org/licenses/by-sa/4.0/" className="footer-link" rel="license">
             CC BY-SA 4.0
           </a>
-          . Progress stays in your browser.
+          . Content is AI-assisted, with its sources linked. Progress stays in your browser.
         </p>
       </div>
     </footer>

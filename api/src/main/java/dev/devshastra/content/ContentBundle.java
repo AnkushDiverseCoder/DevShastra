@@ -9,9 +9,12 @@ import dev.devshastra.catalog.Level;
 import dev.devshastra.catalog.QuestionType;
 import dev.devshastra.learn.TrackBundle.TrackData;
 
-/** Content parsed and validated from the content folder, ready to store. */
+/**
+ * Content parsed and validated from the content folder, ready to store. {@code incomplete} lists what live
+ * library pages still miss ({@link dev.devshastra.catalog.QualityRules}); it does not stop an import.
+ */
 public record ContentBundle(List<SectionData> sections, List<ProjectData> projects, List<EntryData> entries,
-        List<TrackData> tracks) {
+        List<TrackData> tracks, List<String> incomplete) {
 
     public record SectionData(String slug, String title, String tagline, String icon, List<TopicData> topics) {
     }

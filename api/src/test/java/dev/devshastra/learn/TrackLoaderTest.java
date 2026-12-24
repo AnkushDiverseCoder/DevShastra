@@ -36,7 +36,6 @@ class TrackLoaderTest {
             title: First lesson
             summary: The first one.
             estimated_minutes: 10
-            review: needs-human-review
             docs:
               - title: PostgreSQL SELECT
                 url: https://www.postgresql.org/docs/current/sql-select.html
@@ -55,7 +54,6 @@ class TrackLoaderTest {
                 answer: 1
                 explanation: Because.
                 docs: https://www.postgresql.org/docs/current/sql-select.html
-                review: needs-human-review
             """;
 
     private void write(String path, String text) throws IOException {
@@ -75,7 +73,6 @@ class TrackLoaderTest {
             title: Doubler
             summary: Print twice the number.
             difficulty: easy
-            review: needs-human-review
             statement: Read n and print 2n.
             input_format: One integer n.
             output_format: One integer.
@@ -207,7 +204,6 @@ class TrackLoaderTest {
                     back: B.
                     explanation: Because.
                     docs: https://www.postgresql.org/docs/current/sql-select.html
-                    review: needs-human-review
                 """.formatted(id, type);
     }
 
@@ -224,7 +220,6 @@ class TrackLoaderTest {
                     answer: 1
                     explanation: Nothing allows it.
                     docs: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html
-                    review: needs-human-review
                     iam:
                       request:
                         principal: "arn:aws:iam::111122223333:user/asha"
@@ -238,7 +233,6 @@ class TrackLoaderTest {
                     answer: 0
                     explanation: Wrong on purpose.
                     docs: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html
-                    review: needs-human-review
                     iam:
                       request:
                         principal: "arn:aws:iam::111122223333:user/asha"
@@ -363,8 +357,7 @@ class TrackLoaderTest {
     @Test
     void reportsMissingPrerequisiteAndBadItems() throws IOException {
         validTrack();
-        write("tracks/db/basic/lessons/02-second.mdx", LESSON.replace("review: needs-human-review",
-                "review: needs-human-review\nprerequisites: [db/basic/nope]"));
+        write("tracks/db/basic/lessons/02-second.mdx", LESSON.replaceFirst("---\n", "---\nprerequisites: [db/basic/nope]\n"));
         write("tracks/db/basic/practice/02-bad.yaml", """
                 title: Bad
                 items:
@@ -375,14 +368,12 @@ class TrackLoaderTest {
                     answer: 5
                     explanation: x
                     docs: https://www.postgresql.org/docs/current/
-                    review: verified
                   - id: q-blank
                     type: fill_blank
                     prompt: No blanks here.
                     blanks: [[x]]
                     explanation: x
                     docs: http://insecure.example
-                    review: maybe
                 """);
         List<String> errors = new ArrayList<>();
         loader.load(root, Set.of(), errors);
@@ -391,8 +382,7 @@ class TrackLoaderTest {
                 .contains("item id is already used")
                 .contains("answer must be the 0-based index")
                 .contains("fill_blank prompt needs at least one ___")
-                .contains("docs must be an https link")
-                .contains("review must be");
+                .contains("docs must be an https link");
     }
 
     @Test

@@ -1,9 +1,9 @@
 "use client";
 
-import { CheckCircle2, ExternalLink, RefreshCw, ShieldCheck, TriangleAlert } from "lucide-react";
+import { CheckCircle2, RefreshCw, ShieldCheck, TriangleAlert } from "lucide-react";
 import { useState } from "react";
 
-import { api, type ReviewEntry, type TrackSummary, type TrackSyncResult, type ValidationReport } from "../_lib/client";
+import { api, type TrackSummary, type TrackSyncResult, type ValidationReport } from "../_lib/client";
 import { ErrorBox, Loading, useLoad, useToast } from "../_lib/ui";
 
 const LEVEL_NAMES: Record<string, string> = {
@@ -12,17 +12,6 @@ const LEVEL_NAMES: Record<string, string> = {
   advanced: "Advanced",
   interview: "Interview-ready",
 };
-
-const KIND_NAMES: Record<ReviewEntry["kind"], string> = {
-  lesson: "Lesson",
-  item: "Practice",
-  checkpoint: "Checkpoint",
-  problem: "Problem",
-};
-
-function toReview(l: TrackSummary["levels"][number]) {
-  return l.lessonsToReview + l.itemsToReview + l.problemsToReview + l.checkpointToReview;
-}
 
 function total(l: TrackSummary["levels"][number]) {
   return l.lessons + l.items + l.problems + l.checkpointItems;
@@ -36,7 +25,6 @@ export default function AdminTracks() {
   const [actionError, setActionError] = useState<unknown>(null);
   const [report, setReport] = useState<ValidationReport | null>(null);
   const [syncErrors, setSyncErrors] = useState<string[]>([]);
-  const [selected, setSelected] = useState<string | null>(null);
 
   async function run(name: string, fn: () => Promise<void>) {
     setBusy(name);
@@ -50,18 +38,15 @@ export default function AdminTracks() {
     }
   }
 
-  const grand = (data ?? []).flatMap((t) => t.levels).reduce(
-    (a, l) => ({ all: a.all + total(l), review: a.review + toReview(l) }),
-    { all: 0, review: 0 },
-  );
+  const all = (data ?? []).flatMap((t) => t.levels).reduce((n, l) => n + total(l), 0);
 
   return (
     <div className="space-y-6">
       <header className="space-y-1">
         <h1 className="page-title text-3xl">Tracks</h1>
         <p className="text-sm text-muted">
-          Tracks are edited in <code>content/tracks/</code> in git. Check the folder here, reload it, and work through
-          what still needs review.
+          Tracks are edited in <code>content/tracks/</code> in git. Everything in the folder is live after a
+          reload or a restart.
         </p>
       </header>
 
@@ -128,14 +113,11 @@ export default function AdminTracks() {
       {data ? (
         <section className="space-y-3" aria-labelledby="tracks-h">
           <h2 id="tracks-h" className="text-lg font-bold">
-            Review status{" "}
-            <span className="text-sm font-normal text-muted">
-              ({grand.review} of {grand.all} still need human review)
-            </span>
+            Items per level <span className="text-sm font-normal text-muted">({all} in all)</span>
           </h2>
           <div className="admin-table-wrap">
             <table className="admin-table">
-              <caption className="sr-only">Items per track and how many still need review</caption>
+              <caption className="sr-only">Lessons, questions and problems per track and level</caption>
               <thead>
                 <tr>
                   <th scope="col">Track</th>
@@ -144,9 +126,6 @@ export default function AdminTracks() {
                       {n}
                     </th>
                   ))}
-                  <th scope="col">
-                    <span className="sr-only">Actions</span>
-                  </th>
                 </tr>
               </thead>
               <tbody>
@@ -165,30 +144,12 @@ export default function AdminTracks() {
                           </td>
                         );
                       }
-                      const r = toReview(l);
                       return (
                         <td key={lv} className="text-sm">
-                          {r === 0 ? (
-                            <span className="text-[var(--green-ink)]">all {total(l)} verified</span>
-                          ) : (
-                            <span>
-                              {r} of {total(l)} to review
-                            </span>
-                          )}
+                          {total(l)}
                         </td>
                       );
                     })}
-                    <td>
-                      <button
-                        type="button"
-                        className="btn-secondary btn-sm"
-                        aria-pressed={selected === t.slug}
-                        onClick={() => setSelected(selected === t.slug ? null : t.slug)}
-                      >
-                        {selected === t.slug ? "Hide queue" : "Review queue"}
-                        <span className="sr-only"> for {t.title}</span>
-                      </button>
-                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -196,8 +157,6 @@ export default function AdminTracks() {
           </div>
         </section>
       ) : null}
-
-      {selected && data ? <ReviewQueue track={data.find((t) => t.slug === selected)!} /> : null}
     </div>
   );
 }
@@ -216,76 +175,5 @@ function ProblemList({ title, errors }: { title: string; errors: string[] }) {
         ))}
       </ul>
     </div>
-  );
-}
-
-function ReviewQueue({ track }: { track: TrackSummary }) {
-  const [level, setLevel] = useState("");
-  const { data, error, loading } = useLoad(
-    (signal) =>
-      api<ReviewEntry[]>(`/tracks/${encodeURIComponent(track.slug)}/review${level ? `?level=${level}` : ""}`, {
-        signal,
-      }),
-    [track.slug, level],
-  );
-  return (
-    <section className="panel space-y-3" aria-labelledby="queue-h">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 id="queue-h" className="text-lg font-bold">
-          {track.title}: to review
-        </h2>
-        <label className="flex items-center gap-2 text-sm">
-          Level
-          <select className="select" value={level} onChange={(e) => setLevel(e.target.value)}>
-            <option value="">All levels</option>
-            {Object.entries(LEVEL_NAMES).map(([k, v]) => (
-              <option key={k} value={k}>
-                {v}
-              </option>
-            ))}
-          </select>
-        </label>
-      </div>
-      <p className="text-xs text-muted">
-        Check each one against its docs link, then set <code>review: verified</code> in the file and reload.
-      </p>
-      {loading ? <Loading /> : null}
-      <ErrorBox error={error} />
-      {data ? (
-        data.length === 0 ? (
-          <p className="text-sm text-muted">Nothing left to review here.</p>
-        ) : (
-          <ol className="space-y-2">
-            {data.map((e) => (
-              <li key={`${e.kind}:${e.key}`} className="rounded-[var(--r-md)] bg-[var(--band)] px-3 py-2 text-sm">
-                <div className="flex flex-wrap items-center gap-x-2 text-xs text-muted">
-                  <span className="font-semibold">{KIND_NAMES[e.kind]}</span>
-                  <span>{LEVEL_NAMES[e.level] ?? e.level}</span>
-                  <code>{e.key}</code>
-                </div>
-                <p className="mt-1">{e.text}</p>
-                <div className="mt-1 flex flex-wrap gap-3 text-xs">
-                  <a href={e.href} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 underline">
-                    Open on the site <ExternalLink size={12} aria-hidden />
-                    <span className="sr-only">(opens in a new tab)</span>
-                  </a>
-                  {e.docs ? (
-                    <a
-                      href={e.docs}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 underline"
-                    >
-                      Source <ExternalLink size={12} aria-hidden />
-                      <span className="sr-only">(opens in a new tab)</span>
-                    </a>
-                  ) : null}
-                </div>
-              </li>
-            ))}
-          </ol>
-        )
-      ) : null}
-    </section>
   );
 }

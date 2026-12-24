@@ -32,7 +32,6 @@ import dev.devshastra.catalog.SectionRepository;
 import dev.devshastra.catalog.Topic;
 import dev.devshastra.catalog.TopicRepository;
 import dev.devshastra.common.ApiExceptions;
-import dev.devshastra.config.DevShastraProperties;
 import dev.devshastra.publicapi.PublicDtos.Cheatsheet;
 import dev.devshastra.publicapi.PublicDtos.DocLinkDto;
 import dev.devshastra.publicapi.PublicDtos.ProjectDetail;
@@ -59,20 +58,16 @@ public class CatalogService {
     private final ProjectRepository projects;
     private final ProjectCodeRepository projectCode;
     private final EntryRepository entries;
-    private final Set<ContentStatus> visible;
+    private final Set<ContentStatus> visible = Set.of(ContentStatus.PUBLISHED);
 
     public CatalogService(SectionRepository sections, TopicRepository topics, QuestionRepository questions,
-            ProjectRepository projects, ProjectCodeRepository projectCode, EntryRepository entries,
-            DevShastraProperties props) {
+            ProjectRepository projects, ProjectCodeRepository projectCode, EntryRepository entries) {
         this.sections = sections;
         this.topics = topics;
         this.questions = questions;
         this.projects = projects;
         this.projectCode = projectCode;
         this.entries = entries;
-        this.visible = props.publicSite().showDrafts()
-                ? Set.of(ContentStatus.DRAFT, ContentStatus.PUBLISHED)
-                : Set.of(ContentStatus.PUBLISHED);
     }
 
     public List<SectionSummary> listSections() {

@@ -44,7 +44,7 @@ public class Project {
 
     @Enumerated(EnumType.STRING)
     @Column(nullable = false)
-    private ContentStatus status = ContentStatus.DRAFT;
+    private ContentStatus status = ContentStatus.PUBLISHED;
 
     @Enumerated(EnumType.STRING)
     @Column(nullable = false)

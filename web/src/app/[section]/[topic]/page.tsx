@@ -9,6 +9,7 @@ import { StatusPicker } from "@/components/progress/Progress";
 import { Questions } from "@/components/questions/Questions";
 import { RelatedEntries } from "@/components/library/Library";
 import { Skeleton } from "@/components/Skeleton";
+import { SourcesNote } from "@/components/SourcesNote";
 import { Breadcrumbs, ButtonLink, IconLink, PageHeader, SegmentBar, Stat, StatStrip, UnderlineTabs } from "@/components/ui";
 import { getQuestions, getSitemap, getTopic, PLACEHOLDER } from "@/lib/api";
 import { renderMdx } from "@/lib/mdx";
@@ -60,7 +61,6 @@ async function TopicView({ params }: Pick<Props, "params">) {
           <Breadcrumbs items={[{ label: topic.sectionTitle, href: `/${topic.sectionSlug}` }, { label: topic.title }]} />
         }
         title={topic.title}
-        badge={topic.status === "DRAFT" ? <span className="badge badge-draft">Draft</span> : undefined}
         lead={firstSentence(topic.summary)}
         actions={
           <div className="flex items-center gap-2 no-print">
@@ -154,6 +154,7 @@ async function TopicView({ params }: Pick<Props, "params">) {
               </Link>
             ) : null}
           </nav>
+          <SourcesNote sources={topic.docs} />
         </article>
 
         <aside className="topic-aside no-print" aria-label="Topic tools">
@@ -186,7 +187,7 @@ async function TopicView({ params }: Pick<Props, "params">) {
               <Printer size={16} aria-hidden /> Save as PDF
             </PrintButton>
           </div>
-          <div className="aside-block">
+          <div className="aside-block aside-docs">
             <h2 className="aside-title">Official docs</h2>
             {topic.docs.map((d) => (
               <a key={d.url} href={d.url} target="_blank" rel="noopener noreferrer" className="aside-link">

@@ -5,9 +5,11 @@ import { notFound } from "next/navigation";
 import { Suspense } from "react";
 
 import { Skeleton } from "@/components/Skeleton";
+import { SourcesNote } from "@/components/SourcesNote";
 import { Breadcrumbs, PageHeader, Stat, StatStrip } from "@/components/ui";
 import { getProject, getSitemap, PLACEHOLDER } from "@/lib/api";
 import { renderMdx } from "@/lib/mdx";
+import { linksIn, stackSources } from "@/lib/sources";
 import { firstSentence } from "@/lib/text";
 
 type Props = PageProps<"/projects/[slug]">;
@@ -59,7 +61,6 @@ async function ProjectView({ params }: Pick<Props, "params">) {
           />
         }
         title={project.title}
-        badge={project.status === "DRAFT" ? <span className="badge badge-draft">Draft</span> : undefined}
         lead={firstSentence(project.summary)}
         actions={
           project.codeSizeBytes > 0 ? (
@@ -104,6 +105,7 @@ async function ProjectView({ params }: Pick<Props, "params">) {
             </p>
           ) : null}
           <div className="prose-ds">{readme}</div>
+          <SourcesNote sources={[...linksIn(project.readmeMdx), ...stackSources(project.stack)]} />
         </article>
         <aside className="topic-aside" aria-label="Project tools">
           <div className="aside-block">

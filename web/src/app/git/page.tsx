@@ -2,6 +2,7 @@ import { GitBranch, PlayCircle } from "lucide-react";
 import type { Metadata } from "next";
 
 import { CheatSheet } from "@/components/git/CheatSheet";
+import { SourcesNote } from "@/components/SourcesNote";
 import { Breadcrumbs, ButtonLink, PageHeader, Stat, StatStrip } from "@/components/ui";
 import { ENTRY_COUNT, GROUPS, RECIPES } from "@/lib/git/cheatsheet";
 import { SCENARIOS } from "@/lib/git/scenarios";
@@ -36,6 +37,12 @@ export default function GitPage() {
       </StatStrip>
       <div className="container-ds page-body">
         <CheatSheet />
+        <SourcesNote
+          sources={[
+            { title: "Git reference", url: "https://git-scm.com/docs" },
+            { title: "GitHub CLI manual", url: "https://cli.github.com/manual/" },
+          ]}
+        />
       </div>
     </>
   );

@@ -49,7 +49,6 @@ class MockLoaderTest {
                     answer: 1
                     explanation: Because.
                     docs: https://www.postgresql.org/docs/current/sql-select.html
-                    review: needs-human-review
                     topic: select
                   - id: q-card
                     type: flashcard
@@ -57,7 +56,6 @@ class MockLoaderTest {
                     back: Back
                     explanation: Because.
                     docs: https://www.postgresql.org/docs/current/sql-select.html
-                    review: needs-human-review
                 """);
         return tracks.load(root, Set.of(), errors);
     }
@@ -70,7 +68,6 @@ class MockLoaderTest {
                     answer: 1
                     explanation: 2 + 2 = 4.
                     docs: https://www.postgresql.org/docs/current/functions-math.html
-                    review: needs-human-review
                     topic: arithmetic
             """;
 
@@ -140,7 +137,6 @@ class MockLoaderTest {
                         answer: 0
                         explanation: x
                         docs: https://www.postgresql.org/docs/current/sql-select.html
-                        review: needs-human-review
                 """);
         write("mocks/bad-name.yaml", "title: x\n");
         write("speed.yaml", "- topic: nothing\n  label: Nothing\n  seconds: 3\n");

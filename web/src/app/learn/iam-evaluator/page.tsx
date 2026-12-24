@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 
 import { IamEvaluator } from "@/components/learn/IamEvaluator";
+import { SourcesNote } from "@/components/SourcesNote";
 import { Breadcrumbs, PageHeader } from "@/components/ui";
 
 export const metadata: Metadata = {
@@ -32,6 +33,14 @@ export default function IamEvaluatorPage() {
             Allow. Those are rejected rather than guessed. Every resource ARN is matched case-sensitively.
           </p>
         </section>
+        <SourcesNote
+          sources={[
+            {
+              title: "How AWS enforcement code logic evaluates requests",
+              url: "https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic_policy-eval-denyallow.html",
+            },
+          ]}
+        />
       </div>
     </>
   );

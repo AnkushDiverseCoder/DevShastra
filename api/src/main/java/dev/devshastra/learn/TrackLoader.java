@@ -57,7 +57,6 @@ import tools.jackson.dataformat.yaml.YAMLMapper;
 public class TrackLoader {
 
     static final Pattern NUMBERED = Pattern.compile("^(\\d{2,3})-([a-z0-9]+(?:-[a-z0-9]+)*)\\.(mdx|yaml)$");
-    static final Set<String> REVIEW = Set.of("verified", "needs-human-review");
     static final String LESSON_KEY = "^[a-z0-9-]+/(basic|intermediate|advanced|interview)/[a-z0-9-]+$";
 
     record TrackFile(String slug, String title, String tagline, String icon, Integer passMark, List<String> library) {
@@ -72,7 +71,7 @@ public class TrackLoader {
     record DocFile(String title, String url) {
     }
 
-    record LessonFront(String id, String title, String summary, Integer estimated_minutes, String review,
+    record LessonFront(String id, String title, String summary, Integer estimated_minutes,
             List<String> prerequisites, List<String> tags, String topic, List<DocFile> docs) {
     }
 
@@ -97,7 +96,7 @@ public class TrackLoader {
     record RestFile(String start) {
     }
 
-    record ProblemFile(String title, String summary, String difficulty, String review, List<String> tags,
+    record ProblemFile(String title, String summary, String difficulty, List<String> tags,
             String kind, SqlFile sql, RestFile rest, String statement, String input_format, String output_format,
             List<String> constraints, List<ExampleFile> examples, List<String> hints, String approach,
             Problem.Complexity complexity, LimitsFile limits, List<DocFile> docs) {
@@ -322,9 +321,6 @@ public class TrackLoader {
             if (minutes < 1 || minutes > 120) {
                 errors.add(at + ": estimated_minutes must be between 1 and 120");
             }
-            if (front.review() == null || !REVIEW.contains(front.review())) {
-                errors.add(at + ": review must be 'verified' or 'needs-human-review'");
-            }
             List<DocData> docs = docs(front.docs(), at, errors);
             if (docs.isEmpty()) {
                 errors.add(at + ": at least one official docs link is required");
@@ -343,7 +339,7 @@ public class TrackLoader {
                 errors.add(at + ": the lesson body is empty");
             }
             lessons.add(new LessonData(slug, Integer.parseInt(m.group(1)), nz(front.title()).strip(),
-                    nz(front.summary()).strip(), minutes, front.review(), list(front.prerequisites()),
+                    nz(front.summary()).strip(), minutes, list(front.prerequisites()),
                     list(front.tags()), topic, docs, body));
         }
         return lessons;
@@ -493,9 +489,6 @@ public class TrackLoader {
             if (f.difficulty() == null || !DIFFICULTY.contains(f.difficulty())) {
                 errors.add(at + "/problem.yaml: difficulty must be easy, medium or hard");
             }
-            if (f.review() == null || !REVIEW.contains(f.review())) {
-                errors.add(at + "/problem.yaml: review must be 'verified' or 'needs-human-review'");
-            }
             List<String> hints = list(f.hints()).stream().filter(h -> !blank(h)).map(String::strip).toList();
             if (hints.size() != 3) {
                 errors.add(at + "/problem.yaml: exactly 3 hints are required, from a nudge to almost the answer");
@@ -555,7 +548,7 @@ public class TrackLoader {
                 continue;
             }
             Problem problem = new Problem(key, track, level.id(), slug, Integer.parseInt(m.group(1)), f.title().strip(),
-                    f.summary().strip(), f.difficulty(), f.review(), list(f.tags()), f.statement().strip(),
+                    f.summary().strip(), f.difficulty(), list(f.tags()), f.statement().strip(),
                     nz(f.input_format()).strip(), f.output_format().strip(), list(f.constraints()), examples, hints,
                     f.approach().strip(), f.complexity(), timeMs,
                     docs.stream().map(d -> new TrackDtos.Doc(d.title(), d.url())).toList(), marked.size(), kind,
@@ -659,9 +652,6 @@ public class TrackLoader {
         }
         if (!QualityRules.isDocsUrl(item.docs())) {
             errors.add(at + ": docs must be an https link to official documentation");
-        }
-        if (item.review() == null || !REVIEW.contains(item.review())) {
-            errors.add(at + ": review must be 'verified' or 'needs-human-review'");
         }
         if (type != ItemType.FLASHCARD && blank(item.explanation())) {
             errors.add(at + ": explanation is required");

@@ -40,7 +40,7 @@ export default function AdminLibrary() {
           version: null,
         },
       });
-      toast("ok", "Entry created as a draft");
+      toast("ok", "Entry created. Live on the site now.");
       router.push(`/admin/library/${entry.id}`);
     } catch (err) {
       setCreateError(err);
@@ -58,7 +58,7 @@ export default function AdminLibrary() {
 
       {creating ? (
         <form onSubmit={create} className="panel admin-grid">
-          <h2 className="wide text-lg font-bold">New entry (starts as a draft)</h2>
+          <h2 className="wide text-lg font-bold">New entry (live as soon as you create it)</h2>
           <Field label="Library">
             <select name="kind" className="select w-full" defaultValue={kind === "all" ? "compare" : kind}>
               {KINDS.map((k) => (
@@ -111,7 +111,7 @@ export default function AdminLibrary() {
                   <th>Entry</th>
                   <th>Library</th>
                   <th>Status</th>
-                  <th>Quality</th>
+                  <th>Still missing</th>
                 </tr>
               </thead>
               <tbody>

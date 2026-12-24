@@ -56,14 +56,13 @@ import dev.devshastra.common.ApiExceptions;
 import dev.devshastra.common.Slugs;
 import dev.devshastra.common.ApiExceptions.BadRequest;
 import dev.devshastra.common.ApiExceptions.Conflict;
-import dev.devshastra.common.ApiExceptions.QualityRuleViolation;
 import dev.devshastra.content.ProjectZips;
 
 /**
  * Every admin change goes through here. Each method is one transaction; after it commits, a
  * {@link ContentChanged} event refreshes exactly the affected pages in the web cache.
- * Published content must keep passing {@link QualityRules}: a change that would break a rule
- * is rejected and rolled back.
+ * Everything is live as soon as it is created and nothing waits for approval. {@link QualityRules} only
+ * lists what a page still misses.
  */
 @Service
 @Transactional
@@ -210,8 +209,10 @@ public class AdminService {
         Topic t = new Topic(section, form.slug(), form.title(), form.position());
         apply(t, form);
         topics.save(t);
-        events.publishEvent(ContentChanged.builder().sections().section(section.getSlug())
-                .topic(section.getSlug(), t.getSlug()).sitemap().build());
+        ContentChanged.Builder change = ContentChanged.builder().sections().section(section.getSlug())
+                .topic(section.getSlug(), t.getSlug()).sitemap().projects();
+        neighbours(t).forEach(n -> change.topic(section.getSlug(), n.getSlug()));
+        events.publishEvent(change.build());
         return toAdmin(t, LevelCounts.NONE);
     }
 
@@ -228,7 +229,6 @@ public class AdminService {
         t.setPosition(form.position());
         apply(t, form);
         LevelCounts c = counts(t);
-        requireQuality(t, c);
         topics.flush();
 
         ContentChanged.Builder change = ContentChanged.builder().sections().section(sectionSlug)
@@ -246,12 +246,6 @@ public class AdminService {
         Topic t = topic(id);
         ContentStatus target = parse(ContentStatus.class, status, "status");
         LevelCounts c = counts(t);
-        if (target == ContentStatus.PUBLISHED) {
-            List<String> issues = issues(t, c, true);
-            if (!issues.isEmpty()) {
-                throw new QualityRuleViolation("This topic is not ready to publish.", issues);
-            }
-        }
         t.setStatus(target);
         topics.flush();
         String s = t.getSection().getSlug();
@@ -265,7 +259,7 @@ public class AdminService {
     public void deleteTopic(Long id) {
         Topic t = topic(id);
         if (t.getStatus() == ContentStatus.PUBLISHED) {
-            throw new Conflict("Unpublish the topic before deleting it.");
+            throw new Conflict("Hide the topic before deleting it.");
         }
         String s = t.getSection().getSlug();
         ContentChanged.Builder change = ContentChanged.builder().sections().section(s).topic(s, t.getSlug()).sitemap();
@@ -294,7 +288,6 @@ public class AdminService {
         apply(q, form);
         questions.save(q);
         questions.flush();
-        requireQuality(t, counts(t));
         publishTopicChange(t);
         return toAdmin(q);
     }
@@ -311,7 +304,6 @@ public class AdminService {
         }
         apply(q, form);
         questions.flush();
-        requireQuality(t, counts(t));
         publishTopicChange(t);
         return toAdmin(q);
     }
@@ -321,7 +313,6 @@ public class AdminService {
         Topic t = q.getTopic();
         questions.delete(q);
         questions.flush();
-        requireQuality(t, counts(t));
         publishTopicChange(t);
     }
 
@@ -365,9 +356,6 @@ public class AdminService {
         p.setSlug(form.slug());
         apply(p, form);
         CodeInfo code = codeInfo(p);
-        if (p.getStatus() == ContentStatus.PUBLISHED) {
-            requireProjectQuality(p, code != null);
-        }
         projects.flush();
         ContentChanged.Builder change = projectChange(p, oldTopics).project(oldSlug);
         events.publishEvent(change.build());
@@ -378,9 +366,6 @@ public class AdminService {
         Project p = project(id);
         ContentStatus target = parse(ContentStatus.class, status, "status");
         CodeInfo code = codeInfo(p);
-        if (target == ContentStatus.PUBLISHED) {
-            requireProjectQuality(p, code != null);
-        }
         p.setStatus(target);
         projects.flush();
         events.publishEvent(projectChange(p, List.of()).build());
@@ -401,7 +386,7 @@ public class AdminService {
     public void deleteProject(Long id) {
         Project p = project(id);
         if (p.getStatus() == ContentStatus.PUBLISHED) {
-            throw new Conflict("Unpublish the project before deleting it.");
+            throw new Conflict("Hide the project before deleting it.");
         }
         ContentChanged.Builder change = projectChange(p, List.of());
         projects.delete(p);
@@ -454,9 +439,6 @@ public class AdminService {
         e.setKind(kind);
         e.setSlug(form.slug());
         apply(e, form);
-        if (e.getStatus() == ContentStatus.PUBLISHED) {
-            requireEntryQuality(e);
-        }
         entries.flush();
         ContentChanged.Builder change = entryChange(e, oldTopics, oldSection)
                 .library(oldKind.path()).entry(oldKind.path(), oldSlug);
@@ -467,9 +449,6 @@ public class AdminService {
     public AdminEntry setEntryStatus(Long id, String status) {
         Entry e = entry(id);
         ContentStatus target = parse(ContentStatus.class, status, "status");
-        if (target == ContentStatus.PUBLISHED) {
-            requireEntryQuality(e);
-        }
         e.setStatus(target);
         entries.flush();
         events.publishEvent(entryChange(e, List.of(), null).build());
@@ -479,7 +458,7 @@ public class AdminService {
     public void deleteEntry(Long id) {
         Entry e = entry(id);
         if (e.getStatus() == ContentStatus.PUBLISHED) {
-            throw new Conflict("Unpublish the entry before deleting it.");
+            throw new Conflict("Hide the entry before deleting it.");
         }
         ContentChanged.Builder change = entryChange(e, List.of(), null);
         entries.delete(e);
@@ -511,13 +490,6 @@ public class AdminService {
 
     private List<String> entryIssues(Entry e) {
         return QualityRules.checkEntry(e.getKind(), e.getSummary(), e.getBodyMdx(), e.getDocs());
-    }
-
-    private void requireEntryQuality(Entry e) {
-        List<String> issues = entryIssues(e);
-        if (!issues.isEmpty()) {
-            throw new QualityRuleViolation("This entry is not ready to publish.", issues);
-        }
     }
 
     /** The entry's page, its library list, its section page and the topic pages that link to it. */
@@ -612,36 +584,11 @@ public class AdminService {
         }
     }
 
-    private void requireQuality(Topic t, LevelCounts c) {
-        if (t.getStatus() != ContentStatus.PUBLISHED) {
-            return;
-        }
-        List<String> issues = issues(t, c, true);
-        if (!issues.isEmpty()) {
-            throw new QualityRuleViolation(
-                    "This topic is published, so it must keep passing the quality rules. Unpublish it first to make this change.",
-                    issues);
-        }
-    }
-
-    private void requireProjectQuality(Project p, boolean hasCode) {
-        List<String> issues = QualityRules.checkProject(p.getSummary(), p.getReadmeMdx(), hasCode, p.getTags());
-        if (!issues.isEmpty()) {
-            throw new QualityRuleViolation("This project is not ready to publish.", issues);
-        }
-    }
-
     private List<String> issues(Topic t, LevelCounts c) {
-        return issues(t, c, false);
-    }
-
-    private List<String> issues(Topic t, LevelCounts c, boolean includeDocsCheck) {
         List<String> issues = QualityRules.checkTopic(t.getLessonMdx(), t.getCheatsheetMdx(), t.getDocs(), c);
-        if (includeDocsCheck) {
-            for (DocLink d : t.getDocs()) {
-                if (!QualityRules.isDocsUrl(d.getUrl())) {
-                    issues.add("Doc link '" + d.getTitle() + "' is not an https link.");
-                }
+        for (DocLink d : t.getDocs()) {
+            if (!QualityRules.isDocsUrl(d.getUrl())) {
+                issues.add("Doc link '" + d.getTitle() + "' is not an https link.");
             }
         }
         return issues;

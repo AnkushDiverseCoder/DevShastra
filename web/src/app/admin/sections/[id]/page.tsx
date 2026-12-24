@@ -46,7 +46,7 @@ export default function AdminSectionTopics() {
           version: null,
         },
       });
-      toast("ok", "Topic created as a draft");
+      toast("ok", "Topic created. Live on the site now.");
       router.push(`/admin/topics/${topic.id}`);
     } catch (err) {
       setError(err);
@@ -78,7 +78,7 @@ export default function AdminSectionTopics() {
 
       {creating ? (
         <form onSubmit={create} className="panel admin-grid">
-          <h2 className="wide text-lg font-bold">New topic (starts as a draft)</h2>
+          <h2 className="wide text-lg font-bold">New topic (live as soon as you create it)</h2>
           <Field label="Title">
             <input name="title" className="input" required maxLength={200} />
           </Field>
@@ -111,7 +111,7 @@ export default function AdminSectionTopics() {
                 <th>Topic</th>
                 <th>Status</th>
                 <th>M / H / A</th>
-                <th>Quality</th>
+                <th>Still missing</th>
               </tr>
             </thead>
             <tbody>

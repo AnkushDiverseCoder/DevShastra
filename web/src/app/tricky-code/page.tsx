@@ -48,7 +48,7 @@ export default async function TrickyCodePage() {
       ) : null}
       <div className="container-ds page-body">
       {all.length === 0 ? (
-        <EmptyState icon={<Code2 size={26} className="text-[var(--primary)]" aria-hidden />} title="Puzzles appear here as topics are published" />
+        <EmptyState icon={<Code2 size={26} className="text-[var(--primary)]" aria-hidden />} title="Puzzles appear here as topics are added" />
       ) : (
         [...groups.entries()].map(([key, items], gi) => (
           <section key={key} className={`min-w-0 ${gi > 0 ? "mt-12" : ""}`} aria-labelledby={`t-${key.replace("/", "-")}`}>

@@ -26,7 +26,7 @@ describe("helpers", () => {
     expect(countBlanks("none")).toBe(0);
   });
   it("picks the mistake topic", () => {
-    const base = { id: "x", type: "mcq", prompt: "p", docs: "https://x", review: "verified" } as PracticeItem;
+    const base = { id: "x", type: "mcq", prompt: "p", docs: "https://x" } as PracticeItem;
     expect(mistakeTopic({ ...base, topic: "joins", tags: ["a"] })).toBe("joins");
     expect(mistakeTopic({ ...base, tags: ["null"] })).toBe("null");
     expect(mistakeTopic(base)).toBe("general");

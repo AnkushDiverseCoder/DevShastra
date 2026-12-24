@@ -1,4 +1,3 @@
-import { ExternalLink } from "lucide-react";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
@@ -8,6 +7,7 @@ import { NoticeBar } from "@/components/learn/NoticeBar";
 import { ProblemWorkspace } from "@/components/learn/ProblemWorkspace";
 import { parseResultText, SqlResultTable } from "@/components/learn/SqlResultTable";
 import { Skeleton } from "@/components/Skeleton";
+import { SourcesNote } from "@/components/SourcesNote";
 import { Breadcrumbs, PageHeader } from "@/components/ui";
 import { PLACEHOLDER } from "@/lib/api";
 import { getProblem, getTrack, getTracks } from "@/lib/learn/api";
@@ -113,7 +113,6 @@ async function ProblemView({ params }: Pick<Props, "params">) {
                   {t}
                 </span>
               ))}
-              {problem.review === "needs-human-review" ? <span className="review-badge">Needs review</span> : null}
             </p>
             <div className="prose-ds">{statement}</div>
 
@@ -168,21 +167,7 @@ async function ProblemView({ params }: Pick<Props, "params">) {
               </section>
             ))}
 
-            {problem.docs.length > 0 ? (
-              <>
-                <h2 className="problem-heading">Docs</h2>
-                <ul className="docs-list">
-                  {problem.docs.map((d) => (
-                    <li key={d.url}>
-                      <a href={d.url} target="_blank" rel="noreferrer">
-                        {d.title} <ExternalLink size={13} aria-hidden />
-                        <span className="sr-only"> (opens in a new tab)</span>
-                      </a>
-                    </li>
-                  ))}
-                </ul>
-              </>
-            ) : null}
+            <SourcesNote sources={problem.docs} />
           </article>
           <LevelGate
             track={problem.track}

@@ -93,7 +93,7 @@ function EntryEditor({ entry, onSaved }: { entry: AdminEntry; onSaved: (e: Admin
       });
       onSaved(saved);
       setDraft(toDraft(saved));
-      toast("ok", saved.status === "PUBLISHED" ? "Saved. Live on the site now." : "Saved (draft).");
+      toast("ok", saved.status === "PUBLISHED" ? "Saved. Live on the site now." : "Saved. The page is hidden.");
     } catch (e) {
       setError(e);
     } finally {
@@ -109,7 +109,7 @@ function EntryEditor({ entry, onSaved }: { entry: AdminEntry; onSaved: (e: Admin
     setError(null);
     try {
       onSaved(await api<AdminEntry>(`/entries/${entry.id}/status`, { json: { status } }));
-      toast("ok", status === "PUBLISHED" ? "Published. Live on the site now." : "Moved back to draft.");
+      toast("ok", status === "PUBLISHED" ? "Live on the site now." : "Hidden from the site.");
     } catch (e) {
       setError(e);
     }
@@ -146,11 +146,11 @@ function EntryEditor({ entry, onSaved }: { entry: AdminEntry; onSaved: (e: Admin
         <div className="flex flex-wrap gap-2">
           {entry.status === "DRAFT" ? (
             <button type="button" className="btn-secondary" onClick={() => setStatus("PUBLISHED")}>
-              Publish
+              Show on the site
             </button>
           ) : (
             <button type="button" className="btn-secondary" onClick={() => setStatus("DRAFT")}>
-              Unpublish
+              Hide
             </button>
           )}
           <button type="button" className="btn-primary" onClick={save} disabled={!dirty || busy}>
@@ -162,7 +162,7 @@ function EntryEditor({ entry, onSaved }: { entry: AdminEntry; onSaved: (e: Admin
       <ErrorBox error={error} />
       {entry.issues.length > 0 && !error ? (
         <div className="callout callout-info text-sm">
-          <div className="callout-title">Before it can be published</div>
+          <div className="callout-title">Still missing</div>
           <ul className="list-disc pl-5">
             {entry.issues.map((i) => (
               <li key={i}>{i}</li>
@@ -261,7 +261,7 @@ function EntryEditor({ entry, onSaved }: { entry: AdminEntry; onSaved: (e: Admin
         <button type="button" className="btn-danger" onClick={remove}>
           <Trash2 size={14} aria-hidden /> Delete entry
         </button>
-        <span className="ml-3 text-xs text-muted">Unpublish first.</span>
+        <span className="ml-3 text-xs text-muted">Hide it first.</span>
       </div>
     </div>
   );

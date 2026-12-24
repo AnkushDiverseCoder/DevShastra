@@ -74,14 +74,13 @@ public class TrackStore {
                         .update();
                 for (LessonData lesson : l.lessons()) {
                     jdbc.sql("""
-                            insert into track_lesson (track_slug, level, slug, position, title, summary, minutes, review,
+                            insert into track_lesson (track_slug, level, slug, position, title, summary, minutes,
                                 prerequisites, tags, library_topic, docs, body_mdx)
-                            values (:track, :level, :slug, :position, :title, :summary, :minutes, :review,
+                            values (:track, :level, :slug, :position, :title, :summary, :minutes,
                                 :prerequisites, :tags, :topic, cast(:docs as jsonb), :body)""")
                             .param("track", t.slug()).param("level", l.level().id()).param("slug", lesson.slug())
                             .param("position", lesson.position()).param("title", lesson.title())
                             .param("summary", lesson.summary()).param("minutes", lesson.minutes())
-                            .param("review", lesson.review())
                             .param("prerequisites", lesson.prerequisites().toArray(String[]::new))
                             .param("tags", lesson.tags().toArray(String[]::new)).param("topic", lesson.libraryTopic())
                             .param("docs", json.writeValueAsString(lesson.docs())).param("body", lesson.bodyMdx())
@@ -174,13 +173,13 @@ public class TrackStore {
                 .optional().orElseThrow(() -> ApiExceptions.notFound("Track"));
         Map<String, List<LessonSummary>> lessons = new LinkedHashMap<>();
         jdbc.sql("""
-                select level, slug, position, title, summary, minutes, review from track_lesson
+                select level, slug, position, title, summary, minutes from track_lesson
                 where track_slug = :slug order by position, slug""")
                 .param("slug", slug)
                 .query((ResultSet rs) -> {
                     lessons.computeIfAbsent(rs.getString(1), k -> new ArrayList<>()).add(new LessonSummary(
                             rs.getString(2), slug + "/" + rs.getString(1) + "/" + rs.getString(2), rs.getInt(3),
-                            rs.getString(4), rs.getString(5), rs.getInt(6), rs.getString(7)));
+                            rs.getString(4), rs.getString(5), rs.getInt(6)));
                 });
         Map<String, List<SetSummary>> sets = new LinkedHashMap<>();
         jdbc.sql("""
@@ -249,13 +248,13 @@ public class TrackStore {
         LessonSummary prev = index > 0 ? all.get(index - 1) : null;
         LessonSummary next = index < all.size() - 1 ? all.get(index + 1) : null;
         return jdbc.sql("""
-                select title, summary, minutes, review, prerequisites, tags, library_topic, docs::text, body_mdx
+                select title, summary, minutes, prerequisites, tags, library_topic, docs::text, body_mdx
                 from track_lesson where track_slug = :track and level = :level and slug = :slug""")
                 .param("track", track).param("level", level).param("slug", slug)
                 .query((rs, n) -> new LessonDetail(track, t.title(), level, label(level), slug,
                         track + "/" + level + "/" + slug, rs.getString(1), rs.getString(2), rs.getInt(3),
-                        rs.getString(4), strings(rs.getArray(5)), strings(rs.getArray(6)), rs.getString(7),
-                        json.readValue(rs.getString(8), new TypeReference<List<Doc>>() { }), rs.getString(9), prev, next))
+                        strings(rs.getArray(4)), strings(rs.getArray(5)), rs.getString(6),
+                        json.readValue(rs.getString(7), new TypeReference<List<Doc>>() { }), rs.getString(8), prev, next))
                 .single();
     }
 

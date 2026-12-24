@@ -37,7 +37,6 @@ public record PracticeItem(
         String back,
         String explanation,
         String docs,
-        String review,
         List<String> tags,
         String topic,
         tools.jackson.databind.JsonNode iam) {
@@ -46,7 +45,7 @@ public record PracticeItem(
 
     public PracticeItem withCode(String newCode, String newLang) {
         return new PracticeItem(id, type, prompt, newCode, newLang, options, answer, answers, expected, accept, blanks,
-                caseSensitive, back, explanation, docs, review, tags, topic, iam);
+                caseSensitive, back, explanation, docs, tags, topic, iam);
     }
 
     public ItemType itemType() {

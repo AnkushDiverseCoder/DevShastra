@@ -7,6 +7,7 @@ import { Suspense } from "react";
 import { LessonActions } from "@/components/learn/LessonActions";
 import { LevelGate } from "@/components/learn/LevelGate";
 import { Skeleton } from "@/components/Skeleton";
+import { SourcesNote } from "@/components/SourcesNote";
 import { Breadcrumbs, PageHeader } from "@/components/ui";
 import { PLACEHOLDER } from "@/lib/api";
 import { getLesson, getTrack, getTracks } from "@/lib/learn/api";
@@ -60,7 +61,6 @@ async function LessonView({ params }: Pick<Props, "params">) {
           />
         }
         title={lesson.title}
-        badge={lesson.review === "needs-human-review" ? <span className="review-badge">Needs review</span> : undefined}
         lead={`${lesson.minutes} min · ${lesson.summary}`}
       />
       <div className="container-ds page-body">
@@ -98,9 +98,10 @@ async function LessonView({ params }: Pick<Props, "params">) {
                 </Link>
               )}
             </nav>
+            <SourcesNote sources={lesson.docs} />
           </article>
           <aside className="no-print">
-            <div className="aside-block">
+            <div className="aside-block aside-docs">
               <p className="aside-title">Official docs</p>
               <ul>
                 {lesson.docs.map((d) => (

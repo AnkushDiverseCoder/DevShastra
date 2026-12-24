@@ -106,10 +106,7 @@ async function LevelView({ params }: Pick<Props, "params">) {
                   <Link href={`${base}/${l.slug}`} className="topic-row" prefetch>
                     <span className="topic-index">{String(i + 1).padStart(2, "0")}</span>
                     <span className="min-w-0">
-                      <span className="topic-title">
-                        {l.title}
-                        {l.review === "needs-human-review" ? <span className="review-badge ml-2 align-middle">Needs review</span> : null}
-                      </span>
+                      <span className="topic-title">{l.title}</span>
                       <span className="topic-summary">{l.summary}</span>
                     </span>
                     <span className="topic-cell topic-cell-wide">{l.minutes} min</span>

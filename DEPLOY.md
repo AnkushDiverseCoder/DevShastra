@@ -43,7 +43,6 @@ REVALIDATE_SECRET=<secret>
 
 # The exact public address: https, no path, no trailing slash
 SITE_URL=https://<your domain>
-SHOW_DRAFTS=false
 
 # Optional: learner Google sign-in (set both, or leave both out)
 GOOGLE_CLIENT_ID=
@@ -140,12 +139,11 @@ On the server, from a checkout of the repository. Put the variables from [The en
 
 ## Day-to-day
 
-- **Writing content:** use the admin console. Drafts stay hidden until a topic passes the quality rules (lesson, cheat sheet, docs link, exactly 15 Medium / 20 Hard / 15 Advanced questions).
+- **Writing content:** use the admin console. A page is live as soon as you create it. The dashboard lists what a page still misses (lesson, cheat sheet, docs link, 15 Medium / 20 Hard / 15 Advanced questions), but nothing is blocked. *Hide* takes a page off the site.
 - **Back up content to git:** Admin → Import / export → *Download content ZIP*, unzip it over `content/`, commit. The database is the source of truth; git is your readable backup and history.
 - **Load content from git:** commit to `content/`, redeploy the app, then Admin → Import / export → *Replace all content*. This replaces everything in the database, so export first if you edited anything in the admin console.
 - **After a deploy:** nothing to do; the start-up fill rebuilds the page cache. *Refresh all pages* in the admin console does the same on demand.
-- **Portal tracks and mocks** come from `content/` in git and are reloaded on every start. After a content-only change you can also use Admin → **Tracks & review** → *Reload tracks and mocks* (if the folder has errors, the stored tracks are kept and the errors are listed). *Validate the folder* checks it without storing anything.
-- **Reviewing content:** Admin → **Tracks & review** lists, per track, everything still marked `needs-human-review` with its source link. Set `review: verified` in the file, commit, and reload.
+- **Portal tracks and mocks** come from `content/` in git and are reloaded on every start. After a content-only change you can also use Admin → **Tracks** → *Reload tracks and mocks* (if the folder has errors, the stored tracks are kept and the errors are listed). *Validate the folder* checks it without storing anything.
 - **Back up learner data:** learners can export their own data (JSON and CSV on `/me`), but there is no admin export of everyone's progress. Back up the database with Dokploy's scheduled PostgreSQL backups, or `pg_dump` (see B).
 
 ## Notes

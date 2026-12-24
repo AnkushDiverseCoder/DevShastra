@@ -2,7 +2,7 @@
 
 Run from the repo root (it rewrites content/tracks/aptitude/*/practice and content/mocks/01-bank-po-prelims-1.yaml):
     python3 scripts/gen-aptitude.py content scripts/gen-aptitude-english-refs.txt
-The seed is fixed, so the output is the same each run. Items stay needs-human-review until a person checks them.
+The seed is fixed, so the output is the same each run.
 
 Every answer is computed here; puzzles, syllogisms and inequalities are checked by brute force.
 Writes YAML with every scalar JSON-quoted (valid YAML, no ': ' surprises).
@@ -89,7 +89,7 @@ def item(id_, topic, prompt, opts, ans, explanation, code=None):
     if code:
         it["code"] = code
         it["codeLang"] = "text"
-    it.update({"options": opts, "answer": ans, "explanation": explanation, "docs": DOCS[topic], "review": "needs-human-review", "topic": topic})
+    it.update({"options": opts, "answer": ans, "explanation": explanation, "docs": DOCS[topic], "topic": topic})
     return it
 
 

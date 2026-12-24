@@ -25,6 +25,7 @@ class ContentValidationTest {
                     bundle.entries().size(), bundle.tracks().size(), bundle.practiceItemCount(), bundle.problemCount(),
                     bundle.tracks().stream().flatMap(t -> t.levels().stream()).filter(l -> l.checkpoint() != null).count());
             assertThat(bundle.sections()).isNotEmpty();
+            assertThat(bundle.incomplete()).as("library pages that break a quality rule").isEmpty();
         } catch (ContentValidationException e) {
             fail("content/ has " + e.errors().size() + " problem(s):\n  - " + String.join("\n  - ", e.errors()));
         }

@@ -111,7 +111,6 @@ async function SectionView({ params }: Pick<PageProps<"/[section]">, "params">) 
                     <span className="min-w-0">
                       <span className="topic-title">
                         {t.title}
-                        {t.status === "DRAFT" ? <span className="badge badge-draft ml-2 align-middle">Draft</span> : null}
                       </span>
                       <span className="topic-summary">{t.summary.replace(/`/g, "")}</span>
                     </span>

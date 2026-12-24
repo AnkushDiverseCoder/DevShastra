@@ -36,7 +36,7 @@ export const useToast = () => useContext(ToastContext);
 
 // ---- Errors ----
 
-/** Shows an API error with its list of quality issues or field errors. */
+/** Shows an API error with its list of content problems or field errors. */
 export function ErrorBox({ error }: { error: unknown }) {
   if (!error) return null;
   const e = error instanceof ApiError ? error : null;
@@ -44,7 +44,7 @@ export function ErrorBox({ error }: { error: unknown }) {
   return (
     <div className="callout callout-warn" role="alert">
       <div className="callout-title">
-        <AlertTriangle size={16} aria-hidden /> {e?.status === 422 ? "Not ready to publish" : "Could not save"}
+        <AlertTriangle size={16} aria-hidden /> {e?.status === 422 ? "The content has problems" : "Could not save"}
       </div>
       <p>{message}</p>
       {e && e.issues.length > 0 ? (
@@ -121,7 +121,7 @@ export function Field({
 }
 
 export function StatusBadge({ status }: { status: string }) {
-  return <span className={`badge ${status === "PUBLISHED" ? "badge-published" : "badge-draft"}`}>{status.toLowerCase()}</span>;
+  return <span className={`badge ${status === "PUBLISHED" ? "badge-published" : "badge-draft"}`}>{status === "PUBLISHED" ? "live" : "hidden"}</span>;
 }
 
 export function Counts({ c }: { c: { medium: number; hard: number; advanced: number; total: number } }) {

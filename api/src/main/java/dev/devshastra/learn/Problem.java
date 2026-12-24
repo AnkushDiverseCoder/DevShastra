@@ -21,7 +21,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public record Problem(String key, String track, String level, String slug, int position, String title,
-        String summary, String difficulty, String review, List<String> tags, String statement, String inputFormat,
+        String summary, String difficulty, List<String> tags, String statement, String inputFormat,
         String outputFormat, List<String> constraints, List<Example> examples, List<String> hints, String approach,
         Complexity complexity, int timeMs, List<TrackDtos.Doc> docs, int tests, String kind, List<String> languages,
         Sql sql, String starter, Rest rest) {

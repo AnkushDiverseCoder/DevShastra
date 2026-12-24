@@ -72,7 +72,7 @@ function ProjectEditor({ project, onSaved }: { project: AdminProject; onSaved: (
       });
       onSaved(saved);
       setDraft(toDraft(saved));
-      toast("ok", saved.status === "PUBLISHED" ? "Saved. Live on the site now." : "Saved (draft).");
+      toast("ok", saved.status === "PUBLISHED" ? "Saved. Live on the site now." : "Saved. The page is hidden.");
     } catch (e) {
       setError(e);
     } finally {
@@ -105,7 +105,7 @@ function ProjectEditor({ project, onSaved }: { project: AdminProject; onSaved: (
     setError(null);
     try {
       onSaved(await api<AdminProject>(`/projects/${project.id}/status`, { json: { status } }));
-      toast("ok", status === "PUBLISHED" ? "Published. Live on the site now." : "Moved back to draft.");
+      toast("ok", status === "PUBLISHED" ? "Live on the site now." : "Hidden from the site.");
     } catch (e) {
       setError(e);
     }
@@ -141,11 +141,11 @@ function ProjectEditor({ project, onSaved }: { project: AdminProject; onSaved: (
         <div className="flex flex-wrap gap-2">
           {project.status === "DRAFT" ? (
             <button type="button" className="btn-secondary" onClick={() => setStatus("PUBLISHED")}>
-              Publish
+              Show on the site
             </button>
           ) : (
             <button type="button" className="btn-secondary" onClick={() => setStatus("DRAFT")}>
-              Unpublish
+              Hide
             </button>
           )}
           <button type="button" className="btn-primary" onClick={save} disabled={!dirty || busy}>
@@ -157,7 +157,7 @@ function ProjectEditor({ project, onSaved }: { project: AdminProject; onSaved: (
       <ErrorBox error={error} />
       {project.issues.length > 0 && !error ? (
         <div className="callout callout-info text-sm">
-          <div className="callout-title">Before it can be published</div>
+          <div className="callout-title">Still missing</div>
           <ul className="list-disc pl-5">
             {project.issues.map((i) => (
               <li key={i}>{i}</li>
@@ -242,7 +242,7 @@ function ProjectEditor({ project, onSaved }: { project: AdminProject; onSaved: (
         <button type="button" className="btn-danger" onClick={remove}>
           <Trash2 size={14} aria-hidden /> Delete project
         </button>
-        <span className="ml-3 text-xs text-muted">Unpublish first.</span>
+        <span className="ml-3 text-xs text-muted">Hide it first.</span>
       </div>
     </div>
   );

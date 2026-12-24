@@ -12,11 +12,11 @@ export default function AdminDashboard() {
 
   const stats = [
     ["Sections", data.sections],
-    ["Topics published", `${data.publishedTopics} / ${data.topics}`],
-    ["Draft topics", data.draftTopics],
+    ["Topics live", `${data.publishedTopics} / ${data.topics}`],
+    ["Hidden topics", data.draftTopics],
     ["Questions", data.questions],
-    ["Projects published", `${data.publishedProjects} / ${data.projects}`],
-    ["Library entries published", `${data.publishedEntries} / ${data.entries}`],
+    ["Projects live", `${data.publishedProjects} / ${data.projects}`],
+    ["Library entries live", `${data.publishedEntries} / ${data.entries}`],
   ];
 
   return (
@@ -24,7 +24,7 @@ export default function AdminDashboard() {
       <header>
         <h1 className="page-title text-3xl">Dashboard</h1>
         <p className="text-muted">
-          Every save goes live in under a second. Drafts stay hidden until they pass the quality rules.
+          Every save goes live in under a second. New pages are live as soon as you create them.
         </p>
       </header>
       <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
@@ -36,7 +36,7 @@ export default function AdminDashboard() {
         ))}
       </div>
       <section>
-        <h2 className="section-heading">Topics that need work</h2>
+        <h2 className="section-heading">Topics with something missing</h2>
         {data.topicsNeedingWork.length === 0 ? (
           <p className="text-muted">Every topic passes the quality rules. Quality over quantity. 🎉</p>
         ) : (
