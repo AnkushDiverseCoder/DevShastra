@@ -10,9 +10,9 @@ import org.springframework.stereotype.Component;
 import dev.devshastra.config.DevShastraProperties;
 
 /**
- * On the very first start (empty database) the content folder is imported. After that the
- * database, edited through the admin console, is the source of truth and is never overwritten
- * automatically.
+ * On the very first start (empty database) the content folder is imported. On later starts only
+ * sections, topics, projects and entries that are new in the folder are added: what is stored, and
+ * edited through the admin console, is the source of truth and is never overwritten automatically.
  */
 @Component
 @Order(10)
@@ -30,15 +30,19 @@ public class SeedOnStartup implements ApplicationRunner {
 
     @Override
     public void run(ApplicationArguments args) {
-        if (!enabled || !importer.databaseIsEmpty()) {
+        if (!enabled) {
             return;
         }
         try {
-            importer.replaceAllFromFolder();
+            if (importer.databaseIsEmpty()) {
+                importer.replaceAllFromFolder();
+            } else {
+                importer.addNewFromFolder();
+            }
         } catch (ContentValidationException e) {
-            log.error("Seed content is invalid, nothing was imported:\n  - {}", String.join("\n  - ", e.errors()));
+            log.error("The content folder is invalid, nothing was imported:\n  - {}", String.join("\n  - ", e.errors()));
         } catch (RuntimeException e) {
-            log.error("Seed import failed: {}", e.getMessage(), e);
+            log.error("Content import failed: {}", e.getMessage(), e);
         }
     }
 }
