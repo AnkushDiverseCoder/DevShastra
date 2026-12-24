@@ -1,0 +1,375 @@
+## TL;DR
+
+- **Precedence** decides how an expression is grouped. **Evaluation order** is a separate rule: Java always evaluates operands left to right.
+- `&&`, `||` and `?:` skip operands they don't need. `&` and `|` on booleans always evaluate both sides.
+- `cond ? 1 : 2.0` is a `double`. The conditional operator brings numeric branches to one type.
+- Prefer **arrow** `case` labels: no fall-through, and each branch has its own scope.
+- A **switch expression** must cover every value. An old-style switch *statement* doesn't have to, and silently does nothing when no case matches.
+- **Patterns** test a value, cast it and name it in one step: `o instanceof String s`, `case Circle(double r)`.
+- A switch throws `NullPointerException` on `null` unless it has a `case null`. `default` doesn't catch it.
+- For a sealed type, leave `default` out. The compiler then tells you when a new subtype isn't handled.
+
+## The idea
+
+Two questions explain most of this topic:
+
+1. **In what order does Java do the work?** Which operand runs first, which one is skipped, and what type comes out.
+2. **Which branch runs, and has every case been covered?** Older Java left the second half of that to you. Since Java 14 (switch expressions) and Java 21 (pattern switches), the compiler checks it.
+
+The modern style moves mistakes from run time to compile time. A missing case, an unreachable case and a wrong cast all become compiler errors.
+
+## Under the hood
+
+### 1. Precedence is grouping
+
+Higher rows bind tighter:
+
+| Level | Operators |
+|---|---|
+| postfix | `x++` `x--` |
+| unary | `++x` `--x` `+` `-` `~` `!` and casts |
+| multiplicative | `*` `/` `%` |
+| additive | `+` `-` |
+| shift | `<<` `>>` `>>>` |
+| relational | `<` `>` `<=` `>=` `instanceof` |
+| equality | `==` `!=` |
+| bitwise and, xor, or | `&` then `^` then `\|` |
+| logical and, or | `&&` then `\|\|` |
+| conditional | `?:` |
+| assignment | `=` `+=` and the rest |
+
+Binary operators group left to right (`10 - 4 - 3` is 3). Assignment and `?:` group right to left (`a = b = 0`).
+
+Three rows cause real bugs:
+
+- `&&` binds tighter than `||`, so `admin || owner && active` means `admin || (owner && active)`.
+- `==` binds tighter than `&`, so `flags & WRITE == WRITE` means `flags & (WRITE == WRITE)`. In Java that doesn't compile (`bad operand types for binary operator '&'`). Write `(flags & WRITE) == WRITE`.
+- Shifts bind looser than `+`, so `1 + 2 << 1` is 6.
+
+If a reader has to recall this table, add parentheses.
+
+### 2. Evaluation order is left to right, always
+
+Java fixes the order in which operands run (JLS §15.7). The left operand is finished before the right one starts, and both finish before the operation happens. Precedence doesn't change that.
+
+```java
+int j = 1;
+int r = j++ + ++j;   // 1 + 3 = 4; j is now 3
+
+int x = 5;
+x = x++ * 2 + x;     // 5 * 2 + 6 = 16
+
+int k = 0;
+k = k++;             // k is still 0: the old value is assigned back
+```
+
+`k++` is an expression whose value is the **old** `k`. `++k` gives the **new** one. In `k = k++`, the increment happens first and the assignment then overwrites it.
+
+**Compound assignment** saves the left value before it runs the right side:
+
+```java
+int a = 9;
+a += (a = 3);        // 9 + 3 = 12, not 6
+```
+
+**Array stores** fix the array and the index first, then run the right side, and only then check for `null` and bounds:
+
+```java
+int[] arr = {0, 0, 0};
+int i = 0;
+arr[i] = i = 2;      // stores 2 into arr[0], then i is 2 → [2, 0, 0]
+```
+
+The rules make such code predictable, not readable. Use at most one side effect per expression.
+
+### 3. Short-circuit operators
+
+`a && b` runs `b` only if `a` is true. `a || b` runs `b` only if `a` is false. That is what makes a null check safe:
+
+```java
+if (user != null && user.isActive()) { … }   // fine
+if (user != null & user.isActive())  { … }   // NullPointerException when user is null
+```
+
+`&`, `|` and `^` work on booleans too, but always evaluate both operands. Use them only when you want both sides to run.
+
+### 4. The conditional operator has one type
+
+When both branches are numeric, `?:` converts them to a common type before you see the value (JLS §15.25):
+
+```java
+Object o = true ? 1 : 2.0;     // 1.0, a Double
+int zero = 0;
+true ? 'a' : 0                 // a   : constant 0 fits in char, so the type is char
+true ? 'a' : zero              // 97  : zero is a variable, so the type is int
+```
+
+A `switch` expression is different when it has a target type. Each branch is converted to that target on its own:
+
+```java
+Object o = switch (1) { case 1 -> 1; default -> 2.0; };   // 1, an Integer
+```
+
+With no target type (`var v = switch …`), it promotes like `?:` and gives `1.0`. The unboxing trap (`cond ? 1 : nullInteger` throws) is covered in the Data Types topic.
+
+### 5. Loops, labels and jumps
+
+- `break` leaves the innermost loop or `switch`. `continue` starts the next pass of the innermost loop. In a `do … while`, `continue` jumps to the **condition**, not to the top of the body.
+- A **label** names an outer loop: `continue outer;` or `break outer;`. If you need more than one, move the inner loop into a method and use `return`.
+- A `finally` block still runs when a jump leaves its `try`.
+- The **enhanced `for`** calls `iterator()`, `hasNext()` and `next()` for you, or uses an index for an array. The loop variable is a **copy**: assigning to it doesn't change the array.
+
+```java
+for (int x : nums) x *= 10;                               // changes nothing in nums
+for (int i = 0; i < nums.length; i++) nums[i] *= 10;      // changes nums
+```
+
+**Removing while iterating.** `list.remove(x)` inside a for-each changes the list behind the iterator's back, and the next `next()` throws `ConcurrentModificationException`. The check is best effort. In a 4-element `ArrayList`, removing the third element throws nothing, and the loop ends without ever visiting the fourth. Use `list.removeIf(…)` or the iterator's own `remove()`.
+
+**Reachability.** The compiler rejects code that can never run (JLS §14.22), judging loops by constant expressions only:
+
+| Code | Compiles? |
+|---|---|
+| `while (false) { … }` | No: `unreachable statement` |
+| `if (false) { … }` | Yes: allowed on purpose, for debug flags |
+| a statement after `while (true) { }` with no `break` | No |
+| the same, with `boolean t = true; while (t) { }` | Yes: `t` isn't a constant |
+
+### 6. Classic switch
+
+The selector can be `int`, `short`, `char`, `byte`, their wrappers, an enum or a `String` (Java 7). Since Java 21 it can be any reference type. `long`, `float`, `double` and `boolean` are still rejected.
+
+With colon labels, execution enters at the matching label and **falls through** the following ones until a `break`:
+
+```java
+switch (n) {
+    case 1: System.out.print("one ");
+    case 2: System.out.print("two "); break;
+    default: System.out.print("many ");
+}
+// n = 1 prints "one two "
+```
+
+The whole block is also **one scope**. Two cases can't both declare `int n`, and a variable declared in `case 1` is visible, but not initialized, in `case 2`. `javac -Xlint:fallthrough` warns about fall-through.
+
+### 7. Arrow labels and switch expressions
+
+`case L ->` runs only its right-hand side, which is an expression, a block or a `throw`. One label can list several constants.
+
+```java
+int days = switch (month) {
+    case 4, 6, 9, 11 -> 30;
+    case 2 -> {
+        boolean leap = Year.isLeap(year);
+        yield leap ? 29 : 28;      // a block hands back its value with yield
+    }
+    case 1, 3, 5, 7, 8, 10, 12 -> 31;
+    default -> throw new IllegalArgumentException("month " + month);
+};
+```
+
+Two independent choices are easy to mix up:
+
+| | Colon labels | Arrow labels |
+|---|---|---|
+| **Statement** | falls through; may miss values | no fall-through; may miss values |
+| **Expression** | falls through; `yield` gives the value | no fall-through; must cover every value |
+
+Any switch **expression** must be exhaustive and must produce a value or throw. You can't `return`, `break` or `continue` out of one (`attempt to return out of a switch expression`). You can't mix `->` and `:` in one switch.
+
+### 8. Patterns with instanceof
+
+```java
+if (o instanceof String s && s.length() > 3) {
+    System.out.println(s.toUpperCase());
+}
+```
+
+`o instanceof String s` is true when `o` is a non-null `String`, and `s` is then that value, already cast.
+
+**Flow scoping.** A pattern variable is in scope exactly where the compiler can prove the match succeeded (JLS §6.3.1):
+
+```java
+if (!(o instanceof String s)) return -1;
+return s.length();                        // in scope: the if can't finish normally
+
+o instanceof String s && s.length() > 3   // compiles: the right side runs only after a match
+o instanceof String s || s.length() > 3   // error: cannot find symbol
+!(o instanceof String s) || s.isEmpty()   // compiles: the right side runs only after a match
+```
+
+A pattern variable can also **shadow a field** of the same name, but only where it is in scope. The same name can then mean two things in one method, so pick a different one.
+
+Two compile-time checks help you. A test that can never succeed is an error (`Integer` to `String`: `incompatible types`). A test that erasure makes impossible to check is also an error (`Object cannot be safely cast to List<String>`); use `List<?>`.
+
+### 9. Pattern switch: order, guards and null
+
+```java
+static String describe(Object o) {
+    return switch (o) {
+        case null                      -> "nothing";
+        case Integer i when i < 0      -> "negative int";
+        case Integer i                 -> "int " + i;
+        case String s when s.isBlank() -> "blank text";
+        case String s                  -> "text of " + s.length();
+        case int[] a                   -> a.length + " ints";
+        default                        -> o.getClass().getSimpleName();
+    };
+}
+```
+
+- Labels are tried **top to bottom**. If a guard (`when …`) is false, matching continues with the next label.
+- A label that an earlier one always beats is an error: `this case label is dominated by a preceding case label`. Put specific patterns first. A guarded pattern doesn't dominate the unguarded one below it.
+- A guard can use only `final` or effectively final locals, and only pattern labels can have one.
+- **null.** With no `case null`, a `null` selector throws `NullPointerException`. That holds even with a `default` or a catch-all `case Object x`. `case null, default ->` handles both together.
+
+### 10. Record patterns
+
+A record pattern checks the type and takes the record apart. It can be nested, and `var` infers a component's type:
+
+```java
+record Point(int x, int y) {}
+record Line(Point from, Point to) {}
+
+if (o instanceof Line(Point(var x1, var y1), Point(var x2, var y2))) {
+    System.out.println(Math.hypot(x2 - x1, y2 - y1));
+}
+```
+
+`null` works differently inside a record pattern. For a `record Box(Object v)`:
+
+- `null` itself never matches `Box(…)`.
+- `new Box(null)` matches `Box(var v)` and `Box(Object v)`, because those accept every possible component.
+- `new Box(null)` doesn't match `Box(String s)`.
+
+Matching calls the record's accessors. If one throws, you get a `MatchException` with the original exception as its cause.
+
+### 11. Exhaustiveness and sealed types
+
+A sealed type lists its permitted subtypes, so the compiler knows when a switch has covered them all:
+
+```java
+sealed interface Payment permits Card, Upi, Cash {}
+record Card(String last4) implements Payment {}
+record Upi(String handle) implements Payment {}
+record Cash() implements Payment {}
+
+static String label(Payment p) {
+    return switch (p) {                // no default needed
+        case Card c -> "card ending " + c.last4();
+        case Upi u  -> "UPI " + u.handle();
+        case Cash c -> "cash";
+    };
+}
+```
+
+Add a fourth payment type, and every such switch stops compiling until you handle it: `the switch expression does not cover all possible input values`. A `default` branch would swallow the new type silently, so leave it out for types you own.
+
+Which switches must be exhaustive?
+
+| Switch | Must cover everything? |
+|---|---|
+| Any switch **expression** | Yes |
+| A **statement** with a pattern or `case null`, or with a selector type that is new in Java 21 (such as `Object` or a sealed interface) | Yes |
+| An old-style **statement** on an int, a `String` or an enum | No, for compatibility |
+
+Guarded labels don't count towards coverage, unless the guard is the constant `true`.
+
+**When coverage fails at run time.** If an enum or sealed hierarchy gains a member and the switch isn't recompiled, an exhaustive switch throws `MatchException`. The same happens for a `null` hidden inside a record: with `R(A a)` and `R(B b)` covering a sealed component, `new R(null)` matches neither.
+
+### 12. What the compiler generates
+
+| Switch on | Bytecode (JDK 21) |
+|---|---|
+| dense ints (0, 1, 3) | `tableswitch`: jump by index |
+| sparse ints (200, 404, 500) | `lookupswitch`: sorted keys |
+| `String` | `hashCode()`, then `equals`, then a jump (see Strings) |
+| enum | `ordinal()` through a `$SwitchMap$` array built at run time |
+| patterns | `invokedynamic` to `SwitchBootstraps.typeSwitch` |
+
+The enum array exists because ordinals change when someone reorders the enum. The map is filled in when the program runs, so a switch compiled earlier still picks the right branch.
+
+For patterns, `typeSwitch` takes the value and a **restart index** and returns the first matching label from there on. When a guard fails, the generated code calls it again, starting from the next label.
+
+## Code
+
+A small expression evaluator, with the data as records and the operations as switches:
+
+```java
+sealed interface Expr permits Num, Add, Mul, Neg {}
+record Num(double value) implements Expr {}
+record Add(Expr left, Expr right) implements Expr {}
+record Mul(Expr left, Expr right) implements Expr {}
+record Neg(Expr inner) implements Expr {}
+
+static double eval(Expr e) {
+    return switch (e) {
+        case Num(var v)        -> v;
+        case Add(var l, var r) -> eval(l) + eval(r);
+        case Mul(var l, var r) -> eval(l) * eval(r);
+        case Neg(var x)        -> -eval(x);
+    };
+}
+
+static Expr simplify(Expr e) {
+    return switch (e) {
+        case Neg(Neg(var x))                 -> simplify(x);        // --x = x
+        case Mul(Num(var v), var r) when v == 1 -> simplify(r);     // 1 * r = r
+        case Add(var l, var r)               -> new Add(simplify(l), simplify(r));
+        case Mul(var l, var r)               -> new Mul(simplify(l), simplify(r));
+        case Neg(var x)                      -> new Neg(simplify(x));
+        case Num n                           -> n;
+    };
+}
+```
+
+`equals` without a separate cast:
+
+```java
+@Override public boolean equals(Object o) {
+    return o instanceof Money m
+            && paise == m.paise
+            && currency.equals(m.currency);
+}
+```
+
+Permission flags, with the parentheses they need:
+
+```java
+static final int READ = 1, WRITE = 2, DELETE = 4;
+
+static boolean canAll(int flags, int needed) { return (flags & needed) == needed; }
+static boolean canAny(int flags, int needed) { return (flags & needed) != 0; }
+```
+
+Removing while looping, done safely:
+
+```java
+sessions.removeIf(s -> s.isExpired(now));
+```
+
+## Gotchas
+
+- **`k = k++`** leaves `k` unchanged.
+- **`if (done = true)`** compiles, because the assignment is a `boolean`. Write `if (done)`.
+- **A stray `;`** after `while (…)` or `for (…)` makes the body empty. The block below it isn't part of the loop.
+- **`flags & MASK == MASK`** groups the wrong way. Add parentheses.
+- **`true ? 1 : 2.0`** prints `1.0`.
+- **A missing `break`** falls through. Use arrow labels.
+- **An enum switch statement with no `default`** ignores new constants silently. Use a switch expression.
+- **`default` doesn't catch `null`**, and neither does `case Object x`.
+- **`default` on a sealed type** turns off the check you want.
+- **`for (byte b = 0; b < 128; b++)`** never ends: `b` wraps from 127 to -128.
+- **`for (float f = 16_777_216f; …; f++)`** may never move: adding 1 no longer changes `f`.
+- **`!(x < y)` isn't `x >= y`** for floating point: with `NaN`, the first is true and the second is false.
+- **`else` belongs to the nearest `if`**, whatever the indentation says. Always use braces.
+
+## What changed
+
+- **Java 5:** enhanced `for`; `switch` on enums and wrappers.
+- **Java 7:** `switch` on `String`.
+- **Java 14:** switch expressions, arrow labels, several constants per label and `yield` (JEP 361).
+- **Java 16:** pattern matching for `instanceof` (JEP 394).
+- **Java 21:** pattern matching for `switch`, `case null`, guards and qualified enum constants (JEP 441); record patterns (JEP 440). An exhaustive enum switch that meets an unknown constant now throws `MatchException` instead of `IncompatibleClassChangeError`. Record patterns in a for-each header, tried in the Java 20 preview, were dropped.
+- **Java 22:** unnamed variables and patterns, `_` (JEP 456). On Java 21 they are a preview.
+- **Java 23 to 27:** primitive types in patterns, `instanceof` and `switch`, still a preview in Java 27 (JEP 532).

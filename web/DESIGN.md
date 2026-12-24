@@ -77,7 +77,7 @@ violet lifted for contrast. Code blocks stay dark in both modes.
 ## Type
 
 - Text: **Onest** (`--font-sans`), 15.5px base, weights 400–700.
-- Code: **JetBrains Mono** (`--font-mono`).
+- Code: **JetBrains Mono** (`--font-mono`). Ligatures are off, so `!=` and `<=` look the way they are typed.
 - Numbers in stats are large (2–2.6rem) and tightly tracked.
 
 ## Text under titles
