@@ -1,0 +1,214 @@
+## TL;DR
+
+- A **package** groups classes and gives them a unique full name. The folder must match the package.
+- There are four access levels: `private` < *package* (no keyword) < `protected` < `public`. Start with the smallest that works.
+- `import` only saves typing. It loads nothing and costs nothing at run time.
+- `import java.util.*` doesn't include `java.util.concurrent`. Packages have no real hierarchy.
+- `protected` means: the same package, **or** a subclass that works on its **own** kind of object.
+- A **module** is a group of packages with a list: what it needs (`requires`) and what it shows (`exports`).
+- `exports` is for normal code. `opens` is for reflection.
+- Without a `module-info.java`, your code is in the *unnamed module*, and everything works as before Java 9. The JDK itself still protects its internals.
+
+## The idea
+
+Code that others can use is code you can't change freely. Every `public` method is a promise. So the question for each class and method is: *who really needs this?*
+
+Java gives you three fences:
+
+1. **The class** hides fields and helper methods (`private`).
+2. **The package** hides helper classes (no modifier).
+3. **The module** hides whole packages (not exported).
+
+The smaller the open part, the easier the rest is to change.
+
+## Under the hood
+
+### 1. Packages and folders
+
+```java
+package com.shop.order;      // first statement in the file
+
+public class Order { }       // full name: com.shop.order.Order
+```
+
+- The file belongs in `com/shop/order/Order.java`, and `javac -d out` puts the class file in the same structure.
+- You start a class by its **full name**, from the root: `java -cp out com.shop.order.Order`.
+- Names are lower case and start with a domain you own, in reverse.
+- A file can have only **one** public top-level class, and the file has its name.
+- A class without a `package` line is in the *unnamed package*. Classes in named packages can't import it.
+
+### 2. Imports
+
+| Form | Makes available |
+|---|---|
+| `import java.util.List;` | one class |
+| `import java.util.*;` | all public classes of this package, not of packages below it |
+| `import static java.lang.Math.max;` | one static member |
+| nothing | your own package and `java.lang` |
+
+If a simple name could mean several classes, this order decides:
+
+1. A class in the same file, or a single import
+2. A class of the same package
+3. Wildcard imports, including `java.lang.*`
+
+Two matches in step 3 are an error, but only when you use the name: `reference to Date is ambiguous`.
+
+The compiler writes full names into the class file. With or without wildcards, the result is the same, byte for byte.
+
+### 3. The four access levels
+
+| | Same class | Same package | Subclass elsewhere | Everyone |
+|---|---|---|---|---|
+| `private` | yes | | | |
+| *no keyword* | yes | yes | | |
+| `protected` | yes | yes | yes, with a condition | |
+| `public` | yes | yes | yes | yes |
+
+- A top-level class can only be `public` or package-private.
+- **`private` is per class, not per object.** `this.balance > other.balance` is fine.
+- Nested classes and their outer class can use each other's private members.
+- A member is reachable only if its **class** is reachable too.
+- Members of an interface are `public` unless they are `private`.
+
+### 4. protected in detail
+
+```java
+// package p
+public class Base { protected int id; }
+
+// package q
+public class Sub extends p.Base {
+    void ok(Sub other)      { id = other.id; }      // own kind
+    void bad(p.Base other)  { id = other.id; }      // error: id has protected access in Base
+}
+```
+
+A subclass in another package may use `id` in objects of type `Sub`, but not in any `Base`. Otherwise you could write a small subclass and open every object of its siblings.
+
+### 5. Overriding and access
+
+An override may be **more** open, never less. A subclass object must work wherever the superclass is expected.
+
+```java
+interface Greeter { void hi(); }                 // public, without saying so
+class Polite implements Greeter { void hi() { } }
+// error: attempting to assign weaker access privileges; was public
+```
+
+A package-private method can't be overridden from another package. A method with the same name there is simply a new one.
+
+### 6. Modules
+
+A `module-info.java` in the root of the source folder describes the module:
+
+```java
+module shop.core {
+    requires java.sql;                    // I need this module
+    exports com.shop.api;                 // others may use this package
+    opens com.shop.dto to com.example.json;   // may reflect on this one
+}
+```
+
+`com.shop.internal` isn't mentioned, so nobody outside can use it, **not even its public classes**.
+
+For code to use a class in another module, three things are needed: the module **requires** the other one, the package is **exported**, and the class is **public**.
+
+| Directive | Meaning |
+|---|---|
+| `requires m` | needed at compile time and run time |
+| `requires transitive m` | whoever requires me also gets `m` |
+| `requires static m` | needed at compile time, optional at run time |
+| `exports p` / `exports p to m` | for all / only for `m` |
+| `opens p` / `opens p to m` | reflection, also on private members |
+| `uses T` / `provides T with C` | services, found by `ServiceLoader` |
+
+`java.base` is always there. Missing modules are reported **at the start**, and not in the middle of the night. Cycles and two modules with the same package are errors.
+
+### 7. Class path and module path
+
+| JAR is on | With module-info | Without |
+|---|---|---|
+| **Module path** | normal module | *automatic module*, exports everything |
+| **Class path** | module-info is ignored | part of the *unnamed module* |
+
+The unnamed module can read every module that was loaded. A named module can't read the unnamed one, so it can't use the class path.
+
+Most applications, including typical Spring Boot projects, run on the class path. You still meet modules through the JDK:
+
+```text
+InaccessibleObjectException: Unable to make field private final byte[] java.lang.String.value accessible:
+module java.base does not "opens java.lang" to unnamed module @…
+```
+
+First update the library that does it. If that isn't possible, `--add-opens java.base/java.lang=ALL-UNNAMED` opens the package.
+
+### 8. Services
+
+`ServiceLoader` finds implementations without the caller knowing their names:
+
+```java
+module tax.api   { exports tax; uses tax.Tax; }
+module tax.india { requires tax.api; provides tax.Tax with tax.india.Gst; }
+```
+
+`ServiceLoader.load(Tax.class)` gives every provider that is present. On the class path, a file `META-INF/services/tax.Tax` with the name of the class does the same. JDBC drivers are found this way.
+
+## Code
+
+A package with one public door and hidden helpers:
+
+```java
+// com/shop/invoice/Invoices.java
+package com.shop.invoice;
+
+public final class Invoices {
+    private Invoices() { }
+
+    public static String create(String customer, long paise) {
+        return new TextLayout().render(customer, TaxRules.withTax(paise));
+    }
+}
+```
+
+```java
+// com/shop/invoice/TaxRules.java: package-private
+package com.shop.invoice;
+
+final class TaxRules {
+    private TaxRules() { }
+    static long withTax(long paise) { return paise + paise * 18 / 100; }
+}
+```
+
+You can replace `TaxRules` and `TextLayout` at any time, because the compiler guarantees that nobody else uses them. A test in the same package can still call them.
+
+A small runtime for a container:
+
+```bash
+jdeps --print-module-deps app.jar
+# java.base,java.logging,java.net.http
+
+jlink --add-modules java.base,java.logging,java.net.http \
+      --strip-debug --no-header-files --no-man-pages --output runtime
+# 42 MB instead of 330 MB for the full JDK 21 (macOS)
+```
+
+## Gotchas
+
+- **No keyword isn't `public`.** It means *this package only*, except in interfaces.
+- **`package com.shop` and `package com.shop.order`** are two unrelated packages. Neither sees the package-private classes of the other.
+- **`java App` for a class in a package** fails with `NoClassDefFoundError: App (wrong name: com/shop/App)`.
+- **A public method that returns a hidden class** is of little use: the caller can't call its methods.
+- **Your own class called `Record` or `Module`** clashes with `java.lang` when it's imported with `*`.
+- **`exports` doesn't allow reflection on private fields.** JSON libraries need `opens`.
+- **Files in a module's package** can't be read by other modules unless the package is open.
+- **Package-private is no protection against attackers.** On the class path, anyone can put a class into your package.
+
+## What changed
+
+- **Java 9:** modules, `jlink`, private methods in interfaces.
+- **Java 11:** nested classes reach each other's private members directly (nestmates, JEP 181).
+- **Java 16:** JDK internals are closed by default (JEP 396).
+- **Java 17:** `--illegal-access` has no effect any more (JEP 403).
+- **Java 25:** `import module java.base;` imports all exported packages of a module (JEP 511).
