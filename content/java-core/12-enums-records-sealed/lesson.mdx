@@ -1,0 +1,202 @@
+## TL;DR
+
+- **Enum:** a fixed set of **objects**. `Status.PAID` exists once, so compare with `==`.
+- **Record:** a plain **value** with a name for each part. You write the header, and Java adds the constructor, accessors, `equals`, `hashCode` and `toString`.
+- **Sealed type:** a fixed set of **subtypes**. Nobody else can add one.
+- Never store `ordinal()`. Store `name()` or a code of your own.
+- Records are only **shallowly** immutable. Copy lists in the constructor with `List.copyOf`.
+- Sealed types plus records plus `switch` without `default`: the compiler finds every place that forgot a case.
+
+## The idea
+
+A `String status` can hold `"PAID"`, `"paid"`, `"piad"` or `null`. An `int` can hold four billion values, of which three make sense. Such errors show up at run time, often in production.
+
+All three types make wrong values impossible to write:
+
+| Question | Type |
+|---|---|
+| Which of these **values**? | enum |
+| Which **parts** belong together? | record |
+| Which of these **shapes**, each with its own data? | sealed interface with records |
+
+## Under the hood
+
+### 1. Enums are classes
+
+```java
+enum Size {
+    SMALL("S", 200), MEDIUM("M", 300), LARGE("L", 450);
+
+    private final String code;
+    private final int millilitres;
+
+    Size(String code, int millilitres) {
+        this.code = code;
+        this.millilitres = millilitres;
+    }
+
+    String code() { return code; }
+    int millilitres() { return millilitres; }
+}
+```
+
+Each constant is one object of the class `Size`, created when the class is initialized. The constructor is always private, so `new Size(…)` is an error: `enum classes may not be instantiated`.
+
+An enum may have fields, methods and interfaces. It can't extend a class, because it already extends `java.lang.Enum`.
+
+| Method | Gives |
+|---|---|
+| `name()` | the name in the source code, can't be overridden |
+| `toString()` | the same, but you may override it |
+| `ordinal()` | the position, starting at 0 |
+| `Size.values()` | a **new** array with all constants |
+| `Size.valueOf("SMALL")` | the constant, or `IllegalArgumentException` |
+
+### 2. A different behaviour for each constant
+
+```java
+enum Op {
+    ADD("+", (a, b) -> a + b),
+    SUB("-", (a, b) -> a - b);
+
+    final String symbol;
+    private final IntBinaryOperator function;
+
+    Op(String symbol, IntBinaryOperator function) {
+        this.symbol = symbol;
+        this.function = function;
+    }
+
+    int apply(int a, int b) { return function.applyAsInt(a, b); }
+}
+```
+
+You can also give each constant its own body: `ADD { int apply(…) { … } }`. Then it is an object of an anonymous subclass, and `getClass()` isn't `Op.class` any more. Use `getDeclaringClass()`.
+
+### 3. EnumSet and EnumMap
+
+```java
+Set<Day> weekend = EnumSet.of(Day.SATURDAY, Day.SUNDAY);
+Map<Day, Integer> hours = new EnumMap<>(Day.class);
+```
+
+An `EnumSet` is a row of bits, usually one `long`. An `EnumMap` is an array, and the ordinal is the index. Both are small and fast, and they keep the order of the declaration.
+
+### 4. What a record gives you
+
+```java
+record Point(int x, int y) { }
+```
+
+The compiler adds:
+
+- `private final` fields `x` and `y`
+- a constructor `Point(int x, int y)`, called the **canonical constructor**
+- accessors `x()` and `y()`, without `get`
+- `equals` and `hashCode` from all components
+- `toString`, which gives `Point[x=1, y=2]`
+
+A record is `final` and extends `java.lang.Record`. It can implement interfaces and have static fields, static factories and more methods. It can't have other instance fields:
+
+```text
+field declaration must be static
+    (consider replacing field with record component)
+```
+
+### 5. The compact constructor
+
+This is the place for checks and copies. There is no parameter list, and the fields are assigned **after** your code:
+
+```java
+record Team(String name, List<String> members) {
+    Team {
+        if (name.isBlank()) throw new IllegalArgumentException("name is empty");
+        members = List.copyOf(members);         // changes the parameter
+    }
+}
+```
+
+`this.members = …` doesn't compile here. Assign the parameter.
+
+Without `List.copyOf`, whoever passed the list could change the team later. The `final` protects the reference, not the list.
+
+### 6. Sealed types
+
+```java
+sealed interface Shape permits Circle, Square, Free { }
+
+record Circle(double radius) implements Shape { }        // a record is final
+record Square(double side) implements Shape { }
+non-sealed interface Free extends Shape { }              // open again
+```
+
+Every direct subtype has to say how it goes on:
+
+| Modifier | Meaning |
+|---|---|
+| `final` | ends here. Records are always final, and enums without constant bodies too |
+| `sealed` | goes on, with a list of its own |
+| `non-sealed` | open for everybody |
+
+If all subtypes are in the same file, you can leave out `permits`. Otherwise, they must be in the same module, or without modules in the same **package**.
+
+The JVM checks it as well. A class that was compiled against an older, open version fails with an `IncompatibleClassChangeError`.
+
+### 7. Together in a switch
+
+```java
+static double area(Shape shape) {
+    return switch (shape) {
+        case Circle(double r) -> Math.PI * r * r;
+        case Square(double s) -> s * s;
+        case Free f -> 0;
+    };
+}
+```
+
+There is no `default`. If a `Triangle` joins the list, this method stops compiling, and you get a list of all places to change. A `default` would hide them.
+
+## Code
+
+An order whose states have different data. With one class and four nullable fields, a shipped order without a tracking number would be possible. Here it isn't:
+
+```java
+sealed interface OrderState {
+    record Created(List<String> items) implements OrderState {
+        public Created { items = List.copyOf(items); }
+    }
+    record Paid(List<String> items, String paymentId) implements OrderState { }
+    record Shipped(String trackingNumber) implements OrderState { }
+    record Cancelled(String reason) implements OrderState { }
+}
+
+static OrderState cancel(OrderState state, String reason) {
+    return switch (state) {
+        case OrderState.Created c   -> new OrderState.Cancelled(reason);
+        case OrderState.Paid p      -> new OrderState.Cancelled(reason + ", refund " + p.paymentId());
+        case OrderState.Shipped s   -> throw new IllegalStateException("already on its way: " + s.trackingNumber());
+        case OrderState.Cancelled c -> c;
+    };
+}
+```
+
+If a state needs no data, an enum is enough.
+
+## Gotchas
+
+- **`ordinal()` in a database** breaks when somebody inserts a constant in the middle.
+- **`valueOf` with input from outside** throws for `"paid"` and for unknown values. Catch it at the border.
+- **`toString()` isn't `name()`.** If it's overridden, `valueOf(x.toString())` fails.
+- **An enum constructor can't read a static field** of its enum: `illegal reference to static field from initializer`. The constants are created first.
+- **An enum constant with a changing field** is a global variable, shared by all threads.
+- **An array in a record** is compared by reference. Use a `List`.
+- **A changed accessor** must not return something else than was passed in, or a copy isn't equal to the original.
+- **Adding a component to a record** breaks classes that aren't recompiled. Keep the old constructor next to it.
+- **`default` in a switch over a sealed type or an enum** silences the compiler.
+
+## What changed
+
+- **Java 5:** enums, `EnumSet` and `EnumMap`.
+- **Java 16:** records, also inside methods.
+- **Java 17:** sealed classes and interfaces.
+- **Java 21:** patterns for records and sealed types in `switch`, and enum constants with their full name in `case`.
