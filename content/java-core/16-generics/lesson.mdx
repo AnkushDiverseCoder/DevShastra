@@ -1,0 +1,181 @@
+## TL;DR
+
+- Generics let you write a class or method once and use it with many types. The **compiler** checks that nobody mixes them up.
+- `List<Dog>` is **not** a `List<Animal>`, although each dog is an animal.
+- **PECS:** you only read from it → `? extends T`. You only write to it → `? super T`. Both → no wildcard.
+- At run time, the type arguments are gone (**erasure**). `new T()` and `instanceof T` are impossible.
+- Never use raw types such as `List` without `<…>`. They switch off all checks.
+- An **unchecked** warning means: from here on, a `ClassCastException` can appear at a place without any cast.
+
+## The idea
+
+Before Java 5, a list took everything, and you had to cast when reading:
+
+```java
+List names = new ArrayList();
+names.add("Asha");
+names.add(42);                              // nobody complains
+String second = (String) names.get(1);      // ClassCastException, much later
+```
+
+With `List<String>`, the second `add` doesn't even compile. The mistake shows up at your desk and not at the customer's.
+
+```mermaid
+flowchart LR
+  A["List&lt;String&gt;<br/>in the source"] --> B["Compiler<br/>checks types"]
+  B --> C["List + casts<br/>in the bytecode"]
+```
+
+| Term | Example |
+|---|---|
+| type parameter | `T` in `class Box<T>` |
+| type argument | `String` in `Box<String>` |
+| bound | `T extends Number` |
+| wildcard | `Box<?>`, `Box<? extends Number>` |
+| raw type | `Box` alone, only for very old code |
+
+## Under the hood
+
+### 1. Classes and methods with their own types
+
+```java
+final class Box<T> {
+    private final T value;
+    Box(T value) { this.value = value; }
+    T get() { return value; }
+    <R> Box<R> map(Function<? super T, ? extends R> f) { return new Box<>(f.apply(value)); }
+}
+```
+
+`T` belongs to the class and is fixed when you create the object. `R` belongs to the method and is worked out anew for each call.
+
+A `static` method can't use the `T` of the class. It declares its own, before the return type: `static <T> T first(List<T> list)`.
+
+Only reference types are allowed as arguments: `List<Integer>`, never `List<int>`.
+
+### 2. Bounds
+
+Without a bound, `T` can do only what every `Object` can. With one, you can call more methods:
+
+```java
+static <T extends Comparable<? super T>> T largest(List<T> list) {
+    T best = list.get(0);
+    for (T item : list) if (item.compareTo(best) > 0) best = item;
+    return best;
+}
+```
+
+Several bounds are joined by `&`. A class must come first: `T extends Number & Comparable<T>`.
+
+### 3. A list of dogs isn't a list of animals
+
+```java
+List<Dog> dogs = new ArrayList<>();
+List<Animal> animals = dogs;      // error: List<Dog> cannot be converted to List<Animal>
+animals.add(new Cat());           // this would be the reason
+```
+
+If the second line were allowed, there would be a cat among the dogs. So generic types are **invariant**: other argument, other type.
+
+### 4. Wildcards and PECS
+
+Often you want to accept many kinds of lists. A wildcard says what you're going to do with them:
+
+| Parameter | You can read | You can add | Accepts, for example |
+|---|---|---|---|
+| `List<Number>` | `Number` | `Number` | only `List<Number>` |
+| `List<? extends Number>` | `Number` | nothing but `null` | `List<Integer>`, `List<Double>` |
+| `List<? super Integer>` | only `Object` | `Integer` | `List<Integer>`, `List<Number>`, `List<Object>` |
+| `List<?>` | only `Object` | nothing but `null` | every list |
+
+**P**roducer **E**xtends, **C**onsumer **S**uper. The list that *gives* you values is the producer:
+
+```java
+static <T> void copyInto(List<? extends T> from, List<? super T> to) {
+    for (T item : from) to.add(item);
+}
+```
+
+Wildcards belong in **parameters**, not in return types. There, every caller would have to deal with them.
+
+### 5. Erasure
+
+After checking, the compiler removes the type arguments. `T` becomes its first bound, or `Object`. Where a value is read, it adds a cast.
+
+| Source | Bytecode |
+|---|---|
+| `List<String> list` | `List list` |
+| `T value` | `Object value` |
+| `<T extends Number> void f(T t)` | `void f(Number t)` |
+| `String s = list.get(0)` | `String s = (String) list.get(0)` |
+
+What follows from that:
+
+- `new ArrayList<String>().getClass() == new ArrayList<Integer>().getClass()` is `true`.
+- `new T()`, `new T[10]`, `T.class` and `x instanceof T` don't compile. Pass a `Supplier<T>` or a `Class<T>` instead.
+- `print(List<String>)` and `print(List<Integer>)` can't be in the same class: `have the same erasure`.
+
+The reason is history. Old and new code had to work together without being compiled again.
+
+The *declarations* are kept, though. Reflection can still see that a field has the type `List<String>`. Libraries for JSON make use of that.
+
+### 6. Heap pollution
+
+A variable of the type `List<String>` refers to a list that contains something else. This happens through raw types and unchecked casts.
+
+```java
+List<String> names = new ArrayList<>();
+List raw = names;
+raw.add(42);                      // warning: unchecked call to add(E)
+System.out.println(names);        // [42], no error
+String s = names.get(0);          // ClassCastException here
+```
+
+The error appears where the value is **read**, perhaps in another class. The guilty line got only a warning. That's why *unchecked* warnings matter.
+
+## Code
+
+A safe version of what erasure forbids. The caller passes the class:
+
+```java
+static <T> List<T> only(Class<T> type, Collection<?> items) {
+    List<T> found = new ArrayList<>();
+    for (Object item : items) {
+        if (type.isInstance(item)) found.add(type.cast(item));
+    }
+    return found;
+}
+// only(String.class, List.of("a", 1, "b")) → [a, b]
+```
+
+A stack with the right wildcards. It takes from any list of a subtype and gives to any list of a supertype:
+
+```java
+final class Stack<T> {
+    private final Deque<T> items = new ArrayDeque<>();
+
+    void push(T item) { items.push(item); }
+    T pop() { return items.pop(); }
+    void pushAll(Collection<? extends T> from) { from.forEach(this::push); }
+    void popAll(Collection<? super T> to) { while (!items.isEmpty()) to.add(pop()); }
+}
+```
+
+## Gotchas
+
+- **`List` and `List<?>`** aren't the same. The first switches off all checks, the second is safe.
+- **`List<Object>`** doesn't accept a `List<String>`. `List<?>` does.
+- **`new ArrayList()`** without `<>` is a raw type. The compiler only warns.
+- **`contains` and `remove`** take `Object`. A wrong type compiles and simply finds nothing.
+- **`Stream.of(1, 2).toList()`** is a `List<Integer>` and can't be assigned to a `List<Object>`.
+- **`@SuppressWarnings("unchecked")`** belongs on the smallest possible piece, with a comment saying why it's safe.
+- **`boolean equals(T other)`** doesn't override `equals(Object)`. It doesn't even compile.
+
+## What changed
+
+- **Java 5:** generics, wildcards, erasure.
+- **Java 7:** the diamond `new ArrayList<>()` and `@SafeVarargs`.
+- **Java 8:** much better type inference, for lambdas and chained calls.
+- **Java 9:** the diamond also works for anonymous classes.
+- **Java 10:** `var`. Be careful with `var list = new ArrayList<>()`, which is an `ArrayList<Object>`.
+- **Java 16:** `instanceof List<String>` is allowed if the compiler can prove it.
