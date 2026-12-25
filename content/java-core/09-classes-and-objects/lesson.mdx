@@ -1,0 +1,232 @@
+## TL;DR
+
+- A **class** is the plan, and an **object** is one thing built from it. Each object has its own instance fields. `static` fields exist once per class.
+- Creating an object runs in a fixed order: **superclass first**, then this class's field initializers and blocks from top to bottom, then the constructor body.
+- If you write no constructor, the compiler adds an empty one. As soon as you write one, the free one is gone.
+- Every constructor starts with a call to `this(…)` or `super(…)`. If you don't write it, the compiler adds `super()`.
+- **Never call an overridable method from a constructor.** It runs before the subclass has set its fields.
+- `final` means *assigned exactly once*. It doesn't freeze the object behind the reference.
+- A class whose static initializer fails can't be used again: first `ExceptionInInitializerError`, then `NoClassDefFoundError`.
+
+## The idea
+
+An object keeps data together with the code that protects it. The constructor is the gate: after it has finished, the object must be **valid**, and every method keeps it valid.
+
+That is why the order of initialization matters. Between `new` and the end of the constructor, an object is half built. Most of the strange bugs in this topic come from code that looks at an object, or a class, in that state.
+
+## Under the hood
+
+### 1. What new does
+
+```java
+Point p = new Point(3, 4);
+```
+
+1. Memory is reserved for all fields, including those of the superclasses.
+2. Every field gets its default value: `0`, `false` or `null`.
+3. The constructor runs.
+4. The reference to the finished object is stored in `p`.
+
+In bytecode these are separate steps: `new`, `dup`, the arguments, `invokespecial <init>`. `<init>` is the JVM's name for a constructor.
+
+### 2. Constructors
+
+```java
+class Account {
+    private final String owner;
+    private long balance;
+
+    Account(String owner, long balance) {
+        if (balance < 0) throw new IllegalArgumentException("negative balance");
+        this.owner = Objects.requireNonNull(owner, "owner");
+        this.balance = balance;
+    }
+
+    Account(String owner) {
+        this(owner, 0);              // calls the other constructor
+    }
+}
+```
+
+- A constructor has the name of the class and **no return type**. `void Account()` is a normal method that happens to have the same name.
+- `this(…)` calls another constructor of the same class. Put all checks into one constructor and let the others call it.
+- `super(…)` calls a constructor of the superclass. If the superclass has none without parameters, you must write the call yourself.
+- Constructors aren't inherited.
+- Up to Java 24, `this(…)` or `super(…)` must be the first statement. **Java 25** allows code before it, as long as that code doesn't use the new object (JEP 513). It may check arguments and assign fields.
+
+### 3. The order inside one object
+
+```java
+class Base {
+    Base() { print("Base()"); }
+}
+class Sub extends Base {
+    int a = log("field a");
+    { print("block"); }
+    int b = log("field b");
+    Sub() { print("Sub()"); }
+}
+// new Sub(): Base(), field a, block, field b, Sub()
+```
+
+Field initializers and `{ … }` blocks run **in the order they are written**, after `super()` and before the rest of the constructor.
+
+The compiler copies them into every constructor that calls `super(…)`. A constructor that starts with `this(…)` doesn't get a copy, so they run only once.
+
+### 4. The trap: overridden methods in a constructor
+
+```java
+class Report {
+    Report() { print(title()); }
+    String title() { return "Report"; }
+}
+class SalesReport extends Report {
+    private String region = "North";
+    @Override String title() { return "Sales " + region; }
+}
+new SalesReport();      // prints "Sales null"
+```
+
+The object is already a `SalesReport`, so the override runs. But the field `region` is set only after `Report()` has finished.
+
+So call only `private`, `final` or `static` methods from a constructor. Since JDK 21, `javac -Xlint:this-escape` warns about this in public classes.
+
+### 5. static: once per class
+
+| | Instance field | `static` field |
+|---|---|---|
+| How many | one per object | one per class |
+| Lives | as long as the object | as long as the class, usually until the program ends |
+| Accessed with | `obj.name` | `Type.name` |
+
+`static` methods have no `this`. They can't use instance fields or the type parameter of a generic class.
+
+Good uses: constants, and small functions that depend only on their arguments. Bad use: changeable state. It is shared by all threads and all tests, and everything it refers to stays in memory.
+
+### 6. When a class is initialized
+
+Static fields and `static { … }` blocks run **once**, from top to bottom, right before the first of these: an object is created, a static method is called, or a static field that isn't a constant is used.
+
+Because the order is the order of the text, this goes wrong:
+
+```java
+class Registry {
+    static final Registry INSTANCE = new Registry();   // runs first
+    static int count = 10;                             // runs second
+    int seen;
+    Registry() { seen = count; count++; }
+}
+// Registry.INSTANCE.seen is 0, and Registry.count is 10
+```
+
+The constructor saw `count` before it was set, and then its `count++` was overwritten.
+
+If a static initializer throws, the first use gets an `ExceptionInInitializerError` with the real cause. Every later use gets only `NoClassDefFoundError: Could not initialize class …`. Always look for the **first** error in the log.
+
+### 7. final
+
+| On | Means |
+|---|---|
+| Variable, field | assigned exactly once |
+| Method | can't be overridden |
+| Class | can't be extended |
+
+A `final` field without an initializer must be set by every constructor, on every path, and only once. The compiler checks it.
+
+`final List<String> names` can still be changed with `names.add(…)`. Only the reference is fixed.
+
+**A constant** is a `final` variable of a primitive type or `String` whose value the compiler knows. The value is copied to the places that use it. `static final Integer MAX = 5` isn't a constant in this sense, because of the boxing.
+
+**For threads**, `final` fields have a special promise: any thread that gets a reference to a finished object sees the right values in its `final` fields, without locks. It holds only if `this` didn't get out during the constructor.
+
+### 8. Immutable classes
+
+An immutable object can be shared, cached and used as a key without fear. The recipe:
+
+1. Make the class `final`, or a record.
+2. Make all fields `private final`.
+3. Offer no setters. Return a new object instead: `price.withTax(rate)`.
+4. **Copy changeable input** in the constructor: `List.copyOf(items)`.
+5. Never return an internal array or a changeable list.
+
+A record does 1 to 3 for you, but not 4.
+
+### 9. Ways to create an object
+
+| Way | Good for |
+|---|---|
+| Constructor | a few required values |
+| Static factory: `Duration.ofMinutes(5)` | a name that explains, reusing objects, returning a subtype |
+| Builder | many values, most of them optional |
+
+## Code
+
+An immutable class with a check, a static factory and a "change":
+
+```java
+public final class Money {
+    private final long paise;
+    private final String currency;
+
+    private Money(long paise, String currency) {
+        if (currency.length() != 3) throw new IllegalArgumentException("currency " + currency);
+        this.paise = paise;
+        this.currency = currency;
+    }
+
+    public static Money rupees(long rupees) {
+        return new Money(Math.multiplyExact(rupees, 100L), "INR");
+    }
+
+    public Money plus(Money other) {
+        if (!currency.equals(other.currency)) throw new IllegalArgumentException("different currencies");
+        return new Money(Math.addExact(paise, other.paise), currency);
+    }
+
+    @Override public String toString() {
+        return "%s %d.%02d".formatted(currency, paise / 100, Math.abs(paise % 100));
+    }
+}
+// Money.rupees(120).plus(Money.rupees(5)) → INR 125.00
+```
+
+Checking before `super(…)`, up to Java 24 and from Java 25:
+
+```java
+// up to Java 24: a static helper inside the call
+PositiveNumber(long value) {
+    super(check(value));
+}
+private static long check(long value) {
+    if (value <= 0) throw new IllegalArgumentException("not positive");
+    return value;
+}
+```
+
+```java
+// Java 25 and later
+PositiveNumber(long value) {
+    if (value <= 0) throw new IllegalArgumentException("not positive");
+    super(value);
+}
+```
+
+## Gotchas
+
+- **`void Car() { … }`** isn't a constructor. The class gets an empty default one, and your code never runs.
+- **Adding a constructor with parameters** removes the default one. `new User()` stops compiling, and so do subclasses.
+- **A list field without `new`** is `null`, not empty.
+- **`name = name`** in a constructor sets nothing. Write `this.name = name`.
+- **A field with the same name in a subclass** hides the first one. There are two fields, and the declared type decides which you see.
+- **`class Node { Node next = new Node(); }`** creates objects until the stack overflows.
+- **`new ArrayList<>() {{ add("x"); }}`** creates a new class each time you write it, and it may keep the outer object alive.
+- **`clone()` and deserialization** create objects without running the constructor of the class.
+- **Changeable `static` fields** make tests depend on each other's order.
+
+## What changed
+
+- **Java 5:** the memory model guarantees `final` fields for other threads.
+- **Java 16:** records. Their fields can't be changed, not even by reflection.
+- **Java 21:** the `this-escape` warning in javac.
+- **Java 25:** code before `super(…)` and `this(…)` (JEP 513, after three previews from Java 22).
+- **Java 26:** changing a `final` field by reflection prints a warning, and a later version will forbid it (JEP 500).
