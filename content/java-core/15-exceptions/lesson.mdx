@@ -1,0 +1,175 @@
+## TL;DR
+
+- An exception leaves the normal path and goes up, method by method, until a `catch` fits.
+- **Checked** (`Exception`): the compiler makes you handle or declare it. **Unchecked** (`RuntimeException`): it doesn't. **`Error`**: the JVM has a serious problem.
+- `finally` nearly always runs. Never put `return` or `throw` in it.
+- Everything that has to be closed goes into **try-with-resources**.
+- Catch only where you can **do something**: retry, use another value, answer the user. Otherwise let it pass.
+- When you wrap an exception, pass on the **cause**.
+- An empty `catch` block hides bugs.
+
+## The idea
+
+Without exceptions, each method would have to return an error code, and each caller would have to check it. If one of them forgets, the program goes on with wrong data.
+
+An exception turns this around. It can't be overlooked. If nobody handles it, the thread ends and prints where it happened.
+
+```mermaid
+flowchart TB
+  T["Throwable"] --> E["Error<br/>OutOfMemoryError, StackOverflowError"]
+  T --> X["Exception<br/>IOException, SQLException"]
+  X --> R["RuntimeException<br/>NullPointerException, IllegalArgumentException"]
+```
+
+| | Checked? | Typical meaning | Do you catch it? |
+|---|---|---|---|
+| `Error` | no | the JVM can't go on properly | no |
+| `RuntimeException` | no | a bug, or wrong input | at the edge of the program |
+| other `Exception` | **yes** | the outside world failed: file, network | where you can react |
+
+## Under the hood
+
+### 1. The way up
+
+`throw` ends the method at once. The JVM looks for a matching `catch` in the current method, then in its caller, and so on. On the way, it runs each `finally` block.
+
+The first `catch` that fits wins, and only one runs. So put special types before general ones. The other way round doesn't compile: `exception FileNotFoundException has already been caught`.
+
+### 2. The order of try, catch, finally
+
+```java
+static int read() {
+    try {
+        System.out.println("try");
+        throw new IllegalStateException("x");
+    } catch (IllegalStateException e) {
+        System.out.println("catch");
+        return 1;
+    } finally {
+        System.out.println("finally");
+    }
+}
+// try, catch, finally, then the 1 arrives at the caller
+```
+
+The value after `return` is calculated first, then `finally` runs, and then the method ends.
+
+`finally` doesn't run if the program stops in between: `System.exit`, a crash, a power cut.
+
+A `return` in `finally` throws away the exception. `javac -Xlint:finally` warns: `finally clause cannot complete normally`.
+
+### 3. try-with-resources
+
+```java
+static String firstLine(Path path) throws IOException {
+    try (BufferedReader in = Files.newBufferedReader(path)) {
+        return in.readLine();
+    }
+}
+```
+
+Each object that implements `AutoCloseable` can stand in the brackets.
+
+- Resources are closed in **reverse** order.
+- They're closed **before** `catch` and `finally` run.
+- If the constructor of the second one fails, the first is still closed.
+- A `null` resource is skipped.
+
+If the body **and** `close` fail, the exception of the body is thrown. That of `close` is attached to it and appears in the log as `Suppressed:`. With a handwritten `finally`, the second would have replaced the first, and you would never see the real cause.
+
+### 4. Cause and stack trace
+
+```text
+OrderException: order 7 could not be saved
+    at OrderService.save(OrderService.java:31)
+    ...
+Caused by: java.sql.SQLException: connection refused
+    at Db.connect(Db.java:12)
+    ... 4 more
+```
+
+Read from the **last** `Caused by`: that's where it began. In it, look for the first line with your own package. `... 4 more` means that the rest is the same as above.
+
+The stack trace is recorded when the exception is **created**, not when it's thrown.
+
+### 5. Checked or unchecked?
+
+| Checked | Unchecked |
+|---|---|
+| The caller can do something sensible about it | It's a bug, or nobody can repair it |
+| Shouldn't be forgotten | Would only be passed on through ten methods |
+| `IOException` | `IllegalArgumentException` |
+
+Most modern libraries and Spring use unchecked exceptions. Checked ones don't work in lambdas: `Function.apply` declares none.
+
+### 6. The ones you throw yourself
+
+| Class | When |
+|---|---|
+| `IllegalArgumentException` | a parameter has a wrong value |
+| `NullPointerException` | a parameter is `null`, by `Objects.requireNonNull` |
+| `IllegalStateException` | right call, wrong moment |
+| `UnsupportedOperationException` | this object can't do that |
+| your own | the caller has to tell this case from others |
+
+## Code
+
+An exception of your own carries **data** and not only text:
+
+```java
+public class InsufficientFundsException extends RuntimeException {
+    private final long missingCents;
+
+    public InsufficientFundsException(long missingCents) {
+        super("missing " + missingCents + " cents");
+        this.missingCents = missingCents;
+    }
+    public long missingCents() { return missingCents; }
+}
+```
+
+Check first, then change. The account stays intact if something is wrong:
+
+```java
+final class Account {
+    private long cents;
+    Account(long cents) { this.cents = cents; }
+
+    void withdraw(long amount) {
+        if (amount <= 0) throw new IllegalArgumentException("amount must be positive: " + amount);
+        if (amount > cents) throw new InsufficientFundsException(amount - cents);
+        cents -= amount;
+    }
+    long cents() { return cents; }
+}
+```
+
+And wrapping at the border between two layers, with the cause:
+
+```java
+static String loadTemplate(Path path) {
+    try {
+        return Files.readString(path);
+    } catch (IOException e) {
+        throw new UncheckedIOException("template " + path + " can't be read", e);
+    }
+}
+```
+
+## Gotchas
+
+- **`catch (Exception e) { }`** also swallows the bug that you will be looking for tomorrow.
+- **Log and rethrow** gives the same error three times in the log. Do one of the two.
+- **`new MyException(e.getMessage())`** loses the cause and the line number.
+- **`InterruptedException`:** pass it on, or call `Thread.currentThread().interrupt()`.
+- **`executor.submit(task)`** without `get()` hides each exception of the task.
+- **`scheduleAtFixedRate`** stops for good after the first exception.
+- **Spring's `@Transactional`** doesn't roll back for checked exceptions by default.
+- **Exceptions as a loop end** or for normal cases are slow and hard to read.
+
+## What changed
+
+- **Java 7:** try-with-resources, multi-catch `A | B`, suppressed exceptions, precise rethrow.
+- **Java 9:** an existing variable can stand in the brackets: `try (in)`.
+- **Java 14:** `NullPointerException` says what was `null`. On by default since Java 15.
+- **Java 19:** `Future.state()`, `resultNow()` and `exceptionNow()`.
