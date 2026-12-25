@@ -1,0 +1,181 @@
+## TL;DR
+
+- `==` asks *is it the same object?* `equals` asks *does it mean the same?* Without your own `equals`, both are the same question.
+- **Equal objects must have equal hash codes.** Override both methods or none.
+- Use the **same fields** in both, and only fields that don't change while the object is in a `HashSet` or a `HashMap` key.
+- `equals` must be reflexive, symmetric, transitive and consistent, and `x.equals(null)` is `false`.
+- A subclass that adds a field to the comparison breaks `equals`. Use composition.
+- For plain values, write a **record**. Then all of this is done for you.
+- Don't use `clone`, except for arrays. Write a copy constructor.
+
+## The idea
+
+Every class has `Object` at the top. So every object already has these methods:
+
+| Method | What `Object` does | Override it? |
+|---|---|---|
+| `equals` | `this == other` | for values, yes |
+| `hashCode` | a number based on identity | always together with `equals` |
+| `toString` | `Order@1b6d3586` | nearly always |
+| `clone` | copies field by field | avoid |
+| `getClass` | the class of the object | not possible, it's `final` |
+| `wait`, `notify`, `notifyAll` | waiting on a lock | not possible |
+| `finalize` | nothing | never, it's going to be removed |
+
+First decide what your class is. A **value** (an amount, an address) is equal if its contents are equal. A **thing** with a life of its own (a thread, a connection, a service) is equal only to itself. For things, the methods of `Object` are already right.
+
+## Under the hood
+
+### 1. How a HashSet searches
+
+```mermaid
+flowchart LR
+  A["contains(x)"] --> B["x.hashCode()"] --> C["one bucket"] --> D["equals on<br/>its entries"]
+```
+
+The hash code chooses the bucket. Only the objects in this bucket are compared with `equals`. If two equal objects have different hash codes, the search looks in the wrong place and never calls `equals`.
+
+This explains the rules:
+
+| | Must the hash codes be equal? |
+|---|---|
+| `a.equals(b)` is `true` | yes, always |
+| `a.equals(b)` is `false` | no, but different ones make the search faster |
+
+Equal hash codes don't prove that two objects are equal. There are only about four billion `int` values.
+
+### 2. The five rules of equals
+
+| Rule | In words | Typically broken by |
+|---|---|---|
+| reflexive | `x` equals itself | comparing `double` fields with `==` and `NaN` |
+| symmetric | `x` equals `y` means `y` equals `x` | accepting other types, such as `String` |
+| transitive | `x = y` and `y = z` means `x = z` | tolerances, subclasses with more fields |
+| consistent | the same answer each time | time, random numbers, network |
+| not null | `x.equals(null)` is `false` | a cast without a test |
+
+### 3. A correct pair
+
+```java
+final class Address {
+    private final String street;
+    private final int zip;
+    private final double[] position;
+
+    Address(String street, int zip, double... position) {
+        this.street = street;
+        this.zip = zip;
+        this.position = position.clone();
+    }
+
+    @Override public boolean equals(Object o) {
+        return o instanceof Address a
+            && zip == a.zip
+            && Objects.equals(street, a.street)
+            && Arrays.equals(position, a.position);
+    }
+
+    @Override public int hashCode() {
+        return 31 * Objects.hash(street, zip) + Arrays.hashCode(position);
+    }
+}
+```
+
+| Type of field | Compare with |
+|---|---|
+| `int`, `long`, `boolean`, `char`, enum | `==` |
+| `double`, `float` | `Double.compare(a, b) == 0` |
+| object | `Objects.equals(a, b)` |
+| array | `Arrays.equals`, nested arrays `Arrays.deepEquals` |
+
+The parameter must have the type `Object`. `equals(Address a)` is an overload, and collections don't call it. `@Override` finds this mistake.
+
+### 4. Subclasses
+
+`instanceof` accepts subclasses, `getClass() == o.getClass()` doesn't.
+
+- Class is `final` or a record: the question doesn't come up.
+- Subclasses change only **behaviour**: `instanceof`, and make `equals` `final`.
+- Subclasses add **fields that count**: there's no correct solution with `instanceof`. Put the other object into a field instead of extending it.
+
+### 5. toString
+
+It's for people: logs, the debugger, error messages. Keep it short and show what identifies the object.
+
+- Nobody should have to **parse** it. Offer methods for the values.
+- No passwords, tokens or personal data. They end up in log files.
+- No fields that point back to this object, otherwise it ends in a `StackOverflowError`.
+
+### 6. clone
+
+`Object.clone` copies the fields and no more. References are copied as references, so both objects share their lists. It runs no constructor, needs `Cloneable`, and has a checked exception.
+
+```java
+final class Playlist {
+    private final String name;
+    private final List<String> songs;
+
+    Playlist(String name, List<String> songs) {
+        this.name = name;
+        this.songs = new ArrayList<>(songs);
+    }
+    Playlist(Playlist other) { this(other.name, other.songs); }
+
+    void add(String song) { songs.add(song); }
+    List<String> songs() { return List.copyOf(songs); }
+}
+```
+
+A **copy constructor** is a normal constructor. The checks run, `final` works, and you can see what is copied.
+
+## Code
+
+The same value as a record. It's all you need in most cases:
+
+```java
+record Money(long cents, String currency) {
+    Money {
+        Objects.requireNonNull(currency, "currency");
+    }
+    @Override public String toString() {
+        return "%d.%02d %s".formatted(cents / 100, cents % 100, currency);
+    }
+}
+```
+
+And the bug that everyone meets once:
+
+```java
+class Tag {
+    String name;
+    Tag(String name) { this.name = name; }
+    @Override public boolean equals(Object o) { return o instanceof Tag t && name.equals(t.name); }
+    @Override public int hashCode() { return name.hashCode(); }
+}
+
+Set<Tag> tags = new HashSet<>();
+Tag tag = new Tag("java");
+tags.add(tag);
+tag.name = "kotlin";
+tags.contains(tag);      // false, although it's in there
+```
+
+The tag is still in the bucket for `"java"`. The search looks in that for `"kotlin"`.
+
+## Gotchas
+
+- **`equals` without `hashCode`** works with `ArrayList` and fails with `HashSet`. `javac -Xlint:overrides` warns about it.
+- **`Objects.hash(array)`** for an `int[]` uses the identity of the array. Take `Arrays.hashCode`.
+- **`BigDecimal`** `2.0` and `2.00` aren't equal, but `compareTo` gives 0. A `TreeSet` keeps one of them, a `HashSet` both.
+- **An id from the database** is `null` before the first save. A hash code that uses it changes when you save.
+- **`java.net.URL`** asks the network in `equals`. Use `URI`.
+- **Saving a hash code** in a file or a cache is wrong. It may be different in the next run.
+- **Adding `equals` later** changes every `Set` and `Map` that uses the class.
+
+## What changed
+
+- **Java 7:** `Objects.equals`, `Objects.hash` and `Objects.requireNonNull`.
+- **Java 9:** `finalize` is deprecated, and `Cleaner` is new.
+- **Java 16:** records write `equals`, `hashCode` and `toString`. Pattern matching makes a handwritten `equals` shorter.
+- **Java 18:** `finalize` is marked for removal, and `--finalization=disabled` switches it off for a test.
+- **Java 19:** `Objects.toIdentityString` gives the original text of `Object.toString`.
