@@ -17,7 +17,7 @@ Counted from `content/` on 14 Dec 2026. Rerun the counts before trusting this pa
 
 | Area | Complete | Partly done | Not started |
 |---|---|---|---|
-| Library sections (12) | — | Java Core: 7 of 29 planned topics | the other 11 sections |
+| Library sections (12) | — | Java Core: 8 of 29 planned topics | the other 11 sections |
 | Portal tracks (16) | Cloud, Linux, English, Database (all 4 levels) | Aptitude, DSA, Backend | Foundations, OOP & LLD, Languages, Frontend, Tools & Ops, CS Fundamentals, System Design, Banking pack, Interview skills |
 | Mock tests | 2 mocks | — | — |
 | Library extras | — | 1 entry each in breakdowns, compare, errors, internals; 4 projects | — |
@@ -26,7 +26,7 @@ Counted from `content/` on 14 Dec 2026. Rerun the counts before trusting this pa
 
 | Section | Status | Topics |
 |---|---|---|
-| Java Core | **7 of 29 done** | each has lesson, cheat sheet and 50 questions (15 medium / 20 hard / 15 advanced) |
+| Java Core | **8 of 29 done** | each has lesson, cheat sheet and 50 questions (15 medium / 20 hard / 15 advanced) |
 | Full-Stack Java | not started (18 planned) | — |
 | OOP: The 4 Pillars | not started | — |
 | DSA in Java | not started | — |
@@ -39,8 +39,8 @@ Counted from `content/` on 14 Dec 2026. Rerun the counts before trusting this pa
 | Deployment | not started | — |
 | First Job Guide | not started | — |
 
-Java Core topics done: 1 How Java runs · 2 JVM memory · 3 Garbage collection · 4 Data types · 5 Strings · 6 Operators, control flow and pattern matching · 7 Arrays.
-Next: 8 Methods: pass-by-value, varargs, overload resolution, recursion and stack depth.
+Java Core topics done: 1 How Java runs · 2 JVM memory · 3 Garbage collection · 4 Data types · 5 Strings · 6 Operators, control flow and pattern matching · 7 Arrays · 8 Methods.
+Next: 9 Classes and objects: constructors, initialization order, `static`, `final`.
 
 Library extras: breakdown *URL shortener*, compare *ArrayList vs LinkedList*, error *LazyInitializationException*, internals *HashMap under the hood*. Projects: Concurrent LRU Cache, and three starters (Next.js + Express, Next.js full-stack, Spring Boot + PostgreSQL + Next.js).
 

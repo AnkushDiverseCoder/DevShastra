@@ -1,0 +1,257 @@
+## TL;DR
+
+- Java is **always pass-by-value**. For an object, the value that gets copied is the **reference**. A method can change the object, but it can't make your variable point somewhere else.
+- The compiler picks an **overload** from the types it sees in the source. The JVM picks an **override** from the real object at run time.
+- Overloads are tried in three rounds: exact or wider types, then boxing, then varargs. The first round with a match wins.
+- `null` matches every reference type. The most specific one is chosen, and if there isn't one, the call doesn't compile.
+- `int... a` is an `int[]`. With no arguments it is an empty array, not `null`.
+- Every call takes a **stack frame**. Recursion that goes too deep ends in `StackOverflowError`. Java doesn't optimise tail calls.
+
+## The idea
+
+A method is a named piece of work with a contract: what goes in (parameters), what comes out (the return value), and what it may change on the way.
+
+Most method bugs come from three misunderstandings: what a method can change in its caller, which overload is really called, and what happens on the stack. All three have exact rules, and the rules are short.
+
+Two words to keep apart: a **parameter** is the variable in the declaration, and an **argument** is the value you pass.
+
+## Under the hood
+
+### 1. Pass-by-value
+
+When a method is called, each parameter becomes a **new variable**, filled with a copy of the argument's value.
+
+```java
+static void change(int n, StringBuilder text) {
+    n = 100;                              // changes the copy
+    text.append("!");                     // changes the shared object
+    text = new StringBuilder("new");      // moves the copy to another object
+}
+
+int n = 1;
+var text = new StringBuilder("hi");
+change(n, text);
+// n is 1, text is "hi!"
+```
+
+| Inside the method | Seen by the caller? |
+|---|---|
+| Assign to a parameter: `n = 5`, `list = new ArrayList<>()` | no |
+| Change the object it points to: `list.add(x)`, `a[0] = 5` | yes |
+| "Change" a `String` or an `Integer`: `s += "!"`, `count++` | no: they are immutable, so this is an assignment |
+
+This is why `swap(a, b)` can't be written in Java. To give a result back, **return it**.
+
+### 2. The method signature
+
+The signature is the name plus the parameter types. The return type, the parameter names and `throws` are **not** part of it.
+
+```java
+int  parse(String s) { … }
+long parse(String s) { … }              // error: method parse(String) is already defined
+
+void save(List<String> names) { … }
+void save(List<Integer> ids)  { … }     // error: name clash … have the same erasure
+```
+
+`void f(int[] a)` and `void f(int... a)` also clash, because both take an `int[]`.
+
+### 3. How the compiler picks an overload
+
+It looks at the **declared types** of the arguments, never at the objects:
+
+```java
+static String kind(Object o) { return "Object"; }
+static String kind(String s) { return "String"; }
+
+Object o = "text";
+kind(o);          // "Object"
+kind("text");     // "String"
+```
+
+It works in rounds and stops at the first one that finds a match:
+
+| Round | Allowed | `f(1)` can call |
+|---|---|---|
+| 1 | same type, wider primitive, supertype | `f(int)`, `f(long)`, `f(double)` |
+| 2 | also boxing and unboxing | `f(Integer)`, `f(Number)`, `f(Object)` |
+| 3 | also varargs | `f(int...)`, `f(Object...)` |
+
+So `f(long)` beats `f(Integer)` for an `int`, and varargs always comes last.
+
+If one round finds several, the **most specific** wins: the one whose parameters would also fit the others. `String` is more specific than `Object`, and `int` more than `long`. If none is, the call is an error:
+
+```java
+static void f(int a, long b) {}
+static void f(long a, int b) {}
+f(1, 1);          // error: reference to f is ambiguous
+```
+
+`int` never becomes `Long`. It can be widened **or** boxed, not widened and then boxed.
+
+### 4. Overload or override?
+
+| | Overloading | Overriding |
+|---|---|---|
+| What | same name, other parameters | same signature in a subclass |
+| Chosen by | the compiler, from declared types | the JVM, from the real object |
+| Return type | free | the same, or a subtype |
+| Check with | nothing | `@Override` |
+
+A call uses both. First the compiler fixes the signature, and then the JVM looks for the newest override of exactly that signature. The classic mistake is `equals(Point p)`: it overloads `equals(Object)` instead of overriding it, and collections never call it.
+
+### 5. Varargs
+
+```java
+static int sum(int... values) {
+    int total = 0;
+    for (int v : values) total += v;
+    return total;
+}
+sum();                       // values is an empty array
+sum(1, 2, 3);                // the compiler writes new int[] {1, 2, 3}
+sum(new int[] {1, 2, 3});    // your array is passed as it is
+```
+
+There can be only one, and it must come last. For `Object...`, what you pass decides whether it is wrapped:
+
+| Call to `count(Object... a)` | `a` |
+|---|---|
+| `count()` | length 0 |
+| `count("a", "b")` | length 2 |
+| `count(new String[] {"a", "b", "c"})` | that array, length 3 |
+| `count(new int[] {1, 2})` | length 1: an `int[]` is one object |
+| `count((Object) null)` | length 1, holding `null` |
+| `count((Object[]) null)` | `null` |
+
+`count(null)` compiles with a warning and passes a `null` array.
+
+**When every argument must be there**, ask for the first one separately: `max(int first, int... rest)`.
+
+**Generic varargs** such as `List<String>...` create an array that can't check its elements, so the compiler warns. `@SafeVarargs` is your promise that the method only reads the array and doesn't pass it on. It is allowed on `static`, `final` and `private` methods and on constructors.
+
+### 6. The order of evaluation
+
+First the object before the dot, then the arguments from left to right, and then the call.
+
+```java
+int v = 1;
+show(v, v++, v);      // show(1, 1, 2)
+```
+
+If the object is `null`, the arguments are still evaluated before the `NullPointerException`. For a `static` method the object isn't used at all, so calling one through a `null` variable works. Write `Type.method()` instead.
+
+### 7. What a call costs
+
+Each call creates a **frame** on the thread's stack. It holds the parameters, the local variables and the values being worked on. The frame goes away when the method returns or throws.
+
+After warm-up, the JIT compiler copies small methods into their callers (inlining), and then the call costs nothing. Write small methods and don't count calls.
+
+A method can have at most **255** parameter slots. `long` and `double` take two, and `this` takes one.
+
+### 8. Recursion
+
+A recursive method needs a **base case** that stops it and a step that gets closer to it.
+
+```java
+static long factorial(int n) {
+    if (n <= 1) return 1;                 // base case
+    return n * factorial(n - 1);          // smaller problem
+}
+```
+
+The multiplication waits until the inner call returns, so all the frames are on the stack at the same time. The depth is `n`.
+
+Two things decide the cost, and they aren't the same:
+
+- **How many calls:** `fib(40)` written as `fib(n-1) + fib(n-2)` makes 331,160,281 calls. Storing results makes it 40 steps.
+- **How deep:** that same `fib(40)` is never deeper than 40 frames.
+
+### 9. Stack depth
+
+The stack has a fixed size per thread, so the depth is limited. A tiny method on JDK 21 (macOS, 2 MB stack) got about 20,000 calls deep in interpreted mode. With compiled code, the same program reached 49,000 and then 123,000. The number isn't something to rely on.
+
+**Java has no tail-call optimisation.** A method whose last action is to call itself still uses a frame per call: `sumTo(1_000_000)` overflows.
+
+When the depth depends on the data:
+
+1. **Use a loop.** Every tail call can be written as one.
+2. **Use your own stack**, an `ArrayDeque` on the heap. It is limited by memory, not by the thread stack.
+3. **Split in half** instead of one by one. The depth becomes log n: 20 for a million elements.
+4. **Give a thread a bigger stack**, as a last resort: `new Thread(null, task, "deep", 512L << 20)`.
+
+## Code
+
+Returning two results with a record:
+
+```java
+record Range(int min, int max) {}
+
+static Range range(int first, int... rest) {
+    int min = first, max = first;
+    for (int v : rest) {
+        min = Math.min(min, v);
+        max = Math.max(max, v);
+    }
+    return new Range(min, max);
+}
+```
+
+Recursion with stored results:
+
+```java
+static long fib(int n) {
+    return fib(n, new long[n + 1]);
+}
+
+private static long fib(int n, long[] known) {
+    if (n < 2) return n;
+    if (known[n] == 0) known[n] = fib(n - 1, known) + fib(n - 2, known);
+    return known[n];
+}
+```
+
+The same walk over a folder tree, with recursion and with a stack of its own:
+
+```java
+record Folder(String name, long size, List<Folder> children) {}
+
+static long total(Folder f) {
+    long sum = f.size();
+    for (Folder c : f.children()) sum += total(c);
+    return sum;
+}
+
+static long totalLoop(Folder root) {
+    long sum = 0;
+    var todo = new ArrayDeque<Folder>();
+    todo.push(root);
+    while (!todo.isEmpty()) {
+        Folder f = todo.pop();
+        sum += f.size();
+        f.children().forEach(todo::push);
+    }
+    return sum;
+}
+```
+
+## Gotchas
+
+- **Assigning to a parameter** never reaches the caller.
+- **`this.name = name`** needs the `this`. `name = name` assigns the parameter to itself.
+- **`equals(Point p)`** doesn't override `equals(Object o)`. Always write `@Override`.
+- **`f(n--)`** passes the old value. In recursion it never gets smaller. Write `f(n - 1)`.
+- **`log(null)`** may not compile, or may pick an overload you didn't expect. Cast it.
+- **Adding an overload** to a library can change what callers do, but only after they are recompiled.
+- **`map.computeIfAbsent(n, k -> fib(k - 1) + …)`** in recursion throws `ConcurrentModificationException` with a `HashMap`.
+- **Adding the same list to the results** in backtracking stores one list many times. Add a copy.
+- **A `StackOverflowError` trace** shows only 1024 frames, so the first call is usually missing.
+- **`send(order, true, false)`** says nothing to the reader. Use an enum or two methods.
+
+## What changed
+
+- **Java 5:** varargs, boxing, and the three rounds of overload resolution. Overriding methods may return a subtype.
+- **Java 7:** `@SafeVarargs`.
+- **Java 8:** `-parameters` keeps parameter names for reflection. Interfaces can have `static` and `default` methods.
+- **Java 9:** `private` methods in interfaces, and `@SafeVarargs` on `private` instance methods.
+- **Java 16:** records make it easy to return several values.
