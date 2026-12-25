@@ -1,0 +1,193 @@
+## TL;DR
+
+- There are four kinds: **static nested**, **inner**, **local** and **anonymous**. Only the static nested class has no hidden link to an outer object.
+- Write `static class` by default. Leave out `static` only if the class really uses fields or methods of an outer **object**.
+- An inner object belongs to one outer object: `outer.new Inner()`.
+- Local classes, anonymous classes and lambdas may read local variables only if those **never change** (*effectively final*). They get a **copy** of the value.
+- In an anonymous class, `this` is the anonymous object. In a lambda, `this` is the object around it.
+- Nested records, enums and interfaces are always `static`.
+- An interface with one abstract method → use a lambda. Fields, several methods or a base class → an anonymous or named class.
+
+## The idea
+
+Some classes make sense only next to another one: the node of a list, the builder of an e-mail, the entry of a map. If you nest them, a reader sees at once that they belong together, and you can make them `private`.
+
+The price is easy to miss. A class that isn't `static` keeps a reference to its outer object. That is handy when you need it, and a source of leaks and strange errors when you don't.
+
+## Under the hood
+
+### 1. The four kinds
+
+| Kind | Where | Outer object | Typical use |
+|---|---|---|---|
+| **Static nested** | in a class, with `static` | no | node, builder, result |
+| **Inner** | in a class, without `static` | yes | iterator |
+| **Local** | in a method | yes, if the method isn't static | a small helper with a name |
+| **Anonymous** | in an expression | yes, if the code isn't static | one object, used once |
+
+All of them can use the `private` members of the outer class, and the other way round.
+
+### 2. Static nested classes
+
+```java
+class Playlist {
+    private Node first;
+
+    private static class Node {
+        final String song;
+        final Node next;
+        Node(String song, Node next) { this.song = song; this.next = next; }
+    }
+
+    void add(String song) { first = new Node(song, first); }
+}
+```
+
+This is a normal class with a longer name: `Playlist.Node`. It has its own life, and an object of it needs no `Playlist`.
+
+A `record`, `enum` or `interface` inside a class is `static` even if you don't write it. So is every class inside an interface.
+
+### 3. Inner classes
+
+```java
+class Account {
+    private long balance = 100;
+
+    class Statement {
+        String text() { return "Balance " + balance; }     // field of the outer object
+    }
+}
+
+Account a = new Account();
+Account.Statement s = a.new Statement();                   // belongs to a
+```
+
+The compiler adds a field `this$0` and a constructor parameter for the outer object. `balance` is short for `Account.this.balance`.
+
+From a `static` method there is no outer object, so `new Statement()` alone gives:
+
+```text
+non-static variable this cannot be referenced from a static context
+```
+
+The usual fix is to add `static` to the nested class.
+
+### 4. Names that hide each other
+
+```java
+class Outer {
+    int x = 1;
+    class Inner {
+        int x = 2;
+        void show(int x) {
+            print(x);              // the parameter
+            print(this.x);         // 2, the inner field
+            print(Outer.this.x);   // 1, the outer field
+        }
+    }
+}
+```
+
+Inherited members come before those of the outer class. If the inner class has **any** method called `log`, the `log` methods of the outer class are hidden, even with other parameters.
+
+### 5. Local classes and records
+
+A class inside a method is visible only there. Most useful today are **local records**, for values in the middle of a calculation:
+
+```java
+static List<String> topCustomers(Map<String, List<Integer>> orders) {
+    record Total(String name, int sum) { }
+
+    return orders.entrySet().stream()
+        .map(e -> new Total(e.getKey(), e.getValue().stream().mapToInt(Integer::intValue).sum()))
+        .sorted(Comparator.comparingInt(Total::sum).reversed())
+        .map(Total::name)
+        .toList();
+}
+```
+
+A local class can use the variables of the method. A local record, enum or interface can't, because it is `static`.
+
+### 6. Anonymous classes
+
+```java
+Comparator<String> byLength = new Comparator<>() {
+    @Override
+    public int compare(String a, String b) { return Integer.compare(a.length(), b.length()); }
+};
+```
+
+This declares a class **and** creates one object of it. It extends one class or implements one interface. It has no name and so no constructor of its own, but it can have fields and `{ … }` blocks.
+
+### 7. Captured variables
+
+```java
+int limit = 10;
+Runnable r = () -> print(limit);     // fine
+// limit = 20;                       // with this line, the lambda doesn't compile
+```
+
+```text
+local variables referenced from a lambda expression must be final or effectively final
+```
+
+A local variable lives on the stack and is gone when the method returns. The object may live longer, so it gets a **copy**. If one side could change its copy, the two would differ. Java forbids that.
+
+The rule is only about **local variables**. Fields can change, since the object reads them through `this`.
+
+In a `for (int i = 0; …; i++)` loop, `i` changes and can't be captured. In `for (String s : list)`, each round has a new variable, and it works.
+
+### 8. Anonymous class or lambda?
+
+| | Anonymous class | Lambda |
+|---|---|---|
+| Works for | any class or interface | interfaces with one abstract method |
+| `this` | the new object | the object around it |
+| Own fields | yes | no |
+| May reuse a local name | yes | no |
+| Class file | one for each, `Outer$1` | none, created at run time |
+
+## Code
+
+An iterator is the classic good inner class, because it walks through **one particular** outer object:
+
+```java
+final class Range implements Iterable<Integer> {
+    private final int from, to;
+
+    Range(int from, int to) { this.from = from; this.to = to; }
+
+    @Override public Iterator<Integer> iterator() { return new Steps(); }
+
+    private class Steps implements Iterator<Integer> {
+        private int next = from;                          // field of the outer object
+        @Override public boolean hasNext() { return next < to; }
+        @Override public Integer next() {
+            if (!hasNext()) throw new NoSuchElementException();
+            return next++;
+        }
+    }
+}
+// for (int i : new Range(1, 4)) print(i);   → 1 2 3
+```
+
+Each call of `iterator()` gives a new object with its own position, so two loops over the same range don't disturb each other.
+
+## Gotchas
+
+- **A forgotten `static`** costs a reference for each object and can keep a large outer object in memory.
+- **JSON libraries can't create inner classes**, because the constructor needs the outer object. Use `static` or a record.
+- **Serializing an inner object** also writes the outer one: `NotSerializableException: Outer`.
+- **`removeListener(e -> …)`** with a second lambda removes nothing. It is another object. Keep the first one in a variable.
+- **A captured variable in an array** (`int[] n = {0}`) gets around the compiler, but isn't safe with several threads.
+- **`equals` with `getClass()`** says no to an anonymous subclass with the same values.
+- **Don't use names like `App$1`** anywhere. The numbers change when you add another anonymous class above.
+- **A lambda can't use its own variable:** `Runnable r = () -> r.run();` doesn't compile for a local variable.
+
+## What changed
+
+- **Java 8:** lambdas, and *effectively final* instead of a written `final`.
+- **Java 9:** `new Comparator<>() { … }` with the diamond.
+- **Java 11:** direct access to private members between nested classes (nestmates).
+- **Java 16:** local records, enums and interfaces. Inner classes may have `static` members.
+- **Java 18:** `javac` leaves out `this$0` if the inner class never uses the outer object.
