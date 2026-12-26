@@ -1,0 +1,200 @@
+## TL;DR
+
+- Without synchronization, a thread may see another thread's writes **late, in a different order, or never**.
+- The rule that counts is **happens-before**. If a write happens-before a read, the read sees it. Otherwise there's no promise.
+- A **data race**: two threads use the same variable, at least one writes, and nothing orders them.
+- **`volatile`** makes a write visible, together with everything written before it. It doesn't make `count++` safe.
+- **`final`** fields are safe to read for everybody, if `this` doesn't escape from the constructor.
+- **No data races** means you can think as if the threads simply took turns.
+- A test that passes proves nothing here. It shows only what your machine did today.
+
+## The idea
+
+The compiler and the processor may change the order of your statements, as long as the **same thread** can't tell the difference. Other threads can. The memory model says which surprises are allowed, and how you exclude them.
+
+```mermaid
+flowchart LR
+  A["data = 42"] --> B["ready = true<br/>(volatile write)"]
+  B -->|"happens-before"| C["reads ready: true<br/>(volatile read)"]
+  C --> D["reads data: 42"]
+```
+
+Three different problems are often mixed up:
+
+| | Question | Plain field | `volatile` | `synchronized` |
+|---|---|---|---|---|
+| **Visibility** | do I see the write? | no promise | yes | yes, with the same lock |
+| **Ordering** | in which order do I see the writes? | no promise | yes | yes, with the same lock |
+| **Atomicity** | can another thread get in between? | yes | yes | no, with the same lock |
+
+## Under the hood
+
+### 1. Happens-before
+
+These are the edges you can use:
+
+| First | happens-before |
+|---|---|
+| a statement | each later one **in the same thread** |
+| unlocking a monitor | each later locking of the **same** monitor |
+| writing a `volatile` field | each later read of the **same** field |
+| `t.start()` | everything in `t` |
+| everything in `t` | the return from `t.join()`, or `t.isAlive()` giving `false` |
+| `t.interrupt()` | the moment somebody notices the interruption |
+| writing the default value | the first action of every thread |
+| the end of a constructor | the object's finalizer |
+
+The relation is **transitive**: from A before B and B before C follows A before C. So one `volatile` flag carries all the normal writes before it along.
+
+`java.util.concurrent` adds more: putting something into a concurrent collection happens-before taking it out, submitting a task before running it, the task before `future.get()`, `countDown()` before the return from `await()`.
+
+Happens-before isn't a clock. If two actions aren't connected, *earlier* on the wall clock means nothing.
+
+### 2. Why a plain flag can hang
+
+```java
+class Worker {
+    boolean stop;                     // plain
+    void run() { while (!stop) { } }  // may never end
+}
+```
+
+Nothing connects the write to the read. So the JIT compiler may read the field once and keep the answer.
+
+I ran a loop like this on JDK 21 on an Apple M3, waiting one second after the write:
+
+| Loop | Result |
+|---|---|
+| plain field | still running, 10 of 10 |
+| plain field and `Thread.onSpinWait()` | still running, 3 of 3 |
+| plain field, `-Xint` (no JIT) | stopped, 3 of 3 |
+| plain field, with a print in the loop | stopped, 3 of 3 |
+| `volatile` field | stopped, 3 of 3 |
+
+Rows three and four are dangerous. The bug is still there. You just don't see it.
+
+### 3. Reordering
+
+```text
+start: x = 0, y = 0
+
+Thread 1:  x = 1;  r1 = y;
+Thread 2:  y = 1;  r2 = x;
+```
+
+If the threads took turns, at least one would see a 1. With plain fields, `r1 = 0` and `r2 = 0` is allowed. In about 650 million runs on the M3, it happened about 150,000 times. With both fields `volatile`, it's forbidden, and it happened 0 times.
+
+The reasons are the JIT compiler and the processor, which can hold back a write while it already reads something else.
+
+### 4. What volatile does
+
+- A read sees the last write to the field, and everything the writer did before it.
+- Reads and writes of `long` and `double` are always in one piece. For plain fields, the specification allows two halves.
+- All volatile actions have one common order that every thread agrees on.
+
+What it doesn't do:
+
+- `count++` stays three steps: read, add, write.
+- For an array or an object, only the **reference** is volatile, not the elements or fields.
+
+### 5. final fields
+
+When a constructor ends, its `final` fields are *frozen*. Whoever gets the reference afterwards sees the right values, even through a data race. That includes what the final fields point to, **as it was at the end of the constructor**.
+
+The condition: `this` must not get out during the constructor. Don't register listeners there, and don't start threads.
+
+### 6. Safe publication
+
+Creating an object and storing the reference are several writes. A reader without happens-before might see the reference, but not the contents. These ways are safe:
+
+1. a `static` initializer
+2. a `volatile` field or an `AtomicReference`
+3. a field that's always read and written under the same lock
+4. a concurrent collection or a queue
+5. a `final` field of an object that's safely published itself
+
+If nobody changes the object after that, you need nothing more. If it's changed later, each access needs synchronization.
+
+### 7. Weaker than volatile: VarHandle
+
+| Mode | Promise |
+|---|---|
+| plain: `get`, `set` | none for other threads |
+| opaque: `getOpaque`, `setOpaque` | in one piece, and coherent for this **one** variable |
+| `setRelease` with `getAcquire` | also carries along everything written before |
+| volatile: `getVolatile`, `setVolatile` | also one common order of all volatile actions |
+
+This is for people who write libraries. In an application, take `volatile`, a lock, or a class from `java.util.concurrent`.
+
+## Code
+
+Hand over data with one `volatile` flag:
+
+```java
+class Handover {
+    private int data;                    // plain is enough
+    private volatile boolean ready;
+
+    void publish(int value) {
+        data = value;                    // first the data
+        ready = true;                    // then the flag
+    }
+    OptionalInt poll() {
+        return ready ? OptionalInt.of(data) : OptionalInt.empty();
+    }
+}
+```
+
+Lazy creation, only once, without a lock on later calls:
+
+```java
+class Lazy<T> {
+    private final Supplier<? extends T> source;
+    private volatile T value;            // volatile is essential
+
+    Lazy(Supplier<? extends T> source) { this.source = source; }
+
+    T get() {
+        T v = value;
+        if (v == null) {
+            synchronized (this) {
+                v = value;
+                if (v == null) value = v = Objects.requireNonNull(source.get());
+            }
+        }
+        return v;
+    }
+}
+```
+
+Several values that belong together: one immutable object, one `volatile` reference.
+
+```java
+class Thermostat {
+    record Range(int low, int high) { }
+    private volatile Range range = new Range(18, 22);
+
+    void set(int low, int high) { range = new Range(low, high); }
+    boolean fits(int degrees) {
+        Range r = range;                 // read once
+        return r.low() <= degrees && degrees <= r.high();
+    }
+}
+```
+
+## Gotchas
+
+- **Locking only the setter** isn't enough. The getter needs the same lock.
+- **Setting the flag before the data** makes the flag useless.
+- **`volatile List`** doesn't make `list.add` safe.
+- **Reading a volatile field twice** can give two different values. Copy it to a local variable.
+- **Two volatile fields** can't be changed together.
+- **`println` in the loop** often hides the bug.
+- **`Thread.sleep` in a test** creates no happens-before.
+- **`synchronized (new Object())`** does nothing for visibility.
+
+## What changed
+
+- **Java 5:** `java.util.concurrent` with its promises on memory consistency.
+- **Java 9:** `VarHandle`, with weaker modes and fences (JEP 193).
+- **Java 26:** a warning when reflection changes a `final` field (JEP 500).

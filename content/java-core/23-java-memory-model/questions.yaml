@@ -1,0 +1,2909 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Every output, compiler message and exception text below was run on
+# JDK 21.0.13 (64-bit HotSpot, macOS) unless the answer says otherwise.
+# Counts of racy results come from one Apple M3 laptop. They show that
+# something can happen, never that it can't.
+
+- id: visible-ordered-atomic
+  level: medium
+  type: concept
+  question: Visibility, ordering and atomicity are three different things. Explain each with one of these examples, and say which of them volatile solves.
+  code: |
+    // 1
+    while (!stop) { }          // another thread sets stop = true
+    // 2
+    data = 42; ready = true;   // another thread reads ready, then data
+    // 3
+    count++;                   // two threads
+  codeLang: java
+  short: >-
+    1 is visibility, does the loop ever see the write? 2 is ordering, can somebody see ready but not yet data? 3 is atomicity, can another thread get in between reading and writing? volatile solves the first two. For the third, you need a lock or an atomic class.
+  answer: |
+    | | Question | Plain | `volatile` | Lock |
+    |---|---|---|---|---|
+    | 1 Visibility | do I see the new value at all? | no promise | yes | yes |
+    | 2 Ordering | do I see the writes in their order? | no promise | yes | yes |
+    | 3 Atomicity | does it happen in one piece? | no | **no** | yes |
+
+    In example 2, `ready` has to be the volatile field. `data` can be a normal one. Whoever sees `ready == true` also sees everything that was written before it.
+
+    In example 3, `count++` consists of three steps: read, add 1, write. With `volatile`, each step is visible, but two threads can still read the same old value.
+
+    With a lock, the promise holds only if **both** sides use the **same** lock.
+
+    A useful habit in a code review: for each shared field, ask the three questions one after the other. Most mistakes come from solving one and forgetting the other two.
+  followUps:
+    - Is reading a reference atomic?
+    - Why isn't a lock always the best answer?
+  mistakes:
+    - Saying that volatile makes a field thread-safe.
+    - Treating visibility and atomicity as the same thing.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.4
+  tags: [memory-model, visibility, atomicity, ordering]
+
+- id: volatile-promises
+  level: medium
+  type: concept
+  question: What exactly does volatile promise? Decide for each line whether it is safe with several threads.
+  code: |
+    volatile boolean stop;
+    volatile int hits;
+    volatile Map<String, String> settings;
+
+    stop = true;                          // a
+    hits++;                               // b
+    hits = 0;                             // c
+    settings = Map.of("color", "red");    // d
+    settings.put("color", "blue");        // e, settings is a HashMap
+  codeLang: java
+  short: >-
+    a, c and d are safe, single writes that everybody sees afterwards. b isn't, because it reads and writes. e isn't, because volatile applies to the reference, and put changes the object behind it. A read sees the last write, and also all that the writer did before that write.
+  answer: |
+    The two promises:
+
+    1. A read of the field sees the last write to it.
+    2. Whatever the writer did **before** the write is visible to a reader that sees it.
+
+    | Line | Safe | Reason |
+    |---|---|---|
+    | a | yes | one write |
+    | b | no | read, add, write, three steps |
+    | c | yes | one write. But a `hits++` running at the same time can overwrite it |
+    | d | yes | the new map is complete before the reference is written |
+    | e | no | the field isn't changed at all, only the object |
+
+    For b, take an `AtomicInteger` or a `LongAdder`. For e, take a `ConcurrentHashMap` in a `final` field, or replace the whole map as in d.
+
+    A small test for whether `volatile` is enough: *does the new value depend on the old one?* If so, it isn't enough, with one exception. If only **one** thread ever writes, `hits++` on a volatile field is fine.
+
+    `volatile` never blocks. No thread has to wait for another one.
+  followUps:
+    - Why is the single writer an exception?
+    - What is different for a volatile long?
+  mistakes:
+    - Thinking that a volatile map is a thread-safe map.
+    - Making every field volatile to be on the safe side.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-8.html#jls-8.3.1.4
+  tags: [volatile, atomicity, references]
+
+- id: join-is-enough
+  level: medium
+  type: output
+  question: No volatile, no lock, and two threads use the same array. Can this program print anything else? What does it print?
+  code: |
+    public class JoinIsEnough {
+        static int[] data = new int[3];
+        static String name = "nobody";
+
+        public static void main(String[] args) throws InterruptedException {
+            data[0] = 1;
+            name = "main";
+            Thread t = new Thread(() -> {
+                data[1] = data[0] + 1;
+                data[2] = name.length();
+            });
+            t.start();
+            t.join();
+            System.out.println(data[0] + " " + data[1] + " " + data[2]);
+        }
+    }
+  codeLang: java
+  short: >-
+    Always 1 2 4. start happens-before everything in the new thread, so it sees the 1 and the name. Everything in the thread happens-before the return from join, so main sees the results. There is no data race, because each access is ordered.
+  answer: |
+    ```text
+    1 2 4
+    ```
+
+    The chain:
+
+    ```text
+    main:  data[0] = 1, name = "main"
+             ↓ start()
+    t:     reads both, writes data[1] and data[2]
+             ↓ join()
+    main:  reads all three
+    ```
+
+    Both edges are in the specification. So `volatile` would be superfluous here.
+
+    What would break it?
+
+    - Changing `name` **after** `t.start()`. Then nothing orders this write and the read in the thread.
+    - Printing without `join()`.
+    - `Thread.sleep(1000)` instead of `join()`. It nearly always works, and promises nothing.
+    - `t.join(10)` with a time limit. The thread may still be running when it returns. Check `t.isAlive()`: if it gives `false`, you have the same guarantee.
+
+    The same pattern in a modern form is a task with a `Future`: `submit` instead of `start`, `get` instead of `join`.
+  followUps:
+    - What does isAlive promise?
+    - What about two threads that both write to the array?
+  mistakes:
+    - Adding volatile without a reason.
+    - Replacing join by sleep.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.4.5
+  tags: [happens-before, join, start, threads]
+
+- id: two-plus-two-is-one
+  level: medium
+  type: output
+  question: The field is volatile, and two threads each add 1. This program forces the unlucky moment. What does it print, and why always?
+  code: |
+    import java.util.concurrent.CountDownLatch;
+
+    public class LostUpdate {
+        static volatile int count = 0;
+        static final CountDownLatch bothHaveRead = new CountDownLatch(2);
+
+        static void add() {
+            int old = count;
+            bothHaveRead.countDown();
+            try {
+                bothHaveRead.await();
+            } catch (InterruptedException e) {
+                throw new IllegalStateException(e);
+            }
+            count = old + 1;
+        }
+
+        public static void main(String[] args) throws InterruptedException {
+            Thread a = new Thread(LostUpdate::add), b = new Thread(LostUpdate::add);
+            a.start(); b.start();
+            a.join(); b.join();
+            System.out.println(count);
+        }
+    }
+  codeLang: java
+  short: >-
+    1. Both threads read 0 before either of them writes, and then both write 1. The latch makes sure of that. In normal code, count++ consists of the same three steps, only the pause in between is shorter. volatile makes each step visible, but it doesn't join them together.
+  answer: |
+    ```text
+    1
+    ```
+
+    | Thread a | Thread b | `count` |
+    |---|---|---|
+    | reads 0 | | 0 |
+    | | reads 0 | 0 |
+    | writes 1 | | 1 |
+    | | writes 1 | 1 |
+
+    Without the latch, it's a matter of luck. Two threads with 100,000 `count++` each, on a volatile field, gave 197,232, 198,428, 199,291, 198,809 and 199,595 in five rounds. Never 200,000, and never the same number twice. An `AtomicInteger` gave 200,000 each time.
+
+    Three repairs:
+
+    ```java
+    static class Counters {
+        private final AtomicInteger atomic = new AtomicInteger();
+        private final LongAdder adder = new LongAdder();
+        private int guarded;
+
+        void add() {
+            atomic.incrementAndGet();
+            adder.increment();
+            synchronized (this) { guarded++; }
+        }
+        synchronized String show() { return atomic + " " + adder + " " + guarded; }
+    }
+    ```
+
+    - `AtomicInteger`: if you need the new value.
+    - `LongAdder`: if many threads count and you rarely read.
+    - `synchronized`: if other fields have to change together with it.
+
+    The trick of the program is useful too. With a latch at the critical point, a race becomes a **repeatable** test.
+  followUps:
+    - Which numbers are possible with two threads and two additions each?
+    - How does incrementAndGet work without a lock?
+  mistakes:
+    - Expecting 2, because the field is volatile.
+    - Thinking that the latch causes the bug.
+  docs: https://docs.oracle.com/javase/tutorial/essential/concurrency/atomic.html
+  tags: [volatile, atomicity, lost-update, race-condition]
+
+- id: spot-the-data-race
+  level: medium
+  type: concept
+  question: When exactly is something a data race? Decide for the five cases.
+  code: |
+    1. two threads read the same int[], nobody writes
+    2. one thread writes a plain int, another reads it, no lock
+    3. two threads write to different elements of the same int[]
+    4. one writes under lock A, the other reads under lock B
+    5. one writes a volatile int, another reads it
+  codeLang: text
+  short: >-
+    Only 2 and 4 are data races. The definition has three parts, the same variable, at least one write, and no happens-before between the two accesses. 1 has no write, 3 has different variables, and 5 is ordered by volatile. In 4, two different locks create no order.
+  answer: |
+    | Case | Same variable | A write | Unordered | Data race |
+    |---|---|---|---|---|
+    | 1 | yes | no | – | no |
+    | 2 | yes | yes | yes | **yes** |
+    | 3 | no, each element counts on its own | yes | – | no |
+    | 4 | yes | yes | yes | **yes** |
+    | 5 | yes | yes | no | no |
+
+    **A data race isn't the same as a race condition.**
+
+    | | Data race | Race condition |
+    |---|---|---|
+    | What is it? | a missing order between two accesses | a result that depends on who is faster |
+    | Defined by | the language specification | your requirements |
+    | Example | case 2 | *check, then buy the last ticket* |
+
+    You can have one without the other. With `volatile int tickets` and `if (tickets > 0) tickets--`, there's no data race, but still a race condition: two people buy the last ticket.
+
+    Why the exact definition is worth it: a program **without** data races behaves as if the threads simply took turns, statement by statement. You no longer have to think about reordering.
+  followUps:
+    - Can a data race be harmless?
+    - Are two threads that write to different fields of one object a data race?
+  mistakes:
+    - Using both terms for the same thing.
+    - Thinking that any lock is enough.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.4.5
+  tags: [data-race, race-condition, happens-before]
+
+- id: what-is-shared
+  level: medium
+  type: concept
+  question: Which of these variables can cause problems between threads at all? And why does the compiler reject the last line?
+  code: |
+    class Report {
+        static int total;
+        int pages;
+
+        void print(int copies) {
+            int done = 0;
+            int[] box = {0};
+            new Thread(() -> { box[0]++; pages++; total++; }).start();
+            // new Thread(() -> done++).start();
+        }
+    }
+  codeLang: java
+  short: >-
+    Fields, static fields and array elements live on the heap and can be shared, so total, pages and box[0] are at risk. Local variables and parameters belong to one thread. A lambda gets a copy of done, and to keep nobody from expecting a shared variable, Java requires it to be effectively final.
+  answer: |
+    | Variable | Where | Can be shared |
+    |---|---|---|
+    | `total` | static field | yes |
+    | `pages` | field on the heap | yes, if two threads have the same `Report` |
+    | `box[0]` | array element on the heap | yes, as the lambda has the reference |
+    | `box` | local variable, copied into the lambda | no |
+    | `done`, `copies` | local | no |
+
+    With the last line active, the compiler says:
+
+    ```text
+    error: local variables referenced from a lambda expression must be final or effectively final
+    ```
+
+    The array with one element is a well-known trick to get around it. The compiler is satisfied, and the danger is back: `box[0]++` in two threads is a data race.
+
+    For the same reason, there's no `volatile` for local variables. The compiler doesn't even understand it there, `illegal start of expression`.
+
+    That leads to the simplest strategy of all: **don't share**. Work with local variables, and return a result. An object that only one thread knows needs no synchronization, no matter how unsafe its class is. A `StringBuilder` or an `ArrayList` in a method is fine.
+  followUps:
+    - What is a ThreadLocal for?
+    - Is the object behind a local variable automatically safe?
+  mistakes:
+    - Believing that an object is safe because the variable is local.
+    - Using an array with one element to change a counter in a lambda.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.4.1
+  tags: [shared-state, local-variables, lambda, heap]
+
+- id: settings-while-running
+  level: medium
+  type: output
+  question: The settings are replaced while the program is running. What does this print, and why is the old map still complete?
+  code: |
+    import java.util.Map;
+
+    public class Settings {
+        static volatile Map<String, String> settings = Map.of("color", "red", "size", "10");
+
+        public static void main(String[] args) throws InterruptedException {
+            Map<String, String> mine = settings;
+
+            Thread admin = new Thread(() -> settings = Map.of("color", "blue", "size", "12"));
+            admin.start();
+            admin.join();
+
+            System.out.println(mine.get("color") + " " + mine.get("size"));
+            System.out.println(settings.get("color") + " " + settings.get("size"));
+            try {
+                settings.put("color", "green");
+            } catch (UnsupportedOperationException e) {
+                System.out.println("replace, don't change");
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    red 10, then blue 12, then replace, don't change. The new map is built completely and then published with one volatile write. A request that has taken the old reference finishes its work with the old values. Nobody ever sees a mixture, if each reader takes the reference only once.
+  answer: |
+    ```text
+    red 10
+    blue 12
+    replace, don't change
+    ```
+
+    The pattern is called **copy and swap**:
+
+    1. Build a new, immutable object in peace.
+    2. Write the reference to a `volatile` field.
+
+    Readers need no lock, and never have to wait.
+
+    The rule for readers: **read the field once** per operation.
+
+    ```java
+    static String label(Map<String, String> snapshot) {
+        return snapshot.get("color") + "/" + snapshot.get("size");
+    }
+    // label(settings): one read, always a matching pair
+    ```
+
+    `settings.get("color")` and, a few lines further down, `settings.get("size")` could come from **two** different maps.
+
+    | Good for | Bad for |
+    |---|---|
+    | rarely changed, often read | frequent changes, as everything is copied |
+    | settings, routing tables, exchange rates | counters, caches |
+
+    If two threads may replace it at the same time, and each wants to build on the previous state, the last one wins, and the other change is lost. Then use `AtomicReference.updateAndGet`.
+  followUps:
+    - Which JDK class works like this for lists?
+    - What happens to the old map?
+  mistakes:
+    - Reading the volatile field several times in a method.
+    - Changing the map after it was published.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/Map.html#unmodifiable
+  tags: [volatile, immutability, copy-and-swap, configuration]
+
+- id: volatile-list-add
+  level: medium
+  type: debug
+  question: Under load, messages are missing from the list, and once there was an ArrayIndexOutOfBoundsException. The author says that the list is volatile, so it is thread-safe. What do you answer?
+  code: |
+    class Inbox {
+        private volatile List<String> messages = new ArrayList<>();
+
+        void receive(String text) { messages.add(text); }
+        int count() { return messages.size(); }
+    }
+  codeLang: java
+  short: >-
+    volatile applies to the field messages, that is, to the reference. The reference never changes here. add changes the internal array and the size of the ArrayList without any protection, so two threads can write to the same place. Use a thread-safe collection in a final field, or a lock in both methods.
+  answer: |
+    Inside `add`, roughly this happens: *write the element at position `size`, then increase `size`*. Two threads read the same `size`, and one message overwrites the other. If the array is just being enlarged, a write can also miss it.
+
+    ```java
+    class Inbox {
+        private final Queue<String> messages = new ConcurrentLinkedQueue<>();
+
+        void receive(String text) { messages.add(text); }
+        int count() { return messages.size(); }
+    }
+    ```
+
+    | Need | Choose |
+    |---|---|
+    | put in here, take out there | `BlockingQueue`, `ConcurrentLinkedQueue` |
+    | rarely changed, often read | `CopyOnWriteArrayList` |
+    | several steps that belong together | a normal list and one lock |
+
+    `Collections.synchronizedList` works too, but when iterating, you have to lock it yourself.
+
+    Note that `volatile` has disappeared, and `final` has taken its place. That's typical. A field that holds a mutable, thread-safe object should be `final`.
+
+    `volatile` on a reference makes sense if you **replace** the object, not if you change it.
+
+    `ConcurrentLinkedQueue.size()` goes through all elements. If you need the number often, count separately.
+  followUps:
+    - Why is final better than volatile here?
+    - Is the check count() == 0 followed by an action safe?
+  mistakes:
+    - Making only receive synchronized.
+    - Adding volatile to the elements, which isn't possible.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/ArrayList.html
+  tags: [volatile, arraylist, thread-safety, debugging]
+
+- id: final-and-volatile
+  level: medium
+  type: concept
+  question: The first line doesn't compile. Why do the two words exclude each other? Which one do you take for each of the other fields?
+  code: |
+    private final volatile int limit = 10;
+    // error: illegal combination of modifiers: final and volatile
+
+    private ___ List<Listener> listeners = new CopyOnWriteArrayList<>();
+    private ___ boolean closed;
+    private ___ Config config;       // replaced at runtime
+    private ___ String host;         // set in the constructor
+  codeLang: java
+  short: >-
+    volatile says that the field changes and others should see it. final says that it never changes. Both solve the visibility between threads, each for its own case. listeners and host are final, closed and config are volatile. If a field can be final, it should be, since that is the simplest way to be safe.
+  answer: |
+    | Field | Word | Reason |
+    |---|---|---|
+    | `listeners` | `final` | always the same list, and the list itself is thread-safe |
+    | `closed` | `volatile` | changes from `false` to `true` |
+    | `config` | `volatile` | another object is put in |
+    | `host` | `final` | never changes |
+
+    What each of the two gives you:
+
+    | | `final` | `volatile` |
+    |---|---|---|
+    | Changes after the constructor | no | yes |
+    | Visible to other threads | yes, once the constructor has finished | yes, with each write |
+    | Also carries other writes along | what the field points to, at the end of the constructor | everything before the write |
+
+    A field with neither of the two needs a reason: *is it used by only one thread?* Or *is it always protected by a lock, and by which one?* If you can't answer that, you've found a bug.
+
+    That gives a good procedure when you design a class: first make everything `final`. For each field where that's impossible, decide deliberately.
+  followUps:
+    - What do records do here?
+    - Can a final field refer to something that isn't thread-safe?
+  mistakes:
+    - Making a field volatile that never changes.
+    - Thinking that final makes the list immutable.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-8.html#jls-8.3.1.4
+  tags: [final, volatile, class-design, compiler-errors]
+
+- id: only-the-setter-locks
+  level: medium
+  type: debug
+  question: Writing is synchronized, and still a monitoring thread shows an old balance. What is missing, and why does reading have to lock as well?
+  code: |
+    class Account {
+        private long cents;
+
+        synchronized void deposit(long amount) { cents += amount; }
+        long balance() { return cents; }
+    }
+  codeLang: java
+  short: >-
+    A lock orders only threads that use the same lock. The reader doesn't take it, so nothing connects its read with the writes. It may see an old value, and for a long, the specification even allows two halves of different values. Make balance synchronized too, or make the field volatile.
+  answer: |
+    ```java
+    class Account {
+        private long cents;
+
+        synchronized void deposit(long amount) { cents += amount; }
+        synchronized long balance() { return cents; }
+    }
+    ```
+
+    The rule in the specification: unlocking a monitor happens-before each later **locking of the same** monitor. If the reader never locks, there's no second half of the pair.
+
+    The mistake comes from an incomplete picture: *a lock keeps others out*. That's only half of it. A lock also **hands over** what has been written.
+
+    | Version | Correct? |
+    |---|---|
+    | only `deposit` synchronized | no |
+    | both synchronized | yes |
+    | `deposit` synchronized, `cents` volatile | yes, and `balance` never waits |
+    | only `cents` volatile | no, `+=` gets lost |
+
+    The third version is a common one: writers exclude each other, readers need only the last value. It works as long as **one** field is enough. If `balance` were to return two fields that belong together, the reader would need the lock.
+
+    Your IDE can find this. IntelliJ IDEA has an inspection for fields that are accessed both with and without a lock.
+  followUps:
+    - What does the reader see if the lock is on a different object?
+    - What would you do with many readers and few writers?
+  mistakes:
+    - Saying that reading can't break anything.
+    - Making only the getter volatile, which doesn't exist.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.4.5
+  tags: [synchronized, visibility, getter, debugging]
+
+- id: passed-through-a-queue
+  level: medium
+  type: output
+  question: The fields of Parcel are neither final nor volatile. Is this correct nonetheless? What does it print?
+  code: |
+    import java.util.concurrent.*;
+
+    public class Handover {
+        static class Parcel { String text; int number; }
+
+        public static void main(String[] args) throws Exception {
+            BlockingQueue<Parcel> queue = new ArrayBlockingQueue<>(2);
+
+            Thread producer = new Thread(() -> {
+                try {
+                    for (int i = 1; i <= 3; i++) {
+                        Parcel p = new Parcel();
+                        p.text = "parcel";
+                        p.number = i;
+                        queue.put(p);
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            producer.start();
+
+            for (int i = 0; i < 3; i++) {
+                Parcel p = queue.take();
+                p.number *= 10;
+                System.out.println(p.text + " " + p.number);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Yes. parcel 10, parcel 20, parcel 30. Everything a thread does before put happens-before what another one does after taking that element out. So the consumer sees complete parcels. It is correct because the producer doesn't touch the parcel after put. It hands over the ownership.
+  answer: |
+    ```text
+    parcel 10
+    parcel 20
+    parcel 30
+    ```
+
+    `java.util.concurrent` promises this for all its concurrent collections: actions before putting in happen-before actions after accessing or removing the element in another thread.
+
+    The object is mutable, and still no field needs protection, because at each moment only **one** thread works with it. That's called *confinement with a handover*.
+
+    ```text
+    producer owns it  →  put  →  nobody  →  take  →  consumer owns it
+    ```
+
+    What would break it:
+
+    ```java
+    queue.put(p);
+    p.number = 99;        // the parcel no longer belongs to us
+    ```
+
+    This is a data race. The consumer may see `99`, or not.
+
+    A typical variant of the bug: one `Parcel` object is created **before** the loop and used again and again. Then all entries in the queue are the same object.
+
+    Immutable messages are the safest, a `record` for example. Then nobody *can* change anything after the handover.
+  followUps:
+    - Does the same hold for ConcurrentHashMap?
+    - What does an ArrayDeque promise here?
+  mistakes:
+    - Making every field volatile although the queue is enough.
+    - Reusing an object that has already been handed over.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/package-summary.html#MemoryVisibility
+  tags: [blockingqueue, happens-before, handover, confinement]
+
+- id: simplest-lazy
+  level: medium
+  type: code
+  question: The price list is large and should be loaded only when somebody needs it, and only once. Several threads may ask at the same time. Write the simplest correct version, and say when you'd need more.
+  code: |
+    class Shop {
+        private List<String> prices;            // expensive to load
+
+        List<String> prices() {
+            if (prices == null) prices = load();   // wrong with threads
+            return prices;
+        }
+    }
+  codeLang: java
+  short: >-
+    Put synchronized on the method. Then only one thread loads, and everybody sees the finished list. A free lock costs very little, so this is enough in most programs. Only if a measurement shows that many threads wait here, take double-checked locking with a volatile field.
+  answer: |
+    ```java
+    class Shop {
+        private final Supplier<List<String>> source;
+        private List<String> prices;
+
+        Shop(Supplier<List<String>> source) { this.source = source; }
+
+        synchronized List<String> prices() {
+            if (prices == null) prices = List.copyOf(source.get());
+            return prices;
+        }
+    }
+    ```
+
+    What was wrong before:
+
+    1. Two threads see `null`, and both load.
+    2. A thread can see the reference, but not yet the contents of the list, as nothing orders the two.
+
+    `synchronized` solves both.
+
+    | Way | When |
+    |---|---|
+    | load immediately, in the constructor | if it's needed anyway. The simplest of all |
+    | `synchronized` method | the normal case |
+    | holder class | for something `static` |
+    | `volatile`, checked twice | only with proof that the lock is a problem |
+    | `ConcurrentHashMap.computeIfAbsent` | one value for each key |
+
+    `List.copyOf` matters too. All callers get the same list. If it were mutable, one of them could change it, without any lock.
+
+    Ask first whether *lazy* is necessary at all. It moves the waiting time, and the errors, from the start of the program to the first customer.
+  followUps:
+    - What happens if load throws an exception?
+    - Who waits while the first thread is loading?
+  mistakes:
+    - Writing double-checked locking at once without need.
+    - Making the field volatile and leaving the method as it is.
+  docs: https://docs.oracle.com/javase/tutorial/essential/concurrency/memconsist.html
+  tags: [lazy-initialization, synchronized, simplicity, coding]
+
+- id: immutable-and-shared
+  level: medium
+  type: code
+  question: Turn this class into one that any number of threads can share without a lock. Which three things have to change?
+  code: |
+    class Route {
+        private String name;
+        private List<String> stops;
+
+        Route(String name, List<String> stops) { this.name = name; this.stops = stops; }
+        List<String> stops() { return stops; }
+        void rename(String n) { name = n; }
+    }
+  codeLang: java
+  short: >-
+    Make all fields final, copy the list when it comes in, and return a new object instead of changing this one. Then nobody can write, so there can be no data race. The final fields also make sure that other threads see the values, even if the reference itself was shared carelessly.
+  answer: |
+    ```java
+    record Route(String name, List<String> stops) {
+        Route {
+            Objects.requireNonNull(name);
+            stops = List.copyOf(stops);
+        }
+        Route rename(String n) { return new Route(n, stops); }
+    }
+    ```
+
+    The three changes:
+
+    1. **`final` fields.** A record has them automatically.
+    2. **A copy** of the list. Otherwise, the caller still has the original and can change it.
+    3. **No method that changes something.** `rename` returns a new route.
+
+    And a fourth one that was already right: `this` doesn't leave the constructor.
+
+    Why `final` and not just *no setter*? Without `final`, the class is only immutable for **one** thread. Another one that gets the object through a data race may see the default values, `null` or 0, for a moment. The special rule for `final` fields excludes that.
+
+    | | No setter | `final` fields |
+    |---|---|---|
+    | Nobody changes it | yes | yes |
+    | Every thread sees the right values | only with safe publication | always |
+
+    Two routes share the same list of stops here. That's harmless, as the list is immutable. Copying is therefore cheaper than it looks.
+  followUps:
+    - What if a field is a Date or an array?
+    - Is a record with a mutable list thread-safe?
+  mistakes:
+    - Forgetting the copy of the list.
+    - Leaving out final because there is no setter.
+  docs: https://docs.oracle.com/javase/tutorial/essential/concurrency/imstrat.html
+  tags: [immutability, records, final, coding]
+
+- id: result-of-a-task
+  level: medium
+  type: output
+  question: A plain int array goes into a task and comes back. Where are the guarantees? What does this print?
+  code: |
+    import java.util.concurrent.*;
+
+    public class TaskResult {
+        public static void main(String[] args) throws Exception {
+            int[] box = new int[2];
+            try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+                box[0] = 5;
+                Future<Integer> f = pool.submit(() -> {
+                    box[1] = box[0] * 2;
+                    return box[1] + 1;
+                });
+                int result = f.get();
+                System.out.println(box[0] + " " + box[1] + " " + result);
+
+                Future<?> g = pool.submit(() -> { box[0] = box[1] * 2; });
+                g.get();
+                System.out.println(box[0]);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    5 10 11, then 20. What happens before submit is visible in the task, and what the task does is visible after get. This holds even if the second task runs in another thread of the pool, because the chain goes through main. So nothing has to be volatile.
+  answer: |
+    ```text
+    5 10 11
+    20
+    ```
+
+    ```text
+    main:   box[0] = 5  → submit
+    task 1:                  box[1] = 10   → end
+    main:                                      get → submit
+    task 2:                                             box[0] = 20
+    main:                                                            get → print
+    ```
+
+    Each arrow is a happens-before edge from the documentation of `java.util.concurrent`. As the relation is transitive, task 2 sees what task 1 has written.
+
+    What isn't guaranteed: two tasks that are both submitted **before** the first `get()`. Between those two, there's no order.
+
+    A better style is to do without the shared array entirely:
+
+    ```java
+    static int twice(ExecutorService pool, int n) throws Exception {
+        Future<Integer> f = pool.submit(() -> n * 2);
+        return f.get();
+    }
+    ```
+
+    Values go in as an effectively final variable, and the result comes out as the return value. There's nothing left that could be shared by mistake.
+
+    If you never call `get()`, you also don't notice that a task has thrown an exception.
+  followUps:
+    - What does closing the pool guarantee?
+    - Which edges does a CompletableFuture have?
+  mistakes:
+    - Reading the array without calling get.
+    - Thinking that all tasks of a pool are ordered.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/package-summary.html#MemoryVisibility
+  tags: [executor, future, happens-before]
+
+- id: started-twice
+  level: medium
+  type: debug
+  question: The scheduler sometimes runs twice after the start of the application. The flag is volatile. Where is the gap, and how do you close it?
+  code: |
+    class Scheduler {
+        private volatile boolean started;
+
+        void start() {
+            if (!started) {
+                started = true;
+                new Thread(this::loop).start();
+            }
+        }
+        void loop() { /* … */ }
+    }
+  codeLang: java
+  short: >-
+    Between the question and the write, another thread can ask the same question and also get false. volatile makes the value visible but doesn't combine the two steps. AtomicBoolean.compareAndSet does both in one. Exactly one thread gets true and starts the loop.
+  answer: |
+    ```java
+    class Scheduler {
+        private final AtomicBoolean started = new AtomicBoolean();
+        private final Runnable loop;
+
+        Scheduler(Runnable loop) { this.loop = loop; }
+
+        boolean start() {
+            if (!started.compareAndSet(false, true)) return false;
+            new Thread(loop).start();
+            return true;
+        }
+    }
+    ```
+
+    The pattern of the bug is called *check, then act*. There's no data race here, as the field is volatile. It's still a race condition.
+
+    You meet it everywhere:
+
+    | Two steps | In one step |
+    |---|---|
+    | `if (!flag) flag = true` | `compareAndSet(false, true)` |
+    | `if (!map.containsKey(k)) map.put(k, v)` | `putIfAbsent(k, v)` |
+    | `if (value == null) value = load()` | lock, or `computeIfAbsent` |
+    | `if (!file.exists()) file.create()` | `Files.createFile`, which fails if it exists |
+    | `SELECT`, then `INSERT` | a unique constraint |
+
+    The last two show that this isn't only about threads. Two processes or two servers have the same problem, and there, neither `synchronized` nor `AtomicBoolean` helps.
+
+    If starting can fail, think about whether the flag should go back to `false`.
+  followUps:
+    - How do you make sure that stop is also executed only once?
+    - What happens if the application runs on two servers?
+  mistakes:
+    - Setting the flag after starting, which makes the gap larger.
+    - Believing that a check with volatile is atomic.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/atomic/AtomicBoolean.html#compareAndSet(boolean,boolean)
+  tags: [check-then-act, atomicboolean, volatile, debugging]
+
+# ---------- Hard ----------
+
+- id: print-heals-the-bug
+  level: hard
+  type: debug
+  question: The worker doesn't stop. To find out why, a developer adds a print to the loop, and now it stops. They remove it, and it hangs again. Explain that, and also why -Xint and a debugger seem to repair it.
+  code: |
+    private boolean stop;                  // plain
+
+    void run() {
+        while (!stop) {
+            step();                        // touches only local data
+            // System.out.println("still here");
+        }
+    }
+  codeLang: java
+  short: >-
+    Without the print, the JIT compiler sees that nothing in the loop changes stop, reads it once and loops forever. println contains a lock and code the compiler doesn't look into, so it reads the field again each time. The interpreter always reads it. None of that is a guarantee. The repair is volatile.
+  answer: |
+    I waited one second after setting the flag, JDK 21 on an Apple M3:
+
+    | Loop | Result |
+    |---|---|
+    | plain | still running, 10 of 10 |
+    | plain, `Thread.onSpinWait()` in it | still running, 3 of 3 |
+    | plain, with a print | stopped, 3 of 3 |
+    | plain, `synchronized (lock) { }` in it | stopped, 3 of 3 |
+    | plain, `Thread.sleep(1)` in it | stopped, 3 of 3 |
+    | plain, started with `-Xint` | stopped, 3 of 3 |
+    | plain, only the first compiler (`-XX:TieredStopAtLevel=1`) | stopped, 3 of 3 |
+    | `volatile` | stopped, 3 of 3 |
+
+    Only the last row is **guaranteed** to see the write. All the others that stopped did so by luck. The writer takes no lock, so the lock in the loop doesn't create a happens-before relationship.
+
+    The specification mentions `sleep` and `yield` explicitly: the compiler needn't load the fields again because of them.
+
+    What to take away for debugging:
+
+    - A bug that disappears with a print is a strong hint at a data race.
+    - *Works in the debugger, on my computer, in the first minute* is typical, because the loop runs in the interpreter at first.
+    - Never leave the print in as a repair.
+
+    Better tools for observing: a thread dump with `jstack`, which shows where the thread is, or a profiler.
+  followUps:
+    - What does Thread.onSpinWait do, then?
+    - Why does the hang often start only after some time?
+  mistakes:
+    - Leaving the sleep in as the solution.
+    - Calling it a bug in the JIT compiler.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.3
+  tags: [visibility, jit, volatile, heisenbug, debugging]
+
+- id: before-is-not-earlier
+  level: hard
+  type: concept
+  question: Does happens-before mean that something happens earlier in time? Give an example for both directions in which this is wrong.
+  code: |
+    // A
+    int a = 1;        // field writes of one thread
+    int b = 2;
+    // B
+    // 12:00:00  thread 1:  x = 1        (plain)
+    // 12:00:05  thread 2:  print(x)
+  codeLang: java
+  short: >-
+    No. In A, the first write happens-before the second, but the machine may execute them the other way round, as long as nobody who relies on it can notice. In B, the write was five seconds earlier, and still there is no happens-before, so 0 is allowed. The relation is about what is visible and not about the clock.
+  answer: |
+    | | Earlier in time | Happens-before |
+    |---|---|---|
+    | A, two writes in one thread | not necessarily | yes |
+    | B, five seconds apart, plain field | yes | no |
+
+    **What the relation says:** if A happens-before B, B must see the effects of A. How the machine does this is its own business.
+
+    **For A:** the order counts within the thread, and for others that are connected by happens-before. Another thread without a connection may see `b == 2` and `a == 0`.
+
+    **For B:** the time creates no edge. In practice, a processor doesn't keep a write to itself for five seconds. But the compiler may have read `x` once before and never again.
+
+    So these are **not** solutions:
+
+    - `Thread.sleep` before reading
+    - comparing time stamps
+    - *it's certainly finished by now*
+
+    The word is unfortunate. *Is visible to* would describe it better.
+
+    An image that helps: happens-before is like a chain of delivery notes. The letter may have been written long ago. If nobody has delivered it, you don't know what's in it.
+
+    To check a program, look for the chain: from the write, along start, join, locks and volatile fields, up to the read. If there's a gap, there's a data race.
+  followUps:
+    - Can two actions be unrelated, in neither direction?
+    - What does System.nanoTime tell you about the order of two threads?
+  mistakes:
+    - Arguing with time in a discussion about visibility.
+    - Thinking that the source order is the order of execution.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.4.5
+  tags: [happens-before, ordering, time, misconceptions]
+
+- id: what-the-flag-carries
+  level: hard
+  type: concept
+  question: Only ready is volatile. Which values may the reader get for a, b and c, if it sees ready as true, and which ones if it sees false?
+  code: |
+    int a, b, c;                 // plain, all 0
+    volatile boolean ready;
+
+    // writer                    // reader
+    a = 1;                       boolean r = ready;
+    b = 2;                       int x = a, y = b, z = c;
+    ready = true;
+    c = 3;
+    a = 10;
+  codeLang: java
+  short: >-
+    With r true, b is certainly 2. a is 1 or 10, never 0. c is 0 or 3, as it was written after the flag. With r false, nothing is guaranteed, each of the three can have any of its values. The flag carries along only what was written before it, and later writes are a data race.
+  answer: |
+    | | `r == true` | `r == false` |
+    |---|---|---|
+    | `x` (a) | 1 or 10 | 0, 1 or 10 |
+    | `y` (b) | **2** | 0 or 2 |
+    | `z` (c) | 0 or 3 | 0 or 3 |
+
+    The chain for `b`:
+
+    ```text
+    b = 2  →  ready = true  →  reads ready: true  →  reads b
+    ```
+
+    Three edges: order in the writer, volatile, order in the reader. Together, they give *b = 2 happens-before the read*.
+
+    For `a = 10` and `c = 3`, the chain is missing. They come **after** the flag. The reader may see them already or not yet.
+
+    With `r == false`, the reader has come before the write of the flag. That doesn't stop it from seeing single plain writes.
+
+    Using one volatile field to make other plain fields visible is called **piggybacking**. The JDK does it in some places for speed. For normal code, there are two rules:
+
+    1. The flag comes **last** when writing and **first** when reading.
+    2. After the flag has been set, nobody touches the data.
+
+    If that seems too fragile to you, put the values into an immutable object, and publish its reference in the volatile field.
+  followUps:
+    - What if the reader reads a first and then ready?
+    - What if the writer sets ready to false again and writes new data?
+  mistakes:
+    - Thinking that c is visible because the whole thread is synchronized.
+    - Expecting only 0 for all when the flag is false.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.4.5
+  tags: [volatile, transitivity, piggybacking, happens-before]
+
+- id: all-the-interleavings
+  level: hard
+  type: output
+  question: The program tries all orders in which the four steps of two threads can take turns. What does it print? And which result does the memory model allow in addition, if x and y are plain fields?
+  code: |
+    import java.util.*;
+
+    public class Interleavings {
+        // thread 1:  x = 1; r1 = y;        thread 2:  y = 1; r2 = x;
+        static void run(int i, int j, int x, int y, int r1, int r2, Set<String> results) {
+            if (i == 2 && j == 2) { results.add(r1 + "" + r2); return; }
+            if (i == 0) run(1, j, 1, y, r1, r2, results);
+            if (i == 1) run(2, j, x, y, y, r2, results);
+            if (j == 0) run(i, 1, x, 1, r1, r2, results);
+            if (j == 1) run(i, 2, x, y, r1, x, results);
+        }
+
+        public static void main(String[] args) {
+            Set<String> results = new TreeSet<>();
+            run(0, 0, 0, 0, 0, 0, results);
+            System.out.println(results + " " + results.contains("00"));
+        }
+    }
+  codeLang: java
+  short: >-
+    [01, 10, 11] false. If the threads simply take turns, at least one of them sees the other's 1. With plain fields, 00 is also allowed, since each thread may read before its own write has become visible. It really occurs. With both fields volatile, only the three results remain.
+  answer: |
+    ```text
+    [01, 10, 11] false
+    ```
+
+    There are six orders, and the last step is always a read that comes after both writes. So it sees a 1.
+
+    On real hardware, with plain fields, in two runs on an Apple M3:
+
+    | Result | Run 1 | Run 2 |
+    |---|---|---|
+    | `01` and `10` | 653 million | 579 million |
+    | `11` | 48 | 132 |
+    | **`00`** | **150,398** | **522,728** |
+
+    With both fields `volatile`, `00` appeared 0 times, and there, the specification also forbids it.
+
+    How can `00` arise? The processor puts `x = 1` into a small buffer and already executes `r1 = y`. The other one does the same. Both writes are still on their way when both reads are done. The JIT compiler may also swap the two lines, because they have nothing to do with each other **within** the thread.
+
+    x86 processors do this too. It's the one reordering that they allow.
+
+    The practical meaning: this is the core of *I announce that I want in, and then look whether you do*. Many homemade locks are built like this, and with plain fields, both get in.
+
+    `volatile` works here because all volatile actions have **one common order**. That's more than just *handing over data*.
+  followUps:
+    - Is it enough to make only x volatile?
+    - Which weaker VarHandle modes would allow 00?
+  mistakes:
+    - Proving correctness by going through interleavings, although there is a data race.
+    - Thinking that this happens only on ARM.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.4
+  tags: [reordering, store-buffer, sequential-consistency, volatile]
+
+- id: half-built-connection
+  level: hard
+  type: debug
+  question: A classic. The object is created only once, and still a thread may work with an unfinished one. Follow the second thread through the code. What is missing?
+  code: |
+    class Pool {
+        private static Pool instance;
+        private int size;
+        private Pool() { size = 10; }
+
+        static Pool get() {
+            if (instance == null) {                 // 1
+                synchronized (Pool.class) {
+                    if (instance == null)
+                        instance = new Pool();      // 2
+                }
+            }
+            return instance;                        // 3
+        }
+    }
+  codeLang: java
+  short: >-
+    The second thread reads instance at 1 without the lock. If it sees the reference, it skips the synchronized block, so nothing orders its reads after the writes in the constructor. It may see size as 0. With volatile on instance, the reference and everything before it become visible together.
+  answer: |
+    `instance = new Pool()` consists of several writes:
+
+    1. provide memory, `size` is 0
+    2. `size = 10`
+    3. write the reference to `instance`
+
+    For the creating thread, the order of 2 and 3 doesn't matter, so they may be swapped. Another thread at line 1 can catch the moment in between.
+
+    There's a second, less known trap: `instance` is read **twice** without a lock, at 1 and 3. Without `volatile`, the memory model even allows that 1 sees the reference and 3 sees `null`.
+
+    ```java
+    class Pool {
+        private static volatile Pool instance;
+        private final int size;
+        private Pool() { size = 10; }
+
+        static Pool get() {
+            Pool p = instance;
+            if (p == null) {
+                synchronized (Pool.class) {
+                    p = instance;
+                    if (p == null) instance = p = new Pool();
+                }
+            }
+            return p;
+        }
+        int size() { return size; }
+    }
+    ```
+
+    **Honestly:** I tried to provoke the half-built object. In a test on the M3, the reader caught a small, just created object 86 million times and never saw a zero. That's no proof. The specification allows it, and another class, compiler or processor can show it.
+
+    For a `static` field, all this is unnecessary: `private static final Pool INSTANCE = new Pool()`, or a holder class if it should be lazy. Double-checked locking is only for **instance** fields.
+
+    Is `final int size` enough without `volatile`? It protects `size`, but not the double read.
+  followUps:
+    - Why is the second check inside the lock necessary?
+    - What does the local variable p gain?
+  mistakes:
+    - Saying that the lock protects everything.
+    - Concluding from a successful test that volatile is unnecessary.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.5
+  tags: [double-checked-locking, singleton, volatile, safe-publication]
+
+- id: lazy-that-can-fail
+  level: hard
+  type: code
+  question: Write a reusable Lazy that calculates a value at the first call. Requirements are that it is calculated only once, that no lock is needed afterwards, that null is allowed as a result, and that after an exception the next call tries again.
+  code: |
+    Lazy<String> token = new Lazy<>(() -> login());
+    token.get();      // calls login
+    token.get();      // doesn't
+  codeLang: java
+  short: >-
+    A volatile field, checked once without and once with the lock. As null is allowed, null can't mean not yet calculated, so use a special object as a marker. An exception simply leaves the field unchanged. Read the field into a local variable so that the fast path has only one volatile read.
+  answer: |
+    ```java
+    final class Lazy<T> {
+        private static final Object EMPTY = new Object();
+        private final Supplier<? extends T> source;
+        private volatile Object value = EMPTY;
+
+        Lazy(Supplier<? extends T> source) { this.source = Objects.requireNonNull(source); }
+
+        @SuppressWarnings("unchecked")
+        T get() {
+            Object v = value;
+            if (v == EMPTY) {
+                synchronized (this) {
+                    v = value;
+                    if (v == EMPTY) {
+                        v = source.get();        // may throw: value stays EMPTY
+                        value = v;
+                    }
+                }
+            }
+            return (T) v;
+        }
+    }
+    ```
+
+    The decisions:
+
+    | Requirement | How |
+    |---|---|
+    | only once | second check inside the lock |
+    | no lock afterwards | first check outside, on a `volatile` field |
+    | `null` allowed | `EMPTY` as a marker |
+    | retry after an exception | write only after success |
+    | one read | local variable `v` |
+
+    One line is easy to get wrong: `value = source.get()` must come **after** the value is complete. If you worked with a second field `boolean done` instead, `done = true` would have to be last, and `done` would have to be the volatile one.
+
+    **Dangers in use:** if `source` itself calls `get()` on the same `Lazy`, it goes on endlessly, as the lock can be entered again by the same thread. And if two `Lazy` objects need each other in two threads, you have a deadlock.
+
+    To release the supplier and what it holds, you could set it to `null` after success. Then it can no longer be `final`, and has to be read only under the lock.
+  followUps:
+    - How would you add a time after which the value expires?
+    - What happens to waiting threads if the calculation takes ten seconds?
+  mistakes:
+    - Taking null as the marker and calculating again and again.
+    - Setting a done flag before the value.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.4.4
+  tags: [lazy-initialization, double-checked-locking, volatile, coding]
+
+- id: static-map-without-lock
+  level: hard
+  type: internals
+  question: This map is read by hundreds of threads. It is a normal HashMap, without volatile or a lock. Why is that correct? And what would make it incorrect?
+  code: |
+    class Countries {
+        private static final Map<String, String> NAMES = new HashMap<>();
+        static {
+            NAMES.put("de", "Germany");
+            NAMES.put("in", "India");
+        }
+        static String name(String code) { return NAMES.get(code); }
+    }
+  codeLang: java
+  short: >-
+    The JVM runs a static initializer under a lock, exactly once. Each thread that uses the class goes through this lock or an equivalent check, so it sees everything that was done in the initializer. Afterwards, nobody writes, and a HashMap that is only read is safe. A single put later on would break it.
+  answer: |
+    The procedure for initializing a class, in short:
+
+    1. Each class has its own lock for initialization.
+    2. The first thread executes the static initializers. The others wait.
+    3. When it's done, the class is marked as initialized, and the waiting threads are woken up.
+
+    So the end of the initializer happens-before each use of the class in another thread. After that, the JVM optimizes the check away. You get the guarantee for free.
+
+    What would make it incorrect:
+
+    | Change | Consequence |
+    |---|---|
+    | a method `add` that calls `NAMES.put` | data race with all readers |
+    | returning the map with a getter | anybody can change it |
+    | starting a thread in the `static` block that uses the class | it waits for the end of the initialization. If the block waits for the thread, that's a deadlock |
+
+    `Map.of` or `Map.copyOf` expresses the intention, and prevents the first two:
+
+    ```java
+    class Countries {
+        private static final Map<String, String> NAMES = Map.of("de", "Germany", "in", "India");
+        static String name(String code) { return NAMES.get(code); }
+    }
+    ```
+
+    The same mechanism is behind the holder idiom and behind enum constants. For everything that's `static` and unchanged, you need no further thoughts about the memory model.
+
+    Is a `HashMap` safe for reading at all? Yes, as long as nobody writes. But not every class is: in a `LinkedHashMap` with access order, `get` **changes** something.
+  followUps:
+    - What do you do if the map has to be updated once a day?
+    - What happens if the static block throws an exception?
+  mistakes:
+    - Replacing it by a ConcurrentHashMap out of caution.
+    - Thinking that final makes the contents safe later on, too.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-12.html#jls-12.4.2
+  tags: [static-initializer, class-loading, hashmap, safe-publication]
+
+- id: final-field-added-later
+  level: hard
+  type: debug
+  question: The list is in a final field, and final fields are safe for all threads. Which of the names can another thread rely on?
+  code: |
+    class Team {
+        final List<String> members = new ArrayList<>();
+
+        Team() {
+            members.add("Asha");
+        }
+        void join(String name) { members.add(name); }
+    }
+
+    static Team shared;                 // plain field, no lock
+
+    // thread 1                          // thread 2
+    Team t = new Team();                 Team t = shared;
+    shared = t;                          if (t != null) print(t.members);
+    t.join("Ben");
+  codeLang: java
+  short: >-
+    Only on Asha. The guarantee of a final field covers what was reachable through it at the end of the constructor. Ben comes later, as a normal write without any order. Thread 2 may miss it, or read the list in the middle of a change. final protects the reference and the initial state, not the later life.
+  answer: |
+    When the constructor ends, the field is *frozen*. Whoever reaches the object through its reference sees
+
+    - `members`, never `null`
+    - the list as it was **at that moment**, with *Asha*
+
+    Everything after that is outside the guarantee:
+
+    ```text
+    constructor: add Asha  |freeze|  shared = t   add Ben
+                 guaranteed                       no promise
+    ```
+
+    `join` in thread 1 and `print` in thread 2 are a data race on the inside of the `ArrayList`. Even an exception is possible.
+
+    | You want | Do |
+    |---|---|
+    | the team never changes | `List.copyOf` in the constructor, no `join` |
+    | members come later, rarely | `CopyOnWriteArrayList` in the `final` field |
+    | several changes belong together | one lock for `join` **and** for reading |
+
+    ```java
+    class Team {
+        private final List<String> members = new CopyOnWriteArrayList<>();
+        Team(String first) { members.add(first); }
+        void join(String name) { members.add(name); }
+        List<String> members() { return List.copyOf(members); }
+    }
+    ```
+
+    The wrong thought behind it is common: *`final` means thread-safe*. Better: *`final` hands over the initial state safely*. For an immutable object, that's everything. For a mutable one, it's only the beginning.
+
+    `shared` as a plain field has another disadvantage. Thread 2 may see `null` for as long as it likes.
+  followUps:
+    - What if shared is volatile?
+    - What about a final array whose elements are changed?
+  mistakes:
+    - Extending the guarantee of final to later changes.
+    - Making members volatile instead.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.5
+  tags: [final, safe-publication, mutability, debugging]
+
+- id: which-way-is-safe
+  level: hard
+  type: concept
+  question: A new, mutable object is made available to another thread in six ways. Which of them guarantee that it arrives complete?
+  code: |
+    1. publicField = obj;                          // plain
+    2. volatileField = obj;
+    3. concurrentMap.put(key, obj);
+    4. hashMap.put(key, obj);                      // then the other one calls get
+    5. synchronized (lock) { field = obj; }        // the other one reads under lock
+    6. new Thread(() -> use(obj)).start();
+  codeLang: java
+  short: >-
+    2, 3, 5 and 6 are safe. Each of them creates a happens-before edge between the writing and the reading thread. 1 and 4 don't. Safe publication means that the reference and the state of the object become visible together. If the object is changed afterwards, you need synchronization in addition.
+  answer: |
+    | Way | Safe | Edge |
+    |---|---|---|
+    | 1 plain field | no | none |
+    | 2 `volatile` field | yes | write → read |
+    | 3 `ConcurrentHashMap` | yes | put in → get out |
+    | 4 `HashMap` | no | none, and the map itself can break |
+    | 5 same lock | yes | unlock → lock |
+    | 6 starting a thread | yes | `start` → first action |
+
+    Three more: a `static` initializer, a `final` field of a safely published object, and handing it to an `Executor` or a queue.
+
+    What it takes depends on the object:
+
+    | Object | Publication | Afterwards |
+    |---|---|---|
+    | **immutable**, with `final` fields | any, even 1 | nothing |
+    | **not changed any more** (a filled `HashMap`) | must be safe | nothing |
+    | **mutable** | must be safe | each access synchronized |
+
+    The middle row is the most frequent one in practice. The object could be changed, but nobody does it after the publication. A comment or `Map.copyOf` makes this clear to the next reader.
+
+    In a Spring application, you rarely think about it. The container creates the singletons at the start and publishes them safely. After that, *your* fields in them count. A counter in a `@Service` is a shared, mutable field.
+  followUps:
+    - Why may an immutable object be published through a data race?
+    - What does Collections.synchronizedMap do in case 4?
+  mistakes:
+    - Thinking that a finished constructor is enough.
+    - Forgetting the second part, the changes afterwards.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/package-summary.html#MemoryVisibility
+  tags: [safe-publication, happens-before, immutability]
+
+- id: min-larger-than-max
+  level: hard
+  type: output
+  question: Both fields are volatile, and still the reader sees a range that never existed. The latches force the moment. What does this print, and what is the repair?
+  code: |
+    import java.util.concurrent.CountDownLatch;
+
+    public class TornRange {
+        static volatile int low = 0, high = 10;
+        static final CountDownLatch halfway = new CountDownLatch(1), seen = new CountDownLatch(1);
+
+        static void move() {
+            low = 20;
+            halfway.countDown();
+            await(seen);
+            high = 30;
+        }
+        static void await(CountDownLatch latch) {
+            try { latch.await(); } catch (InterruptedException e) { throw new IllegalStateException(e); }
+        }
+
+        public static void main(String[] args) throws InterruptedException {
+            Thread t = new Thread(TornRange::move);
+            t.start();
+            await(halfway);
+            System.out.println(low + " to " + high + ", fits 25: " + (low <= 25 && 25 <= high));
+            seen.countDown();
+            t.join();
+            System.out.println(low + " to " + high + ", fits 25: " + (low <= 25 && 25 <= high));
+        }
+    }
+  codeLang: java
+  short: >-
+    20 to 10, fits 25: false, then 20 to 30, fits 25: true. Each volatile write is visible for itself, but two of them aren't one step. Put both values into one immutable object and write one volatile reference. Then a reader sees either the old or the new pair.
+  answer: |
+    ```text
+    20 to 10, fits 25: false
+    20 to 30, fits 25: true
+    ```
+
+    There's no data race. Everything is visible, immediately and in the right order. What's missing is the **atomicity** of the pair.
+
+    ```java
+    static class RangeHolder {
+        record Range(int low, int high) {
+            Range { if (low > high) throw new IllegalArgumentException(low + " > " + high); }
+        }
+        private final AtomicReference<Range> range = new AtomicReference<>(new Range(0, 10));
+
+        void move(int by) { range.updateAndGet(r -> new Range(r.low() + by, r.high() + by)); }
+        boolean fits(int n) {
+            Range r = range.get();
+            return r.low() <= n && n <= r.high();
+        }
+        @Override public String toString() { return range.get().toString(); }
+    }
+    ```
+
+    Now the constructor can also check the rule *low is never larger than high*. A half-changed range can't even be created.
+
+    | Situation | Solution |
+    |---|---|
+    | a new pair, independent of the old one | `volatile` reference to a record |
+    | the new pair depends on the old one | `AtomicReference.updateAndGet` |
+    | many fields, frequent changes | a lock for writing **and** reading |
+
+    Reading in the other order, first `high` and then `low`, doesn't help. It only moves the gap.
+
+    The trick with two latches is good for tests. It makes a rare moment happen every time.
+  followUps:
+    - Why does updateAndGet sometimes call the function several times?
+    - What does it cost to create a new object each time?
+  mistakes:
+    - Changing the order of the two writes.
+    - Making only the writer synchronized.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/atomic/AtomicReference.html#updateAndGet(java.util.function.UnaryOperator)
+  tags: [volatile, atomicity, invariants, atomicreference]
+
+- id: two-halves-of-a-long
+  level: hard
+  type: output
+  question: The specification allows a plain long to be written in two halves. The program shows which wrong values that would give. What does it print, and does this happen on your computer?
+  code: |
+    public class Halves {
+        static long mix(long upperFrom, long lowerFrom) {
+            return (upperFrom & 0xFFFF_FFFF_0000_0000L) | (lowerFrom & 0xFFFF_FFFFL);
+        }
+
+        public static void main(String[] args) {
+            System.out.println(mix(0L, -1L));
+            System.out.println(mix(-1L, 0L));
+
+            long before = 4_294_967_295L, after = before + 1;
+            System.out.println(after);
+            System.out.println(mix(after, before));
+            System.out.println(mix(before, after));
+        }
+    }
+  codeLang: java
+  short: >-
+    4294967295, -4294967296, 4294967296, 8589934591, 0. A counter could jump from 4 billion to 8 billion or to 0 for a moment. It applies only to plain long and double fields, and in practice to 32-bit JVMs. volatile excludes it everywhere. References are always written in one piece.
+  answer: |
+    ```text
+    4294967295
+    -4294967296
+    4294967296
+    8589934591
+    0
+    ```
+
+    The specification treats a plain write of a `long` or `double` as **two** writes of 32 bits each. A reader can then see one half of the old and one of the new value. This is called *tearing*.
+
+    | Type | Plain access in one piece? |
+    |---|---|
+    | `int`, `float`, `boolean`, `char`, … | yes |
+    | references | yes, always |
+    | `long`, `double` | not guaranteed |
+    | `volatile long`, `volatile double` | yes |
+
+    **In practice:** the Javadoc of `VarHandle` names only 32-bit platforms as an exception for plain access. A test of three seconds on my 64-bit machine, with one thread writing 0 and -1 in turn, found no mixed value. That's a hint and no proof.
+
+    So is it only theory? You'll hardly ever see torn values on a server. But a plain `long` shared by threads is still a bug, for the other reason: visibility. If you repair that with `volatile`, tearing is gone, too.
+
+    What you should know for an interview: `count` as a `long` isn't more dangerous than as an `int` *because of* `++`. The three steps are a problem with both.
+
+    For `AtomicLong`, `LongAdder` and `long` values under a lock, there's no tearing.
+  followUps:
+    - Can the elements of a long[] tear?
+    - Why did the designers allow this?
+  mistakes:
+    - Claiming that every int is thread-safe because it can't tear.
+    - Claiming that volatile makes long++ atomic.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.7
+  tags: [long, word-tearing, atomicity, bit-operations]
+
+- id: neighbours-in-an-array
+  level: hard
+  type: output
+  question: Eight threads write to eight neighbouring bytes without any synchronization. Can one destroy the value of another? What does this print?
+  code: |
+    import java.util.*;
+
+    public class Neighbours {
+        public static void main(String[] args) throws InterruptedException {
+            byte[] counts = new byte[8];
+            List<Thread> threads = new ArrayList<>();
+            for (int id = 0; id < counts.length; id++) {
+                int mine = id;
+                Thread t = new Thread(() -> {
+                    for (int i = 0; i < 100; i++) counts[mine]++;
+                });
+                threads.add(t);
+                t.start();
+            }
+            for (Thread t : threads) t.join();
+            System.out.println(Arrays.toString(counts));
+        }
+    }
+  codeLang: java
+  short: >-
+    [100, 100, 100, 100, 100, 100, 100, 100], always. Each array element counts as a variable of its own, and the JVM must not touch the neighbours when writing. A BitSet is different. There, 64 bits share one long, so two threads that set different bits can overwrite each other.
+  answer: |
+    ```text
+    [100, 100, 100, 100, 100, 100, 100, 100]
+    ```
+
+    The specification forbids *word tearing*: writing one element or field must not affect another one. On hardware that can only write whole words, the JVM would have to find another way.
+
+    `counts[mine]++` still consists of three steps, but only **one** thread executes them for each element. And `join()` makes the results visible to `main`.
+
+    **Where the guarantee ends:**
+
+    | Structure | Two threads, different places |
+    |---|---|
+    | `byte[]`, `boolean[]`, `int[]` | safe |
+    | different fields of an object | safe |
+    | `BitSet` | **not** safe, 64 bits in one `long` |
+    | bits in an `int` with `flags \|= 4` | **not** safe |
+    | different keys of a `HashMap` | **not** safe |
+
+    `BitSet.set(3)` reads the whole word, sets the bit, and writes the word back. If another thread sets bit 5 in between, that's lost. The Javadoc says that a `BitSet` needs external synchronization.
+
+    So the question is always: *is it a variable of its own for the JVM, or does a class only pretend that it is?*
+
+    **Safe isn't the same as fast.** All eight bytes lie on the same cache line, which wanders back and forth between the cores. For a lot of work, count in a local variable and write the result once at the end:
+
+    ```java
+    static void count(int[] results, int mine, int rounds) {
+        int n = 0;
+        for (int i = 0; i < rounds; i++) n++;
+        results[mine] = n;
+    }
+    ```
+  followUps:
+    - How do you use bits from several threads?
+    - What is false sharing?
+  mistakes:
+    - Protecting the array with a lock without need.
+    - Transferring the guarantee to BitSet.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.6
+  tags: [word-tearing, arrays, bitset, threads]
+
+- id: after-the-signal
+  level: hard
+  type: output
+  question: Two writes before and one after countDown. Which of them is main allowed to read after await, and which only after join? What does this print?
+  code: |
+    import java.util.concurrent.CountDownLatch;
+
+    public class AfterSignal {
+        static int a, b, c;
+
+        public static void main(String[] args) throws InterruptedException {
+            CountDownLatch ready = new CountDownLatch(1);
+            Thread t = new Thread(() -> {
+                a = 1;
+                b = a + 1;
+                ready.countDown();
+                c = b + 1;
+            });
+            t.start();
+
+            ready.await();
+            System.out.println(a + " " + b);
+
+            t.join();
+            System.out.println(c);
+            System.out.println(t.isAlive() + " " + ready.getCount());
+        }
+    }
+  codeLang: java
+  short: >-
+    1 2, then 3, then false 0. Everything before countDown happens-before the return from await. c is written after the signal, so reading it right after await would be a data race, with 0 or 3 as the result. Only join covers the whole thread. A signal hands over what was done before it.
+  answer: |
+    ```text
+    1 2
+    3
+    false 0
+    ```
+
+    | Read | After `await` | After `join` |
+    |---|---|---|
+    | `a`, `b` | guaranteed | guaranteed |
+    | `c` | data race: 0 or 3 | guaranteed |
+
+    That's a pattern that all tools share:
+
+    | *Release* side | *Acquire* side |
+    |---|---|
+    | `countDown()` | return from `await()` |
+    | `unlock()` | `lock()` |
+    | `semaphore.release()` | `acquire()` |
+    | `queue.put(x)` | `take()` returning `x` |
+    | writing a `volatile` field | reading it |
+    | end of the task | `future.get()` |
+
+    Everything **before** the left side is visible **after** the right side. What comes after the left side isn't included.
+
+    A common mistake is to signal too early:
+
+    ```java
+    ready.countDown();
+    result = calculate();       // the others are already running
+    ```
+
+    And a second one: an exception before `countDown()`. Then `await()` waits forever. So put `countDown()` into a `finally`, and check afterwards whether there is a result.
+
+    In tests, a latch replaces the notorious `Thread.sleep(500)`. It's faster, and correct.
+  followUps:
+    - What does await with a time limit guarantee?
+    - What is the difference from a CyclicBarrier?
+  mistakes:
+    - Reading c after await, because it was right in the test.
+    - Forgetting countDown when there is an exception.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/CountDownLatch.html
+  tags: [countdownlatch, happens-before, release-acquire]
+
+- id: flag-in-the-wrong-place
+  level: hard
+  type: debug
+  question: The flag is volatile, as recommended. Still, the consumer sometimes gets null. Two lines are in the wrong order. Which ones, and why does it matter on both sides?
+  code: |
+    class Mailbox {
+        private String message;
+        private volatile boolean full;
+
+        void send(String text) {
+            full = true;
+            message = text;
+        }
+        String receive() {
+            String m = message;
+            return full ? m : null;
+        }
+    }
+  codeLang: java
+  short: >-
+    Both methods are the wrong way round. When writing, the data comes first and the flag last, as the flag carries along only what came before it. When reading, the flag comes first and the data after it. As written, the reader can see full as true together with the old message.
+  answer: |
+    ```java
+    class Mailbox {
+        private String message;
+        private volatile boolean full;
+
+        void send(String text) {
+            message = text;                      // data
+            full = true;                         // flag last
+        }
+        String receive() {
+            return full ? message : null;        // flag first
+        }
+    }
+    ```
+
+    | Writer | Reader | Correct |
+    |---|---|---|
+    | data, flag | flag, data | **yes** |
+    | flag, data | flag, data | no |
+    | data, flag | data, flag | no, the data was read before the flag |
+
+    The third row is surprising. The writer does everything right. But the reader gets the message **before** it asks for the flag. In between, `send` can run completely.
+
+    In the correct version, there's a further restriction: `send` may be called only **once**. With a second call, `message` would be written while a reader who has seen `full == true` may be reading it. That's a data race again.
+
+    For several messages, you'd have to build a *ping-pong*: the sender writes only if `full` is false, and the reader sets it back. This works for exactly one sender and one receiver. For everything else, there's `ArrayBlockingQueue` or `SynchronousQueue`.
+
+    The simplest version doesn't need a flag:
+
+    ```java
+    class Box {
+        private volatile String message;         // null: nothing there yet
+        void send(String text) { message = text; }
+        String receive() { return message; }
+    }
+    ```
+
+    One field instead of two leaves nothing that could be in the wrong order.
+  followUps:
+    - Can the compiler swap the two lines in the correct version?
+    - How do you extend it for several messages?
+  mistakes:
+    - Making message volatile too and leaving the order as it is.
+    - Checking only the writer.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.4.5
+  tags: [volatile, ordering, publication, debugging]
+
+- id: main-memory-myth
+  level: hard
+  type: internals
+  question: A tutorial says that threads have copies of the variables in the CPU cache, and that volatile reads and writes go directly to main memory. What is wrong with this picture, and what really causes stale values?
+  code: |
+    private boolean stop;       // "each core has its own copy in the cache"
+  codeLang: java
+  short: >-
+    The caches of the cores are kept in step by the hardware. No core keeps an old value there forever. Stale values come from the compiler, which holds the field in a register, and from buffers that let a core read before its own write is out. volatile forbids these two things. It doesn't bypass the cache.
+  answer: |
+    | Cause | What happens | How long |
+    |---|---|---|
+    | **Compiler** | reads the field once and keeps it in a register, or moves the read out of the loop | possibly forever |
+    | **Store buffer** | a write waits in the core while later reads are already running | very short |
+    | **Execution out of order** | independent accesses overtake each other, especially on ARM | very short |
+    | Cache | is kept coherent by a protocol between the cores | – |
+
+    The measurements fit this. The loop on a plain flag hung 10 out of 10 times with the JIT compiler, and never without it (`-Xint`). If the cache were the cause, both would hang.
+
+    What `volatile` does:
+
+    - The compiler has to perform each access, in its order.
+    - It uses special instructions that restrict the processor. On ARM, there are load and store instructions with ordering, on x86, a volatile write needs an additional barrier.
+
+    A volatile read of a value that no other core changes comes from the L1 cache and is about as fast as a normal one. If the picture with the main memory were right, it would be about a hundred times slower.
+
+    What can really be expensive: **writing** often from several cores. Then the cache line has to move from core to core each time.
+
+    Does it matter in an interview? The old picture leads to the right rule (*use `volatile`*), but to wrong conclusions, such as *after a while, the value will arrive by itself*. The specification doesn't mention caches at all. It speaks only of happens-before.
+  followUps:
+    - Why is it that a hang can't be explained by the store buffer?
+    - What does a volatile read cost on x86?
+  mistakes:
+    - Repeating that volatile bypasses the cache.
+    - Expecting that a plain write becomes visible after some time in any case.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.4
+  tags: [volatile, cpu-cache, jit, misconceptions, internals]
+
+- id: two-different-locks
+  level: hard
+  type: debug
+  question: Each access to the field is in a synchronized block, and still it is a data race. Find all three reasons.
+  code: |
+    class Cache {
+        private Map<String, String> data = new HashMap<>();
+
+        synchronized void put(String k, String v) { data.put(k, v); }
+
+        String get(String k) {
+            synchronized (data) { return data.get(k); }
+        }
+        static synchronized void log(Cache c) { System.out.println(c.data); }
+
+        synchronized void clear() { data = new HashMap<>(); }
+    }
+  codeLang: java
+  short: >-
+    put and clear lock this, get locks the map, and the static method locks the Class object. These are three different monitors, so they neither exclude each other nor create an order. In addition, clear replaces the object that get locks on. Use one private final lock object for everything.
+  answer: |
+    | Method | Locks |
+    |---|---|
+    | `synchronized void put` | the `Cache` object |
+    | `synchronized (data)` | the map |
+    | `static synchronized` | `Cache.class` |
+    | `clear` | the `Cache` object, and exchanges the map |
+
+    Happens-before arises only between *unlock* and *lock* of the **same** monitor.
+
+    After `clear()`, it gets even worse: a thread in `get` still holds the lock of the **old** map while others already lock the new one. So a lock belongs in a `final` field.
+
+    ```java
+    class Cache {
+        private final Object lock = new Object();
+        private final Map<String, String> data = new HashMap<>();     // guarded by lock
+
+        void put(String k, String v) { synchronized (lock) { data.put(k, v); } }
+        String get(String k)         { synchronized (lock) { return data.get(k); } }
+        void clear()                 { synchronized (lock) { data.clear(); } }
+        String show()                { synchronized (lock) { return data.toString(); } }
+    }
+    ```
+
+    Why a private object and not `this`? Anybody who has a `Cache` could lock it from outside and stop everything.
+
+    Write down for each field which lock protects it. The comment `// guarded by lock` is enough. With the annotation `@GuardedBy` and Error Prone, the compiler even checks it.
+
+    More bad lock objects: a `String` literal and an `Integer` from the cache (shared with strangers), a field that isn't `final`, and `new Object()` in the method itself.
+
+    For exactly this class, a `ConcurrentHashMap` would be the shortest solution.
+  followUps:
+    - Can get and put run at the same time in the corrected version?
+    - What is wrong with synchronized (new Object())?
+  mistakes:
+    - Checking only whether synchronized is written everywhere.
+    - Locking on a field that is exchanged.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.4.4
+  tags: [synchronized, monitor, locks, debugging]
+
+- id: changed-in-the-map
+  level: hard
+  type: scenario
+  question: The map is a ConcurrentHashMap, so the author considers the class thread-safe. The totals in the evening are wrong nonetheless. What does the map guarantee, and what not?
+  code: |
+    class Orders {
+        static class Order { int items; long cents; }
+        private final Map<String, Order> open = new ConcurrentHashMap<>();
+
+        void add(String id, long cents) {
+            Order o = open.computeIfAbsent(id, k -> new Order());
+            o.items++;
+            o.cents += cents;
+        }
+        long total(String id) { return open.get(id).cents; }
+    }
+  codeLang: java
+  short: >-
+    The map protects its own structure and hands over an object safely when it is put in. What happens to the object after that is none of its business. Two threads change the same order without a lock. Either do the change inside compute with an immutable value, or lock on the order for each access.
+  answer: |
+    ```java
+    class Orders {
+        record Order(int items, long cents) {
+            Order plus(long more) { return new Order(items + 1, cents + more); }
+        }
+        private final Map<String, Order> open = new ConcurrentHashMap<>();
+
+        void add(String id, long cents) {
+            open.merge(id, new Order(1, cents), (old, one) -> old.plus(cents));
+        }
+        long total(String id) {
+            Order o = open.get(id);
+            return o == null ? 0 : o.cents();
+        }
+    }
+    ```
+
+    `merge` executes the function for a key **atomically**. Each change is a new, immutable object, which the map publishes safely.
+
+    What the map guarantees:
+
+    | | Guaranteed |
+    |---|---|
+    | the map isn't damaged | yes |
+    | an object is complete when you get it | yes, as it was when it was put in |
+    | `compute`, `merge`, `putIfAbsent` for one key | atomic |
+    | changes to the object after `put` | **no** |
+    | two calls one after the other | **no** |
+
+    The mistake is typical when an old class is made *thread-safe* by replacing `HashMap`. The map is then no longer the problem, but its values are.
+
+    An alternative with a mutable `Order`: all accesses in `synchronized (o)`, including reading. That's more to remember, and somebody will forget it.
+
+    `total` originally had a second bug: `open.get(id)` can be `null`.
+  followUps:
+    - Why must the function in merge be short?
+    - How do you calculate the total of all orders while it is running?
+  mistakes:
+    - Making items and cents volatile.
+    - Putting the object into the map again after the change, which doesn't make the change atomic.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ConcurrentHashMap.html
+  tags: [concurrenthashmap, thread-safety, immutability, atomicity]
+
+- id: varhandle-instead-of-atomic
+  level: hard
+  type: code
+  question: Ten million connection objects each need a flag so that close is executed only once. An AtomicBoolean in each costs an additional object. Do it with a VarHandle.
+  code: |
+    class Connection {
+        private final AtomicBoolean closed = new AtomicBoolean();     // 16 more bytes each
+
+        void close() {
+            if (closed.compareAndSet(false, true)) release();
+        }
+    }
+  codeLang: java
+  short: >-
+    A VarHandle gives access to a normal field with all the operations that the atomic classes have. You create it once in a static final field, with MethodHandles.lookup and findVarHandle. Then compareAndSet works directly on the field of the object. For a few objects, AtomicBoolean remains the more readable choice.
+  answer: |
+    ```java
+    class Connection {
+        private static final VarHandle CLOSED;
+        static {
+            try {
+                CLOSED = MethodHandles.lookup().findVarHandle(Connection.class, "closed", boolean.class);
+            } catch (ReflectiveOperationException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+        private volatile boolean closed;
+        private final Runnable release;
+
+        Connection(Runnable release) { this.release = release; }
+
+        void close() {
+            if (CLOSED.compareAndSet(this, false, true)) release.run();
+        }
+        boolean isClosed() { return closed; }
+    }
+    ```
+
+    The points that matter:
+
+    - **`static final`**: only then can the JIT compiler treat the handle as a constant and make it as fast as a normal access.
+    - **The field is `volatile`**, although the handle would determine the mode. Then the direct read in `isClosed` is right as well.
+    - **The name is a string.** A typing error shows only at runtime, as a `NoSuchFieldException` when the class is loaded.
+    - **The types must fit exactly.** An `int` for a `long` field throws a `WrongMethodTypeException`.
+
+    | | `AtomicBoolean` | `VarHandle` |
+    |---|---|---|
+    | Additional object | yes, 16 bytes and a reference | no |
+    | Readable | yes | less |
+    | Errors found by the compiler | yes | hardly |
+    | Weaker modes | yes | yes |
+
+    So it's worth it for very many objects or in libraries. The JDK uses it inside the concurrent classes. Before Java 9, people used `sun.misc.Unsafe` or `AtomicIntegerFieldUpdater` for this.
+  followUps:
+    - What is AtomicIntegerFieldUpdater?
+    - How do you get a VarHandle for array elements?
+  mistakes:
+    - Creating the VarHandle for each object.
+    - Forgetting volatile and reading the field directly.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/invoke/MethodHandles.Lookup.html#findVarHandle(java.lang.Class,java.lang.String,java.lang.Class)
+  tags: [varhandle, atomic, memory, coding]
+
+- id: what-a-handle-may-do
+  level: hard
+  type: output
+  question: One handle for a final field and one for a normal one. What does this print?
+  code: |
+    import java.lang.invoke.*;
+    import java.lang.invoke.VarHandle.AccessMode;
+
+    public class Handles {
+        final int id = Integer.parseInt("7");
+        int hits = 1;
+
+        public static void main(String[] args) throws Exception {
+            var lookup = MethodHandles.lookup();
+            VarHandle id = lookup.findVarHandle(Handles.class, "id", int.class);
+            VarHandle hits = lookup.findVarHandle(Handles.class, "hits", int.class);
+            Handles h = new Handles();
+
+            System.out.println(id.isAccessModeSupported(AccessMode.GET) + " " + id.isAccessModeSupported(AccessMode.SET));
+            System.out.println((int) hits.getAndAdd(h, 5) + " " + h.hits);
+            System.out.println(hits.compareAndSet(h, 6, 9) + " " + hits.compareAndSet(h, 6, 0) + " " + h.hits);
+            System.out.println((int) hits.compareAndExchange(h, 9, 10) + " " + (int) hits.getVolatile(h));
+            try {
+                id.set(h, 8);
+            } catch (UnsupportedOperationException e) {
+                System.out.println("final stays final: " + h.id);
+            }
+            try {
+                hits.set(h, 1L);
+            } catch (WrongMethodTypeException e) {
+                System.out.println("long doesn't fit");
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    true false, then 1 6, then true false 9, then 9 10, then final stays final: 7, then long doesn't fit. getAndAdd returns the old value. compareAndSet says whether it worked, compareAndExchange returns what was found. A handle can't write to a final field, and the types have to match exactly.
+  answer: |
+    ```text
+    true false
+    1 6
+    true false 9
+    9 10
+    final stays final: 7
+    long doesn't fit
+    ```
+
+    | Method | Returns |
+    |---|---|
+    | `getAndAdd(h, 5)` | the value **before** |
+    | `compareAndSet(h, 6, 9)` | did it work? |
+    | `compareAndExchange(h, 9, 10)` | the value that was found. If it equals the expected one, it worked |
+
+    `hits` isn't `volatile`, and yet `compareAndSet` works with the full volatile effect. The **handle** determines the mode with each access, not the declaration. The reverse is also true: `get` on a volatile field through a handle is only a plain read. The Javadoc warns against such mixed access.
+
+    The cast `(int)` is important. Handle methods have a special signature. The compiler takes the types from the call, including the desired return type. Without the cast, it would expect an `Object`.
+
+    So the compiler accepts `hits.set(h, 1L)`. The check comes only at runtime.
+
+    `isAccessModeSupported` is needed for code that gets a handle from somewhere else. `getAndAdd`, for example, doesn't exist for references.
+  followUps:
+    - Why does the compiler not find the wrong type?
+    - What is the difference between compareAndSet and weakCompareAndSet?
+  mistakes:
+    - Expecting that getAndAdd returns the new value.
+    - Thinking that a VarHandle can get around final.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/invoke/VarHandle.html
+  tags: [varhandle, compare-and-set, final, api]
+
+- id: registered-too-early
+  level: hard
+  type: debug
+  question: All fields are final, and still a NullPointerException appears in onPrice now and then, shortly after the start. What is the reason, and how do you create the object correctly?
+  code: |
+    class Alarm implements PriceListener {
+        private final List<Integer> limits;
+
+        Alarm(Exchange exchange, List<Integer> limits) {
+            exchange.register(this);
+            this.limits = List.copyOf(limits);
+        }
+        @Override public void onPrice(int price) {
+            if (limits.contains(price)) ring();      // NullPointerException
+        }
+    }
+  codeLang: java
+  short: >-
+    The object registers itself before it is finished. The exchange calls it from another thread, and limits is still null. The guarantee for final fields requires that this doesn't leave the constructor. Moving register to the last line isn't enough either. Create the object first, in a static factory method, and register it then.
+  answer: |
+    ```java
+    static final class Alarm implements PriceListener {
+        private final List<Integer> limits;
+        private final AtomicInteger rings = new AtomicInteger();
+
+        private Alarm(List<Integer> limits) { this.limits = List.copyOf(limits); }
+
+        static Alarm on(Exchange exchange, List<Integer> limits) {
+            Alarm alarm = new Alarm(limits);     // finished
+            exchange.register(alarm);            // then let it out
+            return alarm;
+        }
+        @Override public void onPrice(int price) {
+            if (limits.contains(price)) rings.incrementAndGet();
+        }
+        int rings() { return rings.get(); }
+    }
+    ```
+
+    Why isn't it enough to call `register` last?
+
+    1. A **subclass** has its own fields. They're set only after the parent's constructor.
+    2. The freeze of the final fields happens when the constructor **ends**. If `this` gets out before that, the guarantee no longer applies.
+
+    Ways in which `this` escapes, sorted by how well they're hidden:
+
+    | Code in the constructor | Visible? |
+    |---|---|
+    | `register(this)` | clearly |
+    | `new Thread(this::run).start()` | clearly |
+    | `register(e -> handle(e))` | hidden, the lambda contains `this` |
+    | `new Inner()` that's passed on | hidden, an inner class knows its outer object |
+    | calling a method that can be overridden | very hidden |
+
+    `javac -Xlint:this-escape` reports some of these places since JDK 21.
+
+    In Spring, a `@PostConstruct` method is the right place for registering. At that point, the object is finished.
+  followUps:
+    - Is it also a problem with only one thread?
+    - Why is a private constructor useful here?
+  mistakes:
+    - Moving register to the end and considering it solved.
+    - Checking limits for null in onPrice.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.5
+  tags: [this-escape, constructor, final, factory-method, debugging]
+
+# ---------- Advanced ----------
+
+- id: green-on-x86
+  level: advanced
+  type: scenario
+  question: A lock-free class has been running for three years on Intel servers without an error. After the move to ARM machines, a wrong value appears about once a week. The code hasn't changed. How do you explain this to the team, and how do you proceed?
+  code: |
+    // reduced to its core
+    int data; int ready;                  // both plain
+    // writer                             // reader
+    data = 1;                             int f = ready;
+    ready = 1;                            int d = data;
+    // f == 1 and d == 0 ?
+  codeLang: java
+  short: >-
+    The code always had a data race. x86 processors keep writes in order among each other, and reads too, so the missing volatile hardly showed. ARM may reorder both. Java promises nothing in either case. Don't repair it by feeling. Look for each shared field, establish happens-before, and test on ARM as well.
+  answer: |
+    What the hardware allows for **independent** accesses:
+
+    | | x86 | ARM |
+    |---|---|---|
+    | read overtakes read | no | yes |
+    | write overtakes write | no | yes |
+    | write is overtaken by a later read | yes | yes |
+
+    In a small test on an Apple M3 (ARM), with plain fields, `f == 1` and `d == 0` appeared 21 times in 607 million attempts and 12 times in 618 million. With `volatile int ready`, 0 times in more than 1.2 billion.
+
+    A rate like one in 30 to 50 million explains *about once a week*.
+
+    x86 isn't a guarantee either. The **JIT compiler** may reorder plain accesses on every processor. A new JDK version alone can bring the bug to light.
+
+    How I'd proceed:
+
+    1. **Limit the damage:** put a simple lock around the class, or replace it by one from `java.util.concurrent`. Slow and right beats fast and wrong.
+    2. **Look for the rest:** go through all shared fields that are neither `final` nor `volatile` nor protected by a lock.
+    3. **Test:** with *jcstress*, the OpenJDK tool for such tests, on ARM hardware. Normal unit tests won't find it.
+    4. **Then measure** whether the lock-free version is needed at all.
+
+    To the team, I'd say: *the servers are innocent. They've only shown us what was already wrong.*
+
+    The practical point: many developers now have an ARM laptop, and the servers are partly x86, partly ARM. So test on both.
+  followUps:
+    - Why does a volatile write on x86 still need a barrier?
+    - Which other changes can bring such a bug to light?
+  mistakes:
+    - Going back to x86 and closing the ticket.
+    - Adding volatile at random places until the error is gone.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.4
+  tags: [arm, x86, reordering, data-race, migration]
+
+- id: four-strengths
+  level: advanced
+  type: internals
+  question: VarHandle has four strengths of access. What does each promise? Which is the weakest that is right for a stop flag, for a progress display, for handing over data, and for a homemade lock?
+  code: |
+    H.get(o)          H.set(o, x)            // plain
+    H.getOpaque(o)    H.setOpaque(o, x)
+    H.getAcquire(o)   H.setRelease(o, x)
+    H.getVolatile(o)  H.setVolatile(o, x)
+  codeLang: java
+  short: >-
+    Plain promises nothing to others. Opaque is in one piece and coherent for a single variable, enough for the flag and the display. Release and acquire also carry along what was written before, so they fit the handover. Only volatile gives one common order for all, which the lock needs, where each announces and then looks.
+  answer: |
+    | Mode | In one piece | One variable, no going back | Carries other writes along | Common order of all |
+    |---|---|---|---|---|
+    | plain | not `long`/`double` on 32 bits | no | no | no |
+    | opaque | yes | yes | no | no |
+    | release/acquire | yes | yes | yes | no |
+    | volatile | yes | yes | yes | yes |
+
+    | Task | Weakest mode that fits |
+    |---|---|
+    | stop flag, without further data | opaque |
+    | counter for a progress display, one writer | opaque |
+    | *data is ready* | release/acquire |
+    | *I want in, do you want in?* | volatile |
+
+    My measurements on an Apple M3, each with more than 500 million attempts in two runs:
+
+    | Test | Mode | *Impossible* result |
+    |---|---|---|
+    | flag seen, data not | opaque | 91 and 1 times |
+    | flag seen, data not | release/acquire | 0 |
+    | both see the other's 0 | release/acquire | 40 and 361 times |
+    | both see the other's 0 | volatile | 0 |
+
+    So the differences are real. The zeros agree with what's promised. By themselves, they would prove nothing.
+
+    What do you gain with a weaker mode? Mainly on **writing**. A volatile write needs an expensive barrier on x86, a release write doesn't.
+
+    And what do you lose? The simple way of thinking. My rule: `volatile`, until a measurement shows that this access is the bottleneck. Then one step weaker, with a comment that explains why it's enough.
+  followUps:
+    - What does lazySet in AtomicInteger correspond to?
+    - Why is opaque enough for the stop flag, although nothing is carried along?
+  mistakes:
+    - Handing over data with opaque.
+    - Taking release and acquire for a lock that looks at the other's flag.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/invoke/VarHandle.html
+  tags: [varhandle, release-acquire, opaque, memory-ordering, internals]
+
+- id: lock-of-two-flags
+  level: advanced
+  type: code
+  question: Peterson's algorithm is a lock for exactly two threads, made only of reads and writes. Write it in Java. Which fields must be volatile, and why isn't release and acquire enough?
+  code: |
+    // lock(me): I announce that I want in, and let the other one go first.
+    //           I wait while the other one wants in and it's their turn.
+  codeLang: java
+  short: >-
+    All three fields have to be volatile, both flags and turn. The critical point is that I write my flag and then read the other one's. If the read may overtake the write, both see false and both get in. Only the common order of all volatile actions forbids that. In production, use synchronized or ReentrantLock.
+  answer: |
+    ```java
+    final class PetersonLock {
+        private volatile boolean wants0, wants1;
+        private volatile int turn;
+
+        void lock(int me) {
+            if (me == 0) {
+                wants0 = true;
+                turn = 1;                                   // after you
+                while (wants1 && turn == 1) Thread.onSpinWait();
+            } else {
+                wants1 = true;
+                turn = 0;
+                while (wants0 && turn == 0) Thread.onSpinWait();
+            }
+        }
+        void unlock(int me) {
+            if (me == 0) wants0 = false; else wants1 = false;
+        }
+    }
+    ```
+
+    **Why it works:** suppose both are inside. Both have set their flag. `turn` has only one value, say 1, so thread 0 wrote it last. Thread 0 then saw `wants1 == true` and `turn == 1`, and had to wait. A contradiction. This proof uses that all agree on **one** order of the six actions.
+
+    **With release/acquire**, this agreement is missing. Each could still see the other's old `false`:
+
+    ```text
+    thread 0:  wants0 = true   …   reads wants1: false
+    thread 1:  wants1 = true   …   reads wants0: false
+    ```
+
+    That's the test *both see 0*, which appeared 40 and 361 times in 500 to 600 million attempts on the M3. For the complete lock with release/acquire, I counted no error in 8 million entries. That's exactly the danger: the test is green, and the lock is wrong.
+
+    The volatile version also protects the **plain** data inside. The write in `unlock` happens-before the read with which the other one gets in.
+
+    Why nobody uses it: it's only for two threads, and waiting costs a whole core. It's still a good exercise, since it shows what *volatile* gives you beyond *visible*.
+  followUps:
+    - What happens if you swap the first two lines of lock?
+    - How does a lock with compareAndSet look?
+  mistakes:
+    - Making turn a plain field.
+    - Trusting a test that was green.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.4.4
+  tags: [mutual-exclusion, volatile, sequential-consistency, algorithms, coding]
+
+- id: read-without-disturbing
+  level: advanced
+  type: code
+  question: One thread updates a position with x and y a million times per second. Many threads read it and must never see a mixture, and must not slow down the writer. Write it without creating a new object for each update.
+  code: |
+    // position.write(3, 4)
+    // position.read() → (3, 4), never (3, old y)
+  codeLang: java
+  short: >-
+    A version number, called a sequence lock. The writer makes it odd, writes the data, and makes it even again. A reader notes the number, reads the data, and checks whether the number is still the same and even. If not, it tries again. The writer never waits. It needs fences, so StampedLock is the better choice in practice.
+  answer: |
+    ```java
+    final class Position {
+        record Point(long x, long y) { }
+        private static final VarHandle VERSION, X, Y;
+        static {
+            try {
+                var l = MethodHandles.lookup();
+                VERSION = l.findVarHandle(Position.class, "version", int.class);
+                X = l.findVarHandle(Position.class, "x", long.class);
+                Y = l.findVarHandle(Position.class, "y", long.class);
+            } catch (ReflectiveOperationException e) { throw new ExceptionInInitializerError(e); }
+        }
+        private int version;
+        private long x, y;
+
+        void write(long newX, long newY) {               // only one writer thread
+            int v = version;
+            VERSION.setOpaque(this, v + 1);              // odd: under construction
+            VarHandle.releaseFence();                    // the data isn't visible before that
+            X.setOpaque(this, newX);
+            Y.setOpaque(this, newY);
+            VERSION.setRelease(this, v + 2);             // even: finished
+        }
+
+        Point read() {
+            while (true) {
+                int before = (int) VERSION.getAcquire(this);
+                if ((before & 1) == 0) {
+                    long a = (long) X.getOpaque(this), b = (long) Y.getOpaque(this);
+                    VarHandle.acquireFence();            // the data was read before the check
+                    if (before == (int) VERSION.getOpaque(this)) return new Point(a, b);
+                }
+                Thread.onSpinWait();
+            }
+        }
+    }
+    ```
+
+    What each part prevents:
+
+    | Part | Without it |
+    |---|---|
+    | odd number | a reader takes half-written data |
+    | `releaseFence` | new data could be visible before the odd number |
+    | `setRelease` | the even number could be visible before the data |
+    | `acquireFence` | the second check could be done before the data is read |
+
+    With one writer, three readers and `y = 2x` in each write, about 18 million reads in one run showed no mixture. But a test isn't a proof. The proof is the table.
+
+    **In practice**, take `StampedLock`. It has the same idea ready-made, including several writers:
+
+    ```java
+    static long sum(StampedLock lock, long[] xy) {
+        long stamp = lock.tryOptimisticRead();
+        long a = xy[0], b = xy[1];
+        if (!lock.validate(stamp)) {
+            stamp = lock.readLock();
+            try { a = xy[0]; b = xy[1]; } finally { lock.unlockRead(stamp); }
+        }
+        return a + b;
+    }
+    ```
+
+    And even before that, ask whether a `volatile` reference to a small record is fast enough. Creating a million short-lived objects per second is no problem for the JVM.
+  followUps:
+    - What happens to readers if the writer never pauses?
+    - Why must the reader do nothing with the values before the check?
+  mistakes:
+    - Using the values before the version has been checked.
+    - Allowing two writers.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/locks/StampedLock.html
+  tags: [seqlock, varhandle, fences, stampedlock, coding]
+
+- id: value-goes-back
+  level: advanced
+  type: internals
+  question: A thread reads the same field several times, and nobody ever sets it back. Can the first or second read show the new value and a later one the old value? What does that have to do with an optimization you know?
+  code: |
+    // p and q refer to the same object, p.x is 0. Another thread sets p.x = 3.
+    int a = p.x;
+    int b = q.x;
+    int c = p.x;
+    // a = 0, b = 3, c = 0 ?
+  codeLang: java
+  short: >-
+    Yes, for a plain field it is allowed. The compiler sees two reads of p.x without a write in between and uses the first value again. It doesn't know that q is the same object. So 0, 3, 0 can arise. With volatile or opaque access, that is forbidden, there a variable never goes back in time.
+  answer: |
+    What the compiler makes of it:
+
+    ```java
+    int a = p.x;
+    int b = q.x;
+    int c = a;          // saves a memory access
+    ```
+
+    For one thread alone, this is right. For the reader, it looks as if the 3 had disappeared again. The specification uses this example to show why it **allows** such results: if it forbade them, one of the most common optimizations would be impossible.
+
+    The property that's missing here is called **coherence**: *all accesses to one variable have an order, and nobody goes backwards in it.*
+
+    | Access | Coherent |
+    |---|---|
+    | plain | no |
+    | opaque, acquire, volatile | yes |
+
+    I haven't observed this result myself. It follows from the specification.
+
+    **What it means for normal code:**
+
+    ```java
+    if (cache != null) return cache.get(key);         // plain field: two reads
+    ```
+
+    The first read may give an object, and the second `null`, if another thread sets the field to `null`, or, by the same logic, if the field was only just set. The local variable helps in every case:
+
+    ```java
+    static class Lookup {
+        volatile Map<String, String> cache;           // may be set to null at any time
+
+        String find(String key) {
+            Map<String, String> c = cache;            // one read
+            return c == null ? null : c.get(key);
+        }
+    }
+    ```
+
+    So *read once into a local variable* isn't just about speed. For a field that another thread changes, it's a question of correctness.
+  followUps:
+    - Why is opaque enough here?
+    - What does the hash code of String do about this?
+  mistakes:
+    - Assuming that a later read is always at least as new.
+    - Thinking that only processors reorder.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.4
+  tags: [coherence, jit, optimization, data-race, internals]
+
+- id: two-readers-disagree
+  level: advanced
+  type: internals
+  question: Two independent events, two observers. Can one of them see A before B, and the other one B before A? What does the answer depend on?
+  code: |
+    // x = 0, y = 0
+    // thread 1:  x = 1
+    // thread 2:  y = 1
+    // thread 3:  a = x;  b = y;       result  a = 1, b = 0
+    // thread 4:  c = y;  d = x;       result  c = 1, d = 0
+  codeLang: java
+  short: >-
+    With volatile fields, no. All volatile actions have one order that every thread agrees on. With plain fields and also with release and acquire, yes. Nothing connects the two writes there, so each observer may have its own view. Release and acquire connect a writer with its reader, but not two unrelated writers.
+  answer: |
+    Thread 3 says: *x was first*. Thread 4 says: *y was first*.
+
+    | Access | Both results together allowed? |
+    |---|---|
+    | plain | yes |
+    | opaque | yes |
+    | release/acquire | **yes** |
+    | volatile | **no** |
+
+    **Why not with volatile?** Suppose there's one order of all six actions. From thread 3: `x = 1`, then `a = x`, then `b = y`, then `y = 1`. So `x = 1` comes before `y = 1`. From thread 4 follows the opposite. Both can't be true in one order.
+
+    **Why is it possible with release/acquire?** Happens-before exists only along `x = 1 → a = x` and `y = 1 → c = y`. No edge says anything about `x` in relation to `y`.
+
+    On today's usual processors, you'll hardly see this, since a write becomes visible to all other cores at the same moment. I haven't tested it. But the specification permits it, and the compiler may reorder plain reads.
+
+    **Does it matter in practice?** It shows up when several threads draw conclusions from independent flags:
+
+    ```java
+    static class Shutdown {
+        private volatile boolean ordersClosed, paymentsClosed;
+
+        void closeOrders()   { ordersClosed = true; }
+        void closePayments() { paymentsClosed = true; }
+        String first() {
+            boolean o = ordersClosed, p = paymentsClosed;
+            return o == p ? "unclear" : o ? "orders" : "payments";
+        }
+    }
+    ```
+
+    With `volatile`, no two threads can come to opposite answers, *orders* and *payments*. With weaker modes, they could.
+
+    This is the actual price difference between *volatile* and *release/acquire*. If you can't say for sure that you don't need the common order, take `volatile`.
+  followUps:
+    - Which other test separates volatile from release/acquire?
+    - Does a common lock also give everybody the same order?
+  mistakes:
+    - Thinking that release/acquire is the same as volatile, only faster.
+    - Assuming that there is one global time in the program.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.4.4
+  tags: [synchronization-order, volatile, release-acquire, internals]
+
+- id: from-nothing
+  level: advanced
+  type: concept
+  question: Even with a data race, there are things Java forbids. Could r1 and r2 both become 42 here? What does Java guarantee for wrong programs, in contrast to C++?
+  code: |
+    // x = 0, y = 0, both plain
+    // thread 1          // thread 2
+    r1 = x;              r2 = y;
+    y = r1;              x = r2;
+  codeLang: java
+  short: >-
+    No. The 42 would come from nothing, each thread would only pass on what the other has invented. The memory model excludes that. A read always sees some value that a thread has really written, or the default value. So a data race gives wrong but no arbitrary values. In C++, a data race makes the whole program undefined.
+  answer: |
+    The danger behind it: if a thread could guess a value and confirm itself later, it could also guess a **reference** to an object that it must not have. That would be a security hole. So the specification has a part about *causality*: a value needs a cause that doesn't depend on itself.
+
+    What's certain in Java even with a data race:
+
+    | Guarantee | Meaning |
+    |---|---|
+    | no values from nothing | each value was written by somebody, or is the default value |
+    | types stay right | a `String` reference never points to an `Integer` |
+    | references don't tear | you get an old or a new one, never half of each |
+    | array limits are checked | the length is always right |
+    | `final` fields | right after the constructor |
+
+    What's **not** certain: which of the written values you see, in which order, and whether you see it at all.
+
+    | | Java | C++ |
+    |---|---|---|
+    | Data race on normal variables | defined, but surprising | undefined behaviour, everything is possible |
+    | Reason | foreign code must not break the JVM | speed, trust in the programmer |
+
+    This part of the specification is regarded as hard to understand and not quite perfect. There are examples in which it's stricter or looser than intended. For everyday life, one sentence is enough: *with a data race, you get an old or a new value of the field, but nothing invented.*
+
+    That's also why *benign* races, such as the hash code of `String`, are possible in Java at all.
+  followUps:
+    - Is there an exception for long and double?
+    - Why is this important for the sandbox idea of the early JVM?
+  mistakes:
+    - Saying that everything is possible with a data race in Java.
+    - Concluding that data races are harmless.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.4.8
+  tags: [causality, out-of-thin-air, data-race, security]
+
+- id: the-one-theorem
+  level: advanced
+  type: concept
+  question: Why don't application developers have to think about reordering at all, if they follow one rule? Which rule is it, and what doesn't it promise?
+  code: |
+    // "If a program has no data races, it behaves as if ..."
+  codeLang: java
+  short: >-
+    As if all actions of all threads ran one after the other, in some order that respects each thread's own order. That is called sequential consistency. So you only have to make sure that every shared, changing variable is protected. It doesn't promise that several steps belong together. You still have to think about interleaving.
+  answer: |
+    The rule: **every pair of conflicting accesses is ordered by happens-before** in all executions that take turns. Then the compiler and the processor may still reorder, but you can't notice it.
+
+    To check whether a program follows it, you may assume the simple model. You don't need to consider reordering in order to prove that there's nothing to consider.
+
+    | | Without data races | With a data race |
+    |---|---|---|
+    | How do I think about it? | the threads take turns, statement by statement | chapter 17 of the specification |
+    | Which results are possible? | those of some interleaving | additional, surprising ones |
+
+    **What the rule doesn't promise:**
+
+    ```java
+    static class Tickets {
+        private final AtomicInteger left;
+        Tickets(int n) { left = new AtomicInteger(n); }
+
+        boolean buyWrong() {
+            if (left.get() == 0) return false;            // no data race …
+            left.decrementAndGet();                       // … and still wrong
+            return true;
+        }
+        boolean buy() {
+            return left.getAndUpdate(n -> n > 0 ? n - 1 : 0) > 0;
+        }
+        int left() { return left.get(); }
+    }
+    ```
+
+    `buyWrong` has no data race. But between the two lines, another thread can buy the last ticket, and `left` becomes negative.
+
+    So there are two separate tasks:
+
+    1. **No data races:** `final`, `volatile`, locks, concurrent classes. You can check this field by field.
+    2. **Atomic steps:** which actions must not be separated? You can check this only if you know the requirements.
+
+    Tools such as jcstress help with the first. For the second, you need to think, and to write down the *invariants*: `left` is never negative.
+  followUps:
+    - Is a program with only volatile fields always sequentially consistent?
+    - Why are release and acquire not covered by this simple view?
+  mistakes:
+    - Stopping after the first task.
+    - Thinking about reordering in a program that is properly locked.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.4.3
+  tags: [sequential-consistency, data-race, reasoning, invariants]
+
+- id: how-far-the-freeze-goes
+  level: advanced
+  type: internals
+  question: An object of this class is shared through a data race. For each read in the other thread, say whether the value from the constructor is guaranteed.
+  code: |
+    class Doc {
+        final int[] pages = new int[2];
+        final Doc next;
+        final int size;
+        int views;
+
+        Doc(Doc next) {
+            this.next = next;
+            pages[0] = 5;
+            views = 7;
+            size = 3;
+        }
+    }
+    static Doc shared;            // plain
+
+    Doc d = shared;               // other thread, d != null
+    d.size;  d.pages[0];  d.views;  d.next.size;
+  codeLang: java
+  short: >-
+    size, pages[0] and next.size are guaranteed, views isn't. The freeze at the end of the constructor covers all final fields and everything reachable through them, as it was then. A normal field in the same object isn't included, even if it is written before a final one.
+  answer: |
+    | Read | Guaranteed | Why |
+    |---|---|---|
+    | `d.size` | 3 | final |
+    | `d.pages[0]` | 5 | reached through a final field, written before the end of the constructor |
+    | `d.next.size` | yes | `next` is final, and the other `Doc` was finished |
+    | `d.next.views` | yes, 7 | reached through the final field `next`. It was written before the end of this constructor |
+    | `d.views` | **no**, 0 or 7 | not final, not reached through a final field |
+
+    The difference between the last two rows is strange at first. What counts is the **path**: does the read go through a final field that was frozen after the write?
+
+    More details:
+
+    - The freeze also takes place if the constructor ends with an exception.
+    - With `this(…)`, the fields set by the inner constructor are already frozen when *that one* ends.
+    - Someone who got the reference **too early**, because `this` escaped, has no guarantee, and may keep the wrong value even if they later read the finished object.
+    - Deserialization and reflection set final fields afterwards. There's a new freeze after each such change. It's reasonable only as long as no other thread knows the object.
+
+    **In practice**, the JVM puts one barrier at the end of a constructor that writes final fields. `views` thus nearly always comes along, too. In 86 million cases in which a reader caught a fresh object, I found no zero, not even in a class without any final field. That's how the implementation behaves, and not a promise.
+
+    So the advice stays simple: make **all** fields `final`, or publish the object safely.
+  followUps:
+    - What if shared is volatile?
+    - Why does JEP 500 restrict changing final fields by reflection?
+  mistakes:
+    - Thinking that one final field protects the whole object.
+    - Believing that the freeze comes with the assignment.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.5.1
+  tags: [final, freeze, safe-publication, internals]
+
+- id: slower-with-more-threads
+  level: advanced
+  type: debug
+  question: Four threads each count in their own slot, without a lock, and none of them reads another one's slot. With four threads, it is slower than expected by a factor of ten. What is the reason, and what do you change?
+  code: |
+    AtomicLongArray counts = new AtomicLongArray(4);
+
+    // thread i, ten million times
+    counts.incrementAndGet(i);
+  codeLang: java
+  short: >-
+    The four long values lie on the same cache line. Each write takes the line away from the other cores, although they use other bytes. That is called false sharing. Put distance between the slots, count in a local variable and write once at the end, or use LongAdder, which has this built in.
+  answer: |
+    Four threads, ten million additions each, five rounds on an Apple M3:
+
+    | Distance of the slots | Time |
+    |---|---|
+    | next to each other | 129 to 267 ms |
+    | 16 slots, 128 bytes | 19 to 25 ms |
+
+    The program is **correct** in both cases. This is only about speed.
+
+    Processors move memory in blocks of 64 bytes, or 128 on this Apple chip. To write, a core needs the whole block for itself. The four threads thus pass the block around the whole time.
+
+    ```java
+    static long[] countAll(int threads, int rounds) throws InterruptedException {
+        long[] results = new long[threads];
+        Thread[] running = new Thread[threads];
+        for (int i = 0; i < threads; i++) {
+            int mine = i;
+            running[i] = new Thread(() -> {
+                long n = 0;                          // local: no sharing at all
+                for (int r = 0; r < rounds; r++) n++;
+                results[mine] = n;                   // written once
+            });
+            running[i].start();
+        }
+        for (Thread t : running) t.join();
+        return results;
+    }
+    ```
+
+    | Way | When |
+    |---|---|
+    | local variable, write at the end | if nobody needs intermediate results |
+    | `LongAdder` | a common counter, frequently written |
+    | distance in the array | if you need an array of your own |
+    | `@Contended` | only inside the JDK, or with `-XX:-RestrictContended` |
+
+    `@Contended` is an annotation from JEP 142. The JVM then puts empty space around a field. `LongAdder` uses it for its cells.
+
+    How do you recognize it? The threads are 100 % busy, no lock is visible, and more threads make it slower. Tools that read the counters of the processor, such as `perf c2c` on Linux, show the line.
+  followUps:
+    - Why does LongAdder need a sum method?
+    - Can two different objects lie on the same cache line?
+  mistakes:
+    - Looking for a lock, although there is none.
+    - Adding padding everywhere, which wastes the cache.
+  docs: https://openjdk.org/jeps/142
+  tags: [false-sharing, performance, cpu-cache, longadder, debugging]
+
+- id: catch-a-reordering
+  level: advanced
+  type: code
+  question: Write a small test that shows whether two threads really see the surprising result 0 and 0. Why does a simple loop with two new threads hardly ever find anything? Why use jcstress for real work?
+  code: |
+    // thread 1:  x = 1; r1 = y;
+    // thread 2:  y = 1; r2 = x;
+    // count how often each pair (r1, r2) occurs
+  codeLang: java
+  short: >-
+    Starting a thread takes far longer than the two lines, so the threads never overlap. Let both run through a large array of small objects at the same time, so that each object is one attempt. Millions of attempts then take a second. jcstress does the same more carefully, with many JIT and memory variants.
+  answer: |
+    ```java
+    static class Litmus {
+        static final class Pair { int x, y, r1, r2; }
+
+        /** Counts the results 00, 01, 10, 11. */
+        static long[] run(int rounds, int size) throws Exception {
+            long[] seen = new long[4];
+            try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+                CyclicBarrier together = new CyclicBarrier(2);
+                for (int r = 0; r < rounds; r++) {
+                    Pair[] pairs = new Pair[size];
+                    for (int i = 0; i < size; i++) pairs[i] = new Pair();
+                    Future<?> a = pool.submit(() -> {
+                        together.await();
+                        for (Pair p : pairs) { p.x = 1; p.r1 = p.y; }
+                        return null;
+                    });
+                    Future<?> b = pool.submit(() -> {
+                        together.await();
+                        for (Pair p : pairs) { p.y = 1; p.r2 = p.x; }
+                        return null;
+                    });
+                    a.get(); b.get();
+                    for (Pair p : pairs) seen[p.r1 * 2 + p.r2]++;
+                }
+            }
+            return seen;
+        }
+    }
+    ```
+
+    The ideas in it:
+
+    - **Many small objects** instead of many threads: no starting, no waiting between attempts.
+    - **A barrier**, so that both start together.
+    - **The results are plain fields**, too. They're read only after `get()`, so that's no data race.
+
+    This program found *00* between 27,808 and 85,902 times in 6 million attempts, in three runs on an Apple M3. A similar one with `volatile` fields found none in 1.2 billion.
+
+    How to interpret it:
+
+    | Result of the test | Means |
+    |---|---|
+    | surprising result found | it's possible. Proof |
+    | not found | **nothing** |
+
+    **Why jcstress?** It's the test harness of the OpenJDK project. You describe the actors and which results are acceptable, forbidden or interesting. It tries many combinations of compiler settings and memory layouts that you wouldn't think of. I haven't run it for this answer.
+
+    Even with it, a missing error isn't a proof. It comes from the specification: find the happens-before chain.
+  followUps:
+    - How do you find a test for this in a build that runs for only a minute?
+    - What changes if x and y lie on different cache lines?
+  mistakes:
+    - Concluding from a green test that the code is right.
+    - Synchronizing the threads so strongly in the test that nothing can happen.
+  docs: https://openjdk.org/projects/code-tools/jcstress/
+  tags: [testing, jcstress, reordering, litmus-test, coding]
+
+- id: lock-that-locks-nothing
+  level: advanced
+  type: debug
+  question: Someone has read that synchronized makes everything visible, and builds a memory barrier. Why does this loop still hang?
+  code: |
+    private boolean stop;
+
+    void run() {
+        while (!stop) {
+            synchronized (new Object()) { }        // "refresh the cache"
+        }
+    }
+    void stop() {
+        stop = true;
+        synchronized (new Object()) { }            // "flush"
+    }
+  codeLang: java
+  short: >-
+    Happens-before arises only between two threads that use the same monitor. Nobody else can ever lock a new object, so this lock orders nothing, and the JIT compiler may remove it completely. Java knows no refresh and no flush. It knows only pairs of actions. Declare stop as volatile.
+  answer: |
+    With this lock in the loop, the thread was still running after a second in 3 of 3 attempts.
+
+    With a **shared** lock object in the loop, it stopped in 3 of 3 attempts. The writer didn't use the lock there, so that was luck as well. It's correct only if both sides lock the same object **around the access**:
+
+    ```java
+    class Worker implements Runnable {
+        private boolean stop;
+        private long rounds;
+
+        synchronized void stop() { stop = true; }
+        private synchronized boolean stopped() { return stop; }
+
+        @Override public void run() {
+            while (!stopped()) rounds++;
+        }
+    }
+    ```
+
+    or, more simply, `volatile boolean stop`.
+
+    How does the compiler get rid of the lock? With *escape analysis*, it recognizes that the object never leaves the method. Then no other thread can lock it, and locking has no effect that anyone could observe. The specification mentions the removal of unnecessary synchronization explicitly as allowed.
+
+    The wrong picture behind the code is *a lock empties the cache*. In the old specification before Java 5, there really was talk of working memory and main memory. Today, it's about pairs:
+
+    | One side | other side | Edge |
+    |---|---|---|
+    | unlock `m` | lock `m` | yes |
+    | unlock `m` | lock `n` | no |
+    | write volatile `v` | read volatile `v` | yes |
+    | write volatile `v` | read volatile `w` | no |
+
+    If you really want a fence without a partner, there's `VarHandle.fullFence()`. But it also needs a fitting counterpart in the other thread, and for this loop, it would be the wrong tool.
+  followUps:
+    - What other optimizations does the JVM do with locks?
+    - Is an empty synchronized block with a shared lock ever useful?
+  mistakes:
+    - Thinking of locks as cache commands.
+    - Locking a different object on each side.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.4.4
+  tags: [synchronized, lock-elision, escape-analysis, misconceptions, debugging]
+
+- id: harmless-race
+  level: advanced
+  type: scenario
+  question: To save the volatile, someone caches a calculated value in a plain field and accepts that it may be calculated twice. For which of the three types is this correct?
+  code: |
+    private Integer cachedCount;                    // 1
+    private Summary cachedSummary;                  // 2, record Summary(int a, int b)
+    private Map<String, Integer> cachedIndex;       // 3, a HashMap
+
+    Summary summary() {
+        Summary s = cachedSummary;
+        if (s == null) cachedSummary = s = calculate();
+        return s;
+    }
+  codeLang: java
+  short: >-
+    1 and 2 are correct, 3 isn't. Integer and the record have only final fields, so whoever sees the reference sees a complete object. A HashMap has normal fields, so another thread might get a half-visible map. Further conditions are a single read into a local variable, and a calculation that always gives an equal result.
+  answer: |
+    The conditions for a harmless race of this kind:
+
+    1. The object is **immutable, with `final` fields**, or it's an `int`, `boolean` or something similar.
+    2. The field is read **once** and kept in a local variable.
+    3. Calculating twice **does no harm**, and gives an equal result.
+    4. Nobody relies on getting the **same** object (`==`).
+
+    | Type | Correct | Reason |
+    |---|---|---|
+    | `Integer` | yes | `value` is final |
+    | record | yes | all components are final |
+    | `HashMap` | **no** | `table` and `size` are normal fields |
+    | `Map.copyOf(…)` | not documented | rely on `volatile` |
+    | `long` | no | could tear, according to the specification |
+    | `int` with 0 as *unknown* | yes | that's how `String` does it |
+
+    ```java
+    class Text {
+        record Summary(int words, int chars) { }
+        private final String text;
+        private Summary cached;                       // racy on purpose, see summary()
+
+        Text(String text) { this.text = text; }
+
+        /** May be calculated several times. Summary has only final fields, so the race is harmless. */
+        Summary summary() {
+            Summary s = cached;
+            if (s == null) cached = s = new Summary(text.split(" ").length, text.length());
+            return s;
+        }
+    }
+    ```
+
+    The comment is part of the solution. Without it, the next person considers it a bug, or removes the local variable.
+
+    **Is it worth it?** Seldom. A volatile **read** costs next to nothing on usual processors. So I'd accept this only in a class of which there are millions, or in a library. Otherwise: `volatile`, and nobody has to think about it.
+
+    `volatile` alone also makes 3 correct, as long as the map isn't changed after that.
+  followUps:
+    - What changes if calculate() reads data that changes?
+    - Why is condition 2 so important?
+  mistakes:
+    - Transferring the trick of String to mutable objects.
+    - Reading the field twice.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.5
+  tags: [benign-race, caching, immutability, final, optimization]
+
+- id: only-one-writes
+  level: advanced
+  type: code
+  question: One thread processes messages and counts them. A monitoring thread reads the count now and then. AtomicLong is in the profile. How do you make counting cheaper, and what does the solution depend on?
+  code: |
+    private final AtomicLong processed = new AtomicLong();
+    void onMessage() { processed.incrementAndGet(); }      // only one thread
+    long processed() { return processed.get(); }           // others
+  codeLang: java
+  short: >-
+    If only one thread writes, nobody can get in between, so read, add and write needn't be one step. A plain read and an opaque write are enough, in one piece and visible in the end, without an expensive atomic instruction. Everything depends on there really being one writer. Otherwise, take LongAdder.
+  answer: |
+    ```java
+    final class ProcessedCounter {
+        private static final VarHandle COUNT;
+        static {
+            try {
+                COUNT = MethodHandles.lookup().findVarHandle(ProcessedCounter.class, "count", long.class);
+            } catch (ReflectiveOperationException e) { throw new ExceptionInInitializerError(e); }
+        }
+        private long count;
+
+        /** Call only from the thread that processes messages. */
+        void increment() { COUNT.setOpaque(this, (long) COUNT.get(this) + 1); }
+
+        long get() { return (long) COUNT.getOpaque(this); }
+    }
+    ```
+
+    | Variant | Several writers | Cost of writing |
+    |---|---|---|
+    | `volatile long`, `count++` | no | a volatile write |
+    | plain read, opaque write | no | almost like a normal field |
+    | `AtomicLong` | yes | an atomic instruction |
+    | `LongAdder` | yes | an atomic instruction, but seldom in competition |
+
+    Why **opaque** and not plain? With a plain write, the compiler could keep the count in a register during a long loop and write it only at the end. The monitoring thread would see nothing for minutes.
+
+    Why not **release**? It would be right too, but isn't necessary. The number stands alone. Nobody concludes from *count is 100* that other data is visible. If someone does that one day, it has to be release/acquire.
+
+    With `AtomicLong`, you can have the same without a handle: `processed.setOpaque(processed.getPlain() + 1)`.
+
+    **The weak spot** is the comment *call only from one thread*. No compiler checks it. If somebody turns on a second processing thread in a year, counts get lost silently. You can guard against it with an `assert Thread.currentThread() == owner`.
+
+    So first measure whether it really matters. With 100,000 messages per second, no variant is a problem.
+  followUps:
+    - How would you count per thread with several writers and add up when reading?
+    - What does a virtual thread change here?
+  mistakes:
+    - Using the trick although two threads write.
+    - Taking a completely plain field.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/invoke/VarHandle.html#setOpaque(java.lang.Object...)
+  tags: [single-writer, varhandle, performance, counters, coding]
+
+- id: when-will-they-see-it
+  level: advanced
+  type: concept
+  question: A colleague asks how long it takes until another thread sees a volatile write, and whether a lock is faster. What does the specification say about time, and what do you answer in practice?
+  code: |
+    volatile boolean cancelled;
+    // thread 1:  cancelled = true;      at 12:00:00.000
+    // thread 2:  while (!cancelled) work();
+  codeLang: java
+  short: >-
+    The specification names no time. It says only which write a read may see. In practice, the value is visible to other cores in well under a microsecond. What really takes time is the other thread, which has to look, so the length of one work step counts, and whether the thread is running at all.
+  answer: |
+    What's promised: volatile actions have a common order, and a read sees the last write before it **in this order**. A statement such as *within a millisecond* isn't in there. The specification doesn't even promise that every thread gets a turn.
+
+    Where the time really goes:
+
+    | Part | Order of magnitude |
+    |---|---|
+    | the write reaches the other cores | far below a microsecond |
+    | one step of `work()` until the next check | whatever you've written, often milliseconds |
+    | the thread is waiting for a core | milliseconds, more under load |
+    | a pause of the garbage collector | depends on the collector |
+    | the thread is blocked in I/O | until the I/O is finished |
+
+    So the answer to the colleague is a question in return: *how often do you check?*
+
+    ```java
+    static int process(List<Runnable> steps, BooleanSupplier cancelled) {
+        int done = 0;
+        for (Runnable step : steps) {
+            if (cancelled.getAsBoolean()) break;      // once per step
+            step.run();
+            done++;
+        }
+        return done;
+    }
+    ```
+
+    If the thread is waiting, for a queue or in `sleep`, a flag doesn't help at all. It isn't looked at. For that, there's `interrupt()`.
+
+    **Is a lock faster?** No. With a lock, the reader even has to wait if someone holds it. Both have the same effect on visibility.
+
+    A consequence that's often overlooked: after `cancelled = true`, the other thread can still do **some** work. If nothing may happen after the cancellation, for example because a file is being deleted, setting the flag isn't enough. You also have to wait for the end, with `join()` or `future.get()`.
+  followUps:
+    - How do you cancel a thread that hangs in a network call?
+    - Why isn't there a guarantee of time in Java?
+  mistakes:
+    - Naming a fixed time as a guarantee.
+    - Assuming that the other thread has stopped once the flag is set.
+  docs: https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.4.9
+  tags: [volatile, latency, cancellation, guarantees]
