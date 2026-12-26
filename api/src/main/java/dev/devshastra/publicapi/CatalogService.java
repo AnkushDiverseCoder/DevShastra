@@ -203,11 +203,8 @@ public class CatalogService {
 
     // ---- Tricky code and prerequisite map (built from topics and questions) ----
 
-    public List<TrickyQuestion> trickyCode() {
-        return questions.findByTypeInTopics(QuestionType.OUTPUT, visible).stream()
-                .map(q -> new TrickyQuestion(q.getTopic().getSection().getSlug(), q.getTopic().getSection().getTitle(),
-                        q.getTopic().getSlug(), q.getTopic().getTitle(), toDto(q)))
-                .toList();
+    public List<TrickyTopic> trickyCode() {
+        return questions.countByTypeInTopics(QuestionType.OUTPUT, visible);
     }
 
     public PrerequisiteMap prerequisiteMap() {

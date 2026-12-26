@@ -139,7 +139,7 @@ The site installs as an app (web manifest in `web/src/app/manifest.ts`, icons in
 
 The Git and GitHub pages are code, not content. `/git` is a searchable cheat sheet (`web/src/lib/git/cheatsheet.ts`): about 200 commands in groups, recipes and `.gitignore` patterns, each linked to git-scm.com, the GitHub CLI manual or GitHub Docs. `/git/visualizer` is a sandbox: a pure Git model in the browser (`web/src/lib/git/engine.ts`) draws your repository and GitHub side by side, with the three file areas and 11 guided lessons (`scenarios.ts`, deep link `?lesson=<slug>`). Its messages follow real Git output. `npm run git:verify` checks every flag against the installed `git` and `gh` manuals and every link by page title.
 
-Starter templates are projects with `kind: template` in `project.yaml`; they are listed on `/templates`. The tricky-code page (`/tricky-code`) collects every output question, and the prerequisite map (`/map`) is built from each topic's prerequisites, so neither needs its own content.
+Starter templates are projects with `kind: template` in `project.yaml`; they are listed on `/templates`. The tricky-code page (`/tricky-code`) lists the topics that have output questions, with one page of puzzles for each topic, and the prerequisite map (`/map`) is built from each topic's prerequisites, so neither needs its own content.
 
 ## License
 

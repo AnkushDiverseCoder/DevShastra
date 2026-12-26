@@ -21,6 +21,7 @@ In production web and api run in **one container** (root `Dockerfile`, `docker/s
   - Java and C++: `GET …/problems/{slug}/local-runner.zip` (`LocalRunnerPack`, templates in `api/src/main/resources/local-runner/`). `run.sh` prints `DEVSHASTRA1:<base64 JSON>`, which the page parses (`web/src/lib/learn/local-run.ts`) and submits like a browser run. Keep `run.sh`'s normalisation in step with `Grading.normalize`; `verify-solutions` runs it once to prove they match.
   - `SubmitRateLimiter`: 30 graded submissions per 5 minutes, per learner (`/me/submissions`, `/me/merge`) or per IP (guest `…/check`). IPs come from `X-Forwarded-For` (`forward-headers-strategy: framework`).
 - **web** prerenders every public page (`'use cache'`, `cacheLife('max')`, tags). Pages never read the session on the server, so they stay static. Learner state is loaded on the client from `/api/me/*`.
+  - **Memory:** the site has a 256 MB heap in production. `cacheMaxMemorySize` is 8 MB and finished pages are read from disk, so `web/.next` must belong to the app user in the image. Never put every question or topic on one page: `/tricky-code` is an index with one page per topic, because all puzzles together were 14 MB and crashed the site.
 - **Proxy** (`web/src/app/api/[...path]/route.ts`):
   - forwards only the `ds_session` and `ds_oauth` cookies;
   - passes `Set-Cookie` back to the browser;

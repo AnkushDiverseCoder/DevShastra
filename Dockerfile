@@ -46,8 +46,10 @@ WORKDIR /app
 COPY --from=api /extracted ./api/
 # Library seed (imported when the database is empty) and portal tracks (re-read on every start).
 COPY content ./content
-COPY --from=web /app/.next/standalone ./web/
-COPY --from=web /app/.next/static ./web/.next/static
+# The site saves finished pages under web/.next, so the app user must own it. Without that, every page
+# that leaves the small memory cache is rendered again on each visit.
+COPY --from=web --chown=app:app /app/.next/standalone ./web/
+COPY --from=web --chown=app:app /app/.next/static ./web/.next/static
 COPY --from=web /app/public ./web/public
 COPY docker/start.sh ./start.sh
 RUN chmod 755 start.sh

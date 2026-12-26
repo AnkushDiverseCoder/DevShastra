@@ -8,17 +8,19 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import dev.devshastra.catalog.Repositories.LevelCount;
+import dev.devshastra.publicapi.PublicDtos.TrickyTopic;
 
 public interface QuestionRepository extends JpaRepository<Question, Long> {
 
-    /** Every question of one type in visible topics, in reading order (used for the tricky-code page). */
+    /** Visible topics that have questions of one type, with the count, in reading order (the tricky-code index). */
     @Query("""
-            select q from Question q join fetch q.topic t join fetch t.section s
+            select new dev.devshastra.publicapi.PublicDtos$TrickyTopic(s.slug, s.title, t.slug, t.title, count(q))
+            from Question q join q.topic t join t.section s
             where q.type = :type and t.status in :statuses
-            order by s.position, t.position, q.position""")
-    List<Question> findByTypeInTopics(@Param("type") QuestionType type,
+            group by s.position, s.slug, s.title, t.position, t.slug, t.title
+            order by s.position, t.position""")
+    List<TrickyTopic> countByTypeInTopics(@Param("type") QuestionType type,
             @Param("statuses") Collection<ContentStatus> statuses);
-
 
     List<Question> findByTopicIdOrderByPositionAsc(Long topicId);
 

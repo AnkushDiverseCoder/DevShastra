@@ -16,7 +16,7 @@ import type {
   SectionSummary,
   Sitemap,
   TopicDetail,
-  TrickyQuestion,
+  TrickyTopic,
 } from "./types";
 import { ENTRY_KINDS } from "./types";
 
@@ -125,11 +125,12 @@ export async function getEntry(kind: EntryKind, slug: string) {
   return get<EntryDetail>(`/api/library/${kind}/${encodeURIComponent(slug)}`);
 }
 
-export async function getTrickyCode() {
+/** Topics with output questions. The questions are not included: together they are several MB of page. */
+export async function getTrickyTopics() {
   "use cache";
   cacheLife("max");
   cacheTag("content", "tricky");
-  return (await get<TrickyQuestion[]>("/api/tricky-code")) ?? [];
+  return (await get<TrickyTopic[]>("/api/tricky-code")) ?? [];
 }
 
 export async function getPrerequisiteMap() {

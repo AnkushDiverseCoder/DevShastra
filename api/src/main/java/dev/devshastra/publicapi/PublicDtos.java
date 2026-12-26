@@ -77,9 +77,9 @@ public final class PublicDtos {
     public record LibraryList(String kind, String label, List<EntrySummary> entries) {
     }
 
-    /** An output-prediction question with the topic it belongs to. */
-    public record TrickyQuestion(String sectionSlug, String sectionTitle, String topicSlug, String topicTitle,
-            QuestionDto question) {
+    /** A topic with its number of output-prediction questions. The puzzles themselves are on one page per topic. */
+    public record TrickyTopic(String sectionSlug, String sectionTitle, String topicSlug, String topicTitle,
+            long puzzles) {
     }
 
     // ---- Prerequisite map ----

@@ -20,6 +20,11 @@ export function register() {
         return r.json();
       })) as { sections: string[]; topics: Array<{ sectionSlug: string; slug: string }>; projects: string[]; entries?: string[] };
 
+      const tricky = (await fetch(`${api}/api/tricky-code`, { cache: "no-store" }).then((r) => (r.ok ? r.json() : []))) as Array<{
+        sectionSlug: string;
+        topicSlug: string;
+      }>;
+
       const res = await fetch(`${self}/internal/revalidate`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-revalidate-secret": secret! },
@@ -41,12 +46,13 @@ export function register() {
         "/sitemap.xml",
         ...sitemap.sections.map((s) => `/${s}`),
         ...sitemap.topics.flatMap((t) => [`/${t.sectionSlug}/${t.slug}`, `/${t.sectionSlug}/${t.slug}/cheatsheet`]),
+        ...tricky.map((t) => `/tricky-code/${t.sectionSlug}/${t.topicSlug}`),
         ...sitemap.projects.map((p) => `/projects/${p}`),
         ...(sitemap.entries ?? []).map((e) => `/${e}`),
       ];
-      // A few at a time so a large site does not overload the API on start-up.
-      for (let i = 0; i < paths.length; i += 6) {
-        await Promise.all(paths.slice(i, i + 6).map((p) => fetch(self + p).then((r) => r.arrayBuffer()).catch(() => null)));
+      // A few at a time: rendering keeps the only thread busy, and visitors wait behind it.
+      for (let i = 0; i < paths.length; i += 3) {
+        await Promise.all(paths.slice(i, i + 3).map((p) => fetch(self + p).then((r) => r.arrayBuffer()).catch(() => null)));
       }
       console.log(`[devshastra] cache filled on start-up: ${paths.length} pages`);
     } catch (error) {

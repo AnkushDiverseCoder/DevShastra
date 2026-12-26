@@ -56,6 +56,9 @@ class AdminLiveContentTest {
 
     @AfterEach
     void cleanUp() {
+        jdbc.sql("""
+                delete from question where topic_id in
+                (select t.id from topic t join section s on s.id = t.section_id where s.slug = 'live-test')""").update();
         jdbc.sql("delete from topic where section_id in (select id from section where slug = 'live-test')").update();
         jdbc.sql("delete from section where slug = 'live-test'").update();
     }
@@ -86,6 +89,28 @@ class AdminLiveContentTest {
                 insert into topic (id, section_id, slug, title, position)
                 values (nextval('topic_seq'), :s, 'by-sql', 'By SQL', 2) returning status""")
                 .param("s", sectionId).query(String.class).single()).isEqualTo("PUBLISHED");
+    }
+
+    @Test
+    void trickyCodeListsTopicsWithCountsOnly() throws Exception {
+        long topic = jdbc.sql("""
+                insert into topic (id, section_id, slug, title, position)
+                values (nextval('topic_seq'), :s, 'puzzles', 'Puzzles', 1) returning id""")
+                .param("s", sectionId).query(Long.class).single();
+        for (String[] q : new String[][] {{"one", "OUTPUT"}, {"two", "OUTPUT"}, {"three", "CONCEPT"}}) {
+            jdbc.sql("""
+                    insert into question (id, topic_id, qkey, position, level, qtype, question, short_answer, answer, docs_url)
+                    values (nextval('question_seq'), :t, :k, 1, 'MEDIUM', :type, 'q', 's', 'the long answer', 'https://example.org')""")
+                    .param("t", topic).param("k", q[0]).param("type", q[1]).update();
+        }
+        // The answers of all topics together made one 14 MB page, which crashed the site. Only counts belong here.
+        String body = mvc.perform(get("/api/tricky-code")).andExpect(status().isOk())
+                .andExpect(jsonPath("$[?(@.topicSlug == 'puzzles')].puzzles").value(2))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(body).doesNotContain("the long answer");
+
+        jdbc.sql("update topic set status = 'DRAFT' where id = :t").param("t", topic).update();
+        mvc.perform(get("/api/tricky-code")).andExpect(jsonPath("$[?(@.topicSlug == 'puzzles')]").isEmpty());
     }
 
     private void setStatus(int id, String status) throws Exception {

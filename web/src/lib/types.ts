@@ -123,12 +123,13 @@ export type EntryDetail = EntrySummary & {
 export type LibraryKind = { kind: EntryKind; label: string; count: number };
 export type LibraryList = { kind: EntryKind; label: string; entries: EntrySummary[] };
 
-export type TrickyQuestion = {
+/** A topic with its number of output-prediction questions (PublicDtos.TrickyTopic). */
+export type TrickyTopic = {
   sectionSlug: string;
   sectionTitle: string;
   topicSlug: string;
   topicTitle: string;
-  question: Question;
+  puzzles: number;
 };
 
 export type MapNode = { key: string; sectionSlug: string; sectionTitle: string; slug: string; title: string };

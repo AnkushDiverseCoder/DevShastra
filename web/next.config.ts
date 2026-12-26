@@ -6,6 +6,9 @@ const nextConfig: NextConfig = {
   cacheComponents: true,
   partialPrefetching: true,
   poweredByHeader: false,
+  // Finished pages are also on disk, so the copies in memory stay small. The default (50 MB for each of
+  // two caches) filled the 256 MB heap of the container once the library had about 300 pages.
+  cacheMaxMemorySize: 8 * 1024 * 1024,
   turbopack: {
     rules: {
       "*.css": {

@@ -14,7 +14,7 @@ import dev.devshastra.publicapi.PublicDtos.EntryDetail;
 import dev.devshastra.publicapi.PublicDtos.LibraryKind;
 import dev.devshastra.publicapi.PublicDtos.LibraryList;
 import dev.devshastra.publicapi.PublicDtos.PrerequisiteMap;
-import dev.devshastra.publicapi.PublicDtos.TrickyQuestion;
+import dev.devshastra.publicapi.PublicDtos.TrickyTopic;
 import dev.devshastra.publicapi.PublicDtos.Cheatsheet;
 import dev.devshastra.publicapi.PublicDtos.ProjectDetail;
 import dev.devshastra.publicapi.PublicDtos.ProjectSummary;
@@ -89,7 +89,7 @@ public class PublicController {
     }
 
     @GetMapping("/tricky-code")
-    List<TrickyQuestion> trickyCode() {
+    List<TrickyTopic> trickyCode() {
         return catalog.trickyCode();
     }
 

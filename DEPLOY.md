@@ -54,7 +54,7 @@ GOOGLE_CLIENT_SECRET=
 - `SITE_URL` must be the address people type. Admin and learner passkeys are tied to that host name, and sign-in requests must come from it.
 - Google sign-in is on only when both Google variables are set. Create an OAuth client of type *Web application* in Google Cloud Console (APIs & Services → Credentials) with the authorised redirect URI `https://<your domain>/api/auth/google/callback`. DevShastra asks Google for `openid profile` only.
 - Optional, with safe defaults: `DB_POOL_SIZE` (10), `SEED_IF_EMPTY` (true: import `content/` into an empty database).
-- The image sets the memory split: `JAVA_TOOL_OPTIONS` caps the API's heap at 448 MB and `NODE_OPTIONS` the site's at 256 MB. Give the container about 1 GB.
+- The image sets the memory split: `JAVA_TOOL_OPTIONS` caps the API's heap at 448 MB and `NODE_OPTIONS` the site's at 256 MB. Give the container about 1 GB. If the site restarts with `JavaScript heap out of memory` in the log, look for a page that has grown to several MB before raising the limit.
 
 ## A. Dokploy
 

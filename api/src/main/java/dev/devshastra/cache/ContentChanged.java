@@ -44,6 +44,7 @@ public record ContentChanged(Set<String> tags, Set<String> paths) {
             tags.add("tricky");
             paths.add("/map");
             paths.add("/tricky-code");
+            paths.add("/tricky-code/" + sectionSlug + "/" + topicSlug);
             return this;
         }
 

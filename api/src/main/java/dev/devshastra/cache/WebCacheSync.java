@@ -101,6 +101,7 @@ public class WebCacheSync {
         paths.add("/library");
         paths.add("/map");
         paths.add("/tricky-code");
+        catalog.trickyCode().forEach(t -> paths.add("/tricky-code/" + t.sectionSlug() + "/" + t.topicSlug()));
         for (EntryKind k : EntryKind.values()) {
             paths.add("/" + k.path());
         }
