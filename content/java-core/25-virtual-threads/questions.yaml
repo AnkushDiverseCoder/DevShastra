@@ -1,0 +1,2835 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Every output, compiler message and exception text below was run on
+# JDK 21.0.13 (64-bit HotSpot, macOS) unless the answer names another version.
+# Snippets for Java 27 were run on JDK 27.0.1 with --enable-preview.
+# Times were measured on one laptop with 8 processors and only show the order of magnitude.
+
+- id: platform-or-virtual
+  level: medium
+  type: concept
+  question: Both lines start a thread. What is the difference between a platform thread and a virtual thread, and what is the same?
+  code: |
+    Thread a = Thread.ofPlatform().start(task);
+    Thread b = Thread.ofVirtual().start(task);
+  codeLang: java
+  short: >-
+    A platform thread is a thread of the operating system, for its whole life. A virtual thread is an object of the JDK that borrows such a thread only while it computes. When it waits, it gives it back. So a few system threads are enough for very many virtual ones. For your code, both are a normal Thread.
+  answer: |
+    | | Platform thread | Virtual thread |
+    |---|---|---|
+    | Behind it | one thread of the operating system | nothing fixed, a changing **carrier** |
+    | Who distributes the processor time | operating system | scheduler of the JDK |
+    | Stack | reserved memory, 1 MB or more | small pieces on the heap |
+    | How many are realistic | a few thousand | hundreds of thousands |
+    | Name by default | `Thread-0` | empty |
+    | Daemon | your choice | always |
+
+    What's the **same**:
+
+    - Both are a `java.lang.Thread`. `join`, `sleep`, `interrupt` and `ThreadLocal` work.
+    - `synchronized`, `volatile` and all rules of the memory model apply without change.
+    - Race conditions and deadlocks are possible in exactly the same way.
+
+    The official guide compares it with virtual memory: programs see a lot of memory, and the operating system maps it to a little real memory. Here, many threads are mapped to a few real ones.
+
+    Virtual threads are final since Java 21.
+  followUps:
+    - What is a carrier?
+    - Can you turn a running platform thread into a virtual one?
+  mistakes:
+    - Thinking that virtual threads need no locks.
+    - Saying that virtual threads run faster.
+  docs: https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html#GUID-15BDB995-028A-45A7-B6E2-9BA15C2E0501
+  tags: [virtual-threads, platform-threads, basics]
+
+- id: ways-to-create-one
+  level: medium
+  type: output
+  question: There are several ways to get a virtual thread. What does this print?
+  code: |
+    import java.util.concurrent.*;
+
+    public class Create {
+        public static void main(String[] args) throws Exception {
+            Thread a = Thread.ofVirtual().unstarted(() -> { });
+            System.out.println("[" + a.getName() + "] " + a.getState() + " " + a.isVirtual());
+
+            ThreadFactory factory = Thread.ofVirtual().name("order-", 1).factory();
+            Thread b = factory.newThread(() -> { });
+            Thread c = factory.newThread(() -> { });
+            System.out.println(b.getName() + " " + c.getName());
+
+            Thread d = Thread.startVirtualThread(() -> { });
+            d.join();
+            System.out.println(d.getState() + " " + new Thread(() -> { }).isVirtual());
+
+            try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+                Future<Boolean> f = executor.submit(() -> Thread.currentThread().isVirtual());
+                System.out.println(f.get());
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    [] NEW true, then order-1 order-2, then TERMINATED false, then true. A virtual thread has no name unless you give it one. The builder with a prefix and a number names them in turn. new Thread always creates a platform thread. For many tasks, take the executor, which starts a new virtual thread for each one.
+  answer: |
+    ```text
+    [] NEW true
+    order-1 order-2
+    TERMINATED false
+    true
+    ```
+
+    | Way | When |
+    |---|---|
+    | `Thread.startVirtualThread(task)` | one task, start at once |
+    | `Thread.ofVirtual().name("x").start(task)` | with a name |
+    | `Thread.ofVirtual().unstarted(task)` | create now, start later |
+    | `Thread.ofVirtual().factory()` | for libraries that want a `ThreadFactory` |
+    | `Executors.newVirtualThreadPerTaskExecutor()` | many tasks, results as a `Future` |
+
+    You want both, the executor **and** names? Then pass the factory:
+
+    ```java
+    static ExecutorService named(String prefix) {
+        return Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name(prefix, 1).factory());
+    }
+    ```
+
+    `new Thread(…)` and every class that extends `Thread` stay platform threads. That's on purpose: old code behaves as before.
+
+    An executor of this kind isn't a pool. You can create it inside a method, use it for three tasks and close it again. It costs next to nothing.
+  followUps:
+    - Why does a virtual thread have no name by default?
+    - What does the try block wait for at its end?
+  mistakes:
+    - Extending Thread and expecting a virtual thread.
+    - Keeping the executor in a static field like an expensive pool, because that's the habit.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Thread.Builder.html
+  tags: [virtual-threads, thread-builder, executor]
+
+- id: nothing-was-saved
+  level: medium
+  type: output
+  question: The program should save something in the background. What does it print, and why is the last line missing?
+  code: |
+    public class Background {
+        public static void main(String[] args) {
+            Thread.startVirtualThread(() -> {
+                try {
+                    Thread.sleep(3_000);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                System.out.println("saved");
+            });
+            System.out.println("main ends");
+        }
+    }
+  codeLang: java
+  short: >-
+    Only main ends. Virtual threads are always daemon threads. As soon as the last normal thread has finished, the JVM exits and cuts them off, without finally and without a message. Wait for them with join, or start them in an executor in a try block, whose close waits for all tasks.
+  answer: |
+    ```text
+    main ends
+    ```
+
+    With `new Thread(…).start()`, the program would have waited three seconds and printed `saved`. This is one of the few places where switching to virtual threads **changes** the behaviour.
+
+    Two ways to wait:
+
+    ```java
+    static void saveAll(List<Runnable> jobs) {
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            jobs.forEach(executor::submit);
+        }                                   // waits here until all are finished
+    }
+    ```
+
+    or, for a single thread, `thread.join()`.
+
+    On a server, you usually don't notice it, as some platform thread is always running. But if **all** threads become virtual, for example those of a scheduler too, the application can simply end after starting. For that case, Spring Boot has the property `spring.main.keep-alive=true`.
+
+    You can't switch it off: `setDaemon(false)` throws an exception for a virtual thread.
+  followUps:
+    - Is a finally block still executed in the virtual thread?
+    - How would you wait at most ten seconds when shutting down?
+  mistakes:
+    - Putting a sleep at the end of main.
+    - Starting a thread and never waiting for it anywhere.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Thread.html#virtual-threads
+  tags: [virtual-threads, daemon, lifecycle]
+
+- id: two-thousand-waiting-calls
+  level: medium
+  type: concept
+  question: 2,000 tasks each call a service that answers after 100 ms. Estimate the time for both versions. Why is the difference so large?
+  code: |
+    try (var pool = Executors.newFixedThreadPool(100)) {
+        for (int i = 0; i < 2_000; i++) pool.submit(() -> callService());
+    }
+    try (var each = Executors.newVirtualThreadPerTaskExecutor()) {
+        for (int i = 0; i < 2_000; i++) each.submit(() -> callService());
+    }
+  codeLang: java
+  short: >-
+    The pool handles 100 tasks at a time, so 20 rounds of 100 ms, which is about 2 seconds. With virtual threads, all 2,000 wait at the same time, so it takes a little more than 100 ms. The processor has hardly anything to do in either case. The pool was limited only by the number of its threads.
+  answer: |
+    Measured, with `Thread.sleep(100)` in the place of the service:
+
+    | | Time |
+    |---|---|
+    | pool with 100 threads | 2,086 ms |
+    | virtual threads | 106 ms |
+
+    A formula helps with such estimates, **Little's law**:
+
+    ```text
+    tasks at the same time = tasks per second × duration of one task
+    ```
+
+    For 10,000 requests per second of 0.1 seconds each, 1,000 are in progress at the same time. With one thread for each, you need 1,000 threads. For 2-second calls, it's already 20,000. That's where platform threads end.
+
+    **But:** in reality, there's a service on the other side. If you suddenly send it 2,000 requests at once, it may collapse. The pool has also protected it so far. With virtual threads, you set this limit explicitly, with a `Semaphore`.
+
+    And if the tasks computed instead of waiting, both versions would take about the same time. 8 processors can't do more than 8 things at once.
+  followUps:
+    - What would happen with 2,000 platform threads?
+    - How many virtual threads would be active if the service answered in 1 ms?
+  mistakes:
+    - Saying that virtual threads are twenty times faster.
+    - Forgetting that the service on the other side has limits.
+  docs: https://openjdk.org/jeps/444#The-thread-per-request-style
+  tags: [virtual-threads, throughput, estimation, thread-pool]
+
+- id: page-is-not-faster
+  level: medium
+  type: scenario
+  question: After the switch to virtual threads, the manager asks why the product page still takes 300 ms to load. What do you answer?
+  code: |
+    before:  300 ms per page,  up to  650 pages per second
+    after:   300 ms per page,  up to 4000 pages per second
+  codeLang: text
+  short: >-
+    Virtual threads improve the throughput and not the latency. A single request does the same work and waits for the same database. But while it waits, others can be processed, so the server handles more requests at once. To make one page faster, run its independent calls at the same time, or make them shorter.
+  answer: |
+    | | Latency | Throughput |
+    |---|---|---|
+    | Question | How long does **one** request take? | How **many** per second? |
+    | Virtual threads | no effect | more, if threads were the limit |
+
+    A picture: a restaurant hires waiters who don't stand at the stove until the meal is ready. Each guest waits just as long for the meal. But many more guests can be served.
+
+    There's one case in which users do notice it: under **load**. Before, request number 201 waited for a free thread, and the page took 2 seconds for this person. That waiting time disappears.
+
+    What really makes a single page faster:
+
+    1. Run **independent** calls at the same time. Virtual threads make that cheap: user, orders and news together in 120 ms instead of 300 ms.
+    2. Fewer and better queries.
+    3. A cache.
+
+    In an interview, say this sentence first: *they're about scale, not speed*. Almost every wrong expectation comes from mixing up the two.
+
+    The numbers in the question are an example, not a measurement.
+  followUps:
+    - How do you find out whether threads are the limit at all?
+    - Why does the latency get worse under high load?
+  mistakes:
+    - Promising that everything gets faster.
+    - Measuring with only one user.
+  docs: https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html#GUID-BEC799E0-00E9-4386-B220-8839EA6B4F5C
+  tags: [virtual-threads, latency, throughput]
+
+- id: journey-of-a-query
+  level: medium
+  type: internals
+  question: A virtual thread calls a method that waits 20 ms for an answer from the network. Describe what happens to the thread and its carrier.
+  code: |
+    String line = in.readLine();       // nothing has arrived yet
+    process(line);
+  codeLang: java
+  short: >-
+    The thread is mounted on a carrier and runs until read would block. The JDK then moves its stack to the heap and frees the carrier, which takes the next virtual thread. When the data arrives, the thread goes back into the queue and is mounted on any free carrier. For the code, readLine has simply returned.
+  answer: |
+    | Step | Virtual thread | Carrier |
+    |---|---|---|
+    | 1 | runs | executes it (**mounted**) |
+    | 2 | `read` finds no data | – |
+    | 3 | stack goes to the heap (**unmounted**), state `WAITING` | free, takes another one |
+    | 4 | waits | works for others |
+    | 5 | data is there, back into the queue | – |
+    | 6 | runs on, perhaps on **another** carrier | executes it |
+
+    Who notices that the data has arrived? The JDK keeps a few helper threads that ask the operating system about many connections at once, with `epoll` on Linux and `kqueue` on macOS. That's the same mechanism that Netty and Node.js use.
+
+    So inside, it's **non-blocking**. Outside, for you, it's blocking and easy to read.
+
+    Many methods of the JDK behave like this: sockets, `HttpClient`, `sleep`, `BlockingQueue`, `ReentrantLock`, `Semaphore`, `Future.get`.
+
+    Normal **files** are an important exception. For most file operations, the carrier waits too. The JDK may add another carrier for that time. So 5,000 small files gain much less than 5,000 web requests.
+  followUps:
+    - Why does the thread continue on a different carrier?
+    - What is a continuation?
+  mistakes:
+    - Thinking that the operating system knows about virtual threads.
+    - Believing that every method that waits frees the carrier.
+  docs: https://openjdk.org/jeps/444#Executing-virtual-threads
+  tags: [virtual-threads, carrier, internals, io]
+
+- id: settings-without-effect
+  level: medium
+  type: output
+  question: Three settings are changed on a virtual thread. Which of them have an effect? What does this print?
+  code: |
+    public class Settings {
+        public static void main(String[] args) throws InterruptedException {
+            Thread t = Thread.ofVirtual().unstarted(() -> { });
+            t.setPriority(Thread.MAX_PRIORITY);
+            t.setName("worker");
+            System.out.println(t.getPriority() + " " + t.getName() + " " + t.isDaemon());
+            try {
+                t.setDaemon(false);
+            } catch (IllegalArgumentException e) {
+                System.out.println(e.getMessage());
+            }
+            System.out.println(t.getThreadGroup().getName());
+        }
+    }
+  codeLang: java
+  short: >-
+    5 worker true, then 'false' not legal for virtual threads, then VirtualThreads. The name can be set. The priority always stays 5, and setPriority is ignored without a message. Virtual threads are always daemon threads, so setDaemon(false) throws. They all belong to one group that is only a placeholder.
+  answer: |
+    ```text
+    5 worker true
+    'false' not legal for virtual threads
+    VirtualThreads
+    ```
+
+    | Setting | Virtual thread |
+    |---|---|
+    | `setName` | works |
+    | `setPriority` | is ignored, always `NORM_PRIORITY` (5) |
+    | `setDaemon(true)` | allowed, changes nothing |
+    | `setDaemon(false)` | `IllegalArgumentException` |
+    | thread group | always `VirtualThreads` |
+    | stack size | can't be set |
+
+    Why no priority? The scheduler of the JDK works through its queue in order. It knows no important and unimportant threads.
+
+    If something should have precedence, you have to build that yourself, for example with a `PriorityBlockingQueue` or with separate semaphores for important and unimportant work. Even with platform threads, the priority was only a hint.
+
+    `setPriority` doesn't throw so that old libraries work unchanged. `setDaemon(false)` can't be ignored in the same way. Whoever calls it relies on the program waiting. A silent *no* would be a loss of data.
+  followUps:
+    - How would you give important requests precedence?
+    - What are thread groups still used for today?
+  mistakes:
+    - Expecting an exception from setPriority.
+    - Relying on priorities at all.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Thread.html#setPriority(int)
+  tags: [virtual-threads, daemon, priority]
+
+- id: pool-of-virtual-threads
+  level: medium
+  type: debug
+  question: A colleague has replaced the threads in the pool with virtual ones. The program runs, but it isn't faster under load. What is wrong with the idea?
+  code: |
+    ExecutorService pool =
+        Executors.newFixedThreadPool(200, Thread.ofVirtual().factory());
+  codeLang: java
+  short: >-
+    The limit is still 200 tasks at the same time. The advantage of virtual threads is their number, and that is thrown away here. A pool reuses things that are expensive to create, and a virtual thread isn't. Start a new one for each task with newVirtualThreadPerTaskExecutor. If 200 is meant as a limit, use a Semaphore.
+  answer: |
+    ```java
+    static void runAll(List<Runnable> tasks) {
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            tasks.forEach(executor::submit);
+        }
+    }
+    ```
+
+    A pool does two things that you should keep apart:
+
+    | Task of the pool | With virtual threads |
+    |---|---|
+    | **reuse** expensive threads | not necessary, they're cheap |
+    | **limit** how many run at once | say it directly: `Semaphore` |
+
+    There are further disadvantages of the pool:
+
+    - A `ThreadLocal` value remains for the next task. With a new thread for each task, that can't happen.
+    - In a thread dump, you see 200 workers, and not which task each of them has.
+
+    The way of thinking changes. A platform thread is a **worker** who gets one task after another. A virtual thread **is** the task.
+
+    Creating and joining a virtual thread took about 11 µs in a simple loop, a platform thread about 57 µs. The larger difference is the memory: nothing is reserved.
+  followUps:
+    - Why does an ExecutorService still make sense here?
+    - What does close do at the end of the try block?
+  mistakes:
+    - Asking what the best pool size is for virtual threads.
+    - Using the pool as a limit for the database and calling it a performance setting.
+  docs: https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html#GUID-C0FEE349-D998-4C9D-B032-E01D06BE55F2
+  tags: [virtual-threads, thread-pool, executor]
+
+- id: three-calls-at-once
+  level: medium
+  type: code
+  question: A page needs the name, the points and the coupons of a customer from three services, each taking about 200 ms. Load them at the same time. What do you do with the exceptions?
+  code: |
+    // Profile p = load(service, 42);     about 200 ms and not 600 ms
+  codeLang: java
+  short: >-
+    Submit three tasks to a virtual thread executor inside a try block, and then call get on the three futures. The waiting adds up only to the slowest one. An error in a task arrives as an ExecutionException from get, with the real reason as its cause. close waits until all three have finished.
+  answer: |
+    ```java
+    interface Service {
+        String name(int id) throws Exception;
+        int points(int id) throws Exception;
+        List<String> coupons(int id) throws Exception;
+    }
+    record Profile(String name, int points, List<String> coupons) { }
+
+    static Profile load(Service s, int id) throws InterruptedException, ExecutionException {
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            Future<String> name = executor.submit(() -> s.name(id));
+            Future<Integer> points = executor.submit(() -> s.points(id));
+            Future<List<String>> coupons = executor.submit(() -> s.coupons(id));
+            return new Profile(name.get(), points.get(), coupons.get());
+        }
+    }
+    ```
+
+    **Start all first, then get.** If you write `submit(…).get()` in one line, everything runs one after the other again.
+
+    What about errors?
+
+    - `get` throws an `ExecutionException`. The original exception is in `getCause()`.
+    - If `coupons` isn't so important, catch the exception **inside** the task and return an empty list:
+
+    ```java
+    static List<String> couponsOrNone(Service s, int id) {
+        try {
+            return s.coupons(id);
+        } catch (Exception e) {
+            return List.of();
+        }
+    }
+    ```
+
+    A weakness remains. If `points` fails at once, `name.get()` still waits for the full 200 ms. Structured concurrency solves that.
+
+    You could also do it with `CompletableFuture`. With virtual threads, the code reads like normal code.
+  followUps:
+    - What happens to the other calls if one fails?
+    - Is a new executor for each request too expensive?
+  mistakes:
+    - Calling get directly after each submit.
+    - Swallowing the exception and returning null.
+  docs: https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html#GUID-C0FEE349-D998-4C9D-B032-E01D06BE55F2
+  tags: [virtual-threads, fan-out, future, coding]
+
+- id: server-for-many-clients
+  level: medium
+  type: code
+  question: Write a server that sends each line back in capital letters. Thousands of clients can be connected, and most are silent most of the time. How many lines does the thread logic need?
+  code: |
+    // client sends  hello        server answers  HELLO
+  codeLang: java
+  short: >-
+    One loop accepts connections and starts a virtual thread for each. Inside, simple blocking code reads and writes. A silent client costs only a waiting virtual thread, about one or two kilobytes. Before Java 21, you needed a selector or Netty for this, or you were limited to a few thousand clients.
+  answer: |
+    ```java
+    static void serve(ServerSocket server) throws IOException {
+        while (true) {
+            Socket client = server.accept();
+            Thread.ofVirtual().name("client-" + client.getPort()).start(() -> answer(client));
+        }
+    }
+
+    static void answer(Socket client) {
+        try (client;
+             var in = new BufferedReader(new InputStreamReader(client.getInputStream()));
+             var out = new PrintWriter(client.getOutputStream(), true)) {
+            for (String line; (line = in.readLine()) != null; ) {
+                out.println(line.toUpperCase(Locale.ROOT));
+            }
+        } catch (IOException e) {
+            // the client has gone
+        }
+    }
+    ```
+
+    Two lines for the threads. The rest is the same code that you'd write for a single client.
+
+    In a test with 200 clients, each of which paused for 200 ms, everything was finished after 230 ms. The whole JVM had only 19 platform threads.
+
+    What a real server also needs:
+
+    - a **time limit**: `client.setSoTimeout(30_000)`. Otherwise, dead connections stay forever.
+    - a **maximum number** of connections. Each one costs a file handle of the operating system, and the default limit is often 1,024 or less.
+    - a limit for the length of a line.
+
+    So the threads are no longer the limit. The next one takes its place.
+  followUps:
+    - What happens if a client sends endless data without a line end?
+    - How would you shut the server down cleanly?
+  mistakes:
+    - Handling the client in the accept loop, so that all others wait.
+    - Forgetting to close the socket.
+  docs: https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html#GUID-6444CF1A-FCAD-4F8A-877F-4A72AA0143B7
+  tags: [virtual-threads, sockets, server, coding]
+
+- id: end-of-the-try-block
+  level: medium
+  type: output
+  question: Nobody calls get or join here. In which order do the four lines appear?
+  code: |
+    import java.util.concurrent.*;
+
+    public class CloseWaits {
+        public static void main(String[] args) {
+            try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+                executor.submit(() -> {
+                    Thread.sleep(400);
+                    System.out.println("slow task");
+                    return null;
+                });
+                executor.submit(() -> {
+                    Thread.sleep(150);
+                    System.out.println("fast task");
+                    throw new IllegalStateException("nobody sees this");
+                });
+                System.out.println("all submitted");
+            }
+            System.out.println("after the block");
+        }
+    }
+  codeLang: java
+  short: >-
+    all submitted, fast task, slow task, after the block. submit returns at once. At the end of the try block, close is called, and it waits until all tasks have finished. The exception of the second task is stored in its Future, and because nobody asks for it, it disappears without a trace.
+  answer: |
+    ```text
+    all submitted
+    fast task
+    slow task
+    after the block
+    ```
+
+    `ExecutorService` has `close()` since Java 19. It does two things: it accepts no new tasks, and waits **without a time limit** for the running ones.
+
+    So after the block, you can be sure that nothing is running any more. That's a good property, and it's the basic idea of structured concurrency.
+
+    The exception is the trap. With `submit`, it goes into the `Future`. If you don't call `get`, you'll never hear of it. Three ways out:
+
+    ```java
+    static void check(List<Future<?>> futures) throws InterruptedException, ExecutionException {
+        for (Future<?> f : futures) f.get();      // throws if a task has failed
+    }
+    ```
+
+    - or catch and log **inside** the task
+    - or use `execute` instead of `submit`. Then the exception goes to the handler for uncaught exceptions and is printed.
+
+    What if a task never ends? Then `close` never returns. Give every call that waits a time limit.
+  followUps:
+    - What does close do if the waiting thread is interrupted?
+    - What is the difference between close and shutdownNow?
+  mistakes:
+    - Thinking that submit throws the exception of the task.
+    - Expecting that close cancels the tasks.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ExecutorService.html#close()
+  tags: [virtual-threads, executor, close, exceptions]
+
+- id: suitable-or-not
+  level: medium
+  type: concept
+  question: For which of these six tasks do virtual threads bring something? Give a reason for each.
+  code: |
+    1. query 500 weather stations over HTTP
+    2. compress 200 videos
+    3. a chat server with 50,000 open connections
+    4. sort an array with 100 million numbers
+    5. a web application with 20 users
+    6. send 10,000 e-mails through a mail server
+  codeLang: text
+  short: >-
+    1, 3 and 6 benefit, as they mostly wait, 6 only with a limit so that the mail server isn't overrun. 2 and 4 only compute, so the number of processors is the limit, and a normal pool or a parallel stream fits. 5 has too few requests at once to feel a difference, but it does no harm.
+  answer: |
+    | Task | Useful? | Because |
+    |---|---|---|
+    | 1 | yes | 500 calls that wait |
+    | 2 | no | processor at 100 %, a pool with one thread per processor |
+    | 3 | yes, very | 50,000 threads that are almost always silent |
+    | 4 | no | pure calculation, `Arrays.parallelSort` |
+    | 5 | no difference | 20 threads were never a problem |
+    | 6 | yes, with a `Semaphore` | waits, but the mail server has a limit |
+
+    Two questions are enough for deciding:
+
+    1. **Does the task mostly wait?** For the network, a database, another program.
+    2. **Are there many at the same time?** The official guide gives a rule of thumb: whoever never has 10,000 or more is unlikely to benefit much.
+
+    Both must be true.
+
+    For 2, they'd even have a disadvantage. The scheduler doesn't interrupt anybody. 8 videos would occupy all 8 carriers for minutes, and the small tasks beside them would get no turn.
+
+    With 5, there may still be a reason: simpler code. For *three calls at once*, you no longer have to think about a pool.
+  followUps:
+    - What do you do with a task that waits first and then computes for a long time?
+    - How do you find out whether a task waits or computes?
+  mistakes:
+    - Using virtual threads for calculations.
+    - Judging only by the number of tasks.
+  docs: https://openjdk.org/jeps/444#Using-virtual-threads-vs--platform-threads
+  tags: [virtual-threads, cpu-bound, io-bound, decision]
+
+- id: cancel-a-waiting-task
+  level: medium
+  type: output
+  question: Can a virtual thread be interrupted while it waits? What does this print?
+  code: |
+    import java.util.concurrent.*;
+
+    public class Cancel {
+        static void nap(String who) {
+            try {
+                Thread.sleep(60_000);
+            } catch (InterruptedException e) {
+                System.out.println(who + " woken, flag " + Thread.currentThread().isInterrupted());
+            }
+        }
+
+        public static void main(String[] args) throws Exception {
+            Thread t = Thread.ofVirtual().start(() -> nap("thread"));
+            t.interrupt();
+            t.join();
+
+            try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+                var started = new CountDownLatch(1);
+                var ended = new CountDownLatch(1);
+                Future<?> f = executor.submit(() -> {
+                    started.countDown();
+                    nap("task");
+                    ended.countDown();
+                });
+                started.await();
+                f.cancel(true);
+                ended.await();
+                System.out.println("ended, " + f.state());
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    thread woken, flag false, then task woken, flag false, then ended, CANCELLED. Interrupting works as with every other thread. The exception clears the flag. cancel(true) interrupts the thread that executes the task. The future is CANCELLED at once, even if the task still has something to clean up.
+  answer: |
+    ```text
+    thread woken, flag false
+    task woken, flag false
+    ended, CANCELLED
+    ```
+
+    Everything you know about interrupting applies:
+
+    - `interrupt()` is a request. The thread has to react to it.
+    - `sleep`, `take`, `acquire` and `Future.get` wake up with an `InterruptedException`.
+    - The exception clears the flag. If you can't pass it on, set it again.
+
+    What's **better** than in a pool? There, a thread is executing one task now and another one in a moment. You must never interrupt it directly, as you might hit the wrong task. A virtual thread belongs to exactly one task. Interrupting the thread means cancelling the task.
+
+    One difference is useful: if a virtual thread is reading from a **socket** and is interrupted, it wakes up, and the socket is closed. A platform thread wouldn't notice it.
+
+    | | Platform thread | Virtual thread |
+    |---|---|---|
+    | `sleep`, `take` | wakes up | wakes up |
+    | reading from a socket | goes on waiting | `SocketException` |
+
+    `f.state()` says `CANCELLED` immediately after `cancel`, even if the task is still cleaning up. That's why the program waits for the latch `ended`.
+
+    **Don't rely on `close()` here in Java 21.** Its executor counts a cancelled task as finished at once, so the block can end while the task is still running. This was seen on JDK 21.0.13. JDK 27 waits for the real end.
+  followUps:
+    - What does cancel(false) do?
+    - What happens to a task that ignores the interrupt?
+  mistakes:
+    - Thinking that a cancelled task has already ended.
+    - Swallowing the InterruptedException in a loop.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Thread.html#interrupt()
+  tags: [virtual-threads, interrupt, cancel]
+
+- id: brackets-without-a-name
+  level: medium
+  type: debug
+  question: Since the switch, the log lines can't be assigned to a request any more. Before, the name of the thread stood in the brackets. What do you do?
+  code: |
+    before:  12:01:07 [http-nio-8080-exec-14] loading order 4711
+    after:   12:01:07 [] loading order 4711
+  codeLang: text
+  short: >-
+    Virtual threads have an empty name by default. Give the factory a prefix with a counter, or name the thread after the request. For following a request, a request id in the log is better than the name of a thread, since work can be spread over several threads. The logging library has a context for this, the MDC.
+  answer: |
+    ```java
+    static ThreadFactory requestThreads() {
+        return Thread.ofVirtual().name("request-", 1).factory();
+    }
+    ```
+
+    Or name it after what it's doing, which wasn't possible with a pool:
+
+    ```java
+    static Thread start(long orderId, Runnable work) {
+        return Thread.ofVirtual().name("order-" + orderId).start(work);
+    }
+    ```
+
+    Then the log, the profiler and the thread dump all show `order-4711`. A thread that's only responsible for this order may also carry its name.
+
+    | Way | Good for |
+    |---|---|
+    | counter `request-17` | telling threads apart |
+    | business name `order-4711` | finding a case in a dump |
+    | request id in the MDC | following a request over several threads and services |
+
+    The MDC stores its values for each thread. If you start **further** threads for a request, they don't have the id. You have to pass it on yourself, or use a library for tracing that does it.
+
+    Without a name, `toString()` still helps. It contains the number and also the carrier: `VirtualThread[#29]/runnable@ForkJoinPool-1-worker-3`.
+  followUps:
+    - How does the request id get into a child thread?
+    - Why is the name of the carrier useless for following a request?
+  mistakes:
+    - Logging the name of the carrier.
+    - Building the request logic on thread names.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Thread.Builder.html#name(java.lang.String,long)
+  tags: [virtual-threads, logging, thread-names, debugging]
+
+- id: one-line-in-spring
+  level: medium
+  type: scenario
+  question: In a Spring Boot application, this line switches on virtual threads. What changes, which settings no longer have an effect, and what do you check first?
+  code: |
+    spring.threads.virtual.enabled=true
+  codeLang: properties
+  short: >-
+    Each web request, each @Async method and each scheduled task runs in a new virtual thread. The settings for those thread pools no longer have an effect, so the limit at the entrance is gone too. Check the Java version, 24 or later is recommended because of pinning, the size of the connection pool, and code that uses ThreadLocal as a cache.
+  answer: |
+    | | Before | After |
+    |---|---|---|
+    | Web request | a thread from the pool, 200 with Tomcat | a new virtual thread |
+    | `@Async` | `ThreadPoolTaskExecutor` | `SimpleAsyncTaskExecutor` with virtual threads |
+    | `@Scheduled` | one thread by default | virtual threads |
+    | Settings of the thread pools | apply | **ignored** |
+
+    The documentation of Spring Boot names some points itself:
+
+    - Java 21 is the minimum, and **Java 24 or later is strongly recommended**.
+    - With pinned threads, the throughput can even become lower.
+    - Virtual threads are daemon threads. If there's nothing else running, the application ends. `spring.main.keep-alive=true` prevents that.
+
+    What I'd check before switching on:
+
+    1. **The connection pool.** 2,000 requests at the same time and 10 connections: now they all wait there. What should happen then?
+    2. **Services behind it.** Do they cope with more requests at once?
+    3. **Libraries** with `synchronized` around network calls, on Java 21.
+    4. **A load test** before and after, with the same data.
+
+    It's a good switch, since it can be turned off again with one line.
+  followUps:
+    - Why does the size of the Tomcat pool no longer matter?
+    - How do you limit the number of requests now?
+  mistakes:
+    - Switching it on and removing all limits without noticing it.
+    - Making the connection pool as large as the number of requests.
+  docs: https://docs.spring.io/spring-boot/reference/features/spring-application.html#features.spring-application.virtual-threads
+  tags: [virtual-threads, spring-boot, configuration]
+
+# ---------- Hard ----------
+
+- id: ten-at-a-time
+  level: hard
+  type: code
+  question: A partner service allows at most ten requests at the same time. Your application has thousands of virtual threads. Write the limit without a pool, and give up after a while.
+  code: |
+    // Gate gate = new Gate(10, Duration.ofSeconds(2));
+    // String answer = gate.call(() -> partner.fetch(id));
+  codeLang: java
+  short: >-
+    A Semaphore with ten permits. Take one before the call and give it back in finally. tryAcquire with a time limit prevents requests from queueing forever, and throws a clear error instead. A waiting virtual thread costs hardly anything, so queueing at the semaphore is fine. acquire belongs before the try block, not inside.
+  answer: |
+    ```java
+    final class Gate {
+        private final Semaphore permits;
+        private final Duration patience;
+
+        Gate(int max, Duration patience) {
+            this.permits = new Semaphore(max);
+            this.patience = patience;
+        }
+
+        <T> T call(Callable<T> work) throws Exception {
+            if (!permits.tryAcquire(patience.toMillis(), TimeUnit.MILLISECONDS)) {
+                throw new RejectedExecutionException("no free place within " + patience);
+            }
+            try {
+                return work.call();
+            } finally {
+                permits.release();
+            }
+        }
+        int free() { return permits.availablePermits(); }
+    }
+    ```
+
+    Why is `tryAcquire` **before** the `try`? If it fails or is interrupted, `finally` would give back a permit that you never had. Then there'd suddenly be eleven.
+
+    | | Pool with 10 threads | Semaphore with 10 permits |
+    |---|---|---|
+    | At most 10 at once | yes | yes |
+    | Where the others wait | as tasks in a queue | as threads at the semaphore |
+    | Limits what? | everything in the pool | only **this one** call |
+
+    The last row is the real advantage. A request can compute freely, call another service and wait only at this place.
+
+    A semaphore isn't fair by default: somebody who comes later may pass first. `new Semaphore(max, true)` keeps the order and costs a little.
+
+    The limit applies to **one** instance. With four instances of your application, the partner sees up to forty.
+  followUps:
+    - How do you limit it to ten requests per second instead?
+    - What does the user see if no place becomes free?
+  mistakes:
+    - Calling acquire inside the try block.
+    - Forgetting release in the case of an error, so that after ten errors nothing works any more.
+  docs: https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html#GUID-E695A4C5-D335-4FA4-B886-FEB88C73F23E
+  tags: [virtual-threads, semaphore, limits, coding]
+
+- id: eight-at-a-time
+  level: hard
+  type: debug
+  question: Eighty virtual threads each wait 100 ms, each with its own object, so nobody waits for anybody else's lock. On Java 21, it takes a second and not 100 ms. Why, and what are the two solutions?
+  code: |
+    class Client {
+        synchronized String fetch() throws IOException {
+            return http.get(url);              // waits 100 ms
+        }
+    }
+    // 80 threads, 80 different Client objects, 8 processors:  1,047 ms
+  codeLang: java
+  short: >-
+    In Java 21, a virtual thread that waits inside synchronized is pinned. It can't leave its carrier, and there are only eight. So eight run at a time, in ten rounds. Either replace the lock with a ReentrantLock, or use Java 24 or later, where synchronized no longer pins. Best of all, don't wait for the network while holding a lock.
+  answer: |
+    Measured, 80 tasks of 100 ms each:
+
+    | | Java 21 | Java 27 |
+    |---|---|---|
+    | without a lock | 101 ms | 106 ms |
+    | `synchronized`, own object each | **1,047 ms** | 106 ms |
+    | `ReentrantLock`, own object each | 102 ms | 101 ms |
+
+    In Java 21, the JVM remembers which **carrier** holds a monitor, not which virtual thread. If the thread left the carrier, the next one on it would suddenly seem to own the lock. So it isn't allowed to leave.
+
+    The repair for Java 21:
+
+    ```java
+    static final class Client {
+        private final ReentrantLock lock = new ReentrantLock();
+        private final Callable<String> http;
+        Client(Callable<String> http) { this.http = http; }
+
+        String fetch() throws Exception {
+            lock.lock();
+            try {
+                return http.call();
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
+    ```
+
+    You don't have to replace **every** `synchronized`. Short sections that only touch memory are harmless. What counts is *lock and wait at the same time*.
+
+    The same applies to libraries. Many have changed to `ReentrantLock` for this reason, for example database drivers. So update them.
+
+    With Java 24, the reason disappears, thanks to JEP 491.
+  followUps:
+    - Why does the scheduler not simply add more carriers?
+    - How do you find such places in a library?
+  mistakes:
+    - Thinking that the threads wait for each other's lock.
+    - Replacing every synchronized in the program as a precaution.
+  docs: https://openjdk.org/jeps/491#Virtual-threads-are-pinned-in-synchronized-methods
+  tags: [virtual-threads, pinning, synchronized, reentrantlock]
+
+- id: who-holds-the-carrier
+  level: hard
+  type: debug
+  question: You suspect pinning in an application on Java 21. The option prints this. What do you read from it, and which way is suitable for production?
+  code: |
+    $ java -Djdk.tracePinnedThreads=short -jar shop.jar
+
+    VirtualThread[#20,order-7]/runnable@ForkJoinPool-1-worker-1 reason:MONITOR
+        com.shop.PriceClient.load(PriceClient.java:41) <== monitors:1
+  codeLang: text
+  short: >-
+    The thread order-7 waited while it was pinned. The reason is a monitor, so synchronized, and PriceClient.load in line 41 holds it. In production, take the Flight Recorder instead. It records the event jdk.VirtualThreadPinned for every pin longer than 20 ms, with a stack trace, and costs hardly anything.
+  answer: |
+    How to read it:
+
+    | Part | Meaning |
+    |---|---|
+    | `#20,order-7` | number and name of the virtual thread |
+    | `@ForkJoinPool-1-worker-1` | the carrier that's occupied |
+    | `reason:MONITOR` | because of `synchronized` |
+    | `<== monitors:1` | this method holds one lock |
+
+    With `=full`, the whole stack is printed, and you also see **what** it's waiting for, for example `Thread.sleep` or a socket.
+
+    In production, the Flight Recorder is better:
+
+    ```bash
+    java -XX:StartFlightRecording=filename=app.jfr -jar shop.jar
+    jfr print --events jdk.VirtualThreadPinned app.jfr
+    ```
+
+    ```text
+    jdk.VirtualThreadPinned {
+      duration = 53.6 ms
+      eventThread = "order-7" (javaThreadId = 24, virtual)
+      stackTrace = [ … ]
+    }
+    ```
+
+    The event is switched on by default and has a threshold of 20 ms. A single short pin is therefore not recorded, and it's harmless too.
+
+    **What do you do with the result?** Sort by total duration. One place that pins for 200 ms in every request is important. One that does it once when starting isn't.
+
+    From Java 24 on, `jdk.tracePinnedThreads` has no effect. In Java 27, the event also names the reason, for example `VM call to … <clinit> on stack`.
+  followUps:
+    - Why is pinning at startup harmless?
+    - Which other reason besides MONITOR exists?
+  mistakes:
+    - Leaving the tracing option on in production.
+    - Repairing each reported place without looking at the duration.
+  docs: https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html#GUID-F24A6627-4599-4FEF-B17F-DF35EBD34F7B
+  tags: [virtual-threads, pinning, jfr, diagnostics]
+
+- id: queue-has-moved
+  level: hard
+  type: scenario
+  question: With virtual threads, the application accepts 5,000 requests at once. Now many of them fail with a timeout while waiting for a database connection. Before, nothing like that happened. What is going on, and what do you change?
+  code: |
+    requests at the same time:   200  →  5,000
+    database connections:         10  →     10
+    error: no connection available within 30 seconds
+  codeLang: text
+  short: >-
+    Before, at most 200 requests waited for ten connections, and the rest waited at the entrance for a thread. Now all 5,000 stand at the connection pool, and the last ones wait too long. The database hasn't become faster. Limit the number of requests at the entrance, hold connections only briefly, and don't simply enlarge the pool.
+  answer: |
+    Work it out: if a query takes 50 ms, 10 connections handle 200 queries per second. 5,000 waiting requests need 25 seconds. With two queries for each, it's 50 seconds, and the limit is 30.
+
+    Threads used to be the bottleneck. Now it's the **next** one. This happens in almost every switch.
+
+    What helps:
+
+    1. **Limit at the entrance**, and refuse early:
+
+    ```java
+    static final Semaphore ENTRANCE = new Semaphore(400);
+
+    static <T> Optional<T> tryServe(Callable<T> request) throws Exception {
+        if (!ENTRANCE.tryAcquire(100, TimeUnit.MILLISECONDS)) return Optional.empty();   // answer 503
+        try {
+            return Optional.of(request.call());
+        } finally {
+            ENTRANCE.release();
+        }
+    }
+    ```
+
+    2. **Hold connections briefly.** Whoever takes a connection, then calls an HTTP service and only then sends the query blocks it for the whole time. Fetch first, then open the transaction.
+    3. **Fewer queries**, a cache, better indexes.
+
+    What does **not** help: 1,000 connections. The database has a limited number of processors, too. With too many active queries, all of them get slower. PostgreSQL also starts a process of its own for each connection.
+
+    A quick *no* is better than a slow one. The user can try again, and the system recovers.
+  followUps:
+    - How do you choose the size of a connection pool?
+    - Why is holding a connection during an HTTP call so harmful?
+  mistakes:
+    - Setting the connection pool to 5,000.
+    - Raising the time limit, so that everybody waits even longer.
+  docs: https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html#GUID-E695A4C5-D335-4FA4-B886-FEB88C73F23E
+  tags: [virtual-threads, connection-pool, bottleneck, backpressure]
+
+- id: nobody-takes-the-carrier-away
+  level: hard
+  type: output
+  question: The scheduler gets only one carrier here. Two virtual threads each append three entries. What does this print, and what does it tell you about long calculations?
+  code: |
+    import java.util.*;
+    import java.util.concurrent.*;
+
+    public class OneCarrier {
+        static String run(boolean polite) throws Exception {
+            StringBuffer out = new StringBuffer();
+            try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+                executor.submit(() -> {
+                    for (String name : List.of("A", "B")) {
+                        executor.submit(() -> {
+                            for (int i = 1; i <= 3; i++) {
+                                out.append(name).append(i).append(' ');
+                                if (polite) Thread.yield();
+                            }
+                        });
+                    }
+                }).get();
+            }
+            return out.toString().trim();
+        }
+
+        public static void main(String[] args) throws Exception {
+            System.setProperty("jdk.virtualThreadScheduler.parallelism", "1");
+            System.setProperty("jdk.virtualThreadScheduler.maxPoolSize", "1");
+            System.out.println(run(false));
+            System.out.println(run(true));
+        }
+    }
+  codeLang: java
+  short: >-
+    A1 A2 A3 B1 B2 B3, then A1 B1 A2 B2 A3 B3. A virtual thread keeps its carrier until it waits, yields or ends. Nobody takes it away. So a long calculation can occupy a carrier for seconds, and with as many calculations as processors, all other virtual threads stand still.
+  answer: |
+    ```text
+    A1 A2 A3 B1 B2 B3
+    A1 B1 A2 B2 A3 B3
+    ```
+
+    With platform threads, the operating system would interrupt A after some milliseconds and let B have a turn. That's called **time sharing**. The scheduler for virtual threads doesn't do it.
+
+    | A virtual thread leaves its carrier | Example |
+    |---|---|
+    | when it waits | network, `sleep`, `lock()`, `take()` |
+    | when it asks for it | `Thread.yield()` |
+    | when it has ended | – |
+    | **not**: when it computes for a long time | a loop, encryption, a large JSON |
+
+    How bad is it? I started 8 virtual threads that each computed for a second, on 8 processors. A ninth one that only wanted to print a line had to wait for the whole second.
+
+    The solution isn't to scatter `yield()` everywhere. Send long calculations to a pool of platform threads. The operating system distributes those fairly.
+
+    For short calculations of a few milliseconds, as in every normal request, it doesn't matter.
+
+    The two properties are only for this experiment. In production, leave the defaults.
+  followUps:
+    - Why did the authors leave out time sharing?
+    - What would happen here with two carriers?
+  mistakes:
+    - Thinking that Java switches between virtual threads at fixed intervals.
+    - Building on the order that this experiment shows.
+  docs: https://openjdk.org/jeps/444#Scheduling-virtual-threads
+  tags: [virtual-threads, scheduler, yield, cpu-bound]
+
+- id: cache-made-a-thousand-times
+  level: hard
+  type: debug
+  question: The formatter is expensive, so each thread keeps its own. After the switch to virtual threads, the program needs more memory and is slower. What happens, and what do you use instead?
+  code: |
+    private static final ThreadLocal<ExpensiveFormat> FORMAT =
+        ThreadLocal.withInitial(ExpensiveFormat::new);
+
+    // 1,000 tasks, pool with 4 threads:   at most 4 objects created
+    // 1,000 tasks, virtual threads:       1,000 objects created
+  codeLang: java
+  short: >-
+    The trick relies on a thread being reused by many tasks. A virtual thread executes only one task, so each creates its own object and then throws it away. Best is an immutable object that all share, such as DateTimeFormatter. If the object can't be shared, keep a small pool of these objects, not of the threads.
+  answer: |
+    `ThreadLocal` has two different uses. You need to keep them apart:
+
+    | Use | With virtual threads |
+    |---|---|
+    | **context** of a request: user, transaction, language | works as before |
+    | **cache** for expensive objects | useless, and expensive |
+
+    The solutions, best first:
+
+    1. **Share an immutable object.** `DateTimeFormatter` instead of `SimpleDateFormat`. That's correct with all kinds of threads.
+    2. **Create it anew.** Often, *expensive* was true twenty years ago.
+    3. **Lend objects.** The number then depends on the need and not on the threads:
+
+    ```java
+    static final class Loans<T> {
+        private final BlockingQueue<T> free;
+
+        Loans(int count, Supplier<T> factory) {
+            free = new ArrayBlockingQueue<>(count);
+            for (int i = 0; i < count; i++) free.add(factory.get());
+        }
+
+        <R> R use(Function<T, R> work) throws InterruptedException {
+            T item = free.take();
+            try {
+                return work.apply(item);
+            } finally {
+                free.add(item);
+            }
+        }
+    }
+    ```
+
+    A connection pool works on the same principle.
+
+    How do you find such places? `-Djdk.traceVirtualThreadLocals=true` prints a stack trace whenever a virtual thread sets a `ThreadLocal`.
+
+    Libraries often do it as well, for buffers when writing JSON, for example. Good ones have been changed.
+  followUps:
+    - Why is ThreadLocal still fine for the current user?
+    - What do scoped values do better?
+  mistakes:
+    - Going back to a thread pool because of the cache.
+    - Sharing a SimpleDateFormat between all threads.
+  docs: https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html#GUID-68216B85-7B43-423E-91BA-11489B1ACA61
+  tags: [virtual-threads, threadlocal, cache, memory]
+
+- id: value-for-one-call
+  level: hard
+  type: code
+  question: Deep in the program, the audit log needs the name of the current user. You don't want to pass it through ten methods. Compare ThreadLocal with a scoped value.
+  code: |
+    static final ThreadLocal<String> USER_OLD = new ThreadLocal<>();
+    static final ScopedValue<String> USER = ScopedValue.newInstance();
+    // final since Java 25, in Java 21 a preview
+  codeLang: java
+  short: >-
+    A scoped value is valid for exactly one call. where binds it, run or call executes the code, and after that it's gone by itself. There is no set, so nobody deep inside can change it, and no remove that you could forget. An inner call can bind another value for itself. Subtasks of a StructuredTaskScope see it, too.
+  answer: |
+    ```java
+    static final ScopedValue<String> USER = ScopedValue.newInstance();
+
+    static void handle(String user, Runnable request) {
+        ScopedValue.where(USER, user).run(request);
+    }
+    static String audit(String action) {
+        return (USER.isBound() ? USER.get() : "nobody") + " " + action;
+    }
+    ```
+
+    The same with `ThreadLocal` needs three things that you mustn't forget: `set`, `try` and `remove` in `finally`.
+
+    | | `ThreadLocal` | `ScopedValue` |
+    |---|---|---|
+    | Who can change it | anybody, at any time, `set` | nobody. Only rebind for an inner call |
+    | How long it lives | until `remove` or the end of the thread | until the end of the call |
+    | Forgotten to clean up | value leaks into the next task | impossible |
+    | Into child threads | a copy with `InheritableThreadLocal` | shared, in a `StructuredTaskScope` |
+    | Caching objects | yes | no, isn't meant for that |
+
+    What happens when rebinding:
+
+    ```java
+    static List<String> nested() {
+        List<String> seen = new ArrayList<>();
+        ScopedValue.where(USER, "asha").run(() -> {
+            seen.add(USER.get());
+            ScopedValue.where(USER, "system").run(() -> seen.add(USER.get()));
+            seen.add(USER.get());
+        });
+        return seen;                    // [asha, system, asha]
+    }
+    ```
+
+    Without a binding, `get()` throws a `NoSuchElementException`.
+
+    In Java 21, you need `--enable-preview`. A normal new thread, for example from `Thread.startVirtualThread`, does **not** inherit the value.
+
+    Even so, a parameter is still the clearest solution, if it goes through two methods and not through ten.
+  followUps:
+    - Why is it an advantage that there is no set?
+    - Which frameworks keep the current user in a ThreadLocal?
+  mistakes:
+    - Storing a mutable object in the scoped value and changing it.
+    - Using hidden values for everything that is actually a parameter.
+  docs: https://openjdk.org/jeps/506#The-ScopedValue-API
+  tags: [scoped-values, threadlocal, java-25, coding]
+
+- id: dump-shows-nothing
+  level: hard
+  type: debug
+  question: The application hangs, and 3,000 requests are waiting. You take a thread dump and find not a single request in it, only idle workers. Where are they?
+  code: |
+    $ jstack 77728 | grep order-
+    $                                      (nothing)
+    $ jcmd 77728 Thread.print | grep -c order-
+    0
+  codeLang: bash
+  short: >-
+    The classic thread dump shows only platform threads, and requests now run in virtual ones. Use jcmd with Thread.dump_to_file, as text or JSON. It lists virtual threads too, grouped by the executor that started them. But it doesn't show who holds which lock, so for a deadlock you have to compare the stacks yourself.
+  answer: |
+    ```bash
+    jcmd 77728 Thread.dump_to_file -format=text /tmp/threads.txt
+    jcmd 77728 Thread.dump_to_file -format=json /tmp/threads.json
+    ```
+
+    ```text
+    #20 "order-1" virtual
+          java.base/java.lang.Thread.sleep(Thread.java:507)
+          Dump.pay(Dump.java:2)
+          java.base/java.util.concurrent.FutureTask.run(FutureTask.java:317)
+          java.base/java.lang.VirtualThread.run(VirtualThread.java:329)
+    ```
+
+    | | `Thread.print`, `jstack` | `Thread.dump_to_file` |
+    |---|---|---|
+    | Virtual threads | no | yes |
+    | Locks and *Found deadlock* | yes | no |
+    | Stops the program | briefly | no |
+    | Format | text | text or JSON |
+
+    With 3,000 threads, nobody reads the file from top to bottom. Take the JSON and **count**: which method is the topmost one from your own packages, and how often?
+
+    ```bash
+    grep -h 'com.shop' /tmp/threads.txt | sort | uniq -c | sort -rn | head
+    ```
+
+    If 2,990 threads stand in `PaymentClient.send`, you have your answer.
+
+    `ThreadMXBean` and `Thread.getAllStackTraces()` also know only platform threads. So a chart with *number of threads* in the monitoring stays flat, however many requests are running. Count the requests yourself.
+
+    The path is seen from the **process**. In a container, the file is inside it.
+  followUps:
+    - How do you find a deadlock between virtual threads?
+    - Why does the dump not stop the application?
+  mistakes:
+    - Concluding from an empty dump that nothing is running.
+    - Relying on the number of threads in the monitoring.
+  docs: https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html#GUID-265B55B7-F330-46E2-BCF0-9FFD8A5A15B3
+  tags: [virtual-threads, thread-dump, jcmd, diagnostics]
+
+- id: trace-that-tells-the-story
+  level: hard
+  type: concept
+  question: The same error, once in a chain of callbacks, once in a virtual thread. What do the two stack traces tell you, and why does that count as a main reason for virtual threads?
+  code: |
+    async:
+      Shop.lambda$load$6(Shop.java:11)
+      java.util.concurrent.CompletableFuture.uniApplyNow(CompletableFuture.java:684)
+      java.util.concurrent.CompletableFuture.uniApplyStage(CompletableFuture.java:662)
+    virtual thread:
+      Shop.load(Shop.java:13)
+      Shop.handle(Shop.java:13)
+      java.lang.VirtualThread.run(VirtualThread.java:329)
+  codeLang: text
+  short: >-
+    The first shows that a function in a CompletableFuture failed, but not who created the chain and for which request. The second shows the whole way from the request to the error. With one thread per request, the stack is the story of the request. Debuggers, profilers and thread dumps rely on that, too.
+  answer: |
+    In the asynchronous style, one request consists of many small functions. Each may run on a different thread, and when it runs, the method that created it has long since returned. Its stack is gone.
+
+    | Tool | Callbacks | Thread per request |
+    |---|---|---|
+    | Stack trace | inside of the library | the way through your code |
+    | Debugger, *step over* | jumps into the framework | next line |
+    | Profiler | costs belong to nobody | costs belong to a method |
+    | `try`/`catch`, `finally`, loops | special methods for each | normal Java |
+    | `ThreadLocal` | gets lost on the way | works |
+
+    Why did people write like that at all? Because platform threads were too expensive to let them wait. The callbacks gave the thread back. That's exactly what virtual threads do **by themselves** now.
+
+    So the authors' goal wasn't only more throughput. It was to get it **without** giving up simple code.
+
+    What the asynchronous style still does better:
+
+    - streams of data with *backpressure*, where the receiver sets the speed
+    - combining results in complicated ways, for example *the first two of five*
+
+    For the usual *load, calculate, save*, simple code wins.
+  followUps:
+    - How does a reactive library try to improve its stack traces?
+    - What does an await in other languages do differently?
+  mistakes:
+    - Reducing virtual threads to performance.
+    - Claiming that CompletableFuture is no longer needed for anything.
+  docs: https://openjdk.org/jeps/444#Improving-scalability-with-the-asynchronous-style
+  tags: [virtual-threads, stack-trace, async, debugging]
+
+- id: other-carrier-same-thread
+  level: hard
+  type: output
+  question: After the pause, the virtual thread probably continues on a different carrier. What stays the same? What does this print?
+  code: |
+    import java.util.concurrent.locks.*;
+
+    public class SameThread {
+        static final ThreadLocal<String> USER = new ThreadLocal<>();
+        static final ReentrantLock LOCK = new ReentrantLock();
+
+        public static void main(String[] args) throws InterruptedException {
+            Thread.ofVirtual().name("order-7").start(() -> {
+                Thread before = Thread.currentThread();
+                long id = before.threadId();
+                USER.set("asha");
+                LOCK.lock();
+                try {
+                    Thread.sleep(50);
+                    System.out.println(before == Thread.currentThread());
+                    System.out.println(id == Thread.currentThread().threadId());
+                    System.out.println(USER.get() + " " + LOCK.isHeldByCurrentThread());
+                } catch (InterruptedException e) {
+                    System.out.println("never");
+                } finally {
+                    LOCK.unlock();
+                }
+            }).join();
+            System.out.println(USER.get() + " " + LOCK.isLocked());
+        }
+    }
+  codeLang: java
+  short: >-
+    true, true, asha true, null false. For Java code, the virtual thread is the thread. Its identity, its ThreadLocal values and its locks move with it from carrier to carrier. The carrier is invisible. Only toString shows it, and in a test with 1,000 threads, 910 had a different one after a pause.
+  answer: |
+    ```text
+    true
+    true
+    asha true
+    null false
+    ```
+
+    | Belongs to the virtual thread | Belongs to the carrier |
+    |---|---|
+    | identity, `threadId()`, name | thread number of the operating system |
+    | `ThreadLocal` values | its own `ThreadLocal` values, not visible to you |
+    | locks | – |
+    | interrupt flag | – |
+    | its stack | a separate stack |
+
+    The last line is for `main`, which never set a value.
+
+    When can the change become noticeable?
+
+    - **Native code** that remembers something for each system thread: some graphics or database libraries, `errno`-like values, licence managers. They can see a different thread after a pause.
+    - Settings of the operating system for one thread, such as its processor affinity or priority.
+
+    For normal Java code, there's nothing to consider. In particular, you may hold a lock over a pause. A `synchronized` lock too, only that in Java 21, the thread can't leave the carrier during this time.
+
+    Don't read the carrier from `toString()` to do something with it. The format isn't promised, and in the next moment, the answer is out of date.
+  followUps:
+    - Why does the thread not simply wait for its old carrier?
+    - What does that mean for the caches of the processor?
+  mistakes:
+    - Expecting that ThreadLocal values get lost.
+    - Taking the carrier for the actual thread.
+  docs: https://openjdk.org/jeps/444#Scheduling-virtual-threads
+  tags: [virtual-threads, carrier, threadlocal, identity]
+
+- id: interrupted-while-closing
+  level: hard
+  type: output
+  question: The main thread is interrupted while it waits in close for its tasks. Does it leave the block at once? What does this print?
+  code: |
+    import java.util.concurrent.*;
+
+    public class InterruptedClose {
+        public static void main(String[] args) {
+            Thread owner = Thread.currentThread();
+            var started = new CountDownLatch(1);
+            Thread.ofPlatform().daemon().start(() -> {
+                try {
+                    started.await();
+                    Thread.sleep(200);
+                } catch (InterruptedException e) { }
+                owner.interrupt();
+            });
+
+            try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+                executor.submit(() -> {
+                    started.countDown();
+                    try {
+                        Thread.sleep(60_000);
+                    } catch (InterruptedException e) {
+                        System.out.println("task stops");
+                        Thread.sleep(100);
+                        System.out.println("task has cleaned up");
+                    }
+                    return null;
+                });
+            }
+            System.out.println("closed, interrupted: " + Thread.currentThread().isInterrupted());
+        }
+    }
+  codeLang: java
+  short: >-
+    task stops, task has cleaned up, closed, interrupted true. close passes the interrupt on to all tasks, as shutdownNow does, and still waits until they have really ended. After that, it sets the interrupt flag of the waiting thread again, so that the caller can react. So no task outlives the block.
+  answer: |
+    ```text
+    task stops
+    task has cleaned up
+    closed, interrupted: true
+    ```
+
+    What `close()` does:
+
+    1. `shutdown()`: no new tasks.
+    2. Wait for the end of all tasks.
+    3. If the waiting thread is interrupted: `shutdownNow()`, which interrupts all tasks, and then **go on waiting**.
+    4. Set the interrupt flag again before returning.
+
+    So an interruption goes down the tree: from the request to its tasks, and from them to theirs, if they use the same pattern. That's how you cancel a whole request with a single `interrupt`.
+
+    The condition is that each task **listens**. A task that catches the exception and goes on, or that computes without checking `isInterrupted()`, holds up everybody.
+
+    ```java
+    static long sumUntilStopped(long[] data) throws InterruptedException {
+        long sum = 0;
+        for (int i = 0; i < data.length; i++) {
+            if ((i & 0xFFFF) == 0 && Thread.interrupted()) throw new InterruptedException();
+            sum += data[i];
+        }
+        return sum;
+    }
+    ```
+
+    The flag at the end is important. Without it, the caller wouldn't know why the results are missing.
+  followUps:
+    - What is the difference from a pool that lives as long as the application?
+    - What happens to a socket read when the virtual thread is interrupted?
+  mistakes:
+    - Expecting that close throws an InterruptedException.
+    - Assuming that interrupted tasks have already ended.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ExecutorService.html#close()
+  tags: [virtual-threads, interrupt, executor, cancellation]
+
+- id: fastest-mirror-wins
+  level: hard
+  type: code
+  question: Three servers offer the same file. Ask all three, take the first good answer and cancel the others. What happens if one of them fails quickly?
+  code: |
+    // String text = fastest(List.of(() -> get(a), () -> get(b), () -> get(c)));
+  codeLang: java
+  short: >-
+    invokeAny does exactly that. It returns the first successful result and interrupts the other tasks. A quick error doesn't win, it's only counted. If all fail, an ExecutionException comes. There is a version with a time limit. With virtual threads, asking several at once costs you nothing, but it triples the load of the servers.
+  answer: |
+    ```java
+    static <T> T fastest(List<Callable<T>> sources, Duration limit)
+            throws InterruptedException, ExecutionException, TimeoutException {
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            return executor.invokeAny(sources, limit.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+    ```
+
+    | Case | Result |
+    |---|---|
+    | one answers | its result, the others are interrupted |
+    | one fails, another one answers later | the later result |
+    | all fail | `ExecutionException` with the cause of one of them |
+    | time is over | `TimeoutException` |
+
+    In a test, one source took 500 ms, one took 50 ms, and one failed at once. The result came after 58 ms, and `close` didn't have to wait for the slow one, since it had been interrupted.
+
+    Its brother `invokeAll` waits for **all** and returns a list of futures.
+
+    The same as a scope in Java 27:
+
+    ```java
+    static <T> T fastestInScope(List<Callable<T>> sources)
+            throws InterruptedException, ExecutionException {
+        try (var scope = StructuredTaskScope.open(Joiner.<T>anySuccessfulOrThrow())) {
+            sources.forEach(scope::fork);
+            return scope.join();
+        }
+    }
+    ```
+
+    Use it only for calls that you may **repeat without harm**. Reading is fine. *Pay* on three servers would be expensive.
+
+    And think of the load: three times as many requests for the same benefit. A gentler version asks the second server only if the first is slow.
+  followUps:
+    - How do you make sure that the cancelled download really stops?
+    - What does invokeAny do with tasks that ignore the interrupt?
+  mistakes:
+    - Taking the first finished one, even if it's an error.
+    - Sending requests that change something several times.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ExecutorService.html#invokeAny(java.util.Collection)
+  tags: [virtual-threads, invokeany, cancellation, coding]
+
+- id: error-that-waits
+  level: hard
+  type: debug
+  question: The second call fails immediately. Still, the user waits half a second for the error message. Why, and how would you like it to be?
+  code: |
+    try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+        Future<String> user = executor.submit(() -> loadUser());       // 500 ms
+        Future<Integer> orders = executor.submit(() -> loadOrders());  // fails at once
+        return new Page(user.get(), orders.get());
+    }
+    // IllegalStateException: no orders   after 513 ms
+  codeLang: java
+  short: >-
+    The code asks the futures in turn, so it waits for user first and only then learns of the error. And even if it knew, close would still wait for the running task. The two tasks don't know that they belong together. A StructuredTaskScope cancels the others at the first error and returns at once.
+  answer: |
+    In Java 21, with `--enable-preview`:
+
+    ```java
+    static Page load(Callable<String> user, Callable<Integer> orders)
+            throws InterruptedException, ExecutionException {
+        try (var scope = new StructuredTaskScope.ShutdownOnFailure()) {
+            var u = scope.fork(user);
+            var o = scope.fork(orders);
+            scope.join().throwIfFailed();
+            return new Page(u.get(), o.get());
+        }
+    }
+    record Page(String user, int orders) { }
+    ```
+
+    Now the error comes after less than a millisecond, and `loadUser` is interrupted.
+
+    | | `ExecutorService` | `StructuredTaskScope` |
+    |---|---|---|
+    | One task fails | the others go on | the others are cancelled |
+    | The caller is interrupted | you have to take care of it | is passed on |
+    | Forgetting to wait | possible | `IllegalStateException` |
+    | Shown in the dump | tasks in a list | as a tree under the request |
+
+    Without a preview, you can build it by hand. A failing task cancels the others:
+
+    ```java
+    static <T> List<T> allOrNothing(List<Callable<T>> tasks) throws Exception {
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var done = new ExecutorCompletionService<T>(executor);
+            List<Future<T>> futures = new ArrayList<>();
+            for (Callable<T> t : tasks) futures.add(done.submit(t));
+            try {
+                for (int i = 0; i < tasks.size(); i++) done.take().get();   // in the order in which they finish
+            } catch (ExecutionException e) {
+                executor.shutdownNow();
+                throw e;
+            }
+            List<T> results = new ArrayList<>();
+            for (Future<T> f : futures) results.add(f.get());
+            return results;
+        }
+    }
+    ```
+
+    The `ExecutorCompletionService` returns the futures as they finish. So you notice an error at once.
+  followUps:
+    - Why is it a waste to let loadUser finish?
+    - What does CompletableFuture.allOf do in this case?
+  mistakes:
+    - Swapping the two get calls, which only helps in this one case.
+    - Forgetting that close waits for the running tasks.
+  docs: https://openjdk.org/jeps/453#Unstructured-concurrency-with-ExecutorService
+  tags: [structured-concurrency, fan-out, error-handling, debugging]
+
+- id: one-block-one-family
+  level: hard
+  type: concept
+  question: What does the word structured mean in structured concurrency? Compare it with a method call, and name what it guarantees.
+  code: |
+    try (var scope = StructuredTaskScope.open()) {      // Java 27, preview
+        var a = scope.fork(() -> first());
+        var b = scope.fork(() -> second());
+        scope.join();
+        return combine(a.get(), b.get());
+    }
+  codeLang: java
+  short: >-
+    When a method returns, everything it called has finished. Structured concurrency gives the same promise for subtasks in other threads. They start in a block and have all ended when the block ends. So no thread is left behind, errors go to the parent, and cancelling the parent cancels the children. The threads form a tree, like calls do.
+  answer: |
+    | | Method call | Started thread | Subtask in a scope |
+    |---|---|---|---|
+    | Ends before the caller goes on | yes | nobody knows | **yes** |
+    | An error reaches the caller | yes | no | **yes** |
+    | Stopping the caller stops it | yes | no | **yes** |
+    | Visible in the stack or dump | yes | without relation | **yes, as a tree** |
+
+    The name is an allusion to *structured programming*. Until the sixties, programs jumped back and forth with `goto`. Blocks, loops and methods with one entrance and one exit replaced that. A `new Thread().start()` is a bit like `goto`: control goes somewhere, and nobody knows whether it comes back.
+
+    The five steps are always the same:
+
+    1. `open` a scope, in `try`
+    2. `fork` the subtasks
+    3. `join` once, for all together
+    4. use the results
+    5. `close`, automatically
+
+    The rules are checked while running. Only the thread that opened the scope may fork and join. Whoever calls `get` before `join` gets an `IllegalStateException`.
+
+    When **not**: for work that should go on **after** the request, such as sending an e-mail later. That needs a queue, not a scope.
+
+    The API is a preview for the seventh time in Java 27. The idea is stable, but the names have changed several times.
+  followUps:
+    - What does the default do if one subtask fails?
+    - Which other languages have this concept?
+  mistakes:
+    - Confusing it with a thread pool.
+    - Using it for work that has to survive the request.
+  docs: https://openjdk.org/jeps/533#Structured-concurrency
+  tags: [structured-concurrency, concept, lifecycle]
+
+- id: result-asked-too-early
+  level: hard
+  type: debug
+  question: This was written for Java 21 with preview features. It compiles and always fails. What is missing, and why does the API insist on it?
+  code: |
+    try (var scope = new StructuredTaskScope.ShutdownOnFailure()) {
+        var price = scope.fork(() -> loadPrice());
+        return price.get() * 2;
+    }
+    // java.lang.IllegalStateException: Owner did not join after forking subtasks
+  codeLang: java
+  short: >-
+    scope.join() is missing between fork and get. With a Future, get would wait. The get of a Subtask doesn't wait, it only fetches a result that must already be there. All subtasks are joined together, in one place. This way, there's a single point after which everything has finished and errors have been checked.
+  answer: |
+    ```java
+    static long doubled(Callable<Long> loadPrice) throws InterruptedException, ExecutionException {
+        try (var scope = new StructuredTaskScope.ShutdownOnFailure()) {
+            var price = scope.fork(loadPrice);
+            scope.join().throwIfFailed();
+            return price.get() * 2;
+        }
+    }
+    ```
+
+    | | `Future.get()` | `Subtask.get()` |
+    |---|---|---|
+    | Waits | yes | no |
+    | Throws the error of the task | as an `ExecutionException` | no, `IllegalStateException` if there's no result |
+    | Who may call it | anybody | the owner, after `join` |
+
+    Why no waiting `get`? Because that would bring back the old problem: waiting for the first while the second has already failed.
+
+    The same message comes if you leave the block without `join`, even if you don't need the results. This prevents starting something and forgetting it.
+
+    `throwIfFailed()` is a second trap in Java 21. `join()` only waits. If you forget to check, `get()` fails with a rather unhelpful exception instead of the real one. In the newer API, it can't happen: `join()` itself throws.
+
+    In Java 27, `get()` before `join()` also throws an `IllegalStateException`, only without a text.
+  followUps:
+    - How do you get the exception of a single failed subtask?
+    - May a subtask fork further subtasks in the same scope?
+  mistakes:
+    - Treating a Subtask like a Future.
+    - Calling join and forgetting throwIfFailed.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/StructuredTaskScope.html#join()
+  tags: [structured-concurrency, java-21, subtask, debugging]
+
+- id: scope-after-the-upgrade
+  level: hard
+  type: debug
+  question: The code was written with Java 21 and no longer compiles after the upgrade. What has changed, and what does that teach you about preview features?
+  code: |
+    try (var scope = new StructuredTaskScope.ShutdownOnFailure()) {
+    //                                      ^
+    // error: cannot find symbol
+    //   symbol:   class ShutdownOnFailure
+    //   location: interface StructuredTaskScope
+  codeLang: java
+  short: >-
+    Since Java 25, StructuredTaskScope is an interface that you open with a static method. The subclasses for the two strategies were replaced by joiners, and join throws the error itself. Preview features may change or disappear in every version. So use them for learning and trying out, or hide them behind a small method of your own.
+  answer: |
+    | Java 21 to 24 | Java 27 |
+    |---|---|
+    | `new ShutdownOnFailure()` | `StructuredTaskScope.open()` |
+    | `scope.join().throwIfFailed()` | `scope.join()` |
+    | `new ShutdownOnSuccess<T>()`, `join().result()` | `open(Joiner.<T>anySuccessfulOrThrow())`, `join()` |
+    | `joinUntil(instant)` | `open(joiner, c -> c.withTimeout(duration))` |
+    | extend the class, `handleComplete` | implement `Joiner` |
+
+    There were also changes in between:
+
+    | | Java 25 | Java 26 | Java 27 |
+    |---|---|---|---|
+    | First success | `anySuccessfulResultOrThrow` | `anySuccessfulOrThrow` | the same |
+    | `join` throws | `FailedException` | `FailedException` | `ExecutionException` |
+
+    What *preview* means:
+
+    - complete and tested, but not yet fixed for ever
+    - only with `--enable-preview`, for compiling **and** running
+    - a class compiled with it runs only on **exactly this** version
+
+    If you want to use it anyway, put it in **one** place:
+
+    ```java
+    interface Parallel {
+        <T> List<T> all(List<Callable<T>> tasks) throws InterruptedException, ExecutionException;
+    }
+    ```
+
+    The rest of the program knows only this interface. On an upgrade, you change one class. And you can write an implementation with a normal executor if the preview is too risky for you.
+
+    Virtual threads themselves aren't affected. They've been final since Java 21.
+  followUps:
+    - What is the difference between a preview feature and an incubator module?
+    - Why does the JDK give features to users before they are finished?
+  mistakes:
+    - Publishing a library that needs a preview feature.
+    - Thinking that preview means unstable or full of bugs.
+  docs: https://openjdk.org/jeps/533#History
+  tags: [structured-concurrency, preview, migration, java-27]
+
+- id: lock-advice-out-of-date
+  level: hard
+  type: concept
+  question: A guideline from 2023 says to replace every synchronized with a ReentrantLock because of virtual threads. Your project runs on Java 25. Do you follow it?
+  code: |
+    synchronized (this) {
+        balance += amount;
+    }
+  codeLang: java
+  short: >-
+    No. Since Java 24, a virtual thread can leave its carrier inside synchronized, too, so the reason no longer exists. And this block was never a problem, since it doesn't wait for anything. Choose by the need, synchronized as the simple default, ReentrantLock if you need a time limit, interruption, fairness or several conditions.
+  answer: |
+    Even in Java 21, the rule was *where you **wait** while holding a lock, for a long time and often*. An addition takes nanoseconds.
+
+    | You need | Take |
+    |---|---|
+    | simply only one at a time | `synchronized` |
+    | *give up after 2 seconds* | `ReentrantLock.tryLock(time)` |
+    | waiting that can be interrupted | `lockInterruptibly()` |
+    | several conditions, *full* and *empty* | `Condition` |
+    | many readers, one writer | `ReentrantReadWriteLock` |
+
+    The JEP itself says that migrating is no longer necessary, and also that code already migrated needn't be changed back.
+
+    The advantage of `synchronized` is that it can't be forgotten: the lock is released at the end of the block in any case.
+
+    What remains true on every version: **don't wait for the network while holding a lock.** Pinned or not, all others who want this lock have to wait. Get the data first, and then lock briefly:
+
+    ```java
+    static final class Rates {
+        private Map<String, Double> rates = Map.of();
+
+        void reload(Callable<Map<String, Double>> download) throws Exception {
+            Map<String, Double> fresh = download.call();       // takes long, without a lock
+            synchronized (this) { rates = fresh; }
+        }
+        synchronized double of(String code) { return rates.get(code); }
+    }
+    ```
+
+    And ask for the **date** and the version of every piece of advice about virtual threads. A lot of what's on the internet describes Java 21.
+  followUps:
+    - Which cases of pinning are left in Java 24?
+    - What about a library that must also run on Java 21?
+  mistakes:
+    - Following a rule whose reason no longer applies.
+    - Rewriting short locks that only touch memory.
+  docs: https://openjdk.org/jeps/491#Choosing-between-synchronized-and-java-util-concurrent-locks
+  tags: [virtual-threads, synchronized, reentrantlock, java-24]
+
+- id: rewrite-the-reactive-service
+  level: hard
+  type: scenario
+  question: A service is written with a reactive library. It works, but new colleagues need weeks to understand it. Should you rewrite it with virtual threads?
+  code: |
+    return users.findById(id)
+        .flatMap(u -> orders.findByUser(u.id()).collectList()
+            .map(list -> new Page(u, list)))
+        .timeout(Duration.ofSeconds(2))
+        .onErrorResume(e -> Mono.just(Page.empty()));
+  codeLang: java
+  short: >-
+    Not everything at once. The reactive style gives the thread back while waiting, and that's now possible with simple code. For new services with the usual load, calculate and save, take virtual threads. Leave the existing one as long as it works, and rewrite parts that are changed anyway. For data streams with backpressure, reactive is still the better tool.
+  answer: |
+    The same as simple code:
+
+    ```java
+    interface Users { String find(int id) throws Exception; }
+    interface Orders { List<String> of(String user) throws Exception; }
+    record Page(String user, List<String> orders) { static final Page EMPTY = new Page("", List.of()); }
+
+    static Page page(Users users, Orders orders, int id) {
+        try {
+            String user = users.find(id);
+            return new Page(user, orders.of(user));
+        } catch (Exception e) {
+            return Page.EMPTY;
+        }
+    }
+    ```
+
+    | | Reactive | Virtual threads |
+    |---|---|---|
+    | Many waiting requests | yes | yes |
+    | Loops, `try`, debugger | in its own way | normal Java |
+    | Needs special drivers | yes, everything must be non-blocking | no, normal JDBC is enough |
+    | Streams with *backpressure* | very good | you build it with a `BlockingQueue` |
+    | Combining events over time | many operators | by hand |
+
+    What speaks **against** a rewrite: the service runs, has been tested and measured. A rewrite brings new bugs, and the user sees no difference.
+
+    What speaks **for** it: every change takes three times as long, and only two people dare to make one.
+
+    A middle way:
+
+    1. Write new endpoints simply. Both styles can live in one application.
+    2. When a class has to be changed anyway, convert it.
+    3. Never mix both in **one** method. A blocking call on an event loop thread stops everybody.
+
+    Measure before and after. The throughput should be about the same.
+  followUps:
+    - What is backpressure?
+    - Why must you never block in an event loop?
+  mistakes:
+    - Rewriting everything, because the new thing is there.
+    - Calling blocking code on the threads of the event loop.
+  docs: https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html#GUID-B163BC51-039B-43BD-87ED-27BE384B509D
+  tags: [virtual-threads, reactive, migration, architecture]
+
+- id: switched-on-no-effect
+  level: hard
+  type: scenario
+  question: Virtual threads are switched on, and the load test shows exactly the same throughput as before. Where do you look? Name five possible reasons.
+  code: |
+    before:  820 requests per second,  processor  35 %
+    after:   820 requests per second,  processor  36 %
+  codeLang: text
+  short: >-
+    Threads weren't the limit. The processor is at 36 percent, so the requests are waiting for something scarce, mostly the connection pool or a slow service. It could also be pinning on Java 21, a pool or semaphore left over in the code, a load test with too few users, or one central lock.
+  answer: |
+    | Suspicion | How to check it |
+    |---|---|
+    | connection pool is full | its metrics: active, idle, **waiting** |
+    | service behind it is at its limit | its response times under load |
+    | pinning (Java 21) | Flight Recorder, `jdk.VirtualThreadPinned` |
+    | a fixed pool is still in the way | search for `newFixedThreadPool`, `@Async` with an executor of its own |
+    | one lock for all | thread dump, many in the same method |
+    | the load test itself | increase the number of users |
+
+    The quickest way is a thread dump under load, with `jcmd … Thread.dump_to_file`. Look at what most of them are waiting for. 1,900 of 2,000 in `getConnection` is a clear answer.
+
+    The calculation behind it:
+
+    ```text
+    10 connections ÷ 12 ms per query = 833 queries per second
+    ```
+
+    That fits the 820 surprisingly well. As long as it stays at 10 connections and 12 ms, **no** kind of thread will change anything.
+
+    That isn't a failure. The test has shown where the limit is. Now the next steps are clear: a faster query, a cache, or a moderately larger pool.
+
+    A processor at 100 % would have been another case. Then the program computes, and virtual threads don't help with that either.
+  followUps:
+    - What would you change first, the query or the size of the pool?
+    - Why is the processor at 36 percent and not at 100?
+  mistakes:
+    - Concluding that virtual threads don't work.
+    - Changing several things at once and measuring only at the end.
+  docs: https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html#GUID-8AEDDBE6-F783-4D77-8786-AC5A79F517C0
+  tags: [virtual-threads, performance, bottleneck, load-test]
+
+- id: old-tools-see-nothing
+  level: hard
+  type: output
+  question: A thousand virtual threads are waiting. What do the classic methods for observing threads say about them? What does this print?
+  code: |
+    import java.lang.management.*;
+    import java.util.*;
+    import java.util.concurrent.*;
+
+    public class Invisible {
+        public static void main(String[] args) throws Exception {
+            var ready = new CountDownLatch(1_000);
+            var go = new CountDownLatch(1);
+            List<Thread> threads = new ArrayList<>();
+            for (int i = 0; i < 1_000; i++) {
+                threads.add(Thread.startVirtualThread(() -> {
+                    ready.countDown();
+                    try { go.await(); } catch (InterruptedException e) { }
+                }));
+            }
+            ready.await();
+
+            ThreadMXBean bean = ManagementFactory.getThreadMXBean();
+            System.out.println(Thread.getAllStackTraces().keySet().stream().filter(Thread::isVirtual).count());
+            System.out.println(bean.getThreadCount() < 100);
+            System.out.println(bean.getThreadInfo(threads.get(0).threadId()));
+            System.out.println(Thread.activeCount());
+
+            go.countDown();
+            for (Thread t : threads) t.join();
+        }
+    }
+  codeLang: java
+  short: >-
+    0, true, null, 1. getAllStackTraces, ThreadMXBean and activeCount only know platform threads. That's on purpose, as nobody could use a list of a million threads. For your monitoring, it means that the number of threads no longer says anything about the load. Count running requests yourself.
+  answer: |
+    ```text
+    0
+    true
+    null
+    1
+    ```
+
+    | Method | Virtual threads |
+    |---|---|
+    | `Thread.getAllStackTraces()` | missing |
+    | `ThreadMXBean.getThreadCount()` | only platform threads, 14 in the test |
+    | `ThreadMXBean.getThreadInfo(id)` | `null` |
+    | `ThreadMXBean.findDeadlockedThreads()` | doesn't find a cycle of virtual threads |
+    | `Thread.activeCount()` | only its own group |
+    | `jcmd Thread.dump_to_file` | **included** |
+    | Flight Recorder | **included** |
+    | debugger | **included** |
+
+    What that means for a running system:
+
+    - The chart *active threads* stays at about 40, whether 5 or 5,000 requests are running. An alarm at *more than 180 threads* will never go off again.
+    - Replace it with numbers that mean something: requests in progress, free permits of the semaphore, waiting requests at the connection pool.
+
+    ```java
+    static final class InProgress {
+        private final LongAdder started = new LongAdder(), finished = new LongAdder();
+
+        <T> T track(Callable<T> request) throws Exception {
+            started.increment();
+            try { return request.call(); } finally { finished.increment(); }
+        }
+        long now() { return started.sum() - finished.sum(); }
+    }
+    ```
+
+    You can still ask each thread that you have in your hand: `getState()` and `getStackTrace()` work.
+  followUps:
+    - How would you find a deadlock between two virtual threads?
+    - Which number would you set an alarm on?
+  mistakes:
+    - Leaving the old alarms and believing that all is well.
+    - Trying to list all threads in the program.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Thread.html#getAllStackTraces()
+  tags: [virtual-threads, monitoring, threadmxbean, diagnostics]
+
+# ---------- Advanced ----------
+
+- id: standstill-without-a-cycle
+  level: advanced
+  type: debug
+  question: On Java 21, this program stops for ever, although the lock is free at the end and nobody holds two locks in the wrong order. On Java 27, it runs. Explain it.
+  code: |
+    ReentrantLock lock = new ReentrantLock();
+    lock.lock();                                         // main holds it
+    Thread first = Thread.startVirtualThread(() -> {
+        lock.lock();                                     // waits, frees its carrier
+        System.out.println("first got it");
+        lock.unlock();
+    });
+    Thread.sleep(50);
+    for (int i = 0; i < processors; i++)
+        Thread.startVirtualThread(() -> {
+            synchronized (new Object()) {
+                lock.lock();                             // waits, pinned
+                lock.unlock();
+            }
+        });
+    Thread.sleep(100);
+    lock.unlock();
+    first.join();                                        // Java 21: never returns
+  codeLang: java
+  short: >-
+    The lock is passed to first, which was waiting first. But first has no carrier, and it can't get one, because all are occupied by pinned threads. These wait for the lock that first should take and release. So the missing resource is a carrier. Since Java 24, a thread waiting in synchronized frees its carrier, and the problem is gone.
+  answer: |
+    ```text
+    first          needs a carrier      all taken by the pinned threads
+    pinned threads need the lock        it's reserved for first, the next in the queue
+    ```
+
+    There **is** a cycle. Only one of the two things isn't a lock but a carrier. That's why no tool finds a deadlock.
+
+    Measured: `first finished: false` after 3 seconds on Java 21, `true` on Java 27.
+
+    It takes three ingredients:
+
+    1. a lock from `java.util.concurrent`, or something else that frees the carrier
+    2. at least as many **pinned** threads as carriers, waiting for the same thing
+    3. a waiting thread that was in the queue before them
+
+    With few processors, for example in a container with one or two, this happens much sooner.
+
+    How do you recognize it? The processor is idle. `Thread.dump_to_file` shows many virtual threads in `LockSupport.park` under a `synchronized` method. Nobody holds the lock.
+
+    **What to do:**
+
+    - Java 24 or later.
+    - On 21: no waiting inside `synchronized`. Libraries for logging and connections were affected by this, so update them.
+    - `-Djdk.virtualThreadScheduler.parallelism=64` as an emergency measure. It only makes it rarer.
+
+    That's why *pinning is only slow, never wrong* isn't quite true. If waiting and locks come together, slow can turn into never.
+  followUps:
+    - Why does the lock not go to one of the pinned threads?
+    - Would a deadlock detector of the JVM report anything here?
+  mistakes:
+    - Searching for a wrong lock order.
+    - Taking a higher parallelism for a real solution.
+  docs: https://openjdk.org/jeps/491#Overcoming-pinning
+  tags: [virtual-threads, pinning, deadlock, debugging]
+
+- id: slow-function-in-the-map
+  level: advanced
+  type: debug
+  question: Eighty different keys, eighty virtual threads, nobody shares a key. On Java 21, loading takes 1.4 seconds instead of 0.1. The map uses no synchronized in your code. What is the reason, and how do you write the cache?
+  code: |
+    ConcurrentMap<String, Rate> cache = new ConcurrentHashMap<>();
+
+    Rate get(String currency) {
+        return cache.computeIfAbsent(currency, c -> download(c));   // 100 ms
+    }
+  codeLang: java
+  short: >-
+    computeIfAbsent runs the function while holding a lock on the bucket, and inside, that's a synchronized block. So the thread is pinned for the whole download, and other keys in the same bucket have to wait as well. Store a future in the map instead. It's created in an instant, and the download runs outside the map.
+  answer: |
+    ```java
+    static final class Cache<K, V> {
+        private final ConcurrentMap<K, FutureTask<V>> tasks = new ConcurrentHashMap<>();
+        private final Function<K, V> loader;
+        Cache(Function<K, V> loader) { this.loader = loader; }
+
+        V get(K key) throws InterruptedException {
+            FutureTask<V> task = tasks.get(key);
+            if (task == null) {
+                FutureTask<V> mine = new FutureTask<>(() -> loader.apply(key));
+                task = tasks.putIfAbsent(key, mine);
+                if (task == null) {
+                    task = mine;
+                    mine.run();                    // loads here, outside the map
+                }
+            }
+            try {
+                return task.get();
+            } catch (ExecutionException e) {
+                tasks.remove(key, task);           // try again next time
+                throw new IllegalStateException("could not load " + key, e.getCause());
+            }
+        }
+    }
+    ```
+
+    Each key is still loaded only **once**. The first thread loads, and the others wait at `task.get()`, which frees the carrier.
+
+    Measured with 80 keys:
+
+    | | Java 21 | Java 27 |
+    |---|---|---|
+    | `computeIfAbsent` with 100 ms | 1,354 ms | 626 ms |
+    | without the map | 101 ms | 106 ms |
+
+    So on Java 27, it's better but not good. There's no pinning any more, but keys in the **same bucket** still wait for each other, and a growing table does, too.
+
+    The Javadoc says it as well: the function should be short and simple, because other threads may be blocked in the meantime.
+
+    Libraries such as Caffeine have solved this. For a real cache with a maximum size and an expiry time, take one of them.
+  followUps:
+    - What happens if the function calls computeIfAbsent on the same map again?
+    - Why does the error case remove the entry only if it is still the same task?
+  mistakes:
+    - Assuming that ConcurrentHashMap never blocks.
+    - Storing a failed attempt for ever.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ConcurrentHashMap.html#computeIfAbsent(K,java.util.function.Function)
+  tags: [virtual-threads, concurrenthashmap, pinning, cache]
+
+- id: pause-in-the-middle
+  level: advanced
+  type: internals
+  question: Virtual threads are based on continuations. What is that? The JDK has one, but only for itself. Explain what this experiment prints.
+  code: |
+    // javac and java with --add-exports java.base/jdk.internal.vm=ALL-UNNAMED
+    var scope = new ContinuationScope("demo");
+    var c = new Continuation(scope, () -> {
+        for (int i = 1; i <= 2; i++) {
+            System.out.println("step " + i);
+            Continuation.yield(scope);
+        }
+    });
+    while (!c.isDone()) {
+        c.run();
+        System.out.println("back, done: " + c.isDone());
+    }
+  codeLang: java
+  short: >-
+    step 1, back, done false, step 2, back, done false, back, done true. A continuation is a piece of code that can stop in the middle and be continued later at the same place. yield stores its stack on the heap and returns from run. A virtual thread is a continuation plus a scheduler that decides when and where to run it again.
+  answer: |
+    ```text
+    step 1
+    back, done: false
+    step 2
+    back, done: false
+    back, done: true
+    ```
+
+    A normal method runs through once it's been called. This one goes out in the middle of its loop, and `i` keeps its value.
+
+    ```text
+    virtual thread = continuation + scheduler
+    ```
+
+    A virtual thread, in simplified form:
+
+    ```java
+    static final class MiniVirtualThread {
+        static final Executor CARRIERS = Executors.newFixedThreadPool(2, r -> {
+            Thread t = new Thread(r); t.setDaemon(true); return t;
+        });
+        private static final ScheduledExecutorService TIMER = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r); t.setDaemon(true); return t;
+        });
+        private static final ContinuationScope SCOPE = new ContinuationScope("mini");
+        private static final ThreadLocal<MiniVirtualThread> CURRENT = new ThreadLocal<>();
+        private final Continuation body;
+        private final CountDownLatch end = new CountDownLatch(1);
+        private long pause;
+
+        MiniVirtualThread(Runnable task) { body = new Continuation(SCOPE, task); CARRIERS.execute(this::mount); }
+
+        private void mount() {
+            pause = 0;
+            CURRENT.set(this);
+            body.run();                                          // until it pauses or ends
+            CURRENT.remove();
+            if (body.isDone()) end.countDown();
+            else TIMER.schedule(() -> CARRIERS.execute(this::mount), pause, TimeUnit.MILLISECONDS);
+        }
+        static void sleep(long ms) {
+            CURRENT.get().pause = ms;
+            Continuation.yield(SCOPE);                           // unmount
+        }
+        void join() throws InterruptedException { end.await(); }
+    }
+    ```
+
+    With two carriers, 100 of these mini threads can sleep for 100 ms at the same time.
+
+    In `Thread.sleep`, the JDK does the same: remember when to wake up, `yield`, and the carrier is free. For sockets, the operating system reports instead of the timer.
+
+    If there's a native method on the stack, `yield` can't store it. Native code uses addresses in the real stack, and these mustn't change. That's **pinning**.
+
+    `jdk.internal.vm` is internal. It can change at any time, so never use it in real programs.
+
+    Kotlin's coroutines and generators in Python and JavaScript are related. There, however, the **compiler** splits the function, and you have to mark it with `suspend`, `yield` or `await`. In Java, every method can pause.
+  followUps:
+    - Why does Java need no async and await keywords?
+    - What is copied to the heap when yielding?
+  mistakes:
+    - Using the internal class in an application.
+    - Equating a continuation with a thread.
+  docs: https://openjdk.org/jeps/425
+  tags: [virtual-threads, continuation, internals]
+
+- id: ten-gigabytes-of-waiting
+  level: advanced
+  type: scenario
+  question: Virtual threads need only about a kilobyte, it says everywhere. Your service with 10,000 of them runs out of memory at 4 GB. How does that fit together, and how do you repair this code?
+  code: |
+    void handle(Request r) throws Exception {
+        byte[] buffer = new byte[512 * 1024];
+        Document doc = parse(r, buffer);         // 60 KB
+        Price price = priceService.load(doc.id());   // waits up to 5 seconds
+        save(doc.title(), price);
+    }
+  codeLang: java
+  short: >-
+    The thread itself is small, but everything its local variables point to stays in memory while it waits. Here, that's over 500 KB for each request, so more than 5 GB for 10,000. Before, 200 threads limited this to 100 MB. Release large objects before waiting, keep only what you need, and limit the number of requests.
+  answer: |
+    Measured on Java 21, for a waiting virtual thread including the thread object:
+
+    | | Bytes for each thread |
+    |---|---|
+    | only waits | about 1,200 to 1,800 |
+    | with a buffer of 8 KB in a local variable | about 9,200 |
+
+    So the **data** count, and not the thread:
+
+    ```text
+      200 threads × 570 KB =  114 MB
+    10,000 threads × 570 KB =  5.7 GB
+    ```
+
+    The repair: split it so that the large objects are gone before the waiting.
+
+    ```java
+    record Request(int id) { }
+    record Doc(int id, String title, byte[] content) { }
+    record Key(int id, String title) { }
+
+    static Key read(Function<byte[], Doc> parse) {
+        Doc doc = parse.apply(new byte[512 * 1024]);
+        return new Key(doc.id(), doc.title());            // buffer and content can go
+    }
+    static String handle(Function<byte[], Doc> parse, IntFunction<String> prices) {
+        Key key = read(parse);
+        return key.title() + " " + prices.apply(key.id());   // waits with a few bytes
+    }
+    ```
+
+    Is `buffer = null` enough? The JIT often recognizes by itself that a variable is no longer used. But you can't rely on it, and in the interpreter, it doesn't apply. A method of its own is clear and needs no comment.
+
+    Three more things:
+
+    - **A limit** at the entrance: memory ÷ data per request gives you the highest sensible number.
+    - Collect large bodies in a **file** or process them as a stream, not as a `byte[]`.
+    - Take the heap dump **under load**. Afterwards, everything has been cleaned up.
+
+    The deeper your stack and the larger your request objects, the less the *one kilobyte* applies.
+  followUps:
+    - Where is the stack of a waiting virtual thread stored?
+    - How do you calculate a good limit for the number of requests?
+  mistakes:
+    - Multiplying only the size of the thread.
+    - Simply doubling the heap.
+  docs: https://openjdk.org/jeps/444#Memory-use-and-interaction-with-garbage-collection
+  tags: [virtual-threads, memory, heap, estimation]
+
+- id: a-gate-per-host
+  level: advanced
+  type: code
+  question: A crawler visits 100,000 pages on 3,000 hosts. Never more than two requests at the same time to one host, and never more than 500 in total. Write it. In which order do you take the two permits?
+  code: |
+    // Map<String, String> pages = crawl(urls, fetch, 2, 500);
+  codeLang: java
+  short: >-
+    One Semaphore for each host in a ConcurrentHashMap, plus one for all. Take the permit of the host first and the common one afterwards. In the other order, 500 threads could hold the common permits while they all wait for one slow host, and nobody else gets on. Each page has its own virtual thread.
+  answer: |
+    ```java
+    interface Fetch { String get(URI uri) throws Exception; }
+
+    static Map<URI, String> crawl(List<URI> uris, Fetch fetch, int perHost, int total) {
+        Map<String, Semaphore> hosts = new ConcurrentHashMap<>();
+        Semaphore all = new Semaphore(total);
+        Map<URI, String> pages = new ConcurrentHashMap<>();
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (URI uri : uris) {
+                executor.submit(() -> {
+                    Semaphore host = hosts.computeIfAbsent(uri.getHost(), h -> new Semaphore(perHost));
+                    host.acquire();
+                    try {
+                        all.acquire();
+                        try {
+                            pages.put(uri, fetch.get(uri));
+                        } finally {
+                            all.release();
+                        }
+                    } finally {
+                        host.release();
+                    }
+                    return null;
+                });
+            }
+        }
+        return pages;
+    }
+    ```
+
+    **Why the host first?** Hold the scarce thing that everybody needs only when you can really start. If 500 threads held a common permit and waited for `slow.example`, the other 2,999 hosts would be blocked.
+
+    `computeIfAbsent` is fine here, as the function only creates an object and doesn't wait.
+
+    What else is worth mentioning:
+
+    - 100,000 waiting virtual threads need 100 to 200 MB. That's acceptable. For 10 million pages, you'd need a queue, from which a limited number of threads take.
+    - Errors: `fetch` can throw. In this version, the page is simply missing. In reality, note the reason.
+    - A **time limit** for each request, otherwise a dead host blocks its two places for ever.
+    - Being polite: a pause between requests and following `robots.txt`.
+
+    This is called a *bulkhead*, after the walls in a ship. A leak floods only one chamber.
+  followUps:
+    - How do you add a pause of one second between two requests to the same host?
+    - How would you continue the crawl after a restart?
+  mistakes:
+    - Taking the common permit first.
+    - Creating a thread pool for each host.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/Semaphore.html
+  tags: [virtual-threads, semaphore, bulkhead, coding]
+
+- id: protection-that-was-an-accident
+  level: advanced
+  type: scenario
+  question: Before the switch, the server became slow under overload, but it survived. Now it accepts everything and dies. Which protection was lost, and how do you bring it back deliberately?
+  code: |
+    normal:     300 requests per second, 0.2 s each  →     60 in progress
+    overload:  3000 requests per second, 0.2 s each  →    600 in progress
+    the database slows down to 2 s each              →  6,000 in progress, and rising
+  codeLang: text
+  short: >-
+    The pool with 200 threads was also a limit. Request 201 waited outside and used almost no memory. Without it, more and more requests are in progress, everything gets slower, and so even more accumulate. Bring the limit back with a Semaphore at the entrance, reject the rest quickly with 503, and give every call a time limit.
+  answer: |
+    The vicious circle: more in progress → database slower → each request takes longer → more in progress. It doesn't stop by itself. The clients that run into a timeout also try again and double the load.
+
+    The limit, this time on purpose:
+
+    ```java
+    static final class Entrance {
+        private final Semaphore places;
+        private final LongAdder rejected = new LongAdder();
+        Entrance(int max) { places = new Semaphore(max); }
+
+        int handle(Callable<Integer> request) throws Exception {
+            if (!places.tryAcquire()) {
+                rejected.increment();
+                return 503;                      // with a Retry-After header
+            }
+            try {
+                return request.call();
+            } finally {
+                places.release();
+            }
+        }
+        long rejected() { return rejected.sum(); }
+    }
+    ```
+
+    How large? With Little's law: 1,000 requests per second × 0.2 s = 200 in progress. With some reserve, 400. Then confirm it with a load test.
+
+    | Measure | Against |
+    |---|---|
+    | limit at the entrance | too much at once |
+    | **time limit** for every call to the outside | requests that hang for ever |
+    | circuit breaker | a service that has failed is asked again and again |
+    | separate limits for important and unimportant paths | the report blocks the payment |
+
+    What does the user get out of it? 400 people get a fast answer, and some get *try again in a moment*. Without the limit, **all** get an error after 30 seconds.
+
+    The general lesson: when you remove an old mechanism, ask what it did **besides**. The size of a thread pool was, in many systems, the only overload protection, and nobody had written that down.
+  followUps:
+    - How do you decide which requests to reject?
+    - Why should clients wait longer and longer between attempts?
+  mistakes:
+    - Setting up a queue without a limit in front of it.
+    - Rejecting only when the memory is already full.
+  docs: https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html#GUID-E695A4C5-D335-4FA4-B886-FEB88C73F23E
+  tags: [virtual-threads, overload, backpressure, system-design]
+
+- id: compute-somewhere-else
+  level: advanced
+  type: code
+  question: Each request loads an image (waits), makes it smaller (computes for 300 ms) and stores it (waits). With virtual threads, other requests suddenly get hiccups. Separate the two kinds of work.
+  code: |
+    byte[] image = storage.load(id);          // waits
+    byte[] small = shrink(image);             // computes
+    storage.save(id, small);                  // waits
+  codeLang: java
+  short: >-
+    The calculation keeps its carrier for 300 ms, and with eight of them, all carriers are occupied. Hand it to a fixed pool with one platform thread for each processor, and wait for the result with get. The virtual thread gives its carrier free while waiting. The code still reads from top to bottom.
+  answer: |
+    ```java
+    static final class Shrinker implements AutoCloseable {
+        private final ExecutorService cpu =
+            Executors.newFixedThreadPool(Runtime.getRuntime().availableProcessors());
+        private final UnaryOperator<byte[]> shrink;
+        Shrinker(UnaryOperator<byte[]> shrink) { this.shrink = shrink; }
+
+        byte[] shrink(byte[] image) throws InterruptedException {
+            Future<byte[]> f = cpu.submit(() -> shrink.apply(image));
+            try {
+                return f.get();                    // frees the carrier
+            } catch (ExecutionException e) {
+                throw new IllegalStateException("cannot shrink", e.getCause());
+            } catch (InterruptedException e) {
+                f.cancel(true);
+                throw e;
+            }
+        }
+        @Override public void close() { cpu.close(); }
+    }
+    ```
+
+    | Work | Where | How many |
+    |---|---|---|
+    | waits | virtual threads | as many as there are requests |
+    | computes for a long time | fixed pool, platform threads | as many as processors |
+
+    What have you gained? Not more throughput for the images. 8 processors shrink about 27 per second at 300 ms each, no matter how. But the **other** requests no longer have to wait for a carrier. The operating system divides the processors fairly between the pool and the carriers.
+
+    When isn't it worth it? For a few milliseconds, such as reading a normal JSON. Then the way there and back costs more than it brings. A limit of roughly 10 to 50 ms is a sensible start. Measure the response times of the other requests under load.
+
+    The queue in front of the fixed pool has no limit. In a real system, you'd restrict it, otherwise the images collect in memory.
+  followUps:
+    - What would a parallel stream do inside a virtual thread?
+    - Would it be better to move this work to a separate service?
+  mistakes:
+    - Calling Thread.yield in the calculation instead of separating it.
+    - Creating the pool anew for each request.
+  docs: https://openjdk.org/jeps/444#Scheduling-virtual-threads
+  tags: [virtual-threads, cpu-bound, thread-pool, coding]
+
+- id: take-what-has-succeeded
+  level: advanced
+  type: code
+  question: A comparison portal asks ten shops for a price. Failures don't matter, and after 800 ms, you show what is there. The ready-made strategies don't fit. Write it as a structured scope for Java 27, and in a version without preview.
+  code: |
+    // List<Offer> offers = offers(shops, Duration.ofMillis(800));
+  codeLang: java
+  short: >-
+    Neither all or nothing nor the first one fits, so write a Joiner of your own. onComplete collects the successful results and returns false, so that nobody is cancelled. result and timeout both return the list. Without preview, invokeAll with a time limit does the same. Unfinished tasks are cancelled there, and you skip those that failed.
+  answer: |
+    Java 27, preview:
+
+    ```java
+    static final class Collecting<T> implements Joiner<T, List<T>, RuntimeException> {
+        private final Queue<T> good = new ConcurrentLinkedQueue<>();
+
+        @Override public boolean onComplete(Subtask<T> s) {
+            if (s.state() == Subtask.State.SUCCESS) good.add(s.get());
+            return false;                          // go on with the others
+        }
+        @Override public List<T> result()  { return List.copyOf(good); }
+        @Override public List<T> timeout() { return List.copyOf(good); }
+    }
+
+    static <T> List<T> offers(List<Callable<T>> shops, Duration limit) throws InterruptedException {
+        try (var scope = StructuredTaskScope.open(new Collecting<T>(), c -> c.withTimeout(limit))) {
+            shops.forEach(scope::fork);
+            return scope.join();
+        }
+    }
+    ```
+
+    Java 21, without preview:
+
+    ```java
+    static <T> List<T> offers(List<Callable<T>> shops, Duration limit) throws InterruptedException {
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            List<T> good = new ArrayList<>();
+            for (Future<T> f : executor.invokeAll(shops, limit.toMillis(), TimeUnit.MILLISECONDS)) {
+                if (f.state() == Future.State.SUCCESS) good.add(f.resultNow());
+            }
+            return good;
+        }
+    }
+    ```
+
+    `Future.state()` and `resultNow()` exist since Java 19. Before, you had to deal with three kinds of exceptions.
+
+    The queue in the joiner must be thread-safe, because `onComplete` is called by the subtasks in **their** threads.
+
+    | | order of the results |
+    |---|---|
+    | joiner | in which they arrived |
+    | `invokeAll` | that of the shops |
+
+    Two points about the behaviour:
+
+    - After the time limit, unfinished calls are **interrupted**, and the scope waits for their end. A client that ignores the interrupt makes the page slow again. With `invokeAll` on JDK 21, it goes on in the background instead. So give the HTTP call its own time limit, too.
+    - An empty list is ambiguous: no offers, or all failed? Count the errors and log them.
+  followUps:
+    - How would you end early as soon as five offers are there?
+    - Why must a joiner never be used for two scopes?
+  mistakes:
+    - Collecting in an ArrayList from several threads.
+    - Letting one failed shop spoil the whole page.
+  docs: https://openjdk.org/jeps/533#Custom-Joiners
+  tags: [structured-concurrency, joiner, timeout, coding]
+
+- id: time-budget-for-a-request
+  level: advanced
+  type: code
+  question: A request may take two seconds in total, including all its calls. A fixed limit of two seconds for each call would be wrong. How do you pass on the remaining time?
+  code: |
+    // load user      up to 2.0 s left
+    // load orders    what is left now
+    // load prices    and now
+  codeLang: java
+  short: >-
+    Work with a point in time and not with a duration. Calculate the deadline once at the start, and give each step only what is left until then. With a scope, one limit applies to everything inside, joinUntil in Java 21 and withTimeout in newer versions. When the time is up, all subtasks are interrupted.
+  answer: |
+    ```java
+    static final class Deadline {
+        private final long end;
+        private Deadline(long end) { this.end = end; }
+        static Deadline in(Duration d) { return new Deadline(System.nanoTime() + d.toNanos()); }
+
+        Duration left() throws TimeoutException {
+            long nanos = end - System.nanoTime();
+            if (nanos <= 0) throw new TimeoutException("time is up");
+            return Duration.ofNanos(nanos);
+        }
+        <T> T run(ExecutorService executor, Callable<T> step) throws Exception {
+            Future<T> f = executor.submit(step);
+            try {
+                return f.get(left().toNanos(), TimeUnit.NANOSECONDS);
+            } finally {
+                f.cancel(true);                  // does nothing if it has finished
+            }
+        }
+    }
+    ```
+
+    Three calls with 2 seconds **each** can take 6 seconds, when the user has long gone.
+
+    Take `System.nanoTime()` and not `currentTimeMillis()`. The clock of the computer can be set, and then the deadline jumps.
+
+    As a scope in Java 21 (preview), the limit applies to all together:
+
+    ```java
+    static <T> List<T> allBefore(List<Callable<T>> steps, Instant deadline) throws Exception {
+        try (var scope = new StructuredTaskScope.ShutdownOnFailure()) {
+            var tasks = steps.stream().map(scope::fork).toList();
+            scope.joinUntil(deadline).throwIfFailed();
+            return tasks.stream().map(StructuredTaskScope.Subtask::get).toList();
+        }
+    }
+    ```
+
+    When the time is over, `joinUntil` throws a `TimeoutException`, and all subtasks are interrupted. In Java 27, you write `open(joiner, c -> c.withTimeout(…))` instead.
+
+    **Over the network**, it goes on in the same way. Send the remaining time in a header, as gRPC does with its *deadline*. Then the service behind yours needn't calculate something that nobody is waiting for.
+
+    Also leave a reserve for your own answer. With 20 ms left, starting a query of 300 ms is a waste. Better give up at once.
+  followUps:
+    - Why is a scoped value a good place for the deadline?
+    - What happens to a database query when the thread is interrupted?
+  mistakes:
+    - Giving each call the full time.
+    - Throwing the exception and letting the task run on.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/StructuredTaskScope.html#joinUntil(java.time.Instant)
+  tags: [timeouts, structured-concurrency, deadline, coding]
+
+- id: scope-that-does-not-close
+  level: advanced
+  type: debug
+  question: On Java 27, the time limit of 100 ms is reached, but the method returns only after a second. The time limit seems to be ignored. Who is to blame?
+  code: |
+    static <T> T withLimit(Callable<T> task, long ms) throws Exception {
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            Future<T> f = executor.submit(task);
+            try {
+                return f.get(ms, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException e) {
+                f.cancel(true);
+                throw e;
+            }
+        }
+    }
+    // the task tries again after every exception
+  codeLang: java
+  short: >-
+    get gave up in time, and cancel interrupted the task. But the task catches the InterruptedException together with all others and goes on. close waits for its real end, and rightly so. Cancelling in Java is only a request. The task has to stop at an interrupt, and every loop that retries needs an extra case for it.
+  answer: |
+    The task that doesn't hear:
+
+    ```java
+    static String stubborn(Callable<String> call, int attempts) throws Exception {
+        for (int i = 1; ; i++) {
+            try {
+                return call.call();
+            } catch (Exception e) {               // also catches InterruptedException
+                if (i == attempts) throw e;
+            }
+        }
+    }
+    ```
+
+    The repair is one more `catch`, **before** the general one:
+
+    ```java
+    static String polite(Callable<String> call, int attempts) throws Exception {
+        for (int i = 1; ; i++) {
+            try {
+                return call.call();
+            } catch (InterruptedException e) {
+                throw e;                          // someone wants us to stop
+            } catch (Exception e) {
+                if (i == attempts) throw e;
+            }
+        }
+    }
+    ```
+
+    Why doesn't `close` simply go on? Then a task would run in the background that still uses connections, writes something or holds a lock. *After the block, nothing is running any more* is worth more than a quick return. `StructuredTaskScope` behaves in the same way.
+
+    **Java 21 behaves differently here.** The same code was run on both:
+
+    | | Method returns after | The task |
+    |---|---|---|
+    | JDK 27 | 1,115 ms | has ended |
+    | JDK 21 | 106 ms | goes on **unnoticed** |
+
+    In JDK 21, the executor counts a task as finished as soon as its future is cancelled. So the mistake is hidden, and the upgrade seems to make the method slow. In truth, it only shows what was wrong before.
+
+    What reacts to an interrupt, and what doesn't?
+
+    | | Reacts |
+    |---|---|
+    | `sleep`, `take`, `acquire`, `Future.get`, `HttpClient.send` | yes |
+    | reading from a socket in a **virtual** thread | yes, the socket is closed |
+    | reading from a socket in a platform thread | no |
+    | a calculation without a check | no |
+    | waiting for `synchronized` | no |
+    | JDBC | depends on the driver |
+
+    For the last rows, you need a time limit in the call itself: `setQueryTimeout`, `setSoTimeout`.
+
+    To find the culprit: a thread dump while the method hangs shows the method in which the task is still working.
+  followUps:
+    - What if the task is in a library that you can't change?
+    - Why is it wrong to catch the exception and only log it?
+  mistakes:
+    - Leaving out the try block so that the method returns faster.
+    - Catching Exception without thinking of InterruptedException.
+  docs: https://openjdk.org/jeps/533#Cancellation
+  tags: [cancellation, interrupt, structured-concurrency, debugging]
+
+- id: family-tree-in-the-dump
+  level: advanced
+  type: internals
+  question: The JSON thread dump groups threads into containers. This is a shortened one. What is running here, and what do you see that a normal dump doesn't show?
+  code: |
+    { "container": "request", "parent": "<root>",  "owner": "1",
+      "threads": [ "part-1", "part-2" ] },
+    { "container": "prices",  "parent": "request", "owner": "21",
+      "threads": [ "shop-1", "shop-2" ] }
+  codeLang: json
+  short: >-
+    The main thread has opened a scope called request with two subtasks. One of them, thread 21, has opened a second scope called prices with two further subtasks. The dump shows this as a tree, so you know for whom shop-1 is working. A normal dump would list five threads without any relation.
+  answer: |
+    ```text
+    main (1)
+    └─ request
+       ├─ part-1 (21)
+       │  └─ prices
+       │     ├─ shop-1
+       │     └─ shop-2
+       └─ part-2
+    ```
+
+    | Field | Meaning |
+    |---|---|
+    | `container` | the scope or executor |
+    | `parent` | the container in which the owner runs |
+    | `owner` | number of the thread that opened it and waits |
+    | `threads` | who is running in it, with a stack |
+
+    The dump was created on Java 21 by a program with two nested scopes. In Java 21, you give the name in the constructor: `new StructuredTaskScope<>("request", factory)`. In newer versions, it's `open(joiner, c -> c.withName("request"))`.
+
+    Executors appear as containers too, but without an owner. An executor can be used from anywhere, so the JVM doesn't know for whom a task is running.
+
+    That's the practical use of *structured*: the relationship isn't only in the code, but also in the running program. With 3,000 requests, you can ask: *which requests are waiting for the slow shop?* Go up from `shop-…` to the request.
+
+    To evaluate it, a few lines of a script are enough:
+
+    ```bash
+    jcmd <pid> Thread.dump_to_file -format=json dump.json
+    python3 -c "
+    import json
+    for c in json.load(open('dump.json'))['threadDump']['threadContainers']:
+        print(c['parent'], '->', c['container'], len(c['threads']))"
+    ```
+
+    **Name your scopes and threads.** Without names, you only see class names with numbers.
+  followUps:
+    - Why does an executor have no owner in the dump?
+    - How does the JVM know the parent of a scope?
+  mistakes:
+    - Reading the JSON by eye with thousands of threads.
+    - Leaving scopes and threads without a name.
+  docs: https://openjdk.org/jeps/453#Observability
+  tags: [structured-concurrency, thread-dump, observability]
+
+- id: rest-of-the-pinning
+  level: advanced
+  type: internals
+  question: You use Java 27, and the Flight Recorder still reports a pinned thread. In which cases does it still happen, and is this one a problem?
+  code: |
+    jdk.VirtualThreadPinned {
+      duration = 204 ms
+      blockingOperation = "LockSupport.park"
+      pinnedReason = "VM call to com.shop.Config.<clinit> on stack"
+      carrierThread = "ForkJoinPool-1-worker-1" (javaThreadId = 35)
+    }
+  codeLang: text
+  short: >-
+    The static initializer of Config waits for 204 ms, probably because it loads something. During static initialization, there is a native frame on the stack, so the thread can't leave its carrier. It happens once for each class and is mostly harmless. The other case is native code that calls back into Java and waits there.
+  answer: |
+    JEP 491 removed pinning by `synchronized`. What's left:
+
+    | Case | Why | How often |
+    |---|---|---|
+    | native method or foreign function calls Java, and that waits | native frame on the stack | rare, special libraries |
+    | waiting in a **static initializer** | the JVM itself calls `<clinit>` | once per class |
+    | waiting while a class is loaded | also a native frame | once per class |
+    | waiting until **another** thread has initialized a class | waits inside the JVM | once per class |
+
+    The last one can hurt when starting. If 1,000 requests arrive at once and all need `Config`, which loads for 2 seconds, up to as many carriers are occupied as there are.
+
+    I tried it with one carrier: three classes whose initializers each waited for 200 ms took 613 ms and not 200, on Java 21 as well as on 27.
+
+    The repair is good style anyway. No network and no files in `static { … }`:
+
+    ```java
+    static final class Config {
+        private static volatile Map<String, String> values;
+
+        static void load(Supplier<Map<String, String>> source) {     // called once at startup
+            values = Map.copyOf(source.get());
+        }
+        static String get(String key) { return values.get(key); }
+    }
+    ```
+
+    Then an error at startup also appears as a normal exception, and not as an `ExceptionInInitializerError` and later `NoClassDefFoundError`.
+
+    So is this a problem? Look at two numbers: how **often** and how **long**. Once at startup is irrelevant. For each request would be bad.
+  followUps:
+    - Why can the JVM not move a native frame to the heap?
+    - What does a pinned thread mean for the holder idiom with a slow constructor?
+  mistakes:
+    - Thinking that there is no pinning at all since Java 24.
+    - Loading data from the network in a static block.
+  docs: https://openjdk.org/jeps/491#Future-Work
+  tags: [virtual-threads, pinning, class-initialization, jfr]
+
+- id: second-try-after-a-while
+  level: advanced
+  type: code
+  question: A service answers in 20 ms, but one in a hundred requests takes two seconds. Send a second request if the first hasn't answered after 50 ms, and take whichever is first. Why does that cost so little, and when is it dangerous?
+  code: |
+    // String s = hedged(() -> call(), Duration.ofMillis(50));
+  codeLang: java
+  short: >-
+    Start the first one, wait 50 ms, then start the second and take the first success. Because only a few requests are slower than 50 ms, the load increases by just a few percent, while the rare long waits almost disappear. It's only allowed for requests that may be repeated, and it needs a limit in case the whole service is slow.
+  answer: |
+    ```java
+    static <T> T hedged(Callable<T> call, Duration patience) throws InterruptedException, ExecutionException {
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var done = new ExecutorCompletionService<T>(executor);
+            done.submit(call);
+            Future<T> first = done.poll(patience.toMillis(), TimeUnit.MILLISECONDS);
+            if (first != null && first.state() == Future.State.SUCCESS) return first.resultNow();
+
+            done.submit(call);                               // slow or failed: second attempt
+            int open = first == null ? 2 : 1;
+            ExecutionException last = null;
+            while (open-- > 0) {
+                try {
+                    T result = done.take().get();
+                    executor.shutdownNow();                  // cancel the other one
+                    return result;
+                } catch (ExecutionException e) {
+                    last = e;
+                }
+            }
+            throw last;
+        }
+    }
+    ```
+
+    The calculation: if 1 % of the requests are slow, independently of each other, then both are slow in 0.01 % of the cases. The extra load is about 1 %.
+
+    | | Two at once | Second one after 50 ms |
+    |---|---|---|
+    | Extra load | 100 % | about 1 % |
+    | Slow answers | 0.01 % | 0.01 %, but at least 50 ms |
+
+    The waiting time is best set at the 95th or 99th percentile of the normal response times.
+
+    **When is it dangerous?**
+
+    - If the request **changes** something. *Create order* twice makes two orders, unless the service recognizes repetitions by a key.
+    - If the service is **generally** slow. Then every request is doubled, exactly when it's overloaded. So limit the second attempts, for example to 5 % of all.
+    - If the slow ones aren't independent, for example because one record is locked. Then the second one waits as well.
+
+    The technique is known as *hedged requests*. Large search engines and databases use it against rare outliers.
+  followUps:
+    - How would you implement the limit of 5 percent?
+    - Why does one slow service out of a hundred matter so much if a page asks fifty of them?
+  mistakes:
+    - Sending payments twice.
+    - Starting the second attempt without any limit when everything is slow.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ExecutorCompletionService.html
+  tags: [virtual-threads, latency, hedged-requests, coding]
+
+- id: context-gets-lost
+  level: advanced
+  type: debug
+  question: The user is stored in a scoped value. In subtasks of the scope, it's there. In a thread that somebody starts on the side, it's missing. Is that a bug?
+  code: |
+    ScopedValue.where(USER, "asha").run(() -> {
+        try (var scope = new StructuredTaskScope.ShutdownOnFailure()) {
+            var a = scope.fork(() -> USER.get());                 // asha
+            scope.join();
+        }
+        Thread.startVirtualThread(() -> USER.get());              // NoSuchElementException
+    });
+  codeLang: java
+  short: >-
+    No, that's on purpose. A scoped value is valid until the end of run. Subtasks of a scope are guaranteed to end before that, so they may read it without a copy. A loose thread could run longer, and then the value would no longer be valid. Pass the value to it explicitly, as a parameter or by binding it again.
+  answer: |
+    Compare what each kind of thread sees:
+
+    | Started with | `ThreadLocal` | `InheritableThreadLocal` | `ScopedValue` |
+    |---|---|---|---|
+    | `scope.fork` | no | a copy | **yes, without a copy** |
+    | `Thread.startVirtualThread` | no | a copy | no |
+    | an executor | no | a copy, if the thread is created now | no |
+
+    If it's really meant to go on alone, take the value along:
+
+    ```java
+    static Thread startAs(String user, Runnable work) {
+        return Thread.startVirtualThread(() -> ScopedValue.where(USER, user).run(work));
+    }
+    static final ScopedValue<String> USER = ScopedValue.newInstance();
+    ```
+
+    Now it's clear in the code that the user goes on into a different life span.
+
+    Why isn't `InheritableThreadLocal` better?
+
+    - It copies **all** its values into each new thread. With 100,000 threads, that's noticeable.
+    - The child has a copy that it can change. Nobody knows afterwards what's current.
+    - With a pool, it has the values of whoever happened to create the thread.
+
+    You can also switch off this inheriting: `Thread.ofVirtual().inheritInheritableThreadLocals(false)`.
+
+    The deeper reason is the connection of the two features. Structured concurrency guarantees the **life span**, and that's why scoped values can be shared cheaply. Each explains why the other is built the way it is.
+
+    With `ExecutorService`, there's no such guarantee, even if you use it in a `try` block. The type doesn't say it.
+  followUps:
+    - How do frameworks get the request context into other threads today?
+    - What happens to the value if the subtask binds a new one?
+  mistakes:
+    - Switching to InheritableThreadLocal to make it work.
+    - Starting loose threads inside a request without need.
+  docs: https://openjdk.org/jeps/506#Inheriting-scoped-values
+  tags: [scoped-values, structured-concurrency, context, debugging]
+
+- id: plan-for-the-switch
+  level: advanced
+  type: scenario
+  question: You are to introduce virtual threads in a service with 400 classes on Java 21. Make a plan with an order, and say how you notice that something has gone wrong.
+  code: |
+    Java 21, Tomcat with 200 threads, PostgreSQL with 20 connections,
+    4 HTTP clients, ThreadLocal in 11 classes, synchronized in 60 classes
+  codeLang: text
+  short: >-
+    First check whether threads are the limit at all. Then measure the current state, upgrade to Java 25, update the libraries, and look through the ThreadLocal classes. Put limits where the pools were. Only then switch it on, first on one instance, and compare throughput, response times, memory and errors. The switch must be reversible.
+  answer: |
+    | Step | What | Result |
+    |---|---|---|
+    | 1 | **Is there a reason?** Are all 200 threads busy at peak times? | if not, stop here |
+    | 2 | Load test and numbers for *before* | something to compare |
+    | 3 | Java 25 instead of 21 | pinning by `synchronized` is gone, no need to touch 60 classes |
+    | 4 | Update drivers and HTTP clients | known problems solved |
+    | 5 | Check 11 `ThreadLocal` classes: context or cache? | convert caches |
+    | 6 | Set **limits**: entrance, four HTTP clients | replacement for the pools |
+    | 7 | Time limits for all calls | nothing hangs for ever |
+    | 8 | Monitoring: requests in progress, waiting at the connection pool | the old thread chart is useless |
+    | 9 | Switch on one instance, 5 % of the traffic | compare |
+    | 10 | All instances | |
+
+    Step 3 before everything else saves the most work. If Java 25 isn't possible, look for pinning with the Flight Recorder and repair only the places that wait a long time.
+
+    **What I watch in step 9:**
+
+    - 99th percentile of the response times, not only the average
+    - heap usage: more requests at once hold more data
+    - errors when waiting for a connection
+    - load on the four services behind it
+
+    **The way back** has to be one configuration value, without a new version. Try it out *before* you need it.
+
+    **What I leave out:** rewriting everything with structured concurrency. That's a preview, and has nothing to do with this change. One thing at a time, otherwise you won't know what caused an effect.
+
+    If the numbers don't improve, that's a result, too. Then switch it off again, unless the simpler code alone is worth it to you.
+  followUps:
+    - What would you do if the 200 threads were never busy?
+    - Which of the steps could you do without any risk today?
+  mistakes:
+    - Switching on first and measuring afterwards.
+    - Changing the Java version, the libraries and the threads in one release.
+  docs: https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html#GUID-8AEDDBE6-F783-4D77-8786-AC5A79F517C0
+  tags: [virtual-threads, migration, planning, production]

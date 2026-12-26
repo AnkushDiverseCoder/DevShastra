@@ -1,0 +1,175 @@
+## TL;DR
+
+- A **platform thread** is a thread of the operating system. A **virtual thread** is a Java object that borrows one only while it computes.
+- While it **waits** (network, `sleep`, a queue, a lock), it lets go of the borrowed thread, its **carrier**.
+- So you can have 100,000 of them, and write simple, blocking code again.
+- They don't make a single request faster. They let you serve **more requests at the same time**.
+- **Never pool them.** Start a new one for each task: `Executors.newVirtualThreadPerTaskExecutor()`.
+- Limit access to something scarce with a **`Semaphore`**.
+- In Java 21 to 23, waiting inside `synchronized` **pins** the carrier. Since Java 24, it doesn't any more.
+- **Structured concurrency** (still a preview) ties subtasks to a block: they all end before the block ends.
+
+## The idea
+
+```mermaid
+flowchart TB
+  V["100,000 virtual threads<br/>most of them wait"] --> S["Scheduler of the JDK"]
+  S --> C["8 carrier threads<br/>one for each processor"]
+  C --> O["Operating system"]
+```
+
+| | Platform thread | Virtual thread |
+|---|---|---|
+| Managed by | operating system | JDK |
+| Stack | reserved, about 1 to 2 MB of address space | on the heap, grows as needed |
+| Realistic number | a few thousand | hundreds of thousands |
+| While waiting | the system thread is blocked | the carrier is free for others |
+| Good for | long calculations | tasks that mostly wait |
+| Pool | yes | no |
+
+2,000 tasks that each wait for 100 ms took 2.1 seconds in a pool of 100 threads, and 0.11 seconds with virtual threads. 100,000 tasks of one second took 1.2 seconds.
+
+## Under the hood
+
+### 1. Mounting and unmounting
+
+1. The scheduler puts the virtual thread on a carrier: it's **mounted**.
+2. It runs until it calls something that waits, for example `read` on a socket.
+3. The JDK copies the used part of its stack to the heap and frees the carrier: it's **unmounted**.
+4. The carrier takes the next virtual thread.
+5. When the data has arrived, the first one goes back into the queue and is mounted again, often on a **different** carrier.
+
+Your code notices nothing of this. `Thread.currentThread()` always returns the virtual thread, and `ThreadLocal` values stay with it.
+
+The scheduler is a `ForkJoinPool` with one carrier for each processor. It's separate from the common pool.
+
+### 2. No time slices
+
+The operating system takes the processor away from a thread after a while. The scheduler for virtual threads **doesn't**. A virtual thread that computes for ten seconds keeps its carrier for ten seconds. If all carriers are busy with that, everybody else waits.
+
+So long calculations belong in a normal pool with as many threads as processors.
+
+### 3. Pinning
+
+Sometimes, a virtual thread can't leave its carrier although it waits.
+
+| Waiting … | Java 21 to 23 | from Java 24 |
+|---|---|---|
+| in `synchronized` | pinned | **free** |
+| for a `synchronized` lock | carrier blocked | **free** |
+| in `ReentrantLock` | free | free |
+| under native code that calls back into Java | pinned | pinned |
+| in the static initializer of a class | pinned | pinned |
+
+80 tasks, each waiting 100 ms in its own `synchronized` method, on 8 processors:
+
+- Java 21: 1,047 ms, always 8 at a time
+- Java 27: 106 ms, all together
+
+Pinning is never wrong, only slow. In rare cases with several locks, though, everything can stand still.
+
+This is how you find it in Java 21:
+
+```bash
+java -Djdk.tracePinnedThreads=short -jar app.jar
+```
+
+or with the event `jdk.VirtualThreadPinned` in the Flight Recorder. The option no longer has an effect from Java 24 on. The event still exists.
+
+### 4. What you unlearn
+
+- **Pools.** They exist because threads were expensive. A virtual thread is cheap enough to create one for each task.
+- **Pool size as a limit.** Now you say it directly: `new Semaphore(10)`.
+- **Caches in `ThreadLocal`.** Each task has a new thread, so nothing is ever found there again.
+- **Chains of callbacks**, only to save threads.
+
+### 5. Watching them
+
+Virtual threads don't show up in `jstack` or `Thread.getAllStackTraces()`. For them, there's a new dump:
+
+```bash
+jcmd <pid> Thread.dump_to_file -format=json threads.json
+```
+
+They have no name by default. Give them one, otherwise you see only `""` in the log.
+
+## Code
+
+Three calls at the same time. It takes as long as the slowest one:
+
+```java
+record Page(String user, int orders, String news) { }
+
+static Page load(Callable<String> user, Callable<Integer> orders, Callable<String> news)
+        throws ExecutionException, InterruptedException {
+    try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+        Future<String> u = executor.submit(user);
+        Future<Integer> o = executor.submit(orders);
+        Future<String> n = executor.submit(news);
+        return new Page(u.get(), o.get(), n.get());
+    }
+}
+```
+
+`close()` at the end of the `try` waits for all tasks.
+
+At most ten callers at the same time, however many threads there are:
+
+```java
+final class Limited<T> {
+    private final Semaphore permits;
+    private final Callable<T> service;
+
+    Limited(int max, Callable<T> service) {
+        this.permits = new Semaphore(max);
+        this.service = service;
+    }
+
+    T call() throws Exception {
+        permits.acquire();
+        try {
+            return service.call();
+        } finally {
+            permits.release();
+        }
+    }
+}
+```
+
+**Structured concurrency**, here as in **Java 27** (`--enable-preview`). If one subtask fails, the other is cancelled:
+
+```java
+record Order(String customer, long cents) { }
+
+static Order find(Callable<String> customer, Callable<Long> cents)
+        throws ExecutionException, InterruptedException {
+    try (var scope = StructuredTaskScope.open()) {
+        var c = scope.fork(customer);
+        var p = scope.fork(cents);
+        scope.join();
+        return new Order(c.get(), p.get());
+    }
+}
+```
+
+In Java 21, the first line is `new StructuredTaskScope.ShutdownOnFailure()`, and after `join()` comes `throwIfFailed()`.
+
+## Gotchas
+
+- **`main` ends, and nothing was printed:** virtual threads are always daemon threads. Wait with `join` or `close`.
+- **The database becomes the bottleneck:** 5,000 requests now wait for 10 connections. The queue has only moved.
+- **A pool of virtual threads:** it limits the number and saves nothing.
+- **Large buffers on the stack:** 10,000 waiting threads with 1 MB each need 10 GB.
+- **No more limit at the entrance:** the old pool with 200 threads also protected your server. Set a limit yourself.
+- **`computeIfAbsent` with a slow function** in a `ConcurrentHashMap` waits inside `synchronized`.
+- **`cancel` and then `close` in Java 21:** the block doesn't wait for a cancelled task. In Java 27, it does.
+- **`setPriority` has no effect,** and `setDaemon(false)` throws an exception.
+- **Structured concurrency is a preview.** Its API was different in 21, 25, 26 and 27. Don't build a library on it yet.
+
+## What changed
+
+- **Java 19 and 20:** virtual threads as a preview.
+- **Java 21:** virtual threads are final (JEP 444). Structured concurrency (JEP 453) and scoped values (JEP 446) are previews.
+- **Java 24:** no more pinning by `synchronized` (JEP 491).
+- **Java 25:** scoped values are final (JEP 506). `StructuredTaskScope` gets `open()` and joiners (JEP 505).
+- **Java 27:** structured concurrency is a preview for the seventh time (JEP 533). `join()` now throws an `ExecutionException`.
