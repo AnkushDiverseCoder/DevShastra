@@ -1,0 +1,171 @@
+## TL;DR
+
+- A **functional interface** has exactly one abstract method. A **lambda** is a short way to write an object for it.
+- A lambda has no type of its own. The place where it stands gives it one, the **target type**.
+- Four shapes are enough for most cases: `Supplier` gives, `Consumer` takes, `Function` converts, `Predicate` decides.
+- A **method reference** names an existing method: `String::length`. With `object::method`, the object is evaluated **once**, at the beginning.
+- Functions can be **combined**: `andThen`, `compose`, `and`, `or`, `negate`.
+- A lambda may read local variables only if they never change.
+- `javac` creates a private method and an `invokedynamic` instruction. The object is built at run time.
+
+## The idea
+
+Normally you pass data to a method. With a lambda, you pass **behaviour**: the method does the general part, you say what's special.
+
+```mermaid
+flowchart LR
+  A["Your lambda<br/>x -> x * 2"] --> B["Target type<br/>IntUnaryOperator"]
+  B --> C["The method calls<br/>applyAsInt(x)"]
+```
+
+```java
+static <T, R> List<R> convert(List<T> in, Function<? super T, ? extends R> f) {
+    List<R> out = new ArrayList<>();
+    for (T t : in) out.add(f.apply(t));
+    return out;
+}
+// convert(List.of("a", "bcd"), s -> s.length())  → [1, 3]
+// convert(List.of("a", "bcd"), String::length)   → [1, 3]
+```
+
+The loop is written once. What happens with each element comes from outside.
+
+## Under the hood
+
+### 1. Which interface?
+
+| Interface | Method | Takes → gives |
+|---|---|---|
+| `Runnable` | `run()` | nothing → nothing |
+| `Supplier<T>` | `get()` | nothing → T |
+| `Consumer<T>` | `accept(t)` | T → nothing |
+| `Function<T, R>` | `apply(t)` | T → R |
+| `Predicate<T>` | `test(t)` | T → boolean |
+| `UnaryOperator<T>` | `apply(t)` | T → T |
+| `BinaryOperator<T>` | `apply(a, b)` | T, T → T |
+| `Callable<T>` | `call()` | nothing → T, may throw any exception |
+
+`Bi…` takes two values. For `int`, `long` and `double`, there are versions without boxing:
+
+- `IntFunction<R>`: the `int` goes **in**
+- `ToIntFunction<T>`: the `int` comes **out**
+- `IntUnaryOperator`: `int` on both sides
+
+### 2. The target type
+
+`x -> x + 1` alone means nothing. The compiler looks for the interface that's expected in this place, and takes the types of the parameters from it. So this doesn't compile:
+
+```text
+var f = x -> x + 1;
+    error: lambda expression needs an explicit target-type
+```
+
+The same lambda can become an `IntUnaryOperator` in one place and a `Function<Integer, Integer>` in another. The two objects have nothing to do with each other.
+
+### 3. The four kinds of method references
+
+| Kind | Example | As a lambda |
+|---|---|---|
+| static method | `Integer::parseInt` | `s -> Integer.parseInt(s)` |
+| method of a certain object | `out::println` | `x -> out.println(x)` |
+| method of the first parameter | `String::length` | `s -> s.length()` |
+| constructor | `ArrayList::new` | `() -> new ArrayList<>()` |
+
+There's one real difference in the second row. In `out::println`, `out` is read **immediately** and must not be `null`. In the lambda, `out` is read with each call.
+
+### 4. Combining
+
+```java
+static final Function<String, String> CLEAN = String::strip;
+static final Function<String, String> SLUG =
+    CLEAN.andThen(String::toLowerCase).andThen(s -> s.replace(' ', '-'));
+// SLUG.apply("  Hello Java ")  → "hello-java"
+```
+
+- `f.andThen(g)`: first `f`, then `g`
+- `f.compose(g)`: first `g`, then `f`, as in mathematics
+- `p.and(q)`, `p.or(q)`: stop as soon as the result is clear
+- `Predicate.not(String::isBlank)`: negates a method reference
+
+### 5. What a lambda captures
+
+It copies the **value** of a local variable. So the variable must be *effectively final*: set once, never changed. If the value is a reference, the object behind it can still change.
+
+`this` in a lambda is the object around it. If the body uses a field, the lambda keeps the **whole** object alive.
+
+### 6. invokedynamic
+
+For `s -> s.length() > limit`, `javac` does two things:
+
+1. The body becomes a private method, for example `lambda$main$0`.
+2. In the place of the lambda, there's an `invokedynamic` instruction.
+
+When it's executed for the first time, `LambdaMetafactory` builds a hidden class that implements the interface and calls the private method. From then on, the place is linked, and nothing is built again.
+
+| | Object |
+|---|---|
+| captures nothing | one for the place, reused each time |
+| captures something | a new one for each evaluation |
+
+That's how the JDK behaves today. The language promises **nothing** about identity. So never compare lambdas with `==`.
+
+The first lambda of a program costs a few milliseconds, each further one about a tenth of a millisecond. After that, the JIT compiler treats the call like any other.
+
+## Code
+
+A function with two parameters, one after the other (*currying*):
+
+```java
+static Function<Integer, Integer> percentOf(int percent) {
+    return amount -> amount * percent / 100;
+}
+// Function<Integer, Integer> vat = percentOf(18);
+// vat.apply(200) → 36
+```
+
+Do something expensive only when it's needed:
+
+```java
+static String nameOr(String name, Supplier<String> fallback) {
+    return name != null ? name : fallback.get();
+}
+```
+
+Checked exceptions need an interface of their own:
+
+```java
+@FunctionalInterface
+interface ThrowingFunction<T, R> {
+    R apply(T t) throws Exception;
+
+    static <T, R> Function<T, R> unchecked(ThrowingFunction<T, R> f) {
+        return t -> {
+            try {
+                return f.apply(t);
+            } catch (RuntimeException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new IllegalStateException("failed for " + t, e);
+            }
+        };
+    }
+}
+```
+
+## Gotchas
+
+- **Creating isn't calling.** `() -> load()` does nothing until somebody calls `get()`.
+- **`Integer::toString`** is ambiguous for a `Function<Integer, String>`. Take `String::valueOf` or a lambda.
+- **`map.computeIfAbsent(5, ArrayList::new)`** passes the 5 to the constructor, as the capacity.
+- **`Function<Integer, Long> f = x -> x + 1`** doesn't compile. An `int` never becomes a `Long`.
+- **A method reference to `null`** fails when it's created and not when it's called.
+- **Thousands of `andThen`** on top of each other end in a `StackOverflowError`.
+- **Side effects** in a lambda make trouble as soon as somebody calls it twice or not at all.
+- **A long lambda** belongs in a method with a name.
+
+## What changed
+
+- **Java 8:** lambdas, method references, `java.util.function`, `default` methods.
+- **Java 11:** `var` for lambda parameters, `Predicate.not`.
+- **Java 15:** lambda classes are official hidden classes (JEP 371).
+- **Java 22:** `_` for a parameter that you don't need.
