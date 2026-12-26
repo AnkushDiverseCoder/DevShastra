@@ -1,0 +1,2953 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Every output, compiler message and exception text below was run on
+# JDK 21.0.13 (64-bit HotSpot, macOS) unless the answer says otherwise.
+# Times were measured on one laptop and only show the order of magnitude.
+
+- id: bytes-or-characters
+  level: medium
+  type: concept
+  question: Java has two families of streams. Which one do you take for each of these four, and what connects the two families?
+  code: |
+    1. copy a photo
+    2. count the lines of a log file
+    3. send a JSON text through a network connection
+    4. read the first four bytes of a file to find out its type
+  codeLang: text
+  short: >-
+    InputStream and OutputStream carry bytes, Reader and Writer carry characters. 1 and 4 are bytes, 2 is characters. For 3, the text has to be turned into bytes with a charset. InputStreamReader and OutputStreamWriter are the bridge, and the charset belongs exactly there.
+  answer: |
+    | | Bytes | Characters |
+    |---|---|---|
+    | Read | `InputStream` | `Reader` |
+    | Write | `OutputStream` | `Writer` |
+    | From a file | `Files.newInputStream` | `Files.newBufferedReader` |
+    | In memory | `ByteArrayInputStream` | `StringReader` |
+
+    On the disk and in the network, there are **only bytes**. Characters come into being when a charset decodes them.
+
+    1. A photo: bytes. If you read it with a `Reader`, invalid byte sequences are replaced, and the photo is broken.
+    2. Lines: characters, so a `BufferedReader` or `Files.lines`.
+    3. JSON: `text.getBytes(StandardCharsets.UTF_8)`, or a `Writer` around the `OutputStream`.
+    4. The first bytes: `in.readNBytes(4)`. A PNG, for example, begins with `89 50 4E 47`.
+
+    The bridge:
+
+    ```java
+    static BufferedReader text(InputStream in) {
+        return new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
+    }
+    ```
+
+    You can always go from bytes to characters if you know the charset. A `byte[]` that is **not** text mustn't be stored in a `String`. Take Base64 or hexadecimal numbers for that.
+  followUps:
+    - Why does copying a photo as a String destroy it?
+    - Where does the charset come from in an HTTP request?
+  mistakes:
+    - Using a Reader for binary files.
+    - Building an InputStreamReader without thinking about the charset.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/InputStreamReader.html
+  tags: [io, streams, reader, charset]
+
+- id: int-instead-of-byte
+  level: medium
+  type: output
+  question: Why does read return an int although it reads a byte? What does this print?
+  code: |
+    import java.io.*;
+
+    public class OneByte {
+        public static void main(String[] args) throws IOException {
+            byte[] data = {1, 2, (byte) 255, 4};
+
+            InputStream in = new ByteArrayInputStream(data);
+            int count = 0;
+            int b;
+            while ((b = in.read()) != -1) count += b;
+            System.out.println(count);
+
+            in = new ByteArrayInputStream(data);
+            int bytes = 0;
+            byte x;
+            while ((x = (byte) in.read()) != -1) bytes++;
+            System.out.println(bytes);
+
+            System.out.println(in.read() + " " + in.read());
+        }
+    }
+  codeLang: java
+  short: >-
+    262, then 2, then 4 -1. read returns 0 to 255 for a byte and -1 for the end. An int has room for both. If you cast to byte too early, the byte 255 becomes -1 and looks like the end. So compare first and cast afterwards.
+  answer: |
+    ```text
+    262
+    2
+    4 -1
+    ```
+
+    `1 + 2 + 255 + 4 = 262`. The bytes arrive **without a sign**, although `byte` in Java goes from -128 to 127.
+
+    In the second loop, the byte `0xFF` becomes `-1` through the cast. The loop stops there after two bytes. In a text file with plain English, the byte `0xFF` never occurs, and so this bug can stay hidden for a long time. With the first photo, half of it is missing.
+
+    | Method | Data | End |
+    |---|---|---|
+    | `InputStream.read()` | 0 to 255 | -1 |
+    | `InputStream.read(byte[])` | number of bytes | -1 |
+    | `Reader.read()` | 0 to 65535 | -1 |
+    | `BufferedReader.readLine()` | the line | `null` |
+
+    With a `Reader`, there's the same trap: `(char) reader.read()` turns -1 into the character 65535, and the loop never ends.
+
+    At the end, `read` returns -1 again and again. It doesn't throw an exception. Only `DataInputStream.readInt()` and its relatives throw an `EOFException`, because half a number is of no use.
+  followUps:
+    - What does read(byte[]) return if the array has the length 0?
+    - How do you get the byte value 255 out of a byte variable?
+  mistakes:
+    - Declaring the variable as byte or char.
+    - Expecting an exception at the end of the file.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/InputStream.html#read()
+  tags: [io, inputstream, byte, end-of-file]
+
+- id: one-byte-at-a-time
+  level: medium
+  type: debug
+  question: Copying 2 MB takes several seconds. The disk is fast. What is slow here, and what is the smallest change that helps?
+  code: |
+    static void copy(Path from, Path to) throws IOException {
+        try (InputStream in = new FileInputStream(from.toFile());
+             OutputStream out = new FileOutputStream(to.toFile())) {
+            int b;
+            while ((b = in.read()) != -1) out.write(b);
+        }
+    }
+  codeLang: java
+  short: >-
+    Each read and each write of a single byte is a call into the operating system, here four million of them. A BufferedInputStream and a BufferedOutputStream around them turn that into a few hundred calls. For a simple copy, Files.copy or transferTo is even better.
+  answer: |
+    ```java
+    static void copy(Path from, Path to) throws IOException {
+        try (InputStream in = new BufferedInputStream(new FileInputStream(from.toFile()));
+             OutputStream out = new BufferedOutputStream(new FileOutputStream(to.toFile()))) {
+            int b;
+            while ((b = in.read()) != -1) out.write(b);
+        }
+    }
+    ```
+
+    Measured for 2 MB:
+
+    | | Read | Write |
+    |---|---|---|
+    | byte by byte | about 800 ms | about 3,300 ms |
+    | with a buffer | about 10 ms | about 11 ms |
+    | own array of 8 KB | about 1.5 ms | |
+
+    The buffered stream asks for a whole block (8192 bytes in the JDK) and hands out the bytes from memory. The loop looks the same.
+
+    If you read whole blocks yourself, you don't need the buffered stream any more.
+
+    For copying, nobody writes the loop today:
+
+    ```java
+    static void simpleCopy(Path from, Path to) throws IOException {
+        Files.copy(from, to, StandardCopyOption.REPLACE_EXISTING);
+    }
+    ```
+
+    The same mistake exists in other forms: `new Scanner(System.in)` is slow for millions of numbers, `println` with autoflush writes each line on its own, and a log that opens the file for each line does too.
+  followUps:
+    - Does a second BufferedInputStream around the first help?
+    - Why is a buffer of 100 MB no better than one of 64 KB?
+  mistakes:
+    - Blaming the disk or the garbage collector.
+    - Adding a buffer when reading but not when writing.
+  docs: https://docs.oracle.com/javase/tutorial/essential/io/buffers.html
+  tags: [io, buffering, performance, system-calls]
+
+- id: old-bytes-at-the-end
+  level: medium
+  type: debug
+  question: The copy is a little longer than the original, and some bytes at the end appear twice. Find the mistake.
+  code: |
+    byte[] buffer = new byte[4];
+    while (in.read(buffer) != -1) {
+        out.write(buffer);
+    }
+    // input:  abcdefg
+    // output: abcdefgd
+  codeLang: java
+  short: >-
+    read returns how many bytes it has put into the array, and the last block is usually shorter. The code writes the whole array nevertheless, including the rest of the block before. Store the return value and write only that many bytes, with write(buffer, 0, n).
+  answer: |
+    ```java
+    static void copy(InputStream in, OutputStream out) throws IOException {
+        byte[] buffer = new byte[8192];
+        int n;
+        while ((n = in.read(buffer)) != -1) {
+            out.write(buffer, 0, n);
+        }
+    }
+    ```
+
+    What happened with `abcdefg` and four places:
+
+    | Call | Returns | Array afterwards |
+    |---|---|---|
+    | 1 | 4 | `a b c d` |
+    | 2 | 3 | `e f g d` |
+    | 3 | -1 | `e f g d` |
+
+    The `d` is left over from the first round.
+
+    It isn't only about the last block. `read` may return **fewer** bytes at any time, even if more are coming. With files, that's rare. With network connections, it's normal: what has arrived is returned.
+
+    So this is wrong as well:
+
+    ```java
+    in.read(header);              // perhaps only 3 of 16 bytes
+    ```
+
+    If you need exactly 16: `in.readNBytes(16)` and check the length, or `DataInputStream.readFully`, which throws an `EOFException` if there aren't enough.
+
+    Since Java 9, there's `in.transferTo(out)` for the whole loop. Then there's nothing you can get wrong.
+  followUps:
+    - Why does the bug not show with a file of exactly 8192 bytes?
+    - What does readNBytes do when the stream is shorter?
+  mistakes:
+    - Making the buffer as large as the file, which only hides it.
+    - Ignoring the return value of read in other places.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/InputStream.html#read(byte%5B%5D)
+  tags: [io, buffer, copy, debugging]
+
+- id: read-a-text-file
+  level: medium
+  type: code
+  question: Write a method that returns the longest line of a text file. Which of the four ways to read text do you take if the file can be very large?
+  code: |
+    // Files.readString(path)
+    // Files.readAllLines(path)
+    // Files.lines(path)
+    // Files.newBufferedReader(path)
+  codeLang: java
+  short: >-
+    The first two load the whole file into memory. That's fine for a configuration file. For large files, take Files.lines or a BufferedReader, which hold only one line at a time. Both have to be closed. The stream from Files.lines too, and that is often forgotten.
+  answer: |
+    ```java
+    static Optional<String> longestLine(Path file) throws IOException {
+        try (Stream<String> lines = Files.lines(file)) {
+            return lines.max(Comparator.comparingInt(String::length));
+        }
+    }
+    ```
+
+    Or with a loop:
+
+    ```java
+    static String longest(Path file) throws IOException {
+        String best = null;
+        try (BufferedReader in = Files.newBufferedReader(file)) {
+            for (String line; (line = in.readLine()) != null; ) {
+                if (best == null || line.length() > best.length()) best = line;
+            }
+        }
+        return best;
+    }
+    ```
+
+    | Method | Returns | Memory | Close? |
+    |---|---|---|---|
+    | `readString` | one `String` | whole file | no |
+    | `readAllLines` | `List<String>` | whole file | no |
+    | `lines` | `Stream<String>` | one line | **yes** |
+    | `newBufferedReader` | `BufferedReader` | one line | **yes** |
+
+    All four use UTF-8 if you don't say anything else, and have always done so. All four throw an exception for bytes that aren't valid UTF-8.
+
+    The line ends `\n`, `\r\n` and `\r` are recognized and removed. With `readString`, they stay in the text. For splitting, `text.lines()` is right and `text.split("\n")` leaves a `\r` behind with Windows files.
+
+    A file in which everything stands in **one** line of 5 GB is too much for all of them.
+  followUps:
+    - How do you process a file with a single gigantic line?
+    - What does an empty file return in both versions?
+  mistakes:
+    - Reading everything with readAllLines, because it was fast in the test.
+    - Leaving out try around Files.lines.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/file/Files.html#lines(java.nio.file.Path)
+  tags: [files, text, streams, memory]
+
+- id: which-charset-applies
+  level: medium
+  type: concept
+  question: The same program reads the same file on two servers, one with Java 17, one with Java 21. One of them shows broken umlauts. Which charset applies when you don't name one?
+  code: |
+    new FileReader("names.txt")
+    new InputStreamReader(in)
+    text.getBytes()
+    Files.readString(path)
+  codeLang: java
+  short: >-
+    The first three use the default charset. Since Java 18, that is UTF-8 everywhere. Before, it came from the operating system and its language settings, so for example windows-1252. The methods of Files have always used UTF-8. If a program has to run on older versions, name the charset in each call.
+  answer: |
+    | Call | Up to Java 17 | Since Java 18 |
+    |---|---|---|
+    | `FileReader`, `FileWriter`, `InputStreamReader`, `getBytes()`, `new String(bytes)` | depends on the system | UTF-8 |
+    | `Files.readString`, `Files.lines` … | UTF-8 | UTF-8 |
+    | `System.out` | terminal | terminal |
+
+    The change is JEP 400. It repairs a kind of bug that nobody notices on their own computer: the program works on the Mac and in the container, and not on the Windows server.
+
+    Safe on all versions:
+
+    ```java
+    static BufferedReader open(Path file) throws IOException {
+        return Files.newBufferedReader(file, StandardCharsets.UTF_8);
+    }
+    ```
+
+    What if an old program relied on the system's charset, and you move to Java 21?
+
+    - To test before the move: start the **old** version with `-Dfile.encoding=UTF-8`.
+    - To bridge the time after it: `-Dfile.encoding=COMPAT` brings back the old behaviour.
+    - The right way: name the charset in which these files are really written.
+
+    `Charset.defaultCharset()` shows the current one. The charset of the system stands in the property `native.encoding`.
+
+    A file doesn't say in which charset it was written. You have to know it, or agree on it.
+  followUps:
+    - Can you recognize the charset of a file?
+    - Why wasn't System.out changed to UTF-8 as well?
+  mistakes:
+    - Thinking that a Java String is stored in the default charset.
+    - Repairing broken text with replace.
+  docs: https://openjdk.org/jeps/400
+  tags: [charset, utf-8, java-18, portability]
+
+- id: file-stays-empty
+  level: medium
+  type: debug
+  question: The program ends without an error, and the file exists. But it has 0 bytes. Where is the text?
+  code: |
+    static void save(Path file, List<String> lines) throws IOException {
+        BufferedWriter out = Files.newBufferedWriter(file);
+        for (String line : lines) {
+            out.write(line);
+            out.newLine();
+        }
+    }
+  codeLang: java
+  short: >-
+    The text is still in the buffer of the BufferedWriter. It is only written when the buffer is full, or with flush or close. Nobody calls close here, and the garbage collector doesn't do it either. With try-with-resources, the writer is closed in each case, and close writes the rest.
+  answer: |
+    ```java
+    static void save(Path file, List<String> lines) throws IOException {
+        try (BufferedWriter out = Files.newBufferedWriter(file)) {
+            for (String line : lines) {
+                out.write(line);
+                out.newLine();
+            }
+        }
+    }
+    ```
+
+    The size of the file, watched during writing:
+
+    | After | Bytes in the file |
+    |---|---|
+    | `write("hello")` | 0 |
+    | `flush()` | 5 |
+    | 9,000 more characters | 5 |
+    | `close()` | 9,005 |
+
+    With a lot of text, only the **end** is missing. That's even worse, because it's noticed later.
+
+    `flush` or `close`?
+
+    - `close` always, when you're finished. It flushes and gives back the file handle.
+    - `flush` additionally, if someone should see the data **before** you close: with a network connection that waits for an answer, or a log.
+
+    With several layers, close only the **outermost** one. It closes the inner ones.
+
+    Compressing streams such as `GZIPOutputStream` need the `close` (or `finish`) in any case. They write a closing part, and without it, the file is damaged: *Unexpected end of ZLIB input stream*.
+
+    For a list of lines, there's a finished method, too: `Files.write(file, lines)`.
+  followUps:
+    - Does flush guarantee that the data is on the disk?
+    - What happens if close itself throws an exception?
+  mistakes:
+    - Calling only flush and never close.
+    - Calling System.exit before the writer is closed.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/BufferedWriter.html
+  tags: [io, buffering, flush, try-with-resources]
+
+- id: path-is-only-a-name
+  level: medium
+  type: output
+  question: None of these files exist. What does this print?
+  code: |
+    import java.nio.file.*;
+
+    public class Names {
+        public static void main(String[] args) {
+            Path p = Path.of("/data", "2026", "report.tar.gz");
+            System.out.println(p.getFileName() + " " + p.getParent());
+            System.out.println(p.getNameCount() + " " + p.getName(0) + " " + p.subpath(1, 3));
+            System.out.println(p.startsWith("/data") + " " + p.startsWith("/dat") + " " + p.endsWith("gz"));
+
+            Path q = Path.of("/data/./tmp/../2026//report.tar.gz");
+            System.out.println(q.equals(p) + " " + q.normalize().equals(p));
+            System.out.println(Path.of("a.txt").getParent() + " " + Path.of("a.txt").isAbsolute());
+        }
+    }
+  codeLang: java
+  short: >-
+    report.tar.gz /data/2026, then 3 data 2026/report.tar.gz, then true false false, then false true, then null false. A Path is only a name with parts. Nothing is looked up on the disk. startsWith and endsWith compare whole parts and not letters. equals compares without normalizing.
+  answer: |
+    ```text
+    report.tar.gz /data/2026
+    3 data 2026/report.tar.gz
+    true false false
+    false true
+    null false
+    ```
+
+    - The root `/` isn't a part. So the counting begins with `data`, and there are three.
+    - `subpath` takes the second index as excluded, like `substring`. The result is relative.
+    - `endsWith("gz")` is `false`, since the last part is called `report.tar.gz`. For the ending of a file, use the text: `p.toString().endsWith(".gz")`.
+    - The double slash is removed when the path is created. `.` and `..` stay in until you call `normalize`.
+    - `Path.of("a.txt")` has no parent, although the file would of course be in some folder. `p.toAbsolutePath().getParent()` gives you that folder.
+
+    The last one is a frequent `NullPointerException`: `Files.createDirectories(file.getParent())` for a file without a folder.
+
+    To find out whether two names mean the same file, there's `Files.isSameFile(p, q)`. It asks the file system and also understands links.
+
+    There's no method for the file extension. You look for the last dot yourself, and have to decide what `report.tar.gz` should give.
+  followUps:
+    - What does Path.of("/").getFileName() return?
+    - What is the difference between normalize and toRealPath?
+  mistakes:
+    - Testing the file extension with path.endsWith.
+    - Thinking that Path.of checks whether the file exists.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/file/Path.html
+  tags: [path, nio, equals]
+
+- id: join-and-relate
+  level: medium
+  type: output
+  question: Two methods, one joins paths, one finds the way between them. What does this print?
+  code: |
+    import java.nio.file.*;
+
+    public class Join {
+        public static void main(String[] args) {
+            Path base = Path.of("/srv/files");
+            System.out.println(base.resolve("a/b.txt"));
+            System.out.println(base.resolve("/etc/hosts"));
+            System.out.println(base.resolve("../logs") + " " + base.resolve("../logs").normalize());
+            System.out.println(base.resolveSibling("tmp"));
+
+            System.out.println(base.relativize(Path.of("/srv/files/a/b.txt")));
+            System.out.println(base.relativize(Path.of("/srv/logs/x.log")));
+            try {
+                System.out.println(base.relativize(Path.of("a")));
+            } catch (IllegalArgumentException e) {
+                System.out.println(e.getMessage());
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    /srv/files/a/b.txt, /etc/hosts, /srv/files/../logs /srv/logs, /srv/tmp, a/b.txt, ../logs/x.log, and 'other' is different type of Path. An absolute argument replaces the base in resolve. relativize needs two absolute or two relative paths.
+  answer: |
+    ```text
+    /srv/files/a/b.txt
+    /etc/hosts
+    /srv/files/../logs /srv/logs
+    /srv/tmp
+    a/b.txt
+    ../logs/x.log
+    'other' is different type of Path
+    ```
+
+    The second line is the important one. `resolve` with an **absolute** path simply returns this path. If the name comes from a user, `base` gives no protection at all.
+
+    `resolve` and `relativize` are opposites:
+
+    ```java
+    static boolean opposites(Path base, Path other) {
+        return base.resolve(base.relativize(other)).normalize().equals(other.normalize());
+    }
+    ```
+
+    A typical use of both, for copying a folder: from the source path, take the relative part and attach it to the target.
+
+    ```java
+    static Path targetFor(Path source, Path target, Path file) {
+        return target.resolve(source.relativize(file).toString());
+    }
+    ```
+
+    The `toString()` helps if source and target lie in different file systems, for example a ZIP file and the disk.
+
+    Don't build paths with `+ "/" +`. `resolve` uses the right separator for each system and doesn't produce double ones.
+  followUps:
+    - How do you prevent a user's name from leaving the folder?
+    - What does base.relativize(base) return?
+  mistakes:
+    - Assuming that resolve always stays below the base.
+    - Mixing relative and absolute paths in relativize.
+  docs: https://docs.oracle.com/javase/tutorial/essential/io/pathOps.html
+  tags: [path, resolve, relativize, nio]
+
+- id: file-or-files
+  level: medium
+  type: concept
+  question: Both lines should delete a file. The first one does nothing, and nobody notices. What is the difference between java.io.File and java.nio.file.Files?
+  code: |
+    new File("data/old").delete();
+    Files.delete(Path.of("data/old"));
+  codeLang: java
+  short: >-
+    File.delete returns false if it didn't work, without a reason, and the return value is easily forgotten. Files.delete throws an exception that names the reason, for example NoSuchFileException or DirectoryNotEmptyException. Files also has copying, moving, links and permissions. For new code, use Path and Files.
+  answer: |
+    | Situation | `File` | `Files` |
+    |---|---|---|
+    | Delete, the file is missing | `false` | `NoSuchFileException` |
+    | Delete, the folder isn't empty | `false` | `DirectoryNotEmptyException` |
+    | Rename, doesn't work | `false` | an exception with the reason |
+    | Size of a missing file | `0` | `NoSuchFileException` |
+    | List a missing folder | `null` | `NoSuchFileException` |
+
+    If it's all right for the file to be missing, you say so: `Files.deleteIfExists(path)`.
+
+    What `Files` can do that `File` can't:
+
+    - `copy`, `move` with `ATOMIC_MOVE`
+    - read and write text in one line
+    - symbolic links, permissions, owner
+    - go through a tree without loading everything first
+    - other file systems, for example the inside of a ZIP file
+
+    If an old library wants a `File`, or gives you one, you can convert: `path.toFile()` and `file.toPath()`.
+
+    In interviews, the name is sometimes asked as well: `Path` and `Files` are **NIO.2** and came with Java 7. The older NIO, with channels and buffers, is from Java 1.4.
+
+    A tip for checks: `if (Files.exists(p)) Files.delete(p)` has a gap. Between the two calls, someone else can delete the file. Do it and handle the exception.
+  followUps:
+    - Why is the check with exists before the access not reliable?
+    - What does File.renameTo do between two disks?
+  mistakes:
+    - Ignoring the return value of File methods.
+    - Checking with exists and then assuming that it is still true.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/file/Files.html#delete(java.nio.file.Path)
+  tags: [files, file, exceptions, nio]
+
+- id: overwrite-or-append
+  level: medium
+  type: output
+  question: The same file is written four times, with different options. What does this print?
+  code: |
+    import java.io.IOException;
+    import java.nio.file.*;
+    import static java.nio.file.StandardOpenOption.*;
+
+    public class Options {
+        public static void main(String[] args) throws IOException {
+            Path f = Files.createTempFile("options", ".txt");
+            try {
+                Files.writeString(f, "first");
+                Files.writeString(f, "ab");
+                System.out.println(Files.readString(f));
+
+                Files.writeString(f, "cd", APPEND);
+                System.out.println(Files.readString(f));
+
+                Files.writeString(f, "X", WRITE);
+                System.out.println(Files.readString(f));
+
+                try {
+                    Files.writeString(f, "new", CREATE_NEW);
+                } catch (FileAlreadyExistsException e) {
+                    System.out.println("exists");
+                }
+            } finally {
+                Files.delete(f);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    ab, abcd, Xbcd, exists. Without options, the file is created or emptied, and then written. As soon as you give an option, these defaults no longer apply. APPEND writes at the end, WRITE alone overwrites from the start and leaves the rest standing. CREATE_NEW fails if the file exists.
+  answer: |
+    ```text
+    ab
+    abcd
+    Xbcd
+    exists
+    ```
+
+    Without options, it's the same as `CREATE, TRUNCATE_EXISTING, WRITE`.
+
+    | Option | Meaning |
+    |---|---|
+    | `CREATE` | create it if it's missing |
+    | `CREATE_NEW` | create it, and fail if it's there |
+    | `TRUNCATE_EXISTING` | empty it first |
+    | `APPEND` | always write at the end |
+    | `WRITE` | write from the start |
+    | `SYNC`, `DSYNC` | go through to the disk with each write |
+
+    The third call is the surprise. `WRITE` alone empties nothing, so the end of the old text remains. If the new text is shorter, you get a mixture.
+
+    `APPEND` alone doesn't create the file: `NoSuchFileException`. For a log, you need both:
+
+    ```java
+    static void log(Path file, String line) throws IOException {
+        Files.writeString(file, line + System.lineSeparator(), StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+    }
+    ```
+
+    `CREATE_NEW` checks and creates in **one** step. So it's suitable as a simple lock between two programs: only one of them can create the file.
+
+    In the older class, it's the second parameter: `new FileWriter(file, true)` appends.
+  followUps:
+    - Is appending from two processes safe?
+    - When do you need DSYNC?
+  mistakes:
+    - Giving WRITE and expecting the file to be emptied.
+    - Forgetting CREATE together with APPEND.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/file/StandardOpenOption.html
+  tags: [files, open-options, writing]
+
+- id: copy-over-existing
+  level: medium
+  type: output
+  question: Copying and moving, when the target already exists. What does this print?
+  code: |
+    import java.io.IOException;
+    import java.nio.file.*;
+
+    public class CopyMove {
+        interface Step { void run() throws IOException; }
+
+        static void step(String name, Step s) {
+            try {
+                s.run();
+                System.out.println(name + " ok");
+            } catch (IOException e) {
+                System.out.println(name + " " + e.getClass().getSimpleName());
+            }
+        }
+
+        public static void main(String[] args) throws IOException {
+            Path dir = Files.createTempDirectory("copy");
+            Path a = Files.writeString(dir.resolve("a"), "A");
+            Path b = Files.writeString(dir.resolve("b"), "B");
+            Path sub = Files.createDirectory(dir.resolve("sub"));
+            Files.writeString(sub.resolve("c"), "C");
+
+            step("copy", () -> Files.copy(a, b));
+            step("replace", () -> Files.copy(a, b, StandardCopyOption.REPLACE_EXISTING));
+            step("move", () -> Files.move(a, dir.resolve("new/a")));
+            step("folder", () -> Files.copy(sub, dir.resolve("sub2")));
+            System.out.println(Files.readString(b) + " " + Files.exists(a) + " " + Files.exists(dir.resolve("sub2/c")));
+            step("delete", () -> Files.delete(sub));
+
+            for (String s : new String[] {"sub2", "sub/c", "sub", "a", "b"}) Files.delete(dir.resolve(s));
+            Files.delete(dir);
+        }
+    }
+  codeLang: java
+  short: >-
+    copy FileAlreadyExistsException, replace ok, move NoSuchFileException, folder ok, A true false, delete DirectoryNotEmptyException. Nothing is overwritten without REPLACE_EXISTING. The target folder must exist. Copying a folder copies only the empty folder, and a folder can only be deleted when it is empty.
+  answer: |
+    ```text
+    copy FileAlreadyExistsException
+    replace ok
+    move NoSuchFileException
+    folder ok
+    A true false
+    delete DirectoryNotEmptyException
+    ```
+
+    - `copy` and `move` protect the target. `writeString`, on the other hand, overwrites without asking. That's a difference you should know.
+    - The `move` failed because the folder `new` doesn't exist. The message names the **target** or the source, so read it carefully. Create it first: `Files.createDirectories(target.getParent())`.
+    - `copy` of a folder creates only the folder, **without** its contents. To copy everything, go through it with `Files.walk`.
+
+    ```java
+    static void copyTree(Path from, Path to) throws IOException {
+        try (Stream<Path> all = Files.walk(from)) {
+            for (Path p : (Iterable<Path>) all::iterator) {
+                Files.copy(p, to.resolve(from.relativize(p).toString()));
+            }
+        }
+    }
+    ```
+
+    `walk` delivers a folder before its contents. That's why the target folder is always there.
+
+    `move` within the same disk only changes the name, also for a full folder. Between two disks, it has to copy, and that doesn't work for a folder with contents.
+
+    `createDirectory` fails if the folder exists, `createDirectories` doesn't.
+  followUps:
+    - What does COPY_ATTRIBUTES do?
+    - What happens if the copying of the tree breaks off halfway?
+  mistakes:
+    - Expecting that a folder is copied with its contents.
+    - Setting REPLACE_EXISTING everywhere as a habit.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/file/Files.html#copy(java.nio.file.Path,java.nio.file.Path,java.nio.file.CopyOption...)
+  tags: [files, copy, move, exceptions]
+
+- id: marker-without-methods
+  level: medium
+  type: concept
+  question: Serializable has no methods. What does a class get from it, what is written, and what do you use it for today?
+  code: |
+    class Order implements Serializable {
+        private static final long serialVersionUID = 1L;
+        private long id;
+        private List<Item> items;
+    }
+  codeLang: java
+  short: >-
+    The interface is only a permission. ObjectOutputStream then writes the class name and all fields, and also all objects that are referred to. They have to be serializable too. Today, you meet it in older code, in HTTP sessions and in some caches. For new interfaces, take JSON or another data format.
+  answer: |
+    ```java
+    static byte[] write(Serializable object) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ObjectOutputStream out = new ObjectOutputStream(bytes)) {
+            out.writeObject(object);
+        }
+        return bytes.toByteArray();
+    }
+    ```
+
+    **What is written:** a description of the class (name, `serialVersionUID`, fields) and the values of the fields. For fields that are references, the objects behind them, and so on. That's an *object graph*. An object that's referred to twice is written only once, so the structure is preserved.
+
+    **What isn't written:** the code of the class, `static` fields, `transient` fields.
+
+    So an `Item` must be `Serializable`, too. Otherwise, there's a `NotSerializableException`. The compiler can't check it.
+
+    | Advantages | Disadvantages |
+    |---|---|
+    | no code to write | only Java can read it |
+    | keeps references and cycles | the private fields become a public format |
+    | | dangerous with data from outside |
+    | | constructors and checks are left out |
+
+    The JDK itself uses it for RMI, among other things. You also meet it when a web server stores sessions, and in the interface of exceptions, since `Throwable` is `Serializable`.
+
+    For data that other programs read, or that lives longer than one version of your program, use JSON, Protocol Buffers or a database.
+  followUps:
+    - Why does the compiler warn about a missing serialVersionUID in exceptions?
+    - Are ArrayList and HashMap serializable?
+  mistakes:
+    - Adding Serializable to each class as a precaution.
+    - Thinking that the methods of the class are stored as well.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/Serializable.html
+  tags: [serialization, serializable, marker-interface]
+
+- id: what-is-left-out
+  level: medium
+  type: output
+  question: An object is written and read back. Which fields survive? What does this print?
+  code: |
+    import java.io.*;
+
+    public class LeftOut {
+        static class Login implements Serializable {
+            private static final long serialVersionUID = 1L;
+            static int count = 1;
+            String user = "asha";
+            transient String password = "secret";
+            transient int tries = 3;
+            StringBuilder note = new StringBuilder("hi");
+        }
+
+        public static void main(String[] args) throws Exception {
+            Login before = new Login();
+            var bytes = new ByteArrayOutputStream();
+            try (var out = new ObjectOutputStream(bytes)) { out.writeObject(before); }
+
+            Login.count = 9;
+            before.user = "ben";
+            before.note.append("!");
+
+            try (var in = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+                Login after = (Login) in.readObject();
+                System.out.println(after.user + " " + after.note);
+                System.out.println(after.password + " " + after.tries + " " + Login.count);
+                System.out.println(after == before);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    asha hi, then null 0 9, then false. The values at the time of writing are read back. transient fields get null or 0, even if they have an initial value in the class, since neither the constructor nor the initializers run. static fields belong to the class and aren't stored.
+  answer: |
+    ```text
+    asha hi
+    null 0 9
+    false
+    ```
+
+    | Field | After reading |
+    |---|---|
+    | `user`, `note` | as at the time of writing |
+    | `transient password` | `null` |
+    | `transient tries` | `0`, and **not** 3 |
+    | `static count` | the current value, 9 |
+
+    The `tries = 3` in the class is a piece of the constructor. When a `Serializable` class is read, its constructor is skipped.
+
+    What should be `transient`?
+
+    - secrets, such as passwords and keys
+    - what can be calculated again, such as a cache
+    - what makes sense only in this program, such as a connection, a thread, a lock, a logger
+
+    After that, a `null` lurks. A transient lock is `null` after reading, and the next `synchronized (lock)` fails. You can fill the field in `readObject`:
+
+    ```java
+    private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
+        in.defaultReadObject();
+        tries = 3;
+    }
+    ```
+
+    `transient` protects a password only here. If you print the object with `toString`, or a JSON library reads the fields, other rules apply.
+
+    Writing and reading back also gives you a **deep copy**. It works, but it's slow. A copy constructor is better.
+  followUps:
+    - Can a transient field be final?
+    - What does Jackson do with transient fields?
+  mistakes:
+    - Expecting the initial value 3.
+    - Thinking that static fields are stored too.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/serialization/serial-arch.html#protecting-sensitive-information
+  tags: [serialization, transient, static]
+
+- id: missing-in-the-jar
+  level: medium
+  type: debug
+  question: In the IDE, the program finds its price list. As a JAR, it fails with NoSuchFileException. The file is in the JAR, you have checked. What is wrong?
+  code: |
+    // file: src/main/resources/prices.csv
+    List<String> lines = Files.readAllLines(Path.of("src/main/resources/prices.csv"));
+  codeLang: java
+  short: >-
+    The path is relative to the folder in which the program is started, and there is no src folder on the server. In a JAR, prices.csv isn't a file of the operating system but an entry in an archive. Read it as a resource, with getResourceAsStream. It works in both cases.
+  answer: |
+    ```java
+    static List<String> resourceLines(Class<?> anchor, String name) throws IOException {
+        try (InputStream in = anchor.getResourceAsStream(name)) {
+            if (in == null) throw new FileNotFoundException("resource " + name);
+            return new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8)).lines().toList();
+        }
+    }
+    // resourceLines(Shop.class, "/prices.csv")
+    ```
+
+    The build copies `src/main/resources` to the root of the class path. So the name there is `/prices.csv`.
+
+    | Call | Looks for |
+    |---|---|
+    | `Shop.class.getResourceAsStream("/prices.csv")` | from the root of the class path |
+    | `Shop.class.getResourceAsStream("prices.csv")` | in the package of `Shop` |
+    | `loader.getResourceAsStream("prices.csv")` | from the root, **without** a slash |
+
+    With the class loader, a slash at the beginning gives `null`. That's a popular trap.
+
+    If the resource is missing, there's no exception, just `null`. So check it and name the file in the message. Otherwise, you get a `NullPointerException` far away from the cause.
+
+    `new File(Shop.class.getResource("/prices.csv").toURI())` doesn't help either. In a JAR, the address is `jar:file:…!/prices.csv`, and `File` can't do anything with that.
+
+    What should be a **resource** and what a **file**? What belongs to the program and never changes is a resource. What the operator should be able to change is a file outside, whose path comes from the configuration.
+  followUps:
+    - How do you list all resources in a folder?
+    - Why can't you write to a resource?
+  mistakes:
+    - Using an absolute path from your own computer.
+    - Converting the resource into a File.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Class.html#getResourceAsStream(java.lang.String)
+  tags: [resources, classpath, jar, debugging]
+
+# ---------- Hard ----------
+
+- id: character-cut-in-half
+  level: hard
+  type: output
+  question: The text is read in blocks of two bytes. Which of the two ways is right? What does this print?
+  code: |
+    import java.io.*;
+    import java.nio.charset.StandardCharsets;
+
+    public class Halves {
+        public static void main(String[] args) throws IOException {
+            byte[] utf8 = "aéb".getBytes(StandardCharsets.UTF_8);
+            System.out.println(utf8.length);
+
+            InputStream in = new ByteArrayInputStream(utf8);
+            byte[] block = new byte[2];
+            StringBuilder wrong = new StringBuilder();
+            for (int n; (n = in.read(block)) != -1; )
+                wrong.append(new String(block, 0, n, StandardCharsets.UTF_8));
+            System.out.println(wrong.length() + " " + wrong.toString().equals("aéb"));
+
+            Reader reader = new InputStreamReader(new ByteArrayInputStream(utf8), StandardCharsets.UTF_8);
+            char[] chars = new char[2];
+            StringBuilder right = new StringBuilder();
+            for (int n; (n = reader.read(chars)) != -1; ) right.append(chars, 0, n);
+            System.out.println(right.length() + " " + right.toString().equals("aéb"));
+        }
+    }
+  codeLang: java
+  short: >-
+    4, then 4 false, then 3 true. The é consists of two bytes, and the border between the blocks runs right through it. Each half on its own is invalid and becomes the replacement character. A Reader keeps the unfinished half and waits for the rest. So convert to text through a Reader, or only at the end.
+  answer: |
+    ```text
+    4
+    4 false
+    3 true
+    ```
+
+    The bytes are `61 C3 A9 62`. In blocks of two: `61 C3` and `A9 62`.
+
+    | Block | Decoded on its own |
+    |---|---|
+    | `61 C3` | `a` and `�` |
+    | `A9 62` | `�` and `b` |
+
+    With a block size of 8192, it's hit only if a special character lies exactly on the border. In tests with short texts, it never happens. In production, there's a `�` in one out of a few hundred texts, always at a different place.
+
+    Three right ways:
+
+    1. a `Reader`, which remembers the rest
+    2. collect all bytes first: `new String(in.readAllBytes(), UTF_8)`
+    3. with NIO: a `CharsetDecoder`, which leaves the unfinished bytes in the buffer
+
+    You can also cut a text at a wrong place **behind** the decoding. An emoji is two `char`s, and `substring` can separate them.
+
+    The same goes for messages over a network: a packet can end anywhere, also in the middle of a character or of a JSON object. The receiver must know where a message ends.
+  followUps:
+    - Why does the problem not occur with ISO-8859-1?
+    - How do you find the border between two messages in a TCP connection?
+  mistakes:
+    - Making the buffer bigger as a solution.
+    - Blaming the sender's charset.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/InputStreamReader.html
+  tags: [charset, utf-8, buffer, reader]
+
+- id: strict-or-silent
+  level: hard
+  type: output
+  question: A file contains a byte that isn't valid UTF-8. Three methods read it. What does this print?
+  code: |
+    import java.io.*;
+    import java.nio.charset.*;
+    import java.nio.file.*;
+
+    public class Strict {
+        public static void main(String[] args) throws IOException {
+            Path f = Files.createTempFile("latin", ".txt");
+            try {
+                Files.write(f, "café".getBytes(StandardCharsets.ISO_8859_1));
+                try {
+                    Files.readString(f);
+                } catch (CharacterCodingException e) {
+                    System.out.println(e.getClass().getSimpleName());
+                }
+                String loose = new String(Files.readAllBytes(f), StandardCharsets.UTF_8);
+                System.out.println(loose.length() + " " + (int) loose.charAt(3));
+                System.out.println(Files.readString(f, StandardCharsets.ISO_8859_1).equals("café"));
+
+                byte[] written = "5 €".getBytes(StandardCharsets.ISO_8859_1);
+                System.out.println((char) written[2]);
+                try {
+                    Files.writeString(f, "5 €", StandardCharsets.ISO_8859_1);
+                } catch (CharacterCodingException e) {
+                    System.out.println(e.getClass().getSimpleName());
+                }
+            } finally {
+                Files.delete(f);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    MalformedInputException, then 4 65533, then true, then ?, then UnmappableCharacterException. The methods of Files are strict and throw. The constructor of String and getBytes replace silently, with the replacement character when reading and with a question mark when writing. The original character is then lost.
+  answer: |
+    ```text
+    MalformedInputException
+    4 65533
+    true
+    ?
+    UnmappableCharacterException
+    ```
+
+    65533 is `U+FFFD`, the character `�`.
+
+    | Way | Invalid when reading | Not possible when writing |
+    |---|---|---|
+    | `Files.readString`, `lines`, `writeString` … | exception | exception |
+    | `new String(…)`, `getBytes(…)` | `�` | `?` |
+    | `InputStreamReader`, `OutputStreamWriter`, `FileReader` | `�` | `?` |
+
+    Which one is better? The strict one nearly always. If `café` becomes `caf�` and is stored like that, no one can repair it later. The information is gone.
+
+    If you need a strict `Reader` around any stream, give it a **decoder** and not a charset:
+
+    ```java
+    static Reader strict(InputStream in) {
+        return new InputStreamReader(in, StandardCharsets.UTF_8.newDecoder());
+    }
+    ```
+
+    `newDecoder()` reports errors by default.
+
+    The third line shows a trap: ISO-8859-1 **never** fails. Each of the 256 byte values is a character there. So *it works without an exception* doesn't prove that the charset is right. The other way round, it does work: if a longer text with special characters is valid UTF-8, it very probably is UTF-8.
+  followUps:
+    - How would you handle a file that contains both charsets?
+    - Why is the message Input length = 1 of little help?
+  mistakes:
+    - Catching the exception and reading with ISO-8859-1 without further thought.
+    - Thinking that FileReader behaves like Files.newBufferedReader.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/charset/CharsetDecoder.html
+  tags: [charset, exceptions, files, utf-8]
+
+- id: invisible-first-character
+  level: hard
+  type: debug
+  question: The import of a CSV file from Excel says that the column id is missing. When you print the header, it looks right. What is going on?
+  code: |
+    String header = lines.get(0);          // printed: id;name;price
+    String first = header.split(";")[0];   // printed: id
+    first.equals("id")                     // false
+    first.length()                         // 3
+  codeLang: java
+  short: >-
+    The file begins with a byte order mark, the three bytes EF BB BF. Some programs put it at the beginning of UTF-8 files. Java doesn't remove it, and it becomes the invisible character U+FEFF. strip doesn't help, as it isn't white space. Remove it yourself if the text begins with it.
+  answer: |
+    ```java
+    static String withoutBom(String text) {
+        return text.startsWith("\uFEFF") ? text.substring(1) : text;
+    }
+    ```
+
+    Apply it once to the **first** line or to the whole text, and not to each field.
+
+    How do you find something like that? Don't print the text, print what's in it:
+
+    ```java
+    static String codes(String s) {
+        return s.chars().mapToObj(c -> String.format("U+%04X", c)).collect(Collectors.joining(" "));
+    }
+    // U+FEFF U+0069 U+0064
+    ```
+
+    On the command line: `xxd prices.csv | head -1`.
+
+    Such invisible characters are frequent. The method shows them all:
+
+    | Character | Comes from | `strip()` removes it? |
+    |---|---|---|
+    | `U+FEFF` byte order mark | Windows programs, Excel | no |
+    | `U+00A0` protected space | copied from web pages | no |
+    | `U+200B` zero-width space | copied from web pages | no |
+    | `U+000D` `\r` | Windows line ends after `split("\n")` | yes |
+
+    In the other direction: if Excel opens your UTF-8 file with broken umlauts, it helps to write a `\uFEFF` at the beginning.
+
+    For UTF-16, the mark has a real purpose. It shows the order of the bytes, and Java's `UTF-16` decoder evaluates and removes it. UTF-8 has only one order, so there it's superfluous.
+  followUps:
+    - Why does the JSON parser fail with such a file?
+    - What does String.trim remove and what doesn't it?
+  mistakes:
+    - Comparing with contains instead of equals, and leaving it at that.
+    - Calling strip and being surprised.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/charset/Charset.html
+  tags: [charset, bom, csv, debugging]
+
+- id: too-many-open-files
+  level: hard
+  type: debug
+  question: After some hours, the service can no longer open anything, not even network connections. The message is Too many open files. The method below is called for each request. What is the mistake?
+  code: |
+    long countErrors(Path log) throws IOException {
+        return Files.lines(log).filter(l -> l.contains("ERROR")).count();
+    }
+
+    List<Path> reports(Path dir) throws IOException {
+        return Files.list(dir).toList();
+    }
+  codeLang: java
+  short: >-
+    The streams from Files.lines, Files.list, Files.walk and Files.find hold an open file or folder. A terminal operation such as count doesn't close them. Each call leaks one handle, until the limit of the process is reached. Put them into try-with-resources. Normal streams from collections don't need that.
+  answer: |
+    ```java
+    static long countErrors(Path log) throws IOException {
+        try (Stream<String> lines = Files.lines(log)) {
+            return lines.filter(l -> l.contains("ERROR")).count();
+        }
+    }
+
+    static List<Path> reports(Path dir) throws IOException {
+        try (Stream<Path> files = Files.list(dir)) {
+            return files.toList();
+        }
+    }
+    ```
+
+    Measured: 50 calls of `Files.lines(…).count()` and 50 of `Files.list(…).count()` without `try` left exactly **100** open handles.
+
+    Why does it hit network connections? For the operating system, a file, a folder and a socket are the same thing: a *file descriptor*. All count towards one limit for each process, often 1024.
+
+    How do you find the place?
+
+    - `lsof -p <pid>` shows what's open. A thousand times the same log file is a clear answer.
+    - The metric `getOpenFileDescriptorCount` of the operating system bean, which Micrometer shows as `process.files.open`. If it only ever rises, something is leaking.
+    - `ulimit -n` shows the limit. Raising it only delays the problem.
+
+    Some of the forgotten streams are closed when the garbage collector finds them. You can't rely on it. That makes the bug irregular: with little memory, it's seldom seen.
+
+    The rule: a stream needs `try` if it comes from a **resource**. That's in the Javadoc of the method.
+  followUps:
+    - Why don't list.stream() and Arrays.stream need closing?
+    - What does onClose do?
+  mistakes:
+    - Raising the limit and leaving the code as it is.
+    - Believing that count or toList closes the stream.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/file/Files.html#list(java.nio.file.Path)
+  tags: [files, resource-leak, streams, debugging]
+
+- id: ten-gigabyte-log
+  level: hard
+  type: code
+  question: A log file is 10 GB. Count how many entries there are for each hour. The program may use 200 MB of memory. A few lines contain broken characters, and that mustn't stop it.
+  code: |
+    // 2026-03-01T14:22:07 INFO  started
+    // 2026-03-01T14:59:59 ERROR timeout
+    // → {2026-03-01T14=2}
+  codeLang: java
+  short: >-
+    Go through the file line by line with a BufferedReader and keep only the counters. The memory then depends on the number of hours and not on the size of the file. Files.lines would throw an exception for a broken byte, so take an InputStreamReader with the charset, which replaces it.
+  answer: |
+    ```java
+    static SortedMap<String, Long> perHour(Path log) throws IOException {
+        SortedMap<String, Long> counts = new TreeMap<>();
+        try (InputStream file = Files.newInputStream(log);
+             BufferedReader in = new BufferedReader(new InputStreamReader(file, StandardCharsets.UTF_8))) {
+            for (String line; (line = in.readLine()) != null; ) {
+                if (line.length() >= 13 && line.charAt(10) == 'T') {
+                    counts.merge(line.substring(0, 13), 1L, Long::sum);
+                }
+            }
+        }
+        return counts;
+    }
+    ```
+
+    What matters:
+
+    - **Only one line in memory.** Each line becomes garbage at once, and the young generation deals with that quickly.
+    - **Lines that don't fit are skipped**, for example the lines of a stack trace. In a real tool, count them as well, so that you notice if the format changes.
+    - **Broken bytes** become `�`. For counting, that's all right. For copying data, it wouldn't be.
+
+    `Files.readAllLines` would need far more than 10 GB. `Files.readAllBytes` can't work even with enough memory, as an array ends at about 2 billion bytes.
+
+    **Is it fast enough?** Reading is usually limited by the disk. If the processor is the limit, there are two ways: compare the bytes directly without creating strings, or divide the file into parts and give each to a thread. At the borders, you have to look for the next line end.
+
+    And always think about `grep`, `cut` and `uniq -c`. For a question that's asked once, one line in the shell is enough:
+
+    ```bash
+    cut -c1-13 app.log | sort | uniq -c
+    ```
+  followUps:
+    - How do you divide the file among several threads?
+    - What if one line is several gigabytes long?
+  mistakes:
+    - Collecting the lines in a list first.
+    - Using Files.lines and failing at the first broken byte after an hour.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/BufferedReader.html#readLine()
+  tags: [files, memory, large-files, coding]
+
+- id: nobody-sees-half
+  level: hard
+  type: code
+  question: A program writes its settings every minute. Sometimes, another one reads an empty or half-written file. Write it so that a reader always gets either the old or the new version.
+  code: |
+    Files.writeString(settings, json);
+  codeLang: java
+  short: >-
+    writeString first empties the file and then writes. In between, everybody sees a half file, and if the program dies, it stays like that. Write into a temporary file in the same folder and then move it over the old one with ATOMIC_MOVE. The file system swaps the name in one step.
+  answer: |
+    ```java
+    static void replace(Path file, String text) throws IOException {
+        Path folder = file.toAbsolutePath().getParent();
+        Path temp = Files.createTempFile(folder, "new", ".tmp");
+        try {
+            Files.writeString(temp, text);
+            Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE);
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+    ```
+
+    **Why in the same folder?** Between two disks, there's no atomic move. `/tmp` is often a file system of its own, and then you get an `AtomicMoveNotSupportedException`.
+
+    **What about readers that have the old file open?** On Linux and macOS, they go on reading the old content. The file vanishes only when the last one closes it. On Windows, the move can fail if somebody has the file open.
+
+    **Is the existing target replaced?** The Javadoc leaves that to the system: it's either replaced or an `IOException` is thrown. On macOS it was replaced in the test, and on Linux it's the same.
+
+    **The permissions change.** `createTempFile` creates files that only the owner may read (`rw-------`). If another user reads the settings, set the rights before the move:
+
+    ```java
+    Files.setPosixFilePermissions(temp, Files.getPosixFilePermissions(file));
+    ```
+
+    **A power failure** is a topic of its own. For that, the content must be forced to the disk **before** the move, with `FileChannel.force(true)`.
+
+    If two programs **write**, one of the changes is lost, since the last one wins. Then you need a lock or a database.
+  followUps:
+    - Why doesn't it help to lock the file while writing?
+    - What is left behind if the program dies between the two steps?
+  mistakes:
+    - Creating the temporary file in /tmp.
+    - Deleting the old file before the move, which creates a gap.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/file/Files.html#move(java.nio.file.Path,java.nio.file.Path,java.nio.file.CopyOption...)
+  tags: [files, atomic, concurrency, coding]
+
+- id: name-from-a-user
+  level: hard
+  type: code
+  question: A download address contains the file name. Show what is wrong with the first version, and write a check that holds.
+  code: |
+    Path file(String name) {
+        return Path.of("/srv/files").resolve(name);
+    }
+    // name = "report.pdf"
+    // name = "../../etc/passwd"
+    // name = "/etc/passwd"
+  codeLang: java
+  short: >-
+    With two dots, the name leaves the folder, and an absolute name replaces it completely. That is called path traversal. Join, normalize, and then check with Path.startsWith that the result is still below the folder. Links can lead out as well, so resolve them with toRealPath. Best of all, don't use names from users as file names.
+  answer: |
+    ```java
+    static Path inside(Path folder, String name) throws IOException {
+        Path root = folder.toRealPath();
+        Path target = root.resolve(name).normalize();
+        if (!target.startsWith(root) || target.equals(root)) {
+            throw new IllegalArgumentException("not allowed");
+        }
+        Path real = target.toRealPath();                  // throws if it doesn't exist
+        if (!real.startsWith(root)) throw new IllegalArgumentException("not allowed");
+        return real;
+    }
+    ```
+
+    | Name | After `resolve` and `normalize` | |
+    |---|---|---|
+    | `report.pdf` | `/srv/files/report.pdf` | allowed |
+    | `../../etc/passwd` | `/etc/passwd` | rejected |
+    | `/etc/passwd` | `/etc/passwd` | rejected |
+    | `../files-old/x` | `/srv/files-old/x` | rejected |
+
+    The last one is why the check must be made with `Path` and not with text. As a text, `/srv/files-old/x` begins with `/srv/files`.
+
+    What **doesn't** work:
+
+    - removing `../` from the name. From `....//`, it makes `../` again.
+    - checking before the decoding. `%2e%2e%2f` becomes `../` later.
+    - checking without `normalize`. `/srv/files/../x` begins with `/srv/files`.
+
+    **The better design:** don't let the name reach the disk at all. When uploading, you give the file a random name (`UUID`) and store the original name in the database. When downloading, the user sends an id, and you check whether this user may see this file. That question isn't answered by a path check.
+
+    As an additional protection, the process should have no rights for other folders.
+  followUps:
+    - Why is toRealPath needed in addition to normalize?
+    - What can happen between the check and the opening?
+  mistakes:
+    - Comparing with String.startsWith.
+    - Deleting forbidden characters instead of rejecting the name.
+  docs: https://www.oracle.com/java/technologies/javase/seccodeguide.html#5-1
+  tags: [security, path-traversal, path, coding]
+
+- id: delete-a-tree
+  level: hard
+  type: code
+  question: Write a method that deletes a folder with everything in it. What must it do with a symbolic link that points to another folder?
+  code: |
+    // work/
+    //   a.txt
+    //   sub/b.txt
+    //   link → /home/asha/photos
+  codeLang: java
+  short: >-
+    A folder can only be deleted when it is empty, so the contents come first. walkFileTree calls a method after all the contents of a folder, and there you delete the folder. By default, links aren't followed. So only the link is deleted, and the photos stay. Never add FOLLOW_LINKS here.
+  answer: |
+    ```java
+    static void deleteTree(Path start) throws IOException {
+        Files.walkFileTree(start, new SimpleFileVisitor<>() {
+            @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                Files.delete(file);
+                return FileVisitResult.CONTINUE;
+            }
+            @Override public FileVisitResult postVisitDirectory(Path dir, IOException e) throws IOException {
+                if (e != null) throw e;
+                Files.delete(dir);
+                return FileVisitResult.CONTINUE;
+            }
+        });
+    }
+    ```
+
+    The shorter version sorts the paths in reverse order, so that contents come before their folder:
+
+    ```java
+    static void deleteSorted(Path start) throws IOException {
+        try (Stream<Path> all = Files.walk(start)) {
+            for (Path p : all.sorted(Comparator.reverseOrder()).toList()) Files.delete(p);
+        }
+    }
+    ```
+
+    It needs all the names in memory. For a few thousand files, that's no problem.
+
+    **Links:** for `walkFileTree`, a link is a file. `Files.delete` deletes the link and not its target. With `FOLLOW_LINKS`, the method would walk into the photos and delete them there.
+
+    `File.isDirectory()` follows links. That's why the old recursive versions with `file.listFiles()` have often deleted too much.
+
+    Before you run something like that, build in protection:
+
+    - refuse an empty path, the root and the home folder
+    - print the paths first and delete them only in a second run
+    - if the path comes from a configuration, check it against a fixed parent folder
+
+    If `start` doesn't exist, both throw a `NoSuchFileException`.
+  followUps:
+    - What happens if another program creates a file in the folder meanwhile?
+    - How do you copy a tree with walkFileTree?
+  mistakes:
+    - Deleting folders in preVisitDirectory.
+    - Following links.
+  docs: https://docs.oracle.com/javase/tutorial/essential/io/walk.html
+  tags: [files, walk, symlinks, coding]
+
+- id: position-and-limit
+  level: hard
+  type: output
+  question: A ByteBuffer is filled, read and filled again. Which method do you need between the steps? What does this print?
+  code: |
+    import java.nio.ByteBuffer;
+
+    public class Flip {
+        static String at(ByteBuffer b) {
+            return b.position() + "/" + b.limit();
+        }
+
+        public static void main(String[] args) {
+            ByteBuffer b = ByteBuffer.allocate(8);
+            b.put((byte) 1).put((byte) 2).put((byte) 3);
+            System.out.println(at(b) + " " + b.remaining());
+
+            b.flip();
+            System.out.println(at(b) + " " + b.get() + " " + at(b));
+
+            b.compact();
+            System.out.println(at(b) + " " + b.get(0) + b.get(1));
+
+            b.clear();
+            System.out.println(at(b) + " " + b.get());
+
+            ByteBuffer forgot = ByteBuffer.allocate(8).put((byte) 7);
+            System.out.println(forgot.get() + " " + at(forgot));
+        }
+    }
+  codeLang: java
+  short: >-
+    3/8 5, then 0/3 1 1/3, then 2/8 23, then 0/8 2, then 0 2/8. flip switches from filling to reading. compact moves the unread rest to the front, and you can continue to fill. clear only sets the numbers back, the content stays. If you forget flip, you read behind the data.
+  answer: |
+    ```text
+    3/8 5
+    0/3 1 1/3
+    2/8 23
+    0/8 2
+    0 2/8
+    ```
+
+    A buffer has one position for both, reading and writing. `limit` says where to stop.
+
+    | Method | position | limit | For |
+    |---|---|---|---|
+    | `flip()` | 0 | old position | read what was written |
+    | `clear()` | 0 | capacity | everything read, start again |
+    | `compact()` | number of the rest | capacity | something is still unread |
+    | `rewind()` | 0 | unchanged | read again |
+
+    `compact` after one `get`: the rest, `2, 3`, moves to the front, and the position stands behind it.
+
+    `clear` erases nothing. The `2` is still there. If the buffer contained a password, overwrite it.
+
+    The last line is the classic bug. After `put`, the position is 1. `get` reads the place **behind** the data and returns 0. No exception, only wrong values.
+
+    `get(0)` with an index doesn't change the position.
+
+    If there isn't enough room, there's a `BufferOverflowException` when writing and a `BufferUnderflowException` when reading.
+
+    Netty's `ByteBuf` has two positions, one for reading and one for writing. There's no `flip` there, and no such bug.
+  followUps:
+    - What does duplicate or slice share with the original?
+    - What is the difference between allocate and allocateDirect?
+  mistakes:
+    - Forgetting flip before channel.write(buffer).
+    - Using clear when there is still something unread.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/Buffer.html#flip()
+  tags: [nio, bytebuffer, flip]
+
+- id: copy-with-channels
+  level: hard
+  type: code
+  question: Write the copy loop with two channels and a ByteBuffer. Why does the simple version with flip and clear sometimes lose data? And which method does all of it at once?
+  code: |
+    while (in.read(buffer) != -1) {
+        buffer.flip();
+        out.write(buffer);
+        buffer.clear();
+    }
+  codeLang: java
+  short: >-
+    write on a channel may write fewer bytes than the buffer holds, especially with a network connection. clear then throws the rest away. Either write in a loop until hasRemaining is false, or use compact and go on. For files, transferTo is the best choice, as the operating system can copy without going through your program.
+  answer: |
+    ```java
+    static void copy(ReadableByteChannel in, WritableByteChannel out) throws IOException {
+        ByteBuffer buffer = ByteBuffer.allocate(8192);
+        while (in.read(buffer) != -1 || buffer.position() > 0) {
+            buffer.flip();
+            out.write(buffer);
+            buffer.compact();               // keep what wasn't written
+        }
+    }
+    ```
+
+    The condition has two parts. At the end of the input, there may still be a rest in the buffer.
+
+    Easier to read is the inner loop:
+
+    ```java
+    static void copySimple(ReadableByteChannel in, WritableByteChannel out) throws IOException {
+        ByteBuffer buffer = ByteBuffer.allocate(8192);
+        while (in.read(buffer) != -1) {
+            buffer.flip();
+            while (buffer.hasRemaining()) out.write(buffer);
+            buffer.clear();
+        }
+    }
+    ```
+
+    An `OutputStream` is different: its `write` always writes everything, or throws an exception.
+
+    For files:
+
+    ```java
+    static void transfer(FileChannel in, WritableByteChannel out) throws IOException {
+        long position = 0, size = in.size();
+        while (position < size) position += in.transferTo(position, size - position, out);
+    }
+    ```
+
+    `transferTo` too may do less than you ask. So it needs a loop as well.
+
+    Why can it be faster? Normally, the data goes from the disk into the kernel, into your buffer, back into the kernel, and then to the network. With `transferTo`, many systems skip your program. This is known as *zero copy*. Web servers use it to deliver files. With HTTPS, there's less to gain, since the data has to be encrypted on the way.
+  followUps:
+    - What does write return for a channel that isn't blocking?
+    - Which of these does Files.copy use?
+  mistakes:
+    - Calling clear without checking whether everything was written.
+    - Calling transferTo only once.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/channels/FileChannel.html#transferTo(long,long,java.nio.channels.WritableByteChannel)
+  tags: [nio, channels, bytebuffer, zero-copy, coding]
+
+- id: version-number-missing
+  level: hard
+  type: debug
+  question: Only one field was added to the class. Since then, the stored sessions can no longer be read. What do the two numbers mean, and how can the old data still be read?
+  code: |
+    java.io.InvalidClassException: User; local class incompatible:
+      stream classdesc serialVersionUID = 4615159519369016631,
+      local class serialVersionUID = 6740918150974515119
+  codeLang: text
+  short: >-
+    The class has no serialVersionUID of its own. Then Java calculates one from the name, the fields and the methods, and each change gives another number. The first belongs to the data, the second to the class. Enter the number from the data as a constant in the class. Then the old data can be read, and the new field gets its default.
+  answer: |
+    ```java
+    class User implements Serializable {
+        private static final long serialVersionUID = 4615159519369016631L;   // the old, calculated one
+        String name;
+        int age;                                                             // new, 0 for old data
+    }
+    ```
+
+    You take the number from the message. If you still have the old class, the tool `serialver` shows it:
+
+    ```bash
+    serialver -classpath old-classes User
+    ```
+
+    For a **new** class, simply write `1L` from the beginning.
+
+    The check has a good intention: two different classes with the same name shouldn't be mixed. But the calculated number is too strict. Methods, interfaces and even details of the compiler go into it. So a public method that you add breaks the data as well.
+
+    With your own number, **you** decide:
+
+    | Change | What you do |
+    |---|---|
+    | compatible, for example a new field | leave the number |
+    | incompatible, the old data makes no sense any more | change the number, so that it fails clearly |
+
+    Records don't have this problem. For them, the number doesn't have to match.
+
+    For sessions in a web application, the simplest solution is often a different one: catch the exception and treat the session as expired. The users sign in again.
+  followUps:
+    - Why is the field private static final long?
+    - Why don't enums need a serialVersionUID?
+  mistakes:
+    - Changing the number with each release as a matter of routine.
+    - Generating a new number and expecting the old data to fit.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/Serializable.html
+  tags: [serialization, serialversionuid, compatibility, debugging]
+
+- id: which-change-breaks-data
+  level: hard
+  type: scenario
+  question: The serialVersionUID stays at 1. Which of these six changes to the class still allow old data to be read, and what do the fields contain afterwards?
+  code: |
+    class Account implements Serializable {
+        private static final long serialVersionUID = 1L;
+        String owner;
+        int points;
+    }
+    // 1. add a field  String city
+    // 2. remove the field points
+    // 3. change int points to long points
+    // 4. rename owner to name
+    // 5. make points transient
+    // 6. move the class to another package
+  codeLang: java
+  short: >-
+    1, 2, 4 and 5 can be read, but with losses. New fields get null or 0, missing ones are ignored. Renaming is removing and adding, so the name is lost silently. 3 fails with incompatible types. 6 fails with ClassNotFoundException, since the full class name is in the data.
+  answer: |
+    | Change | Old data | Result |
+    |---|---|---|
+    | 1 new field | readable | `city` is `null` |
+    | 2 removed | readable | the value is ignored |
+    | 3 other type | `InvalidClassException: … incompatible types for field points` | |
+    | 4 renamed | readable | `name` is `null`, **without a warning** |
+    | 5 transient | readable | `points` is 0 |
+    | 6 other package | `ClassNotFoundException` | |
+
+    Fields are matched by **name and type**. Nothing else counts, not even the order.
+
+    Number 4 is the most dangerous. There's no error, only empty names. You can still help the old name with `readFields`:
+
+    ```java
+    private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
+        ObjectInputStream.GetField f = in.readFields();
+        name = (String) f.get("owner", null);
+        points = f.get("points", 0);
+    }
+    ```
+
+    For that, both the old and the new name have to be declared in `serialPersistentFields`. That shows where it leads: more and more code for a format nobody has ever designed.
+
+    **Think of both directions.** During a deployment, old and new servers run side by side. Then the **old** class also has to read data from the new one.
+
+    The deeper lesson: as soon as a class is serialized and stored, its private fields are a public interface. A refactoring in the IDE can destroy data.
+
+    So store data in a format that's separate from the class, such as JSON with a version field, or a table with migrations.
+  followUps:
+    - How do you test that old data can still be read?
+    - What happens if the class gets a new superclass?
+  mistakes:
+    - Thinking that the same serialVersionUID makes every change safe.
+    - Forgetting the way back to the old version.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/serialization/version.html#compatible-changes
+  tags: [serialization, compatibility, versioning, refactoring]
+
+- id: one-field-spoils-it
+  level: hard
+  type: debug
+  question: Report is serializable, and nevertheless writing fails. How do you find out quickly which field is to blame, and what are your options?
+  code: |
+    class Report implements Serializable {
+        private final String title = "Q1";
+        private final Formatter formatter = new Formatter();     // own class, not Serializable
+        private final Runnable onClose = () -> { };
+        private final List<Object> rows = new ArrayList<>();
+    }
+    // java.io.NotSerializableException: Formatter
+  codeLang: java
+  short: >-
+    Everything that can be reached from the object has to be serializable, also a lambda and the contents of the list. The message names the class, but not the field. The switch sun.io.serialization.extendedDebugInfo shows the way there. Make the field transient and restore it when reading, or don't store the object but only its data.
+  answer: |
+    Start with `-Dsun.io.serialization.extendedDebugInfo=true`. Then the message contains the path from the root object to the culprit:
+
+    ```text
+    java.io.NotSerializableException: Formatter
+        - field (class "Report", name: "formatter", type: "class Formatter")
+        - root object (class "Report", …)
+    ```
+
+    Without the switch, only the class name is there. If the formatter were allowed, the next one would be the lambda. Its name is something like `Report$$Lambda/0x…`.
+
+    The possibilities:
+
+    | | When |
+    |---|---|
+    | `transient`, and create it again in `readObject` | helpers, loggers, connections |
+    | make the class `Serializable` | it's really data, and it's yours |
+    | write a small data class or a record | nearly always the best one |
+
+    A lambda is only serializable if its type is, for example with `(Runnable & Serializable) () -> { }`. Better not. In the data, there's then a reference to a method that the compiler has named, and the next compilation can change it.
+
+    The `List<Object>` is a trap for later: the compiler accepts everything, and whether it works is decided by the contents. Exactly one row with a wrong type is enough.
+
+    Note as well: when the exception comes, part of the data has already been written. The file is damaged then. So write into memory or into a temporary file first.
+
+    `transient` and `final` don't go well together. A `final` field can't be set in `readObject`.
+  followUps:
+    - Why is a logger usually static?
+    - What happens with an inner class that isn't static?
+  mistakes:
+    - Adding Serializable everywhere until the error disappears.
+    - Marking the field transient and forgetting that it is null later.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/NotSerializableException.html
+  tags: [serialization, exceptions, transient, lambda, debugging]
+
+- id: second-write-ignored
+  level: hard
+  type: output
+  question: The same object is written several times, and changed in between. What arrives at the other end? What does this print?
+  code: |
+    import java.io.*;
+
+    public class Handles {
+        static class Counter implements Serializable {
+            private static final long serialVersionUID = 1L;
+            int value;
+        }
+
+        public static void main(String[] args) throws Exception {
+            var bytes = new ByteArrayOutputStream();
+            Counter c = new Counter();
+            try (var out = new ObjectOutputStream(bytes)) {
+                c.value = 1;
+                out.writeObject(c);
+                c.value = 2;
+                out.writeObject(c);
+                out.reset();
+                out.writeObject(c);
+            }
+            try (var in = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+                Counter a = (Counter) in.readObject();
+                Counter b = (Counter) in.readObject();
+                Counter d = (Counter) in.readObject();
+                System.out.println(a.value + " " + b.value + " " + d.value);
+                System.out.println((a == b) + " " + (b == d));
+                try {
+                    in.readObject();
+                } catch (EOFException e) {
+                    System.out.println("end");
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    1 1 2, then true false, then end. The stream remembers each object it has written. The second time, it writes only a reference to the first. So the change to 2 is lost, and the reader gets the same object twice. reset makes the stream forget everything. At the end, readObject throws an EOFException.
+  answer: |
+    ```text
+    1 1 2
+    true false
+    end
+    ```
+
+    This memory is there for a good reason. If two orders refer to the same customer, there should be only **one** customer after reading. Cycles, such as parent and child, work only in this way.
+
+    With a long-lived connection, it leads to two bugs:
+
+    1. **Old values.** You send the same object again and again and change it in between. The receiver sees only the first state.
+    2. **A memory leak.** The stream holds on to every object ever written, so that it can recognize it. With millions of messages, the memory fills up.
+
+    | Remedy | Effect |
+    |---|---|
+    | `out.reset()` from time to time | forgets everything, class descriptions are written again |
+    | `out.writeUnshared(o)` | writes this object anew, but not the ones below it |
+    | send a new, immutable object each time | the best one for 1, no help for 2 |
+
+    The end of the data is reported by an **exception** and not by `null`, since `null` is a value that you can write. It's better to write the number of objects at the beginning, or to write a list as one object.
+
+    One more trap when appending: each new `ObjectOutputStream` writes a header first. If you open a file for appending and create a new one, there's a header in the middle, and reading fails with `StreamCorruptedException: invalid type code: AC`.
+  followUps:
+    - How do you write a serialized object to the end of an existing file?
+    - What does JSON do with an object that appears twice?
+  mistakes:
+    - Reusing one mutable message object.
+    - Looping until readObject returns null.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/ObjectOutputStream.html#reset()
+  tags: [serialization, references, memory-leak, eof]
+
+- id: two-of-a-singleton
+  level: hard
+  type: output
+  question: There should be only one object of each of these classes. What does this print, and which of the three versions would you take?
+  code: |
+    import java.io.*;
+
+    public class Single {
+        static class Plain implements Serializable {
+            static final Plain INSTANCE = new Plain();
+        }
+        static class Resolved implements Serializable {
+            static final Resolved INSTANCE = new Resolved();
+            private Object readResolve() { return INSTANCE; }
+        }
+        enum Constant { INSTANCE }
+
+        static Object copy(Object o) throws Exception {
+            var bytes = new ByteArrayOutputStream();
+            try (var out = new ObjectOutputStream(bytes)) { out.writeObject(o); }
+            try (var in = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+                return in.readObject();
+            }
+        }
+
+        public static void main(String[] args) throws Exception {
+            System.out.println(copy(Plain.INSTANCE) == Plain.INSTANCE);
+            System.out.println(copy(Resolved.INSTANCE) == Resolved.INSTANCE);
+            System.out.println(copy(Constant.INSTANCE) == Constant.INSTANCE);
+        }
+    }
+  codeLang: java
+  short: >-
+    false, true, true. Reading creates a new object without a constructor, so a private constructor is no protection. readResolve is called after reading, and its result replaces the new object. For an enum, only the name is written, and reading returns the existing constant. The enum is the simplest safe solution.
+  answer: |
+    ```text
+    false
+    true
+    true
+    ```
+
+    `readResolve` has no interface. The name and the signature must be exactly right, `Object readResolve()`. If you mistype it, nothing happens and nobody complains. With `-Xlint:serial`, the compiler warns about a wrong return type or parameters. In a test with JDK 21, it didn't report a misspelled name, even with `@Serial` (Java 14). So the annotation is mainly a hint for the reader.
+
+    ```java
+    static class Checked implements Serializable {
+        @Serial private static final long serialVersionUID = 1L;
+        static final Checked INSTANCE = new Checked();
+        @Serial private Object readResolve() { return INSTANCE; }
+    }
+    ```
+
+    With `readResolve`, all fields should be `transient`. The object that was read exists for a short time, and its fields are filled from the data. Their values would be thrown away anyway.
+
+    The method is also useful elsewhere:
+
+    - to return a value from a cache, so that equal values are the same object
+    - to check the object once more and create it with the normal constructor
+
+    Most singletons don't have to be serializable at all. Before you repair it, ask why it's being written. Often it hangs as a field on another object, and `transient` or `static` is the right answer.
+
+    In a Spring application, the container ensures that there's only one object. You don't write singletons by hand there.
+  followUps:
+    - Does readResolve work in a subclass?
+    - What does writeReplace do?
+  mistakes:
+    - Relying on the private constructor.
+    - Declaring readResolve with the return type of the class and wondering about the lint warning.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/serialization/input.html#the-readresolve-method
+  tags: [serialization, singleton, readresolve, enum]
+
+- id: check-while-reading
+  level: hard
+  type: code
+  question: A period may never end before it starts. The constructor checks that, but data read from a stream bypasses it. Close the gap. Also handle the two mutable dates.
+  code: |
+    final class Period implements Serializable {
+        private Date start, end;
+        Period(Date start, Date end) {
+            this.start = new Date(start.getTime());
+            this.end = new Date(end.getTime());
+            if (this.start.after(this.end)) throw new IllegalArgumentException("start after end");
+        }
+    }
+  codeLang: java
+  short: >-
+    Write a private readObject. It reads the fields with defaultReadObject, copies the dates, and then checks the same rule as the constructor. If it is violated, throw an InvalidObjectException. Treat readObject like a public constructor that anybody can call with any values. As a record, the class wouldn't need any of this.
+  answer: |
+    ```java
+    final class Period implements Serializable {
+        private static final long serialVersionUID = 1L;
+        private Date start, end;
+
+        Period(Date start, Date end) {
+            this.start = new Date(start.getTime());
+            this.end = new Date(end.getTime());
+            if (this.start.after(this.end)) throw new IllegalArgumentException("start after end");
+        }
+
+        private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
+            in.defaultReadObject();
+            if (start == null || end == null) throw new InvalidObjectException("date missing");
+            start = new Date(start.getTime());
+            end = new Date(end.getTime());
+            if (start.after(end)) throw new InvalidObjectException("start after end");
+        }
+    }
+    ```
+
+    **Why the copies?** Data can be made in such a way that it contains a second reference to the same `Date`. Whoever has it can change the period after the check. The copy cuts this connection. That's why the copy comes **before** the check.
+
+    **Why aren't the fields `final`?** `readObject` couldn't assign them. That's one of the prices of serialization.
+
+    The record is shorter and safer:
+
+    ```java
+    record Span(Instant start, Instant end) implements Serializable {
+        Span {
+            if (start.isAfter(end)) throw new IllegalArgumentException("start after end");
+        }
+    }
+    ```
+
+    - It's read through the canonical constructor. The check applies automatically.
+    - `Instant` is immutable. No copies are needed.
+    - The fields are `final`.
+
+    The Secure Coding Guidelines put it like this: view deserialization as the construction of an object. All checks of the constructor belong there as well.
+
+    `readObject` mustn't call methods that a subclass can override. The subclass isn't filled at this moment.
+  followUps:
+    - What does readObjectNoData do?
+    - Why doesn't this protect against all attacks with foreign data?
+  mistakes:
+    - Checking first and copying afterwards.
+    - Making readObject public or protected, so that it isn't called.
+  docs: https://www.oracle.com/java/technologies/javase/seccodeguide.html#8-3
+  tags: [serialization, validation, readobject, security, coding]
+
+- id: no-valid-constructor
+  level: hard
+  type: debug
+  question: Writing works. Only reading fails. The class Car has a constructor without parameters. What does the message mean?
+  code: |
+    class Vehicle {
+        protected final int wheels;
+        Vehicle(int wheels) { this.wheels = wheels; }
+    }
+    class Car extends Vehicle implements Serializable {
+        Car() { super(4); }
+    }
+    // java.io.InvalidClassException: Car; no valid constructor
+  codeLang: java
+  short: >-
+    The parent class isn't serializable. Its fields aren't written, and when reading, its constructor without parameters is called to set them. Vehicle has none. Make Vehicle serializable, or give it such a constructor and write the field yourself. The bug is nasty, because writing works.
+  answer: |
+    When a class is read, Java looks for the first parent that **isn't** serializable, and calls its no-argument constructor. In most cases, that's `Object`, and you notice nothing.
+
+    | | Fields written | When reading |
+    |---|---|---|
+    | `Car`, serializable | yes | no constructor, fields from the data |
+    | `Vehicle`, not serializable | **no** | no-argument constructor |
+
+    **Repair 1**, if the parent is yours: `class Vehicle implements Serializable`. All subclasses are serializable then, whether they want to or not.
+
+    **Repair 2**, if you can only change the child, and the parent has a no-argument constructor: write the parent's values yourself.
+
+    ```java
+    class Base {
+        protected int wheels;
+        Base() { }
+    }
+    class Bike extends Base implements Serializable {
+        private static final long serialVersionUID = 1L;
+        Bike(int wheels) { this.wheels = wheels; }
+
+        private void writeObject(ObjectOutputStream out) throws IOException {
+            out.defaultWriteObject();
+            out.writeInt(wheels);
+        }
+        private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
+            in.defaultReadObject();
+            wheels = in.readInt();
+        }
+    }
+    ```
+
+    Without these two methods, `wheels` would be 0 after reading. There'd be no message.
+
+    **Repair 3**, if the parent comes from a library and has no suitable constructor: write a data object of your own with `writeReplace`, and rebuild the car from it.
+
+    A test that only writes doesn't find the bug. Always test the whole way: write, read, compare.
+  followUps:
+    - Must the no-argument constructor of the parent be public?
+    - What happens if the parent becomes serializable later?
+  mistakes:
+    - Adding a constructor without parameters to Car.
+    - Not noticing that the parent's fields are missing after reading.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/InvalidClassException.html
+  tags: [serialization, inheritance, constructors, debugging]
+
+- id: allow-only-these-classes
+  level: hard
+  type: code
+  question: An old partner sends serialized orders, and that can't be changed at the moment. Write a method that accepts only the expected classes and limits the size.
+  code: |
+    record Item(String name, int count) implements Serializable { }
+    record Order(long id, ArrayList<Item> items) implements Serializable { }
+  codeLang: java
+  short: >-
+    Set an ObjectInputFilter before the first readObject. In the pattern, list the allowed classes and end with an exclamation mark and a star, which rejects everything else. Add limits for bytes, depth, references and array length. The filter is asked before an object of the class is created. A list of forbidden classes isn't enough.
+  answer: |
+    ```java
+    static Order readOrder(InputStream in) throws IOException, ClassNotFoundException {
+        String allowed = String.join(";",
+            "maxbytes=1000000", "maxdepth=5", "maxrefs=20000", "maxarray=10000",
+            Order.class.getName(), Item.class.getName(),
+            "java.util.ArrayList", "java.lang.Object",
+            "!*");
+        try (ObjectInputStream objects = new ObjectInputStream(in)) {
+            objects.setObjectInputFilter(ObjectInputFilter.Config.createFilter(allowed));
+            return (Order) objects.readObject();
+        }
+    }
+    ```
+
+    What's rejected ends in `java.io.InvalidClassException: filter status: REJECTED`.
+
+    How you read the pattern:
+
+    | Part | Meaning |
+    |---|---|
+    | `com.shop.Order` | this class is allowed |
+    | `com.shop.*` | the package, `**` also the packages below |
+    | `!com.shop.Secret` | rejected |
+    | `!*` | everything else rejected |
+    | `maxdepth=5` | at most 5 levels of objects |
+
+    The parts are checked from left to right, and the first match decides. **Without `!*`** at the end, unknown classes come out as *undecided*, and undecided means **allowed**.
+
+    `java.lang.Object` is needed because the `ArrayList` has the filter check its array of objects when it's being read.
+
+    Why no list of forbidden classes? You'd have to know every dangerous class in every library, today and after the next update. A list of allowed ones becomes wrong in the safe direction: something is missing, and you see an error.
+
+    The filter reduces the danger. It doesn't remove it. The allowed classes themselves have to be harmless, and the signature or the connection should prove that the partner is the sender. The goal remains JSON.
+  followUps:
+    - What is the difference between undecided and allowed?
+    - Which limit protects against nested sets that take forever to read?
+  mistakes:
+    - Forgetting the exclusion at the end.
+    - Checking the class after readObject, when everything has already happened.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/ObjectInputFilter.Config.html#createFilter(java.lang.String)
+  tags: [serialization, security, objectinputfilter, allow-list, coding]
+
+- id: writer-that-hides-errors
+  level: hard
+  type: output
+  question: The disk is full, simulated here by a stream that fails after five bytes. Who notices? What does this print?
+  code: |
+    import java.io.*;
+
+    public class Hidden {
+        static class SmallDisk extends OutputStream {
+            int free = 5;
+            @Override public void write(int b) throws IOException {
+                if (free-- <= 0) throw new IOException("disk full");
+            }
+        }
+
+        public static void main(String[] args) {
+            PrintWriter print = new PrintWriter(new SmallDisk());
+            print.println("a long line of text");
+            System.out.println("written");
+            System.out.println(print.checkError());
+            print.close();
+            System.out.println("closed");
+
+            try (Writer writer = new BufferedWriter(new OutputStreamWriter(new SmallDisk()))) {
+                writer.write("a long line of text");
+                System.out.println("written");
+            } catch (IOException e) {
+                System.out.println(e.getMessage());
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    written, true, closed, written, disk full. PrintWriter and PrintStream never throw an IOException. They only set a flag, which checkError returns. A normal Writer reports the error, but often only when closing, because the text was in the buffer until then. So close has to be inside the try.
+  answer: |
+    ```text
+    written
+    true
+    closed
+    written
+    disk full
+    ```
+
+    `PrintStream` was built for `System.out`. There, hardly anyone wants to catch an exception with each output. For files, this behaviour is dangerous: the export is cut off, and the program reports success.
+
+    | Class | Error when writing |
+    |---|---|
+    | `PrintStream`, `PrintWriter` | only `checkError()` |
+    | `BufferedWriter`, `OutputStream`, `Files.write…` | `IOException` |
+
+    If you like `printf` and still want to know about errors:
+
+    ```java
+    static void export(Path file, List<String> rows) throws IOException {
+        try (PrintWriter out = new PrintWriter(Files.newBufferedWriter(file))) {
+            for (String row : rows) out.printf("%s;%n", row);
+            if (out.checkError()) throw new IOException("could not write " + file);
+        }
+    }
+    ```
+
+    `checkError` flushes first. But an error in `close` itself still gets lost. The clean way is `writer.write(String.format(…))` with a `BufferedWriter`.
+
+    The second half shows a general rule: `write` succeeded, and `close` fails. With a buffer, *written* only means *is in memory*. Only after a successful `close` do you know more. So report success **after** the `try` block and not within it.
+
+    In web applications, `response.getWriter()` returns a `PrintWriter`. If the browser is gone, you don't notice there either.
+  followUps:
+    - Why does System.out behave like this?
+    - What does the second constructor parameter, autoFlush, do?
+  mistakes:
+    - Using a PrintWriter for important files without checkError.
+    - Printing a success message inside the try block.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/PrintWriter.html#checkError()
+  tags: [io, printwriter, exceptions, flush]
+
+- id: question-marks-in-the-log
+  level: hard
+  type: debug
+  question: On the developer's computer, the log shows José. In the container, it shows Jos?. Both run Java 21 with UTF-8 as the default charset. Where does the question mark come from?
+  code: |
+    System.out.println("José");
+    System.out.println(Charset.defaultCharset());     // UTF-8 in both cases
+  codeLang: java
+  short: >-
+    System.out doesn't use the default charset but that of the terminal, stdout.encoding. In a small container without language settings, that is ASCII, and ASCII has no é. Set LC_ALL to C.UTF-8 in the image, or start with -Dstdout.encoding=UTF-8. The text in memory and in the database is right.
+  answer: |
+    You can reproduce it on any computer:
+
+    ```bash
+    LC_ALL=C java Hello.java
+    ```
+
+    | Started with | `defaultCharset()` | `System.out.charset()` | Output |
+    |---|---|---|---|
+    | normal | UTF-8 | UTF-8 | `José` |
+    | `LC_ALL=C` | UTF-8 | US-ASCII | `Jos?` |
+    | `LC_ALL=C` and `-Dstdout.encoding=UTF-8` | UTF-8 | UTF-8 | `José` |
+
+    JEP 400 left the console out on purpose. If a Windows terminal expects another charset, UTF-8 would be displayed wrongly there.
+
+    The repair in the Dockerfile:
+
+    ```dockerfile
+    ENV LC_ALL=C.UTF-8
+    ```
+
+    It also helps other programs in the container. And it solves a second problem: **file names** with special characters. They're converted with the charset of the system as well.
+
+    How do you narrow down such a bug? Ask where the character was lost:
+
+    1. `?` arises when **writing** into a charset that doesn't have the character.
+    2. `�` arises when **reading** bytes that aren't valid.
+    3. `Ã©` arises when UTF-8 was read as ISO-8859-1.
+
+    So a `?` says: look at the output side.
+
+    Logging libraries such as Logback can write in UTF-8 on their own, if you set the charset in the encoder.
+  followUps:
+    - How can you see in the code which charset System.out uses?
+    - Why does it work with docker run -it on some computers?
+  mistakes:
+    - Setting -Dfile.encoding, which doesn't change System.out.
+    - Looking for the mistake in the database.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/PrintStream.html#charset()
+  tags: [charset, console, docker, debugging]
+
+# ---------- Advanced ----------
+
+- id: danger-in-readobject
+  level: advanced
+  type: concept
+  question: Why is it dangerous to read a serialized object from a stranger, although your code only casts the result to a harmless type? Explain it without details of an attack.
+  code: |
+    Settings s = (Settings) new ObjectInputStream(request.getInputStream()).readObject();
+  codeLang: java
+  short: >-
+    The data decides which classes are created, and not your code. When readObject returns, all objects exist, and their readObject methods have already run. The cast comes too late. If a library on the class path contains classes that do something useful for an attacker, these can be combined. It is enough that the library is there. You needn't use it.
+  answer: |
+    The order of events:
+
+    1. The stream names a class. Java loads it, if it's on the class path.
+    2. An object is created, without its normal constructor.
+    3. The class's own `readObject` runs. In a `HashMap`, for example, `hashCode` of the keys is called for that.
+    4. This is repeated for all objects inside.
+    5. **Only now** does your code get the result and casts it.
+
+    In a chain of harmless methods, each can call the next, with values that the sender has chosen. Classes that are suitable for this are called **gadgets**. In the past, they were found in widespread libraries. The result ranged from a crash up to foreign commands on the server.
+
+    What follows from this:
+
+    | Idea | Enough? |
+    |---|---|
+    | check the type after reading | no, too late |
+    | my own classes are harmless | no, it's about **all** classes on the class path |
+    | the data is encoded with Base64 | no, that isn't protection |
+    | update the libraries | important, but doesn't close the principle |
+    | a filter with a list of allowed classes | reduces it greatly |
+    | another data format | **yes**, if it carries only data |
+
+    Attacks without foreign code are also possible: a few bytes that describe deeply nested sets or a huge array keep a server busy or fill its memory.
+
+    **Where can it hide?** In cookies and hidden form fields, message queues, caches, RMI and JMX ports, and in uploaded files. Search the code for `ObjectInputStream`, `readObject` and `SerializationUtils`. A stream of this kind begins with the bytes `AC ED 00 05`, in Base64 with `rO0AB`.
+
+    The same principle exists in other languages, such as `pickle` in Python, and in JSON libraries, if the data may name the class.
+  followUps:
+    - When is JSON dangerous too?
+    - Does it help if the data is signed?
+  mistakes:
+    - Believing that the cast protects.
+    - Looking only at your own classes.
+  docs: https://docs.oracle.com/en/java/javase/21/core/addressing-serialization-vulnerabilities.html
+  tags: [security, serialization, deserialization, gadgets]
+
+- id: what-the-filter-sees
+  level: advanced
+  type: output
+  question: One filter allows only Integer, the other rejects everything. Which of the five objects get through? What does this print?
+  code: |
+    import java.io.*;
+    import java.util.*;
+
+    public class Filtered {
+        static String read(Object o, String pattern) throws Exception {
+            var bytes = new ByteArrayOutputStream();
+            try (var out = new ObjectOutputStream(bytes)) { out.writeObject(o); }
+            try (var in = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+                in.setObjectInputFilter(ObjectInputFilter.Config.createFilter(pattern));
+                return "read " + in.readObject().getClass().getSimpleName();
+            } catch (InvalidClassException e) {
+                return e.getMessage();
+            }
+        }
+
+        public static void main(String[] args) throws Exception {
+            String numbers = "java.lang.Integer;java.lang.Number;!*";
+            System.out.println(read(1, numbers));
+            System.out.println(read(1L, numbers));
+            System.out.println(read("text", "!*"));
+            System.out.println(read(new Date(), "java.lang.*"));
+            System.out.println(read(new int[100], "maxarray=10"));
+        }
+    }
+  codeLang: java
+  short: >-
+    read Integer, then filter status REJECTED, then read String, then read Date, then filter status REJECTED. Number has to be allowed too, as the parent class of Integer is in the data. The filter isn't asked for strings. Date isn't mentioned in the pattern, and without the exclusion at the end, that means allowed.
+  answer: |
+    ```text
+    read Integer
+    filter status: REJECTED
+    read String
+    read Date
+    filter status: REJECTED
+    ```
+
+    Three surprises:
+
+    1. **Parents count.** `Integer` extends `Number`, and `Number` is serializable, so its description is in the data as well. If you allow only `Integer`, even `1` is rejected. That's the most frequent reason why a new filter is too strict.
+    2. **Strings go past.** In the test, even `!*` let a `String` through, and `maxbytes=100` let one of 500 characters through. A limit for the total size therefore belongs **in front of** the `ObjectInputStream`.
+    3. **Undecided means yes.** `java.lang.*` says nothing about `java.util.Date`.
+
+    A filter in code can turn that round, so that undecided becomes rejected:
+
+    ```java
+    static ObjectInputFilter only(Set<Class<?>> allowed) {
+        return ObjectInputFilter.rejectUndecidedClass(
+            ObjectInputFilter.allowFilter(allowed::contains, ObjectInputFilter.Status.UNDECIDED));
+    }
+    ```
+
+    How do you find out which classes an existing format needs? Write a filter that only logs and always returns `UNDECIDED`. Let it run with real data for a while, and make the list from the log.
+
+    The filter can be set only **before** the first object is read. After that, there's an `IllegalStateException`.
+
+    For a hard limit on the bytes, put a stream of your own around it that counts and throws an `IOException`, or read with `readNBytes(max + 1)` and check the length.
+  followUps:
+    - What does the FilterInfo object tell you?
+    - What is the difference between the filter of a stream and the global one?
+  mistakes:
+    - Forgetting the parent classes.
+    - Testing the filter only with data that should be allowed.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/ObjectInputFilter.html
+  tags: [security, serialization, objectinputfilter]
+
+- id: filter-for-the-whole-program
+  level: advanced
+  type: scenario
+  question: Your service doesn't call ObjectInputStream itself, but three libraries do. How do you protect the whole process? What did Java 9 bring, and what did Java 17 add?
+  code: |
+    java -Djdk.serialFilter='com.shop.**;java.base/*;!*' -jar shop.jar
+  codeLang: bash
+  short: >-
+    Java 9 introduced a filter for the whole process, set as a system property or in code at the start. Every ObjectInputStream then uses it. A single list for all libraries is either too wide or too narrow. Since Java 17, a filter factory can decide for each stream. If nothing is serialized at all, reject everything.
+  answer: |
+    | Level | How | Since |
+    |---|---|---|
+    | one stream | `in.setObjectInputFilter(f)` | 9 |
+    | the whole process | `-Djdk.serialFilter=…` or `Config.setSerialFilter(f)` | 9 |
+    | decided for each stream | `Config.setSerialFilterFactory(…)` | 17 |
+
+    By default, **no** filter is active: `Config.getSerialFilter()` returns `null`.
+
+    **The strictest version** is right for most new services: `-Djdk.serialFilter='!*'`. If nobody needs serialization, everything is rejected, also in libraries whose code you've never read. Try it in the test environment. Sessions, caches and JMX can depend on it.
+
+    **What the factory solves (JEP 415).** Library A needs `java.util.*`, library B only its own classes. A common list allows A the classes of B, and vice versa. The factory is called for each new stream and gets the current filter and the requested one. It can look at the context, for example at a variable that you set before calling library A, and return a suitable combination.
+
+    ```java
+    static BinaryOperator<ObjectInputFilter> always(ObjectInputFilter base) {
+        return (current, requested) -> {
+            ObjectInputFilter next = requested == null ? base : ObjectInputFilter.merge(requested, base);
+            return ObjectInputFilter.rejectUndecidedClass(next);
+        };
+    }
+    ```
+
+    With `merge`, a rejection by one of the two is final. So if `base` ends in `!*`, a library can make the filter stricter, but not weaker. If `base` leaves a class undecided, on the other hand, the requested filter can still allow it.
+
+    The factory must be set before the first `ObjectInputStream` is created, and the filter for the process can be set only **once**. Otherwise, there's an `IllegalStateException`. So do both at the very beginning of `main`, or on the command line.
+
+    And don't forget the simple questions: does this library have to be there? Does the JMX port have to be open?
+  followUps:
+    - How do you find out which library deserializes something?
+    - Why is a module name in the pattern shorter than a list of packages?
+  mistakes:
+    - Setting the filter after the web server has started.
+    - Taking the allowed list from the internet without trying it.
+  docs: https://openjdk.org/jeps/415
+  tags: [security, serialization, objectinputfilter, configuration]
+
+- id: unpack-with-care
+  level: advanced
+  type: code
+  question: Users upload ZIP files that your server unpacks. Which two dangers are in the file itself? Write a safe method.
+  code: |
+    // entries of an uploaded file:
+    // photos/1.jpg
+    // ../../app/config.yaml
+    // zeros.bin        (50 KB packed, 50 MB unpacked)
+  codeLang: text
+  short: >-
+    The names in a ZIP file are free text and can lead out of the target folder. That is called zip slip. And a small file can become gigantic when unpacked, a zip bomb. So check each path after normalizing, and count the bytes that are really written. The size given in the file is only a claim.
+  answer: |
+    ```java
+    static void unzip(InputStream upload, Path folder, long maxBytes, int maxFiles) throws IOException {
+        Path root = folder.toRealPath();
+        byte[] buffer = new byte[8192];
+        long total = 0;
+        int files = 0;
+        try (ZipInputStream zip = new ZipInputStream(upload)) {
+            for (ZipEntry entry; (entry = zip.getNextEntry()) != null; ) {
+                if (++files > maxFiles) throw new IOException("too many files");
+                Path target = root.resolve(entry.getName()).normalize();
+                if (!target.startsWith(root)) throw new IOException("bad name in archive");
+                if (entry.isDirectory()) {
+                    Files.createDirectories(target);
+                    continue;
+                }
+                Files.createDirectories(target.getParent());
+                try (OutputStream out = Files.newOutputStream(target, StandardOpenOption.CREATE_NEW)) {
+                    for (int n; (n = zip.read(buffer)) != -1; ) {
+                        total += n;
+                        if (total > maxBytes) throw new IOException("too large");
+                        out.write(buffer, 0, n);
+                    }
+                }
+            }
+        }
+    }
+    ```
+
+    **The names.** `resolve`, `normalize`, `startsWith`, exactly as with every name from outside. Stop at the first bad entry. A normal program doesn't create such an archive.
+
+    **The size.** 50 MB of zeros became 51 KB with GZIP in the test, a factor of 1000. Count what comes **out**. `entry.getSize()` returned -1 here, and it could also be a lie.
+
+    **The number.** A million empty files also hurt. Hence `maxFiles`.
+
+    **`CREATE_NEW`** prevents an entry from overwriting an existing file, also one that came earlier in the same archive.
+
+    Unpack into a fresh, empty folder. If there's an exception, delete the whole folder. And don't unpack archives inside the archive automatically.
+
+    Uploaded files should never lie where the web server executes or delivers them directly.
+  followUps:
+    - What about symbolic links in an archive?
+    - Where else can compressed data come in unnoticed?
+  mistakes:
+    - Checking the names with contains("..") only.
+    - Trusting getSize or the size of the upload.
+  docs: https://www.oracle.com/java/technologies/javase/seccodeguide.html#1-1
+  tags: [security, zip, path-traversal, coding]
+
+- id: last-lines-of-a-file
+  level: advanced
+  type: code
+  question: Return the last n lines of a log file of 10 GB, in a few milliseconds. Why is it safe to search for the line end in the bytes, even with UTF-8?
+  code: |
+    // tail(path, 2) → the last two lines
+  codeLang: java
+  short: >-
+    Don't read from the front. A channel can read at any position, so read blocks from the end and count the line ends, until there are enough. In UTF-8, the byte 10 occurs only as a line end and never inside another character. Only decode when the complete lines are together.
+  answer: |
+    ```java
+    static List<String> tail(Path file, int count) throws IOException {
+        if (count <= 0) return List.of();
+        try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ)) {
+            long end = channel.size(), position = end;
+            int lineEnds = 0;
+            long start = 0;
+            ByteBuffer block = ByteBuffer.allocate(8192);
+            search:
+            while (position > 0) {
+                int length = (int) Math.min(block.capacity(), position);
+                position -= length;
+                block.clear().limit(length);
+                while (block.hasRemaining()) {
+                    if (channel.read(block, position + block.position()) < 0) throw new EOFException();
+                }
+                for (int i = length - 1; i >= 0; i--) {
+                    boolean lastByte = position + i == end - 1;
+                    if (block.get(i) == '\n' && !lastByte && ++lineEnds == count) {
+                        start = position + i + 1;
+                        break search;
+                    }
+                }
+            }
+            ByteBuffer rest = ByteBuffer.allocate(Math.toIntExact(end - start));
+            while (rest.hasRemaining() && channel.read(rest, start + rest.position()) >= 0) { }
+            return new String(rest.array(), 0, rest.position(), StandardCharsets.UTF_8).lines().toList();
+        }
+    }
+    ```
+
+    - `channel.read(buffer, position)` reads at a place **without** moving the channel's own position.
+    - The line end at the very end of the file doesn't count. Otherwise, the last line would be empty.
+    - `end` is stored once. If the log grows while you're reading, that doesn't matter.
+
+    **Why does it work with UTF-8?** All bytes of a character that consists of several bytes are 128 or higher. A `\n` (10) is therefore always a real one. The same applies to ISO-8859-1. With UTF-16, it would be wrong, as there the byte 10 can be half of another character.
+
+    The cost depends on the last lines and not on the size of the file. That's how the command `tail` works.
+
+    To follow the file, `tail -f`, remember the position and read again from there after a short pause. If the file has become smaller, it was replaced: start from the beginning.
+
+    `RandomAccessFile` with `seek` can do the same. A channel is better if several threads read the same file.
+  followUps:
+    - How do you read a particular line, number 5 million, repeatedly and quickly?
+    - What does the program do if the last line isn't finished?
+  mistakes:
+    - Decoding each block on its own.
+    - Assuming that one read fills the buffer.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/channels/FileChannel.html#read(java.nio.ByteBuffer,long)
+  tags: [filechannel, large-files, utf-8, coding]
+
+- id: file-as-memory
+  level: advanced
+  type: internals
+  question: What happens when you map a file into memory? When is it worth it, and which risks does the normal way not have?
+  code: |
+    try (FileChannel channel = FileChannel.open(path)) {
+        MappedByteBuffer map = channel.map(FileChannel.MapMode.READ_ONLY, 0, channel.size());
+        byte b = map.get(500_000_000);
+    }
+  codeLang: java
+  short: >-
+    The operating system assigns the file to a range of addresses, without reading it. Only when you touch a place is the page loaded. It is worth it for large files with many random accesses. The risks are that a buffer holds at most 2 GB, that you can't close it yourself, and that errors come as strange exceptions in the middle of a get.
+  answer: |
+    With `read`, the data is copied from the kernel's cache into your buffer, with one call for each block. With a mapped file, your program looks **directly** into this cache. There's no copy and no call, only a normal memory access. If the page isn't there, the processor interrupts, the kernel loads it, and the program continues.
+
+    | | `read` | `map` |
+    |---|---|---|
+    | small files | better | the mapping itself is too expensive |
+    | read everything once, from front to back | good | hardly better |
+    | jump around in a large file | a call for each access | **good** |
+    | several processes share the data | each one copies | the same memory |
+
+    The Javadoc says itself that it's generally worth it only for relatively large files. Databases and search engines such as Lucene use it for their index.
+
+    **The risks:**
+
+    1. **At most 2 GB** for each buffer, because positions are `int`. More gives `IllegalArgumentException: Size exceeds Integer.MAX_VALUE`. You need several buffers for larger files.
+    2. **No `close`.** The mapping lives until the garbage collector removes the buffer, even if the channel has long been closed. On Windows, the file can't be deleted for that time.
+    3. **If the file is truncated**, an access fails with an error that the Javadoc leaves open. An I/O error can appear at each `get`, where nobody expects an exception.
+    4. **The memory isn't in the heap.** `-Xmx` doesn't limit it, and in a container, it shows up in other metrics.
+    5. When writing, you decide with `force()` when it goes to the disk.
+
+    Since Java 22, the *Foreign Function and Memory API* solves 1 and 2: `channel.map(mode, 0, size, arena)` returns a `MemorySegment` with `long` positions, and it's released together with the arena. In Java 21, it's a preview.
+  followUps:
+    - What is a page fault?
+    - Why can the first run be slow and the second fast?
+  mistakes:
+    - Mapping each small file, because it sounds faster.
+    - Waiting for the mapping to be released when the channel is closed.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/channels/FileChannel.html#map(java.nio.channels.FileChannel.MapMode,long,long)
+  tags: [nio, memory-mapping, internals, performance]
+
+- id: a-format-of-your-own
+  level: advanced
+  type: code
+  question: Store millions of measurements compactly in a binary file. Design the format so that you can still extend it in five years, and so that a damaged file is recognized.
+  code: |
+    record Reading(long time, int sensor, String unit, double value) { }
+  codeLang: java
+  short: >-
+    Begin with a few fixed bytes that identify the format, and a version number. Write the number of records, and for texts, their length first. When reading, check each of these values before you use it, and set limits. A checksum at the end shows damage. DataOutputStream writes the numbers in a fixed byte order.
+  answer: |
+    ```java
+    final class ReadingFile {
+        private static final int MAGIC = 0x52454144;          // "READ"
+        private static final int VERSION = 1, MAX_COUNT = 10_000_000;
+
+        static void write(OutputStream target, List<Reading> readings) throws IOException {
+            CheckedOutputStream checked = new CheckedOutputStream(new BufferedOutputStream(target), new CRC32());
+            DataOutputStream out = new DataOutputStream(checked);
+            out.writeInt(MAGIC);
+            out.writeShort(VERSION);
+            out.writeInt(readings.size());
+            for (Reading r : readings) {
+                out.writeLong(r.time());
+                out.writeInt(r.sensor());
+                out.writeUTF(r.unit());
+                out.writeDouble(r.value());
+            }
+            out.writeLong(checked.getChecksum().getValue());
+            out.flush();
+        }
+
+        static List<Reading> read(InputStream source) throws IOException {
+            CheckedInputStream checked = new CheckedInputStream(new BufferedInputStream(source), new CRC32());
+            DataInputStream in = new DataInputStream(checked);
+            if (in.readInt() != MAGIC) throw new IOException("not a reading file");
+            int version = in.readUnsignedShort();
+            if (version != VERSION) throw new IOException("unknown version " + version);
+            int count = in.readInt();
+            if (count < 0 || count > MAX_COUNT) throw new IOException("bad count " + count);
+            List<Reading> result = new ArrayList<>(Math.min(count, 10_000));
+            for (int i = 0; i < count; i++) {
+                result.add(new Reading(in.readLong(), in.readInt(), in.readUTF(), in.readDouble()));
+            }
+            long expected = checked.getChecksum().getValue();
+            if (in.readLong() != expected) throw new IOException("damaged file");
+            return result;
+        }
+    }
+    ```
+
+    - **Magic number:** a wrong file is noticed with the first four bytes. PNG, ZIP and class files do that too (`CAFEBABE`).
+    - **Version:** the only thing that saves you in five years. The reader can distinguish old formats.
+    - **Never trust a length.** `new ArrayList<>(count)` with a damaged `count` would use up the memory. That's why the start size is limited.
+    - **Checksum:** `CRC32` finds damage, but no intentional changes. For those, you need a signature.
+
+    `DataOutputStream` always writes the most significant byte first (*big endian*). If you exchange data with C programs, set the order: `ByteBuffer.order(ByteOrder.LITTLE_ENDIAN)`.
+
+    `writeUTF` allows at most 65,535 bytes and uses a **modified** UTF-8. For exchange with other languages, write the length and normal UTF-8 bytes.
+
+    And always ask before you start: would Protocol Buffers, Avro, Parquet or SQLite do? They have solved the extension already, and there are tools for them.
+  followUps:
+    - How would you make it possible to skip unknown fields?
+    - What happens if the program crashes while writing?
+  mistakes:
+    - Leaving out the version, because there is only one.
+    - Creating an array with the length from the file without checking it.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/DataOutputStream.html
+  tags: [io, binary-format, checksum, design, coding]
+
+- id: two-programs-one-file
+  level: advanced
+  type: scenario
+  question: Two processes on one computer add to a counter in the same file, and now and then an addition is lost. Does a FileLock help? And what does it not do?
+  code: |
+    int n = Integer.parseInt(Files.readString(file));
+    Files.writeString(file, String.valueOf(n + 1));
+  codeLang: java
+  short: >-
+    Both read the same number. The lock must be held from reading until writing. A FileLock does that between processes, as long as all of them take part, since on many systems it is only an agreement. It belongs to the whole JVM. For threads of the same process, you need a normal lock in addition.
+  answer: |
+    ```java
+    private static final Object THREADS = new Object();
+
+    static int next(Path file) throws IOException {
+        synchronized (THREADS) {
+            try (FileChannel ch = FileChannel.open(file, StandardOpenOption.CREATE,
+                                                   StandardOpenOption.READ, StandardOpenOption.WRITE);
+                 FileLock lock = ch.lock()) {
+                ByteBuffer number = ByteBuffer.allocate(4);
+                while (number.hasRemaining() && ch.read(number, number.position()) >= 0) { }
+                int n = number.hasRemaining() ? 1 : number.flip().getInt() + 1;
+                ByteBuffer out = ByteBuffer.allocate(4).putInt(n).flip();
+                while (out.hasRemaining()) ch.write(out, out.position());
+                return n;
+            }
+        }
+    }
+    ```
+
+    The number is stored here as four bytes.
+
+    | Question | Answer |
+    |---|---|
+    | Does it work between two processes? | yes, that's what it's for |
+    | Between two threads? | no. The second one gets an `OverlappingFileLockException` |
+    | Does it protect against programs that don't ask? | depends on the system. On Linux and macOS, usually not |
+    | Over a network drive? | don't rely on it |
+    | If the process dies? | the system releases the lock |
+
+    The last line is the advantage over a hand-made lock file. That one stays when the program crashes, and the next start fails.
+
+    `tryLock()` doesn't wait and returns `null` if another process holds the lock. That's a simple way to prevent a program from being started twice:
+
+    ```java
+    static FileLock onlyOnce(Path lockFile) throws IOException {
+        FileChannel ch = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+        FileLock lock = ch.tryLock();
+        if (lock == null) ch.close();
+        return lock;                      // keep it as long as the program runs
+    }
+    ```
+
+    Don't lock a file that's replaced with `ATOMIC_MOVE`. The lock hangs on the old file. Take a separate lock file.
+
+    As soon as two **computers** are involved, a file is the wrong place. A database does it in one line: `UPDATE counter SET n = n + 1 RETURNING n`.
+  followUps:
+    - What is a shared lock?
+    - Why is a lock file created with CREATE_NEW problematic after a crash?
+  mistakes:
+    - Locking only during writing.
+    - Expecting that a FileLock works between threads.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/channels/FileLock.html
+  tags: [filelock, concurrency, processes, race-condition]
+
+- id: watch-a-folder
+  level: advanced
+  type: code
+  question: Process each file that another program puts into a folder. Write it with a WatchService. Which files do you miss, and how do you know that a file is complete?
+  code: |
+    // inbox/  ← other programs copy files here
+  codeLang: text
+  short: >-
+    Register the folder, and in a loop, take a key, go through its events and call reset. Events are only hints. Files from before the start, and those lost in an overflow, aren't reported. So scan the whole folder at the start and after each hint. The sender should write under another name and rename the file when it is complete.
+  answer: |
+    ```java
+    static void watch(Path inbox, Consumer<Path> handler) throws IOException, InterruptedException {
+        try (WatchService service = inbox.getFileSystem().newWatchService()) {
+            inbox.register(service, StandardWatchEventKinds.ENTRY_CREATE);
+            scan(inbox, handler);                          // what was there before
+            while (true) {
+                WatchKey key = service.poll(30, TimeUnit.SECONDS);
+                if (key != null) {
+                    key.pollEvents();                      // the details don't matter
+                    if (!key.reset()) return;              // the folder is gone
+                }
+                scan(inbox, handler);
+            }
+        }
+    }
+
+    static void scan(Path inbox, Consumer<Path> handler) throws IOException {
+        List<Path> ready = new ArrayList<>();
+        try (DirectoryStream<Path> files = Files.newDirectoryStream(inbox, "*.csv")) {
+            files.forEach(ready::add);
+        }
+        ready.sort(null);
+        for (Path file : ready) handler.accept(file);      // must move or delete the file
+    }
+    ```
+
+    The event only wakes the program up. **The folder itself** is the truth. This way, nothing is lost:
+
+    - files that were there before the start
+    - an `OVERFLOW`, if too many events came
+    - several events for one file, or one for several
+
+    Without `reset()`, no further event comes for this key. That's the most frequent mistake.
+
+    **When is a file complete?** `ENTRY_CREATE` comes when it's created, thus while it's still empty. There's no event for *closed*. So agree on a rule: the sender writes `orders.csv.part` and renames it to `orders.csv` at the end. Renaming is one step. The pattern `*.csv` doesn't see the unfinished file.
+
+    How quickly an event comes depends on the system. On Linux, the kernel reports it at once. On macOS, JDK 21 uses a `PollingWatchService`, which looks at intervals. In the test, it took about two seconds. Subfolders aren't included, and with network drives, changes from other computers may be missing.
+
+    In a cluster, two servers would process the same file. There, a queue or an object storage with notifications is the better choice.
+  followUps:
+    - How do you make sure that a file isn't processed twice after a crash?
+    - How would you watch subfolders as well?
+  mistakes:
+    - Processing the file at the CREATE event.
+    - Forgetting reset or the first scan.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/file/WatchService.html
+  tags: [watchservice, files, polling, coding]
+
+- id: one-thread-many-connections
+  level: advanced
+  type: internals
+  question: How can one thread serve ten thousand network connections? Explain the parts of this loop. Do you still need that with Java 21?
+  code: |
+    while (true) {
+        selector.select();
+        Iterator<SelectionKey> it = selector.selectedKeys().iterator();
+        while (it.hasNext()) {
+            SelectionKey key = it.next();
+            it.remove();
+            if (key.isAcceptable()) accept(key);
+            else if (key.isReadable()) read(key);
+        }
+    }
+  codeLang: java
+  short: >-
+    The channels are non-blocking, so read returns at once, if need be with 0 bytes. The selector asks the operating system which of the many channels have something to do, and sleeps until then. The thread takes care only of these. It mustn't block anywhere. With virtual threads, simple blocking code gives a similar scaling.
+  answer: |
+    | Part | Task |
+    |---|---|
+    | `channel.configureBlocking(false)` | `read` never waits |
+    | `channel.register(selector, OP_READ, state)` | *tell me when something is there* |
+    | `selector.select()` | sleeps until at least one is ready |
+    | `selectedKeys()` | the ones that are ready |
+    | `it.remove()` | the selector never removes them itself |
+    | `key.attachment()` | the state of this connection |
+
+    The normal model uses one thread for each connection. Most of them wait, and each needs memory for its stack. With ten thousand, that becomes too much. The selector turns it round: **one** thread waits for all.
+
+    The price is in the program code. A message can arrive in pieces. You can't simply wait for the rest, but have to remember what's there and return to the loop. Each connection becomes a small state machine.
+
+    And: a single slow call in the loop, such as a database query, stops **all** connections.
+
+    The operating system does the work, with `epoll` on Linux and `kqueue` on macOS. Netty, Tomcat and Node.js are built on it.
+
+    **And today?** Since Java 21, there are virtual threads. A virtual thread that waits for the network gives its carrier free. Inside the JDK, the same mechanism runs for that. You write simple code:
+
+    ```java
+    while ((line = in.readLine()) != null) answer(line);     // one virtual thread for each connection
+    ```
+
+    So selectors remain a matter for frameworks, proxies and databases, where every byte counts. You should be able to explain it, but hardly ever write it.
+
+    `FileChannel` can't be registered with a selector. Files are always *ready*, even if the disk is slow.
+  followUps:
+    - What is the C10k problem?
+    - What happens if you forget it.remove()?
+  mistakes:
+    - Calling a blocking method in the loop.
+    - Assuming that a complete message is there when the channel is readable.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/channels/Selector.html
+  tags: [nio, selector, networking, virtual-threads, internals]
+
+- id: stand-in-for-the-object
+  level: advanced
+  type: code
+  question: A class with final fields and strict rules has to be serializable. Write it so that reading always goes through the constructor. How does the pattern with a stand-in work?
+  code: |
+    final class Money implements Serializable {
+        private final BigDecimal amount;
+        private final String currency;
+        // rules: amount not negative, currency has three capital letters
+    }
+  codeLang: java
+  short: >-
+    This is the serialization proxy. writeReplace returns a small helper object with only the data, and this is what gets written. When reading, its readResolve calls the normal constructor. The class itself rejects any direct reading in readObject. So all checks apply, and the fields can stay final. A record as the helper makes it very short.
+  answer: |
+    ```java
+    final class Money implements Serializable {
+        private static final long serialVersionUID = 1L;
+        private final BigDecimal amount;
+        private final String currency;
+
+        Money(BigDecimal amount, String currency) {
+            if (amount.signum() < 0) throw new IllegalArgumentException("negative");
+            if (!currency.matches("[A-Z]{3}")) throw new IllegalArgumentException("currency");
+            this.amount = amount;
+            this.currency = currency;
+        }
+
+        private record Data(BigDecimal amount, String currency) implements Serializable {
+            private Object readResolve() { return new Money(amount, currency); }
+        }
+
+        private Object writeReplace() { return new Data(amount, currency); }
+
+        private void readObject(ObjectInputStream in) throws InvalidObjectException {
+            throw new InvalidObjectException("proxy required");
+        }
+
+        @Override public String toString() { return amount + " " + currency; }
+    }
+    ```
+
+    What happens:
+
+    ```text
+    write:   Money ── writeReplace ──▶ Data ──▶ bytes
+    read:    bytes ──▶ Data ── readResolve ──▶ new Money(…) ──▶ Money
+    ```
+
+    The advantages:
+
+    - The rules stand in **one** place, the constructor.
+    - `final` stays possible.
+    - The format is separate from the class. You may rename and reorganize the fields of `Money`, as long as `Data` stays the same.
+    - `readObject` rejects data that contains a `Money` directly.
+
+    The limits: it doesn't work for classes that others extend, and not for objects that refer to each other in a circle.
+
+    The JDK uses it itself. The classes behind `List.of` and those of `java.time` write a stand-in.
+
+    **`Externalizable`** is a different way: `writeExternal` and `readExternal` write everything by hand. It's compact, but it needs a **public** no-argument constructor, and `readExternal` is public. Anybody can call it and change the object. So it's hardly ever the better choice.
+
+    It doesn't replace the filter. It ensures that a `Money` is always valid, not that the sender is harmless.
+  followUps:
+    - Why does a record not ignore readResolve?
+    - What happens with a subclass of a class with writeReplace?
+  mistakes:
+    - Leaving out the readObject that rejects.
+    - Making writeReplace public, so that others call it.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/Serializable.html
+  tags: [serialization, design-patterns, immutability, coding]
+
+- id: after-a-power-failure
+  level: advanced
+  type: scenario
+  question: The program has written the file, closed it and reported success. Then the power fails, and the file is empty. How can that be, and what must a program do that isn't allowed to lose anything?
+  code: |
+    Files.writeString(temp, json);
+    Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE);
+    reply("saved");
+  codeLang: java
+  short: >-
+    close hands the data to the operating system, which first keeps it in memory and writes it to the disk later. A crash of the program does no harm, a power failure does. FileChannel.force waits until the device has the data. Call it before the rename, and afterwards for the folder. It is slow, so databases collect several changes.
+  answer: |
+    The way of a byte:
+
+    | Step | Where it is | Survives |
+    |---|---|---|
+    | `writer.write` | buffer in the program | nothing |
+    | `flush`, `close` | cache of the operating system | a crash of the program |
+    | `channel.force(true)` | the device | a power failure |
+
+    ```java
+    static void saveSafely(Path target, byte[] data) throws IOException {
+        Path folder = target.toAbsolutePath().getParent();
+        Path temp = Files.createTempFile(folder, "save", ".tmp");
+        try {
+            try (FileChannel ch = FileChannel.open(temp, StandardOpenOption.WRITE)) {
+                ByteBuffer buffer = ByteBuffer.wrap(data);
+                while (buffer.hasRemaining()) ch.write(buffer);
+                ch.force(true);                          // the content first
+            }
+            Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE);
+            try (FileChannel dir = FileChannel.open(folder)) {
+                dir.force(true);                         // then the new name
+            }
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+    ```
+
+    **Why before the rename?** The file system may write the new name before the content. After a failure, the right name then stands on an empty file. That's exactly the case in the question.
+
+    **Why the folder?** The name is an entry in the folder, and that has a cache as well. Opening a folder as a channel works on Linux and macOS, but not on Windows. The Javadoc doesn't promise it. In real code, catch the exception there.
+
+    **What does it cost?** `force` waits for the device, often for milliseconds. A service that calls it for each record manages perhaps a few hundred records per second on one disk. So databases write a log (*write-ahead log*) and force several transactions together.
+
+    Not every file needs this. A cache or a report can be created again. For orders and payments, use a **database**. It does all that, and it has been tested for this case for decades.
+
+    How do you test it? Killing the program isn't enough, as the operating system goes on living. You'd have to switch off a virtual machine hard.
+  followUps:
+    - What do the options SYNC and DSYNC do?
+    - What does PostgreSQL's synchronous_commit setting control?
+  mistakes:
+    - Thinking that flush writes to the disk.
+    - Calling force after the rename only.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/channels/FileChannel.html#force(boolean)
+  tags: [filechannel, durability, fsync, reliability]
+
+- id: broken-uploads
+  level: advanced
+  type: code
+  question: Users upload text files. Some are UTF-8, some come from old Windows programs. Write a method that decides correctly and never silently destroys characters. Where are the limits of guessing?
+  code: |
+    // String text = decode(bytes);
+  codeLang: java
+  short: >-
+    Try UTF-8 strictly first, with a decoder that reports errors. Real text in another charset is hardly ever valid UTF-8 by chance. If it fails, use the agreed fallback, for example windows-1252, and tell the user. Among the charsets with one byte per character, you can't distinguish with certainty. So asking is better than guessing.
+  answer: |
+    ```java
+    record Decoded(String text, Charset charset) { }
+
+    static Decoded decode(byte[] bytes, Charset fallback) throws CharacterCodingException {
+        try {
+            String text = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes)).toString();
+            return new Decoded(text.startsWith("\uFEFF") ? text.substring(1) : text, StandardCharsets.UTF_8);
+        } catch (CharacterCodingException notUtf8) {
+            return new Decoded(fallback.newDecoder().decode(ByteBuffer.wrap(bytes)).toString(), fallback);
+        }
+    }
+    ```
+
+    **Why is the test for UTF-8 so reliable?** A character outside ASCII must consist of a leading byte and a fixed number of following bytes. `é` in windows-1252 is a single `E9`. After it, a following byte from `80` to `BF` would have to come, and in normal text, there's a letter or a space.
+
+    **Why is it impossible for the others?** In ISO-8859-1, each byte is valid. The byte `A4` is `¤` there, in ISO-8859-15 it's `€`. Both are right. Only a person or the statistics of the language can decide. Libraries such as ICU's `CharsetDetector` do that, and they're sometimes wrong, especially with short texts.
+
+    The result contains the **charset**, so that you can show it: *the file was read as windows-1252, is this right?* And a preview of the first lines with special characters.
+
+    More rules for uploads:
+
+    - Limit the size **before** you read everything into memory.
+    - Keep the original bytes. Then you can decode again if the guess was wrong.
+    - Internally, store only UTF-8.
+
+    A pure ASCII file is valid in all of them. There, the question doesn't arise.
+  followUps:
+    - How do you do this for a file that doesn't fit into memory?
+    - How do you recognize UTF-16?
+  mistakes:
+    - Trying ISO-8859-1 first, which always works.
+    - Counting the replacement characters afterwards as a check.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/charset/CharsetDecoder.html
+  tags: [charset, validation, uploads, coding]
+
+- id: interrupt-closes-the-file
+  level: advanced
+  type: output
+  question: One task is cancelled with an interrupt while it reads through a shared channel. What does this print, and what does it mean for the other threads?
+  code: |
+    import java.nio.ByteBuffer;
+    import java.nio.channels.*;
+    import java.nio.file.*;
+
+    public class Interrupted {
+        public static void main(String[] args) throws Exception {
+            Path f = Files.createTempFile("shared", ".bin");
+            try (FileChannel shared = FileChannel.open(f)) {
+                Thread task = new Thread(() -> {
+                    Thread.currentThread().interrupt();
+                    try {
+                        shared.read(ByteBuffer.allocate(1), 0);
+                    } catch (Exception e) {
+                        System.out.println(e.getClass().getSimpleName());
+                    }
+                });
+                task.start();
+                task.join();
+
+                System.out.println(shared.isOpen());
+                try {
+                    shared.read(ByteBuffer.allocate(1), 0);
+                } catch (ClosedChannelException e) {
+                    System.out.println(e.getClass().getSimpleName());
+                }
+            } finally {
+                Files.delete(f);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    ClosedByInterruptException, false, ClosedChannelException. If a thread is interrupted while it works on such a channel, the channel is closed. That affects everyone who shares it. The next thread, which has nothing to do with it, fails too. So don't interrupt threads that use a shared channel, or be ready to reopen it.
+  answer: |
+    ```text
+    ClosedByInterruptException
+    false
+    ClosedChannelException
+    ```
+
+    A `FileChannel` is an `InterruptibleChannel`. Its contract says that an interrupt closes the channel. For network connections, that's sensible: a thread that hangs in a `read` is released, and the connection is unusable anyway.
+
+    With a file that many threads share, it's a trap. The interrupt often comes from a place that you don't see:
+
+    - `future.cancel(true)`
+    - `executor.shutdownNow()`
+    - a time limit in a library
+
+    After that, **every** other query fails with a `ClosedChannelException`, and the log shows no connection with the cancelled task.
+
+    The ways out:
+
+    | | |
+    |---|---|
+    | `future.cancel(false)` and a flag that the task checks | the simplest |
+    | a channel of its own for each task | if there aren't too many |
+    | catch `ClosedChannelException`, reopen and repeat | for a component that many use |
+    | `RandomAccessFile` or `FileInputStream` | their `read` ignores the interrupt |
+
+    Search engines and embedded databases have run into exactly this. Lucene's documentation, for example, warns against interrupting threads that use its `NIOFSDirectory`.
+
+    The interrupt status stays set after the `ClosedByInterruptException`. If the thread returns to a pool and is used again there, the next channel can be closed as well.
+  followUps:
+    - What does Thread.interrupted do in contrast to isInterrupted?
+    - Why does FileInputStream.read not react to an interrupt?
+  mistakes:
+    - Looking for the bug at the place of the second exception.
+    - Catching the first exception and simply continuing.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/channels/FileChannel.html#read(java.nio.ByteBuffer,long)
+  tags: [filechannel, interrupt, threads, nio]
+
+- id: leave-serialization-behind
+  level: advanced
+  type: scenario
+  question: Your application stores Java-serialized objects in a cache and in a database column, about 5 million of them. The team wants JSON. How do you change over without an interruption, and which properties of the old format do you lose?
+  code: |
+    byte[] blob = serialize(cart);          // today
+    byte[] blob = mapper.writeValueAsBytes(cartData);   // the goal
+  codeLang: java
+  short: >-
+    First teach the program to read both formats, and recognize the old one by its first bytes, AC ED. Then switch writing to JSON. The cache renews itself, the column is converted in small batches. Finally, remove the old reader and reject everything with a filter. JSON has no shared references, no cycles and no private types.
+  answer: |
+    **The steps**, each a release of its own:
+
+    1. **Read both, write old.** All servers can handle JSON, before the first one writes it.
+
+       ```java
+       static boolean isJavaSerialized(byte[] b) {
+           return b.length >= 4 && b[0] == (byte) 0xAC && b[1] == (byte) 0xED && b[2] == 0 && b[3] == 5;
+       }
+       ```
+
+       JSON never begins with the byte `AC`, so there's no confusion.
+    2. **Write new.** Reading still accepts both. In the cache, the old ones disappear with their expiry time.
+    3. **Convert the column**, in batches of some thousand, with a pause and a counter. While reading old data, use a filter with the allowed classes.
+    4. **Count.** Only when no old entry has been read for a while does the old reader go.
+    5. **Lock the door:** `-Djdk.serialFilter='!*'`.
+
+    The first step mustn't be left out. During a deployment, old and new servers run side by side.
+
+    **What you lose**, and have to decide on:
+
+    | Java serialization | JSON |
+    |---|---|
+    | the same object twice stays one object | two copies |
+    | cycles work | an endless loop, or an error |
+    | the exact class is stored | you name the target class |
+    | `BigDecimal`, dates, enums automatically | agree on a format, for example ISO 8601 |
+    | private fields | what your data class says |
+
+    So don't write your entity directly as JSON. Create a small record for it, with a version field. Then you can go on changing the entity.
+
+    **Don't switch on that JSON may name its class** (*default typing* in Jackson) in order to keep the comfort. With it, the old danger would come back. For several possible types, a list of fixed names is right (`@JsonTypeInfo` with `NAME` and `@JsonSubTypes`).
+
+    **The test:** store examples of the old format from production as test files, and check in the build that they're read correctly until the last step.
+  followUps:
+    - What do you do if a value can't be converted?
+    - When would you choose Protocol Buffers instead of JSON?
+  mistakes:
+    - Switching writing and reading in the same release.
+    - Allowing class names in the JSON.
+  docs: https://www.oracle.com/java/technologies/javase/seccodeguide.html#8-1
+  tags: [serialization, json, migration, security]

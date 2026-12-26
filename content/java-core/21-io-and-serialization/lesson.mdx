@@ -1,0 +1,168 @@
+## TL;DR
+
+- **`InputStream`** and **`OutputStream`** move bytes. **`Reader`** and **`Writer`** move characters. A **charset** translates between them.
+- Since Java 18, the default charset is **UTF-8** on every system. In older versions, name it yourself.
+- Reading single bytes from a file is slow. Put a **`Buffered…`** around it, or read whole blocks.
+- For files, use **`Path`** and **`Files`** and not `java.io.File`. `Files` tells you *why* something failed.
+- Whatever you open, you close, with `try (…)`. That includes `Files.lines`, `Files.walk` and `Files.list`.
+- Never put a name from outside into a path without a check.
+- **Never deserialize data from outside** with `ObjectInputStream`. Use JSON or another data format.
+
+## The idea
+
+A file and a network connection know only bytes. Everything else is a layer on top:
+
+```mermaid
+flowchart LR
+  F["File<br/>bytes"] --> B["BufferedInputStream<br/>whole blocks"]
+  B --> R["InputStreamReader<br/>charset"]
+  R --> L["BufferedReader<br/>lines"]
+```
+
+Each layer has the same interface as the one below it, adds one thing, and closes the inner one when it's closed. That's the *decorator* pattern.
+
+| You have | You want | Take |
+|---|---|---|
+| small text file | everything | `Files.readString` |
+| small text file | lines | `Files.readAllLines` |
+| large text file | line by line | `Files.lines`, `Files.newBufferedReader` |
+| binary file | everything | `Files.readAllBytes` |
+| binary data | block by block | `Files.newInputStream`, `read(byte[])` |
+| any stream | a copy | `in.transferTo(out)`, `Files.copy` |
+| parts of a large file | jump around | `FileChannel`, memory mapping |
+
+## Under the hood
+
+### 1. What read returns
+
+- `in.read()` returns **one byte as an `int`** from 0 to 255, or `-1` at the end. That's why it isn't a `byte`: the end must differ from every value.
+- `in.read(buffer)` returns **how many** bytes arrived. That can be fewer than the array is long, even in the middle of the file or the message.
+- `reader.read()` returns a `char` as an `int`, `readLine()` returns `null` at the end.
+
+### 2. Why a buffer helps so much
+
+Each `read()` on a `FileInputStream` is a call into the operating system. Reading 2 MB byte by byte took 800 ms, with a `BufferedInputStream` 10 ms. The buffered stream fetches a whole block and gives you the bytes from memory.
+
+When writing, it's the same, with one trap. What's in the buffer isn't in the file yet. `flush()` hands it on, and `close()` does that too.
+
+### 3. Charsets
+
+`é` is one byte in ISO-8859-1 and two in UTF-8. If the reader and the writer don't agree, the text is broken.
+
+| Reading invalid bytes | What happens |
+|---|---|
+| `Files.readString`, `readAllLines`, `lines`, `newBufferedReader` | `MalformedInputException` |
+| `new String(bytes, cs)`, `FileReader`, `new InputStreamReader(in, cs)` | silently `�` |
+
+The strict version is the better one. An error is easier to repair than a database full of `�`.
+
+`System.out` is different: it uses the charset of the terminal. In a container without language settings, that can be ASCII, and `é` becomes `?`.
+
+### 4. Path and Files
+
+A `Path` is only a **name**. The file needn't exist.
+
+- `base.resolve("a.txt")` joins. If the argument is absolute, it **replaces** the base.
+- `base.relativize(other)` gives the way from one to the other.
+- `normalize()` removes `.` and `..` by calculation. `toRealPath()` asks the file system and follows links.
+
+`Files` throws clear exceptions: `NoSuchFileException`, `FileAlreadyExistsException`, `DirectoryNotEmptyException`. The methods of `File` often return just `false`.
+
+### 5. Channels and buffers
+
+A `FileChannel` reads into a `ByteBuffer`. The buffer has a `position` and a `limit`:
+
+| Call | position | limit | When |
+|---|---|---|---|
+| `allocate(8)` | 0 | 8 | new, ready to fill |
+| `put` three bytes | 3 | 8 | |
+| `flip()` | 0 | 3 | from filling to reading |
+| `clear()` | 0 | 8 | everything read, fill again |
+| `compact()` | rest | 8 | keep the rest, fill behind it |
+
+A channel can read at any position, lock a file, and map it into memory (`map`). A mapped file looks like an array. The operating system loads the pages when you touch them.
+
+For network connections, a **`Selector`** watches many channels with one thread. You hardly ever write that yourself. Netty and the web servers do it.
+
+### 6. Serialization
+
+`ObjectOutputStream` writes an object **with everything it refers to**. The class must implement `Serializable`, an interface without methods.
+
+- `transient` and `static` fields aren't written.
+- When reading, **no constructor** of the serializable class runs. Records are the exception.
+- The **`serialVersionUID`** says whether class and data fit together. If you don't declare it, it's calculated from the class, and nearly every change breaks old data.
+- `readResolve` can replace the object that was read, for example for a singleton.
+
+### 7. Why reading is dangerous
+
+The **sender** decides which classes are created, and not your code. `readObject()` creates the objects before you can check anything. Any class on the class path that does something while being read can be used. Attackers combine such classes, known as *gadgets*, until foreign code runs.
+
+What to do, in this order:
+
+1. Don't use it for data from outside. JSON with a fixed target class carries only data.
+2. If you must: an **`ObjectInputFilter`** with a list of allowed classes, and `!*` at the end.
+3. Limit size, depth and number: `maxbytes`, `maxdepth`, `maxrefs`, `maxarray`.
+
+## Code
+
+A file name from a user, safely below a folder:
+
+```java
+static Path inside(Path folder, String name) throws IOException {
+    Path root = folder.toRealPath();
+    Path target = root.resolve(name).normalize();
+    if (!target.startsWith(root) || target.equals(root)) {
+        throw new IllegalArgumentException("not allowed: " + name);
+    }
+    return target;
+}
+```
+
+Replace a file so that nobody ever sees half of it:
+
+```java
+static void replace(Path file, String text) throws IOException {
+    Path folder = file.toAbsolutePath().getParent();
+    Path temp = Files.createTempFile(folder, "new", ".tmp");
+    try {
+        Files.writeString(temp, text);
+        Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE);
+    } finally {
+        Files.deleteIfExists(temp);
+    }
+}
+```
+
+Read a serialized object only if its classes are on the list:
+
+```java
+static Object readTrusted(InputStream in, String allowed) throws IOException, ClassNotFoundException {
+    try (ObjectInputStream objects = new ObjectInputStream(in)) {
+        objects.setObjectInputFilter(ObjectInputFilter.Config.createFilter(
+            "maxbytes=100000;maxdepth=10;maxrefs=1000;maxarray=1000;" + allowed + ";!*"));
+        return objects.readObject();
+    }
+}
+```
+
+## Gotchas
+
+- **`out.write(buffer)`** in a copy loop writes old bytes at the end. It must be `out.write(buffer, 0, n)`.
+- **`new String(buffer, 0, n)`** for each block can cut a character in half. Use a `Reader`.
+- **`Files.lines`** without `try` keeps the file open. After a few thousand, you get *Too many open files*.
+- **`PrintWriter`** and **`PrintStream`** never throw an `IOException`. Ask `checkError()`.
+- **`Files.writeString`** overwrites without asking. For appending: `StandardOpenOption.APPEND`.
+- **`path.startsWith("/a/b")`** compares whole names, `string.startsWith("/a/b")` doesn't. `/a/b-old` begins with the string.
+- **`in.available()`** isn't the length of the file.
+- **A file in `src/main/resources`** isn't a file any more once it's in the JAR. Use `getResourceAsStream`.
+- **Writing the same object twice** into an `ObjectOutputStream` writes the second time only a reference. Changes in between get lost.
+
+## What changed
+
+- **Java 7:** NIO.2: `Path`, `Files`, `WatchService`, and try-with-resources.
+- **Java 8:** `Files.lines`, `Files.walk`, `Files.list`.
+- **Java 9:** `transferTo`, `readAllBytes`, and deserialization filters (JEP 290).
+- **Java 11:** `Files.readString`, `Files.writeString`, `Path.of`.
+- **Java 12:** `Files.mismatch`.
+- **Java 17:** a filter factory for each context (JEP 415).
+- **Java 18:** UTF-8 is the default charset (JEP 400).
