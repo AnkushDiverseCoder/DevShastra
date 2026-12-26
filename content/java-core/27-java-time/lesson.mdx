@@ -1,0 +1,170 @@
+## TL;DR
+
+- **`Instant`**: a moment on the time line. For everything that **has happened**.
+- **`LocalDate`**, **`LocalTime`**, **`LocalDateTime`**: what's on a calendar or a wall clock. They don't know **where**, so they aren't a moment.
+- **`ZonedDateTime`**: a moment together with a place, and the rules for daylight saving.
+- **`Period`** counts days, months and years. **`Duration`** counts seconds.
+- All types are **immutable**. `date.plusDays(1)` returns a new object.
+- A day can have 23, 24 or 25 hours.
+- In patterns, `uuuu` or `yyyy` is the year, `MM` the month, `mm` the minute, `HH` the hour from 0 to 23. Never `YYYY`.
+- Give your class a **`Clock`**. Then you can test it at any time of day.
+
+## The idea
+
+Three different questions, three kinds of types:
+
+```mermaid
+flowchart TB
+  Q["What do<br/>you mean?"] --> M["A moment<br/>Instant,<br/>ZonedDateTime"]
+  Q --> C["A calendar entry<br/>LocalDate,<br/>LocalTime"]
+  Q --> A["An amount<br/>Period,<br/>Duration"]
+```
+
+| Example | Type |
+|---|---|
+| order was placed | `Instant` |
+| birthday, public holiday, due date | `LocalDate` |
+| shop opens at 9 | `LocalTime` |
+| meeting in Berlin next summer | `LocalDateTime` and `ZoneId`, or `ZonedDateTime` |
+| time stamp from a web API with `+05:30` | `OffsetDateTime` |
+| credit card valid until | `YearMonth` |
+| trial period of one month | `Period` |
+| time limit of 30 seconds | `Duration` |
+
+`LocalDateTime` is used too often. *2 May, 10 o'clock* is another moment in Delhi than in Berlin. Without a zone, you can't calculate how long it is until then.
+
+## Under the hood
+
+### 1. Instant
+
+An `Instant` holds the seconds since 1 January 1970, 00:00 UTC, plus nanoseconds. It has no year, no hour and no zone. If you want to see those, name a zone:
+
+```java
+static LocalDate dayOf(Instant moment, ZoneId zone) {
+    return moment.atZone(zone).toLocalDate();
+}
+// 2026-01-01T20:00:00Z → 2 January in Kolkata, 1 January in New York
+```
+
+So *the orders of today* is only a clear question with a zone.
+
+### 2. Zone and offset
+
+- An **offset** is a number: `+01:00`.
+- A **zone** is a place with a history of rules: `Europe/Berlin` has `+01:00` in winter and `+02:00` in summer.
+
+The rules come from the IANA time zone database, which is part of the JDK. Governments change them, sometimes with a few weeks' notice. So keep the JDK up to date.
+
+India has had one offset, `+05:30`, without daylight saving since 1945. Programs that only ever ran in India often contain bugs that show up with the first customer in Europe.
+
+### 3. The change of the clocks
+
+In Berlin in 2026:
+
+| | 29 March | 25 October |
+|---|---|---|
+| Clock goes | 02:00 → 03:00 | 03:00 → 02:00 |
+| 02:30 exists | **never** | **twice** |
+| Length of the day | 23 hours | 25 hours |
+| Java takes for 02:30 | 03:30, later by the gap | the first one, summer time |
+
+That's why these two are different:
+
+```java
+static List<ZonedDateTime> nextDay(ZonedDateTime t) {
+    return List.of(t.plusDays(1), t.plusHours(24));
+}
+// 28 March 12:00 in Berlin → 29 March 12:00 and 29 March 13:00
+```
+
+`plusDays` moves the **calendar**, `plusHours` moves the **time line**. In the same way, `plus(Period.ofDays(1))` differs from `plus(Duration.ofDays(1))`.
+
+### 4. Months have different lengths
+
+`31 January + 1 month` doesn't exist as 31 February. Java takes the last valid day, 28 February. So:
+
+- going forward and back isn't always the start again: `31 → 28 → 28 January`
+- in a series, always add to the **first** date: `start.plusMonths(i)`, and not one month to the result before
+
+### 5. Formatting and parsing
+
+| Letter | Meaning | Common mistake |
+|---|---|---|
+| `uuuu`, `yyyy` | year | `YYYY` is the year of the **week** |
+| `MM` | month | `mm` is the minute |
+| `dd` | day of the month | `DD` is the day of the **year** |
+| `HH` | hour 0 to 23 | `hh` is 1 to 12 and needs `a` |
+
+- With a pattern, 30 February is silently corrected to the 28th. For user input, take `ResolverStyle.STRICT` together with `uuuu`.
+- Month names depend on the language: always give a `Locale`.
+- Between programs, use ISO 8601: `2026-01-01T12:00:00Z`. All types can do that without a pattern, with `toString` and `parse`.
+- A `DateTimeFormatter` is safe for several threads, so it can be a constant. `SimpleDateFormat` isn't.
+
+### 6. Storing
+
+- **Past:** an `Instant`. In PostgreSQL `timestamptz`. It stores the moment in UTC and *no* zone.
+- **Future appointment with people:** the local date and time **and** the name of the zone, in separate columns. If the rules change, the meeting stays at 10 o'clock.
+- **Only a day:** a `date`. Never as midnight in some zone.
+
+## Code
+
+A service that can be tested, since it doesn't read the time itself:
+
+```java
+final class Coupon {
+    private final LocalDate lastDay;
+    private final ZoneId shop;
+    private final Clock clock;
+
+    Coupon(LocalDate lastDay, ZoneId shop, Clock clock) {
+        this.lastDay = lastDay; this.shop = shop; this.clock = clock;
+    }
+    boolean valid() {
+        LocalDate today = LocalDate.now(clock.withZone(shop));
+        return !today.isAfter(lastDay);              // the last day counts
+    }
+    Duration remaining() {
+        Instant end = lastDay.plusDays(1).atStartOfDay(shop).toInstant();
+        Duration left = Duration.between(clock.instant(), end);
+        return left.isNegative() ? Duration.ZERO : left;
+    }
+}
+```
+
+In production, you pass `Clock.systemUTC()`. In the test, `Clock.fixed(Instant.parse("2026-12-31T18:29:59Z"), ZoneOffset.UTC)`, one second before midnight in India.
+
+Reading user input strictly:
+
+```java
+static final DateTimeFormatter INPUT =
+    DateTimeFormatter.ofPattern("dd.MM.uuuu").withResolverStyle(ResolverStyle.STRICT);
+
+static Optional<LocalDate> read(String text) {
+    try {
+        return Optional.of(LocalDate.parse(text.strip(), INPUT));
+    } catch (DateTimeParseException e) {
+        return Optional.empty();
+    }
+}
+```
+
+## Gotchas
+
+- **The result is ignored:** `date.plusDays(7);` changes nothing.
+- **`YYYY`:** right all year, wrong in the days around New Year.
+- **`Period.getDays()`** is only the part for the days: for 2 months and 13 days, it's 13. All days: `ChronoUnit.DAYS.between(a, b)`.
+- **`equals` with `ZonedDateTime`** compares the zone too. For *same moment*, use `isEqual` or compare `Instant`s.
+- **`'Z'` in quotes** in a pattern is only a letter. The time isn't converted.
+- **The zone of the server:** `LocalDate.now()` uses it. Always give a zone or a `Clock`.
+- **Three-letter zones:** `IST` could be India, Israel or Ireland. Use `Asia/Kolkata`.
+- **Measuring how long something takes:** `System.nanoTime()`. The wall clock can be corrected and jump.
+- **Seconds or milliseconds?** Many APIs send seconds, JavaScript sends milliseconds.
+- **Last day of a range:** calculate with *from inclusive, to exclusive*.
+
+## What changed
+
+- **Java 8:** `java.time` (JSR 310). Before, there were `Date`, `Calendar` and `SimpleDateFormat`.
+- **Java 9:** `datesUntil`, `Duration.toMinutesPart()`, and texts for languages come from CLDR (JEP 252). Since then, some month names look different.
+- **Java 16:** pattern letter `B` for *in the afternoon*.
+- **Java 19:** `DateTimeFormatter.ofLocalizedPattern`.
+- **CLDR 42, since JDK 20:** in US times, there's a narrow space before `PM`, not a normal one.
