@@ -1,0 +1,3216 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Every output, compiler message and exception text below was run on
+# JDK 21.0.13 (64-bit HotSpot, macOS) unless the answer says otherwise.
+# Times were measured on one laptop with 8 processors and only show the order of magnitude.
+
+- id: reuse-the-threads
+  level: medium
+  type: concept
+  question: A colleague starts a new thread for each request. What does an ExecutorService do better? Name three things.
+  code: |
+    void handle(Request r) {
+        new Thread(() -> process(r)).start();
+    }
+  codeLang: java
+  short: >-
+    A pool reuses its threads, so a small task doesn't pay for the start of a thread. It limits how many run at the same time, so a flood of requests doesn't bring the machine down. And it gives you a handle, a Future with the result or the error, and a way to shut everything down in an orderly manner.
+  answer: |
+    ```java
+    private final ExecutorService pool = Executors.newFixedThreadPool(8);
+
+    Future<Result> handle(Request r) {
+        return pool.submit(() -> process(r));
+    }
+    ```
+
+    | | New thread each time | Pool |
+    |---|---|---|
+    | 20,000 tiny tasks, measured | about 550 ms | about 8 ms |
+    | At the same time | as many as come in | as many as you allow |
+    | Result | you have to pass it on yourself | `Future` |
+    | An error | is printed, and nobody knows of it | is in the `Future` |
+    | End of the program | you have to know all threads | `shutdown()` |
+
+    The **limit** is the most important point. With 10,000 requests at the same moment, 10,000 threads arise, each with its own stack. The machine is then busy with switching. A pool lets the rest wait.
+
+    There's also a separation of duties. The code that has a task says *do this*. In one place, it's decided how many threads there are and what they're called. In a test, you can pass an executor that runs everything at once in the same thread:
+
+    ```java
+    static final Executor DIRECT = Runnable::run;
+    ```
+
+    With virtual threads (Java 21), a new thread for each task is right again, if the tasks mainly wait. Even then, you use an `ExecutorService`: `Executors.newVirtualThreadPerTaskExecutor()`. You then set the limit in another place.
+  followUps:
+    - How many threads would you give this pool?
+    - What happens to the waiting tasks if the program crashes?
+  mistakes:
+    - Naming only the speed.
+    - Creating a new pool for each request.
+  docs: https://docs.oracle.com/javase/tutorial/essential/concurrency/pools.html
+  tags: [executors, thread-pool, basics]
+
+- id: what-get-returns
+  level: medium
+  type: output
+  question: Four tasks go into a pool. What does this print?
+  code: |
+    import java.util.concurrent.*;
+
+    public class Results {
+        public static void main(String[] args) throws InterruptedException {
+            ExecutorService pool = Executors.newFixedThreadPool(2);
+            Future<Integer> number = pool.submit(() -> 6 * 7);
+            Future<?> nothing = pool.submit(() -> { });
+            Future<String> given = pool.submit(() -> { }, "done");
+            Future<Integer> broken = pool.submit(() -> Integer.parseInt("x"));
+            pool.shutdown();
+            pool.awaitTermination(5, TimeUnit.SECONDS);
+
+            for (Future<?> f : new Future<?>[] {number, nothing, given, broken}) {
+                try {
+                    System.out.println(f.isDone() + " " + f.get());
+                } catch (ExecutionException e) {
+                    System.out.println(f.isDone() + " " + e.getCause().getClass().getSimpleName());
+                }
+            }
+            System.out.println(number.state() + " " + broken.state() + " " + number.resultNow());
+        }
+    }
+  codeLang: java
+  short: >-
+    true 42, true null, true done, true NumberFormatException, then SUCCESS FAILED 42. A Callable returns its value, a Runnable returns null, or a value given in advance. If a task fails, get throws an ExecutionException, and the real one is its cause. isDone is true for failed tasks, too.
+  answer: |
+    ```text
+    true 42
+    true null
+    true done
+    true NumberFormatException
+    SUCCESS FAILED 42
+    ```
+
+    | | `Runnable` | `Callable<V>` |
+    |---|---|---|
+    | Method | `void run()` | `V call() throws Exception` |
+    | Result | none, `get` returns `null` | the value |
+    | Checked exceptions | not allowed | allowed |
+
+    The compiler decides by the lambda. `() -> 6 * 7` has a value and so becomes a `Callable`. `() -> { }` has none.
+
+    `isDone` only says that it's **over**: finished, failed or cancelled. Since Java 19, `state()` distinguishes the four cases `RUNNING`, `SUCCESS`, `FAILED` and `CANCELLED`. `resultNow()` returns the value without a checked exception, if you know that it's there.
+
+    `get()` waits as long as necessary. In a server, always use the version with a limit:
+
+    ```java
+    static <T> T within(Future<T> f, Duration limit) throws Exception {
+        try {
+            return f.get(limit.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            f.cancel(true);              // otherwise it goes on running
+            throw e;
+        }
+    }
+    ```
+  followUps:
+    - What does get throw for a cancelled task?
+    - Why is the original exception wrapped?
+  mistakes:
+    - Expecting the NumberFormatException directly from get.
+    - Reading isDone as successful.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/Future.html
+  tags: [future, callable, exceptions]
+
+- id: error-that-nobody-sees
+  level: medium
+  type: debug
+  question: Some invoices are missing. The log contains no error. With execute instead of submit, a stack trace suddenly appears. Why?
+  code: |
+    for (Order o : orders) {
+        pool.submit(() -> createInvoice(o));      // throws an exception for some orders
+    }
+  codeLang: java
+  short: >-
+    submit catches the exception and stores it in the Future. Here, nobody keeps the Future and calls get, so the error is lost. With execute, there is no Future, and the exception goes to the handler of the thread, which prints it. So look at each Future, or catch and log inside the task.
+  answer: |
+    | | `execute` | `submit` |
+    |---|---|---|
+    | Returns | nothing | a `Future` |
+    | An exception | ends the thread and is printed | is stored in the `Future` |
+    | The pool afterwards | starts a new thread | keeps the thread |
+
+    **Repair 1:** look at the results.
+
+    ```java
+    static int failures(List<? extends Callable<?>> tasks, ExecutorService pool) throws InterruptedException {
+        List<Future<?>> all = new ArrayList<>();
+        for (Callable<?> t : tasks) all.add(pool.submit(t));
+        int failed = 0;
+        for (Future<?> f : all) {
+            try {
+                f.get();
+            } catch (ExecutionException e) {
+                failed++;
+                System.err.println("task failed: " + e.getCause());
+            }
+        }
+        return failed;
+    }
+    ```
+
+    **Repair 2:** if nobody waits for the result, wrap the task.
+
+    ```java
+    static Runnable logged(Runnable task) {
+        return () -> {
+            try {
+                task.run();
+            } catch (RuntimeException | Error e) {
+                System.err.println("task failed: " + e);
+                throw e;
+            }
+        };
+    }
+    ```
+
+    You can do the same for a whole pool, by overriding `afterExecute` in a subclass of `ThreadPoolExecutor`. The Javadoc has an example, since you have to take the exception out of the `Future` there.
+
+    `CompletableFuture.runAsync(…)` behaves like `submit`. Without `join`, `exceptionally` or `whenComplete` at the end, errors disappear.
+
+    The rule: *for each task, somebody has to be responsible for its error.*
+  followUps:
+    - What does Thread.setDefaultUncaughtExceptionHandler do for submit?
+    - Which exceptions does a scheduled task swallow?
+  mistakes:
+    - Setting an UncaughtExceptionHandler and expecting it to work with submit.
+    - Ignoring the return value of submit.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html#afterExecute(java.lang.Runnable,java.lang.Throwable)
+  tags: [executors, exceptions, future, debugging]
+
+- id: closing-time
+  level: medium
+  type: code
+  question: Write a method that closes a pool in an orderly way. Running work gets ten seconds, then it is interrupted. What do shutdown, shutdownNow and close do?
+  code: |
+    // stop(pool, Duration.ofSeconds(10)) → number of tasks that never started
+  codeLang: java
+  short: >-
+    shutdown accepts nothing new and lets everything else finish, without waiting for it. awaitTermination waits for a limited time. shutdownNow interrupts the running tasks and returns those that never started. close, since Java 19, does shutdown and waits without a limit, so it fits into try-with-resources.
+  answer: |
+    ```java
+    static int stop(ExecutorService pool, Duration limit) {
+        pool.shutdown();
+        try {
+            if (pool.awaitTermination(limit.toMillis(), TimeUnit.MILLISECONDS)) return 0;
+            int neverStarted = pool.shutdownNow().size();
+            pool.awaitTermination(limit.toMillis(), TimeUnit.MILLISECONDS);
+            return neverStarted;
+        } catch (InterruptedException e) {
+            int neverStarted = pool.shutdownNow().size();
+            Thread.currentThread().interrupt();
+            return neverStarted;
+        }
+    }
+    ```
+
+    | Method | New tasks | Waiting tasks | Running tasks | Waits |
+    |---|---|---|---|---|
+    | `shutdown()` | rejected | are done | go on | no |
+    | `shutdownNow()` | rejected | are returned | are interrupted | no |
+    | `close()` | rejected | are done | go on | **yes, without a limit** |
+
+    `shutdownNow` only **asks**. A task that ignores the interrupt goes on running. That's why there's a second `awaitTermination`, and even that one can end without success.
+
+    For a limited piece of work, `try` is the shortest form:
+
+    ```java
+    static int sumOfSquares(int n) throws Exception {
+        try (ExecutorService pool = Executors.newFixedThreadPool(4)) {
+            List<Future<Integer>> parts = new ArrayList<>();
+            for (int i = 1; i <= n; i++) {
+                int x = i;
+                parts.add(pool.submit(() -> x * x));
+            }
+            int sum = 0;
+            for (Future<Integer> p : parts) sum += p.get();
+            return sum;
+        }
+    }
+    ```
+
+    In Spring, a `ThreadPoolTaskExecutor` closes itself with the application. How long it waits is a setting.
+  followUps:
+    - What do you do with the tasks that shutdownNow returns?
+    - What happens if you submit something after shutdown?
+  mistakes:
+    - Thinking that shutdown waits.
+    - Expecting shutdownNow to stop a loop that never looks at the interrupt.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ExecutorService.html
+  tags: [executors, shutdown, interrupt, coding]
+
+- id: main-ends-program-does-not
+  level: medium
+  type: debug
+  question: The result is printed, the main method is over, but the process doesn't end. What keeps it alive?
+  code: |
+    public static void main(String[] args) throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        System.out.println(pool.submit(() -> 42).get());
+    }
+  codeLang: java
+  short: >-
+    The threads of the pool. They are normal threads and wait for the next task, and the JVM ends only when no normal thread is left. Close the pool, best with try-with-resources. A cached pool ends by itself after 60 seconds without work. CompletableFuture without its own pool has the opposite problem, its threads are daemons.
+  answer: |
+    ```java
+    public static void main(String[] args) throws Exception {
+        try (ExecutorService pool = Executors.newFixedThreadPool(4)) {
+            System.out.println(pool.submit(() -> 42).get());
+        }
+    }
+    ```
+
+    | Pool | Threads end |
+    |---|---|
+    | `newFixedThreadPool` | only with `shutdown` or `close` |
+    | `newScheduledThreadPool` | only with `shutdown` or `close` |
+    | `newCachedThreadPool` | after 60 seconds without work |
+    | `ForkJoinPool.commonPool()` | they're daemons and don't keep the JVM alive |
+
+    The last row leads to the opposite bug:
+
+    ```java
+    public static void main(String[] args) {
+        CompletableFuture.runAsync(() -> sendMail());
+    }   // the program ends, and the mail is perhaps never sent
+    ```
+
+    Here, a `join()` is missing.
+
+    You find the threads in question with `jcmd <pid> Thread.print`. They're called `pool-1-thread-1` and so on, and are in the state `WAITING` in `LinkedBlockingQueue.take`.
+
+    Making the threads daemons would let the program end. But then it also ends in the middle of a task. Closing is the better answer.
+
+    In an application server, the same mistake means a leak: with each restart of the application, four threads remain.
+  followUps:
+    - How do you create a pool with daemon threads?
+    - What does allowCoreThreadTimeOut do?
+  mistakes:
+    - Calling System.exit at the end.
+    - Thinking that the pool ends when nobody refers to it any more.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ExecutorService.html#close()
+  tags: [executors, shutdown, daemon, debugging]
+
+- id: four-ready-made-pools
+  level: medium
+  type: concept
+  question: Which method of Executors fits each task? And which of these pools can become dangerous in a server?
+  code: |
+    1. compress 5,000 images
+    2. write log lines to one file, in order
+    3. delete old files every hour
+    4. a few short tasks now and then, never many
+  codeLang: text
+  short: >-
+    1 newFixedThreadPool with as many threads as processors, 2 newSingleThreadExecutor, 3 newScheduledThreadPool, 4 newCachedThreadPool. In a server, all are dangerous under overload. The fixed and single pools have a queue without a limit, so the memory fills up. The cached one creates threads without a limit.
+  answer: |
+    | Method | Threads | Queue |
+    |---|---|---|
+    | `newFixedThreadPool(n)` | n | `LinkedBlockingQueue`, up to 2,147,483,647 |
+    | `newSingleThreadExecutor()` | 1 | the same |
+    | `newCachedThreadPool()` | 0 to 2,147,483,647 | `SynchronousQueue`, keeps nothing |
+    | `newScheduledThreadPool(n)` | n | sorted by time, without a limit |
+    | `newWorkStealingPool()` | processors | one for each thread |
+    | `newVirtualThreadPerTaskExecutor()` | one for each task | none |
+
+    Task 2 is the trick with the single thread. All lines are written in the order of `submit`, and no lock is needed.
+
+    **What happens with too much work?**
+
+    - *fixed:* everything is accepted. The queue grows, the answers take longer and longer, and in the end there's an `OutOfMemoryError`. Nobody has been told *no*.
+    - *cached:* each task gets a thread, thousands of them. The program becomes slow for all.
+
+    For a server, therefore:
+
+    ```java
+    static ExecutorService forServer(int threads, int waiting) {
+        return new ThreadPoolExecutor(threads, threads, 0, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(waiting), new ThreadPoolExecutor.AbortPolicy());
+    }
+    ```
+
+    For a script or a test, the ready-made ones are fine. There, you know how much work there is.
+  followUps:
+    - What does a cached pool do with a thread that has nothing to do?
+    - Why is newFixedThreadPool(1) not quite the same as newSingleThreadExecutor?
+  mistakes:
+    - Taking a cached pool for the images.
+    - Knowing the factories but not their queues.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/Executors.html
+  tags: [executors, thread-pool, queues]
+
+- id: prices-from-three-shops
+  level: medium
+  type: code
+  question: Ask several shops for a price at the same time, and return those that answered within the time limit. A shop that fails must not spoil the others.
+  code: |
+    // prices(List.of("a", "b", "c"), shop -> ask(shop), pool, Duration.ofMillis(300))
+  codeLang: java
+  short: >-
+    invokeAll with a time limit submits all tasks and waits until everything is done or the time is over. Tasks that aren't finished are cancelled. After that, each Future has a final state, and you take the results of the successful ones. Submitting one and calling get directly would be a mistake, since then they run one after another.
+  answer: |
+    ```java
+    static List<Integer> prices(List<String> shops, Function<String, Integer> ask,
+                                ExecutorService pool, Duration limit) throws InterruptedException {
+        List<Callable<Integer>> tasks = new ArrayList<>();
+        for (String shop : shops) tasks.add(() -> ask.apply(shop));
+
+        List<Integer> result = new ArrayList<>();
+        for (Future<Integer> f : pool.invokeAll(tasks, limit.toMillis(), TimeUnit.MILLISECONDS)) {
+            if (f.state() == Future.State.SUCCESS) result.add(f.resultNow());
+        }
+        return result;
+    }
+    ```
+
+    The results come in the order of the **tasks**, no matter who was fastest.
+
+    The frequent mistake:
+
+    ```java
+    for (String shop : shops) {
+        result.add(pool.submit(() -> ask.apply(shop)).get());     // waits each time
+    }
+    ```
+
+    That's the same as a normal loop, only more expensive. First submit **all**, then collect.
+
+    | You want | Take |
+    |---|---|
+    | all results | `invokeAll` |
+    | only the first success | `invokeAny`, cancels the others |
+    | each result as soon as it's there | `ExecutorCompletionService` |
+    | further steps without waiting | `CompletableFuture` |
+
+    A cancelled task is only interrupted. If `ask` ignores that, the thread stays busy. So the HTTP client in `ask` needs a time limit of its own.
+  followUps:
+    - What does invokeAny do if all tasks fail?
+    - How would you show the first price at once and the others later?
+  mistakes:
+    - Calling get in the loop that submits.
+    - Letting one ExecutionException end the whole method.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ExecutorService.html#invokeAll(java.util.Collection)
+  tags: [executors, invokeall, timeout, coding]
+
+- id: first-future-chain
+  level: medium
+  type: output
+  question: Two values are calculated in the background and then combined. What does this print?
+  code: |
+    import java.util.concurrent.*;
+
+    public class Chain {
+        public static void main(String[] args) {
+            CompletableFuture<Integer> price = CompletableFuture.supplyAsync(() -> 100);
+            CompletableFuture<Integer> count = CompletableFuture.supplyAsync(() -> 3);
+
+            CompletableFuture<Integer> total = price
+                .thenCombine(count, (p, c) -> p * c)
+                .thenApply(x -> x + 5);
+
+            CompletableFuture<Void> printed = total.thenAccept(x -> System.out.println("total " + x));
+            System.out.println(printed.join());
+            System.out.println(price.join() + " " + total.join());
+
+            CompletableFuture<String> empty = new CompletableFuture<>();
+            System.out.println(empty.isDone() + " " + empty.getNow("nothing yet"));
+            System.out.println(empty.complete("a") + " " + empty.complete("b") + " " + empty.join());
+        }
+    }
+  codeLang: java
+  short: >-
+    total 305, null, 100 305, false nothing yet, true false a. Each method returns a new future and leaves the old one unchanged. thenAccept has no result, so join gives null. A future can also be completed by hand, but only once. The second complete returns false and changes nothing.
+  answer: |
+    ```text
+    total 305
+    null
+    100 305
+    false nothing yet
+    true false a
+    ```
+
+    | Method | Gets | Returns |
+    |---|---|---|
+    | `supplyAsync` | nothing | a value |
+    | `runAsync` | nothing | nothing |
+    | `thenApply` | the value | a new value |
+    | `thenAccept` | the value | nothing |
+    | `thenRun` | nothing | nothing |
+    | `thenCombine` | both values | a new value |
+
+    A `CompletableFuture` is like a `Promise` in JavaScript. `thenApply` and `thenCompose` together are `then`, `allOf` is `Promise.all`, and `join` has no counterpart there, since JavaScript can't wait in the thread.
+
+    `complete` connects the old world with callbacks:
+
+    ```java
+    static CompletableFuture<String> asFuture(Consumer<Consumer<String>> oldApi) {
+        CompletableFuture<String> f = new CompletableFuture<>();
+        oldApi.accept(f::complete);
+        return f;
+    }
+    ```
+
+    `join` and `get` do the same thing. `get` throws checked exceptions, `join` only unchecked ones. That's why `join` is more practical in lambdas.
+
+    In real code, you should call `join` only at the outermost place, or not at all. Whoever waits blocks a thread.
+  followUps:
+    - What is the difference between thenApply and thenCompose?
+    - Which thread runs the lambda in thenApply?
+  mistakes:
+    - Thinking that thenApply changes the future price.
+    - Forgetting join, so that the program ends before the output.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/CompletableFuture.html
+  tags: [completablefuture, async, basics]
+
+- id: get-and-add-or-add-and-get
+  level: medium
+  type: output
+  question: The methods of AtomicInteger have similar names. What does this print?
+  code: |
+    import java.util.concurrent.atomic.*;
+
+    public class Names {
+        public static void main(String[] args) {
+            AtomicInteger n = new AtomicInteger(5);
+            System.out.println(n.getAndIncrement() + " " + n.incrementAndGet());
+            System.out.println(n.addAndGet(3) + " " + n.getAndSet(1));
+            System.out.println(n.compareAndSet(5, 9) + " " + n.compareAndSet(1, 9) + " " + n);
+            System.out.println(n.updateAndGet(x -> x * 2) + " " + n.getAndUpdate(x -> 0) + " " + n);
+            System.out.println(n.accumulateAndGet(20, Math::max) + " " + n.accumulateAndGet(7, Math::max));
+        }
+    }
+  codeLang: java
+  short: >-
+    5 7, then 10 10, then false true 9, then 18 18 0, then 20 20. getAndX returns the old value, XAndGet the new one. compareAndSet writes only if the expected value is still there, and tells you whether it did. With updateAndGet and accumulateAndGet, any calculation becomes one atomic step.
+  answer: |
+    ```text
+    5 7
+    10 10
+    false true 9
+    18 18 0
+    20 20
+    ```
+
+    | Name | Returns |
+    |---|---|
+    | `getAnd…` | the value **before** |
+    | `…AndGet` | the value **after** |
+    | `compareAndSet` | whether it was changed |
+
+    `getAndIncrement` is `i++`, `incrementAndGet` is `++i`.
+
+    Each method is **one** step, and nobody comes in between. Two of them in a row aren't:
+
+    ```java
+    if (n.get() < 10) n.incrementAndGet();          // can go above 10
+    ```
+
+    It has to be one call. This one stays right with any number of threads:
+
+    ```java
+    static int upToTen(AtomicInteger n) {
+        return n.updateAndGet(x -> Math.min(x + 1, 10));
+    }
+    ```
+
+    The function in `updateAndGet` can run more than once, if another thread was faster. So it must be short and have no side effects, no output and no database call.
+
+    There's also `AtomicLong`, `AtomicBoolean`, `AtomicReference<T>` and `AtomicIntegerArray`. `flag.compareAndSet(false, true)` is the usual way to do something exactly once.
+  followUps:
+    - How does compareAndSet work in the processor?
+    - When is a LongAdder better?
+  mistakes:
+    - Mixing up getAndAdd and addAndGet.
+    - Putting get and set in a row and calling it atomic.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/atomic/AtomicInteger.html
+  tags: [atomics, cas, basics]
+
+- id: one-step-or-two
+  level: medium
+  type: concept
+  question: The map is a ConcurrentHashMap. Which of these five pieces are safe with many threads?
+  code: |
+    1. map.put(k, map.get(k) + 1);
+    2. map.merge(k, 1, Integer::sum);
+    3. if (!map.containsKey(k)) map.put(k, create());
+    4. map.computeIfAbsent(k, x -> create());
+    5. if (map.size() < 100) map.put(k, v);
+  codeLang: java
+  short: >-
+    2 and 4. Each call of the map is atomic, but between two calls, another thread can change everything. 1 loses additions, 3 creates twice, and 5 goes above the limit, in addition to size being only an estimate. For each frequent pattern of check and act, the map has one method that does it in one step.
+  answer: |
+    | Two steps | One step |
+    |---|---|
+    | `get`, calculate, `put` | `merge` or `compute` |
+    | `containsKey`, `put` | `putIfAbsent` or `computeIfAbsent` |
+    | `get`, compare, `put` | `replace(k, old, new)` |
+    | `get`, compare, `remove` | `remove(k, old)` |
+
+    In 4, the function runs **at most once** for each key, even if ten threads ask at the same moment. The others wait. A normal `HashMap` doesn't promise that, and neither do other classes of the interface `ConcurrentMap`: the default method there may call the function several times.
+
+    5 has no such method. A limit for the number of entries needs a counter of its own:
+
+    ```java
+    final class LimitedMap<K, V> {
+        private final ConcurrentMap<K, V> map = new ConcurrentHashMap<>();
+        private final Semaphore free;
+
+        LimitedMap(int max) { free = new Semaphore(max); }
+
+        boolean putNew(K key, V value) {
+            if (!free.tryAcquire()) return false;
+            if (map.putIfAbsent(key, value) == null) return true;
+            free.release();
+            return false;
+        }
+        boolean remove(K key) {
+            if (map.remove(key) == null) return false;
+            free.release();
+            return true;
+        }
+        int size() { return map.size(); }
+    }
+    ```
+
+    The function in `compute` and `computeIfAbsent` should be short. While it's running, other threads that want into the same bin have to wait.
+
+    `synchronized` around everything would also be correct. But then you could take a `HashMap` directly.
+  followUps:
+    - What may the function in computeIfAbsent not do?
+    - Why doesn't ConcurrentHashMap allow null?
+  mistakes:
+    - Thinking that a thread-safe class makes every use of it safe.
+    - Using size for a decision.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ConcurrentHashMap.html
+  tags: [concurrenthashmap, atomicity, race-condition]
+
+- id: unlock-is-missing
+  level: medium
+  type: debug
+  question: After an invalid amount, the whole application stands still. All threads wait in lock. What is wrong?
+  code: |
+    private final Lock lock = new ReentrantLock();
+
+    void withdraw(long amount) {
+        lock.lock();
+        if (amount > balance) throw new IllegalArgumentException("too much");
+        balance -= amount;
+        lock.unlock();
+    }
+  codeLang: java
+  short: >-
+    With the exception, the method is left without unlock, and the lock stays taken forever. synchronized releases it by itself, a Lock doesn't. So unlock belongs in finally, and lock directly before the try. If lock itself were in the try and failed, finally would release a lock that you don't have.
+  answer: |
+    ```java
+    final class Purse {
+        private final Lock lock = new ReentrantLock();
+        private long balance;
+
+        Purse(long balance) { this.balance = balance; }
+
+        void withdraw(long amount) {
+            lock.lock();
+            try {
+                if (amount > balance) throw new IllegalArgumentException("too much");
+                balance -= amount;
+            } finally {
+                lock.unlock();
+            }
+        }
+        long balance() {
+            lock.lock();
+            try { return balance; } finally { lock.unlock(); }
+        }
+    }
+    ```
+
+    Always the same three lines: `lock()`, `try`, `finally unlock()`. An early `return` would have the same effect as the exception.
+
+    `unlock()` without having the lock throws an `IllegalMonitorStateException`. This happens with `tryLock`, if you don't look at the result:
+
+    ```java
+    if (lock.tryLock(1, TimeUnit.SECONDS)) {
+        try { work(); } finally { lock.unlock(); }
+    } else {
+        giveUp();
+    }
+    ```
+
+    In a thread dump, the waiting threads are in the state `WAITING`, *parking to wait for* a `ReentrantLock$NonfairSync`. The owner isn't shown among the monitors. `jcmd <pid> Thread.print -l` prints the ownable locks as well.
+
+    Do you need a `Lock` here at all? No. `synchronized` does everything that's necessary, and this bug is impossible.
+  followUps:
+    - What can ReentrantLock do that synchronized can't?
+    - How do you find out who holds the lock?
+  mistakes:
+    - Putting unlock at the end of the method.
+    - Calling unlock in finally after a tryLock that failed.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/locks/Lock.html
+  tags: [locks, reentrantlock, exceptions, debugging]
+
+- id: lock-or-synchronized
+  level: medium
+  type: concept
+  question: When do you take ReentrantLock and when synchronized? Decide for the five cases.
+  code: |
+    1. protect a counter and a list that belong together
+    2. give up if the lock isn't free after one second
+    3. a buffer in which producers and consumers wait separately
+    4. take the lock in one method and release it in another
+    5. a waiting thread should react to an interrupt
+  codeLang: text
+  short: >-
+    synchronized for case 1, it is shorter and can't be left open by mistake. ReentrantLock for the others, since it has tryLock with a time limit, several conditions, no fixed block structure, and lockInterruptibly. Speed is rarely the reason. Both are fast when nobody else wants the lock.
+  answer: |
+    | Case | Take | Method |
+    |---|---|---|
+    | 1 | `synchronized` | – |
+    | 2 | `ReentrantLock` | `tryLock(1, SECONDS)` |
+    | 3 | `ReentrantLock` | `newCondition()` twice |
+    | 4 | `ReentrantLock` | `lock()` … `unlock()` |
+    | 5 | `ReentrantLock` | `lockInterruptibly()` |
+
+    What both have in common:
+
+    - Only one thread is inside.
+    - They're **reentrant**: the owner can take them again.
+    - Whoever gets the lock sees all changes of the one before.
+
+    What about speed? Without competition, both needed about 4 to 5 ns. With 8 threads that all wanted the same lock all the time, it was about 40 ns for `synchronized` and 8 ns for `ReentrantLock`. Don't read too much into it. It's one laptop and one artificial test, and a program in which 8 threads only fight for a lock has a different problem.
+
+    Before Java 24, there was a further reason: a virtual thread that waited inside `synchronized` blocked its carrier thread. With JEP 491, that's solved.
+
+    Case 4 is rare, and it's a warning sign. If the lock is taken here and released there, nobody can check at a glance whether it's always released. It's useful for walking along a chain, where you take the next lock before you release the last one.
+  followUps:
+    - What is a fair lock?
+    - Why must you call await in a loop, too?
+  mistakes:
+    - Replacing every synchronized with a ReentrantLock because it is modern.
+    - Mixing both for the same data.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html
+  tags: [locks, reentrantlock, synchronized, design]
+
+- id: one-permit-too-many
+  level: medium
+  type: output
+  question: A semaphore counts permits. Does it know who has one? What does this print?
+  code: |
+    import java.util.concurrent.*;
+
+    public class Permits {
+        public static void main(String[] args) throws InterruptedException {
+            Semaphore seats = new Semaphore(2);
+            System.out.println(seats.tryAcquire() + " " + seats.tryAcquire() + " " + seats.tryAcquire());
+            seats.release();
+            System.out.println(seats.availablePermits());
+
+            Thread other = new Thread(seats::release);
+            other.start();
+            other.join();
+            seats.release();
+            System.out.println(seats.availablePermits());
+
+            System.out.println(seats.tryAcquire(4) + " " + seats.tryAcquire(3));
+            System.out.println(seats.tryAcquire(10, TimeUnit.MILLISECONDS));
+        }
+    }
+  codeLang: java
+  short: >-
+    true true false, then 1, then 3, then false true, then false. The semaphore only counts and has no owner. Any thread may release, even one that never had a permit, and then there are more than at the start. tryAcquire with a number takes all or nothing. So release only if acquire was successful.
+  answer: |
+    ```text
+    true true false
+    1
+    3
+    false true
+    false
+    ```
+
+    The `2` in the constructor is the **start value** and no maximum.
+
+    | | Lock | `Semaphore(1)` |
+    |---|---|---|
+    | Has an owner | yes | no |
+    | The same thread twice | works, reentrant | waits forever |
+    | Somebody else releases | `IllegalMonitorStateException` | works |
+
+    That nobody is the owner can be useful: one thread takes the permit, and another one gives it back when the answer arrives.
+
+    The typical bug is this one:
+
+    ```java
+    try {
+        seats.acquire();             // InterruptedException: no permit
+        work();
+    } finally {
+        seats.release();             // gives one back nonetheless
+    }
+    ```
+
+    `acquire` belongs **before** the `try`, just like `lock()`:
+
+    ```java
+    static <T> T limited(Semaphore seats, Callable<T> work) throws Exception {
+        seats.acquire();
+        try {
+            return work.call();
+        } finally {
+            seats.release();
+        }
+    }
+    ```
+
+    With each interrupt, the wrong version would allow one more at the same time. After a week, the limit is gone, and nobody understands why.
+  followUps:
+    - What are semaphores used for in a service?
+    - What does the parameter fair do?
+  mistakes:
+    - Thinking that the number can't go above the start value.
+    - Calling acquire inside the try block.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/Semaphore.html
+  tags: [semaphore, limits, debugging]
+
+- id: latch-barrier-semaphore
+  level: medium
+  type: concept
+  question: CountDownLatch, CyclicBarrier, Semaphore or Phaser? Assign the situations.
+  code: |
+    1. the server accepts requests only after five services have started
+    2. four threads calculate a picture in rounds, and each round starts together
+    3. at most ten downloads at the same time
+    4. a tree of folders is searched, and nobody knows in advance how many tasks there will be
+    5. a test should start 50 threads at exactly the same moment
+  codeLang: text
+  short: >-
+    1 and 5 CountDownLatch, 2 CyclicBarrier, 3 Semaphore, 4 Phaser. A latch opens once, and those who count down don't wait. At a barrier, all wait for each other, and it closes again for the next round. A semaphore lets n in at the same time. A phaser is a barrier with a changing number of participants.
+  answer: |
+    | Class | Who waits | Reusable | Number |
+    |---|---|---|---|
+    | `CountDownLatch` | others, not those who count | no | fixed |
+    | `CyclicBarrier` | all for each other | yes | fixed |
+    | `Phaser` | as you like | yes | can change |
+    | `Semaphore` | whoever finds nothing free | yes | permits |
+
+    1: each service calls `countDown()` when it's ready. The main thread calls `await()`.
+
+    5 is a latch with the number **1**. All 50 wait, and one `countDown()` lets them go:
+
+    ```java
+    static void together(int threads, Runnable work) throws InterruptedException {
+        CountDownLatch start = new CountDownLatch(1), end = new CountDownLatch(threads);
+        for (int i = 0; i < threads; i++) {
+            new Thread(() -> {
+                try {
+                    start.await();
+                    work.run();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    end.countDown();
+                }
+            }).start();
+        }
+        start.countDown();
+        end.await();
+    }
+    ```
+
+    2: `new CyclicBarrier(4, this::showPicture)`. The action runs once for each round, when the last one has arrived and before anybody goes on.
+
+    4: each new task calls `register()`, each finished one `arriveAndDeregister()`.
+
+    There's a fifth one, rarely used: an `Exchanger` lets two threads swap an object, for example a full buffer for an empty one.
+
+    Often you need none of them. `invokeAll`, `close` of a pool or `CompletableFuture.allOf` also wait for several tasks.
+  followUps:
+    - What happens to the others at a barrier if one of them fails?
+    - Why can't a latch be closed again?
+  mistakes:
+    - Thinking that countDown waits.
+    - Taking a latch for work in rounds.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/CountDownLatch.html
+  tags: [countdownlatch, cyclicbarrier, semaphore, phaser]
+
+- id: queue-says-no
+  level: medium
+  type: output
+  question: The queue has room for two. A BlockingQueue knows four ways to react when it's full or empty. What does this print?
+  code: |
+    import java.util.*;
+    import java.util.concurrent.*;
+
+    public class Full {
+        public static void main(String[] args) throws InterruptedException {
+            BlockingQueue<String> q = new ArrayBlockingQueue<>(2);
+            System.out.println(q.offer("a") + " " + q.offer("b") + " " + q.offer("c"));
+            try {
+                q.add("c");
+            } catch (IllegalStateException e) {
+                System.out.println(e.getMessage());
+            }
+            System.out.println(q.offer("c", 10, TimeUnit.MILLISECONDS) + " " + q.remainingCapacity());
+
+            System.out.println(q.take() + " " + q.poll() + " " + q.poll());
+            System.out.println(q.poll(10, TimeUnit.MILLISECONDS));
+
+            q.put("d");
+            q.put("e");
+            List<String> all = new ArrayList<>();
+            System.out.println(q.drainTo(all) + " " + all + " " + q);
+        }
+    }
+  codeLang: java
+  short: >-
+    true true false, then Queue full, then false 0, then a b null, then null, then 2 [d, e] []. add throws, offer says false, offer with a time waits a little, put waits as long as necessary. The same goes for taking out, with remove, poll and take. The waiting versions make the queue a brake between threads.
+  answer: |
+    ```text
+    true true false
+    Queue full
+    false 0
+    a b null
+    null
+    2 [d, e] []
+    ```
+
+    | | throws | returns a value | waits | waits up to a limit |
+    |---|---|---|---|---|
+    | put in | `add` | `offer(x)` | `put` | `offer(x, 1, SECONDS)` |
+    | take out | `remove` | `poll()` | `take` | `poll(1, SECONDS)` |
+
+    `put` and `take` are what makes this queue special. If the consumer is too slow, the producer has to wait. That's called **backpressure**, and it happens by itself.
+
+    | Class | Room | Remark |
+    |---|---|---|
+    | `ArrayBlockingQueue` | fixed | the usual choice |
+    | `LinkedBlockingQueue` | without a limit, unless you give one | separate locks for both ends |
+    | `PriorityBlockingQueue` | without a limit | smallest first |
+    | `DelayQueue` | without a limit | an element appears after its time |
+    | `SynchronousQueue` | none | from hand to hand |
+
+    `drainTo` takes out everything at once. It's useful for writing entries to a database in packs.
+
+    `null` isn't allowed, since `poll` uses it to say *nothing there*.
+
+    With queues without a limit, `put` never waits. Then the queue isn't a brake but a store that can fill the memory.
+  followUps:
+    - How does a consumer learn that nothing more is coming?
+    - Why does LinkedBlockingQueue have two locks?
+  mistakes:
+    - Ignoring the return value of offer, so that elements get lost.
+    - Creating a LinkedBlockingQueue without a limit.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/BlockingQueue.html
+  tags: [blockingqueue, producer-consumer, backpressure]
+
+# ---------- Hard ----------
+
+- id: fifth-task-is-refused
+  level: hard
+  type: output
+  question: One core thread, at most two, and a queue for two tasks. Five tasks arrive, and none of them ends. What does this print? When does the second thread arise?
+  code: |
+    import java.util.*;
+    import java.util.concurrent.*;
+
+    public class FiveTasks {
+        public static void main(String[] args) throws InterruptedException {
+            CountDownLatch gate = new CountDownLatch(1);
+            ThreadPoolExecutor pool = new ThreadPoolExecutor(1, 2, 1, TimeUnit.MINUTES,
+                new ArrayBlockingQueue<>(2));
+            List<String> started = Collections.synchronizedList(new ArrayList<>());
+
+            for (String name : List.of("A", "B", "C", "D", "E")) {
+                try {
+                    pool.execute(() -> {
+                        started.add(name);
+                        try { gate.await(); } catch (InterruptedException e) { }
+                    });
+                    System.out.println(name + ": threads " + pool.getPoolSize() + ", queue " + pool.getQueue().size());
+                } catch (RejectedExecutionException e) {
+                    System.out.println(name + ": rejected");
+                }
+            }
+            while (started.size() < 2) Thread.onSpinWait();
+            System.out.println(new TreeSet<>(started));
+            gate.countDown();
+            pool.shutdown();
+            System.out.println(pool.awaitTermination(5, TimeUnit.SECONDS) + " " + pool.getCompletedTaskCount());
+        }
+    }
+  codeLang: java
+  short: >-
+    A has threads 1 and queue 0, B 1 and 1, C 1 and 2, D 2 and 2, E is rejected. Running are A and D, and at the end true 4. The pool fills the queue first and starts further threads only when the queue is full. So D overtakes B and C, although it came later.
+  answer: |
+    ```text
+    A: threads 1, queue 0
+    B: threads 1, queue 1
+    C: threads 1, queue 2
+    D: threads 2, queue 2
+    E: rejected
+    [A, D]
+    true 4
+    ```
+
+    The order in `ThreadPoolExecutor.execute`:
+
+    1. Fewer than `corePoolSize` threads? Start one, even if others have nothing to do.
+    2. Room in the queue? Put it there.
+    3. Fewer than `maximumPoolSize` threads? Start one, for **this** task.
+    4. Otherwise reject.
+
+    Most people expect 3 before 2. The consequences:
+
+    - The additional threads come only when the queue is **full**, that is, when it's already late.
+    - A task that comes later can start earlier. A pool with more than one thread promises no order.
+    - With a queue without a limit, step 3 never happens.
+
+    When the load goes down, threads above the core number end after `keepAliveTime`, here one minute.
+
+    Tomcat turns the order round for its request threads: first up to the maximum number, and only then the queue. The reason is that web requests mainly wait. You could build it yourself with a queue whose `offer` returns `false` as long as further threads are possible.
+
+    The simplest solution in most cases: make `core` and `max` equal. Then there's nothing to think about.
+  followUps:
+    - What does allowCoreThreadTimeOut change?
+    - How do you get the behaviour of Tomcat with the classes of the JDK?
+  mistakes:
+    - Expecting the second thread for B.
+    - Thinking that tasks always start in the order of submission.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html
+  tags: [thread-pool, queues, sizing, internals]
+
+- id: maximum-never-reached
+  level: hard
+  type: debug
+  question: The pool may grow to 50 threads. Under load, 10,000 tasks are waiting, and the monitoring still shows only 5 threads. Why?
+  code: |
+    new ThreadPoolExecutor(5, 50, 60, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
+  codeLang: java
+  short: >-
+    The queue has no limit. A pool starts more than the core threads only if the queue is full, and this one never is. So the 50 has no meaning. Either give the queue a limit, or set core and maximum to the same number and let idle threads end with allowCoreThreadTimeOut.
+  answer: |
+    `new LinkedBlockingQueue<>()` has room for 2,147,483,647 elements. Long before that, the memory is full.
+
+    What did the author want? Probably *few threads when it's quiet, up to 50 under load*. That's how it works:
+
+    ```java
+    static ThreadPoolExecutor elastic(int max, int waiting) {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(max, max, 60, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(waiting));
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
+    ```
+
+    The pool starts threads up to 50 **before** it uses the queue. If they have nothing to do for 60 seconds, they end, all of them.
+
+    | Setting | Behaviour |
+    |---|---|
+    | core 5, max 50, endless queue | always 5 |
+    | core 5, max 50, queue 100 | 5, until 100 are waiting, then up to 50 |
+    | core 50, max 50, queue 100, timeout | up to 50 at once, and back to 0 |
+
+    The same trap is in Spring. `ThreadPoolTaskExecutor` has the property `queueCapacity`, which is `Integer.MAX_VALUE` by default. Whoever sets only `maxPoolSize` changes nothing.
+
+    How do you notice it? Show three numbers in the monitoring: `getActiveCount()`, `getPoolSize()` and `getQueue().size()`. A queue that grows while the number of threads stays the same is this picture.
+  followUps:
+    - What happens to the 10,000 waiting tasks if the server restarts?
+    - Are 50 threads better than 5 here at all?
+  mistakes:
+    - Increasing the maximum to 200.
+    - Setting only allowCoreThreadTimeOut and keeping the endless queue.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html#allowCoreThreadTimeOut(boolean)
+  tags: [thread-pool, queues, sizing, debugging]
+
+- id: four-ways-to-refuse
+  level: hard
+  type: output
+  question: The only thread is busy, and the queue with one place is taken by old. Now new arrives. What happens with each of the four policies? What does this print?
+  code: |
+    import java.util.*;
+    import java.util.concurrent.*;
+
+    public class Refuse {
+        static void test(String name, RejectedExecutionHandler policy) throws InterruptedException {
+            CountDownLatch gate = new CountDownLatch(1);
+            List<String> log = Collections.synchronizedList(new ArrayList<>());
+            Thread caller = Thread.currentThread();
+            ThreadPoolExecutor pool = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(1), policy);
+            pool.execute(() -> { try { gate.await(); } catch (InterruptedException e) { } });
+            pool.execute(() -> log.add("old"));
+            try {
+                pool.execute(() -> log.add(Thread.currentThread() == caller ? "new by caller" : "new"));
+            } catch (RejectedExecutionException e) {
+                log.add("exception");
+            }
+            gate.countDown();
+            pool.shutdown();
+            pool.awaitTermination(5, TimeUnit.SECONDS);
+            System.out.println(name + " " + log);
+        }
+
+        public static void main(String[] args) throws InterruptedException {
+            test("Abort", new ThreadPoolExecutor.AbortPolicy());
+            test("CallerRuns", new ThreadPoolExecutor.CallerRunsPolicy());
+            test("Discard", new ThreadPoolExecutor.DiscardPolicy());
+            test("DiscardOldest", new ThreadPoolExecutor.DiscardOldestPolicy());
+        }
+    }
+  codeLang: java
+  short: >-
+    Abort [exception, old], CallerRuns [new by caller, old], Discard [old], DiscardOldest [new]. The default throws an exception. With CallerRuns, the thread that wanted to give the task away does it itself, and so can't bring new ones in the meantime. The two Discard policies lose a task without any message.
+  answer: |
+    ```text
+    Abort [exception, old]
+    CallerRuns [new by caller, old]
+    Discard [old]
+    DiscardOldest [new]
+    ```
+
+    | Policy | Fits |
+    |---|---|
+    | `AbortPolicy` | a web service: answer with 503 at once |
+    | `CallerRunsPolicy` | an import that reads and distributes: the reader is slowed down |
+    | `DiscardPolicy` | almost never, perhaps for statistics |
+    | `DiscardOldestPolicy` | values of which only the newest counts |
+
+    **The trap with `CallerRunsPolicy`:** the caller is blocked for as long as the task takes. If the caller is the only thread that accepts network connections, nothing is accepted in this time. And if the pool has already been closed, the task is dropped without an exception.
+
+    **The trap with `Discard` and `submit`:** `submit` returns a `Future` that never finishes. A `get()` without a limit then waits forever.
+
+    You can also write a policy of your own, for example one that waits for a while:
+
+    ```java
+    static RejectedExecutionHandler waitFor(Duration limit) {
+        return (task, pool) -> {
+            try {
+                if (pool.isShutdown() || !pool.getQueue().offer(task, limit.toMillis(), TimeUnit.MILLISECONDS))
+                    throw new RejectedExecutionException("no room after " + limit);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RejectedExecutionException("interrupted", e);
+            }
+        };
+    }
+    ```
+
+    Refusing is nothing bad. A service that says *no* early stays able to answer the others.
+  followUps:
+    - Which HTTP status fits a rejected request?
+    - Where else is a task rejected, although the queue is empty?
+  mistakes:
+    - Naming only the exception.
+    - Choosing Discard so that the errors go away.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.CallerRunsPolicy.html
+  tags: [thread-pool, rejection, backpressure]
+
+- id: pool-with-a-name
+  level: hard
+  type: code
+  question: Write a pool for a service that sends mails. It should have a limit everywhere, names for its threads, and it should report errors of tasks. Which decisions do you have to make?
+  code: |
+    // MailPool pool = new MailPool(4, 200, error -> log(error));
+    // threads are called mail-1 to mail-4
+  codeLang: java
+  short: >-
+    Extend ThreadPoolExecutor with the same number for core and maximum, an ArrayBlockingQueue, a ThreadFactory for the names and a policy for the case that everything is full. Override afterExecute to report errors, and look into the Future as well, since submit hides the exception there.
+  answer: |
+    ```java
+    final class MailPool extends ThreadPoolExecutor {
+        private final Consumer<Throwable> onError;
+
+        MailPool(int threads, int waiting, Consumer<Throwable> onError) {
+            super(threads, threads, 0, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(waiting), names("mail"), new AbortPolicy());
+            this.onError = onError;
+        }
+
+        private static ThreadFactory names(String prefix) {
+            AtomicInteger number = new AtomicInteger();
+            return task -> new Thread(task, prefix + "-" + number.incrementAndGet());
+        }
+
+        @Override protected void afterExecute(Runnable task, Throwable error) {
+            super.afterExecute(task, error);
+            if (error == null && task instanceof Future<?> f && f.state() == Future.State.FAILED) {
+                error = f.exceptionNow();
+            }
+            if (error != null) onError.accept(error);
+        }
+    }
+    ```
+
+    The decisions:
+
+    | Question | Here | Why |
+    |---|---|---|
+    | How many threads? | 4 | the mail server allows few connections |
+    | How many may wait? | 200 | about one minute of work |
+    | What if it's full? | exception | the caller can store the mail and try later |
+    | What are they called? | `mail-1` … | otherwise `pool-7-thread-2` in each dump |
+    | Who sees errors? | `onError` | otherwise nobody |
+
+    **The size of the queue** is a waiting time. If a mail takes 1 second and 4 threads work, 200 waiting ones mean 50 seconds for the last one. Think in seconds first, and then calculate the number.
+
+    **A pool of its own** for mails is a *bulkhead*. If the mail server hangs, 4 threads are stuck, and everything else goes on. With one common pool, the slowest system would bring the whole application to a standstill.
+
+    `exceptionNow()` exists since Java 19. Before, you had to call `get()` and catch the `ExecutionException`.
+  followUps:
+    - What is lost if the server crashes with 200 waiting mails?
+    - How would you change the number of threads while it is running?
+  mistakes:
+    - Giving the queue the largest possible number, to be on the safe side.
+    - Forgetting that afterExecute gets no exception for submit.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html#afterExecute(java.lang.Runnable,java.lang.Throwable)
+  tags: [thread-pool, design, exceptions, coding]
+
+- id: job-stopped-one-night
+  level: hard
+  type: debug
+  question: The cache is refreshed every minute. One night, the database wasn't reachable for a moment. Since then, the cache hasn't been refreshed any more, and there is no message in the log. Why?
+  code: |
+    ScheduledExecutorService timer = Executors.newScheduledThreadPool(1);
+    timer.scheduleAtFixedRate(() -> cache.reload(), 0, 1, TimeUnit.MINUTES);
+  codeLang: java
+  short: >-
+    If one run throws an exception, all further runs are cancelled. The exception goes into the ScheduledFuture that scheduleAtFixedRate returns, and nobody looks at that. So catch everything inside the task and log it. Also monitor when the last successful run was, instead of relying on silence.
+  answer: |
+    ```java
+    static Runnable never(String name, Runnable task) {
+        return () -> {
+            try {
+                task.run();
+            } catch (Exception e) {
+                System.err.println(name + " failed, next try at the next time: " + e);
+            }
+        };
+    }
+    // timer.scheduleAtFixedRate(never("cache", cache::reload), 0, 1, TimeUnit.MINUTES);
+    ```
+
+    Checked with a task that throws in the third run: exactly 3 runs, `isDone()` is `true`, `state()` is `FAILED`. Not a word on the console.
+
+    **`AtFixedRate` or `WithFixedDelay`?**
+
+    | | `scheduleAtFixedRate` | `scheduleWithFixedDelay` |
+    |---|---|---|
+    | The minute counts from | start to start | end to start |
+    | A run takes 3 minutes | the next ones follow directly, to catch up | one minute of pause after each |
+    | Two at the same time? | never | never |
+    | For | counting, a clock | refreshing, polling |
+
+    For reloading a cache, the delay is the better choice. If the database is slow, the program doesn't also put pressure on it without a pause.
+
+    `@Scheduled` in Spring catches the exception by default, logs it and goes on.
+
+    Two more things for a server:
+
+    - With **several** instances, the job runs on each of them. If that isn't wanted, you need a lock in the database.
+    - Watch the time of the last **success**. A job that has silently died sends no error message.
+  followUps:
+    - What happens to the other jobs of the same pool?
+    - How would you react to an OutOfMemoryError here?
+  mistakes:
+    - Restarting the application every week.
+    - Calling get on the ScheduledFuture, which waits forever.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ScheduledExecutorService.html#scheduleAtFixedRate(java.lang.Runnable,long,long,java.util.concurrent.TimeUnit)
+  tags: [scheduling, exceptions, executors, debugging]
+
+- id: future-in-a-future
+  level: hard
+  type: output
+  question: Both chains load a user and then their points. What is the difference between thenApply and thenCompose, especially when the second step fails? What does this print?
+  code: |
+    import java.util.concurrent.*;
+
+    public class Nested {
+        static CompletableFuture<String> user(int id) {
+            return CompletableFuture.completedFuture("user" + id);
+        }
+        static CompletableFuture<Integer> points(String user) {
+            return user.equals("user7") ? CompletableFuture.completedFuture(70)
+                : CompletableFuture.failedFuture(new IllegalStateException("no points"));
+        }
+
+        public static void main(String[] args) {
+            CompletableFuture<CompletableFuture<Integer>> nested = user(7).thenApply(u -> points(u));
+            CompletableFuture<Integer> flat = user(7).thenCompose(u -> points(u));
+            System.out.println(nested.join().join() + " " + flat.join());
+
+            var badNested = user(8).thenApply(u -> points(u)).exceptionally(e -> null);
+            var badFlat = user(8).thenCompose(u -> points(u)).exceptionally(e -> -1);
+            System.out.println(badNested.isCompletedExceptionally() + " " + badNested.join().isCompletedExceptionally());
+            System.out.println(badFlat.join());
+        }
+    }
+  codeLang: java
+  short: >-
+    70 70, then false true, then -1. thenApply puts the future of the second step into a future, and you have to open it twice. The outer one is successful even if the inner one fails, so exceptionally on the outside catches nothing. thenCompose joins both into one. It is the flatMap of futures.
+  answer: |
+    ```text
+    70 70
+    false true
+    -1
+    ```
+
+    | The function returns | Take |
+    |---|---|
+    | a value | `thenApply` |
+    | a `CompletableFuture` | `thenCompose` |
+
+    The same pair exists everywhere: `map` and `flatMap` in `Stream` and `Optional`. In JavaScript, `then` does both by itself.
+
+    The second line is the dangerous one. Loading the user worked, so the **outer** future is fine. The error sits in the inner one. The handler on the outside never runs, and nobody notices.
+
+    With `thenCompose`, the chain has one end, and all errors arrive there.
+
+    Three steps in a row, of which each needs the result before:
+
+    ```java
+    static CompletableFuture<String> summary(int id,
+            Function<Integer, CompletableFuture<String>> user,
+            Function<String, CompletableFuture<Integer>> points) {
+        return user.apply(id)
+            .thenCompose(u -> points.apply(u).thenApply(p -> u + ": " + p));
+    }
+    ```
+
+    The inner `thenApply` has access to both `u` and `p`. If you need several earlier results, nest like this, or put them into a record.
+
+    If two steps **don't** depend on each other, neither is right. Then start both and join them with `thenCombine`. Otherwise, you wait for the first one for nothing.
+  followUps:
+    - What is the counterpart for errors, if the replacement also comes from a future?
+    - How would this look with virtual threads?
+  mistakes:
+    - Calling join inside thenApply to get rid of the inner future.
+    - Loading independent things one after another with thenCompose.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/CompletableFuture.html#thenCompose(java.util.function.Function)
+  tags: [completablefuture, composition, exceptions]
+
+- id: three-ways-to-catch
+  level: hard
+  type: output
+  question: exceptionally, handle and whenComplete all react to an error. How do they differ? What does this print?
+  code: |
+    import java.util.concurrent.*;
+
+    public class Catching {
+        public static void main(String[] args) {
+            CompletableFuture<Integer> good = CompletableFuture.completedFuture(10);
+            CompletableFuture<Integer> bad = CompletableFuture.failedFuture(new IllegalStateException("broken"));
+
+            System.out.println(good.exceptionally(e -> -1).join() + " " + bad.exceptionally(e -> -1).join());
+            System.out.println(good.handle((v, e) -> e == null ? v * 2 : 0).join()
+                + " " + bad.handle((v, e) -> e == null ? v * 2 : 0).join());
+
+            CompletableFuture<Integer> watched = bad
+                .thenApply(v -> { System.out.println("never"); return v; })
+                .whenComplete((v, e) -> System.out.println("seen " + v + " " + (e != null)));
+            System.out.println(watched.isCompletedExceptionally());
+
+            CompletableFuture<Integer> again = good.whenComplete((v, e) -> { throw new RuntimeException("in the log"); });
+            System.out.println(again.isCompletedExceptionally());
+        }
+    }
+  codeLang: java
+  short: >-
+    10 -1, then 20 0, then seen null true, true, true. exceptionally runs only for an error and gives a replacement. handle always runs and gives a new result. whenComplete always runs but only looks, so the error goes on. Steps such as thenApply are skipped after an error. An exception in whenComplete spoils a good result.
+  answer: |
+    ```text
+    10 -1
+    20 0
+    seen null true
+    true
+    true
+    ```
+
+    | Method | Runs | Result after it | Like |
+    |---|---|---|---|
+    | `exceptionally(e -> x)` | only for an error | `x`, or the value | `catch` |
+    | `handle((v, e) -> x)` | always | `x` | `catch` and normal code |
+    | `whenComplete((v, e) -> …)` | always | unchanged | `finally` |
+
+    An error runs down the chain past all `thenApply`, `thenCompose` and `thenAccept`, until somebody catches it. That's like an exception that leaves several methods.
+
+    **The place matters:**
+
+    ```java
+    load().thenApply(this::parse).exceptionally(e -> EMPTY)     // catches errors in load and parse
+    load().exceptionally(e -> EMPTY).thenApply(this::parse)     // only those in load
+    ```
+
+    The last line of the program is a trap. If the code for logging fails, it turns a success into an error. If there was already an error, that one wins.
+
+    Don't catch **everything** at the end with `exceptionally(e -> EMPTY)`. Then a programming mistake also becomes an empty list. Look at the kind of error, and pass on what you didn't expect:
+
+    ```java
+    static <T> CompletableFuture<T> onlyTimeout(CompletableFuture<T> f, T replacement) {
+        return f.exceptionally(e -> {
+            Throwable real = e instanceof CompletionException && e.getCause() != null ? e.getCause() : e;
+            if (real instanceof TimeoutException) return replacement;
+            throw e instanceof CompletionException c ? c : new CompletionException(e);
+        });
+    }
+    ```
+  followUps:
+    - Why is e sometimes a CompletionException?
+    - What does exceptionallyCompose do?
+  mistakes:
+    - Expecting whenComplete to replace the error.
+    - Forgetting that handle also runs in the good case.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/CompletableFuture.html#handle(java.util.function.BiFunction)
+  tags: [completablefuture, exceptions, error-handling]
+
+- id: exception-in-wrapping
+  level: hard
+  type: output
+  question: Always the same IllegalStateException. But what arrives where? What does this print?
+  code: |
+    import java.util.concurrent.*;
+
+    public class Wrapped {
+        static String name(Throwable e) {
+            return e.getClass().getSimpleName() + (e.getCause() == null ? "" : " of " + name(e.getCause()));
+        }
+
+        public static void main(String[] args) throws InterruptedException {
+            CompletableFuture<Integer> bad = CompletableFuture.failedFuture(new IllegalStateException());
+
+            bad.exceptionally(e -> { System.out.println(name(e)); return 0; });
+            bad.thenApply(x -> x).exceptionally(e -> { System.out.println(name(e)); return 0; });
+            try { bad.join(); } catch (RuntimeException e) { System.out.println(name(e)); }
+            try { bad.get(); } catch (ExecutionException e) { System.out.println(name(e)); }
+            System.out.println(name(bad.exceptionNow()));
+
+            CompletableFuture<Integer> stopped = new CompletableFuture<>();
+            stopped.cancel(true);
+            try { stopped.join(); } catch (RuntimeException e) { System.out.println(name(e)); }
+            try { stopped.thenApply(x -> x).join(); } catch (RuntimeException e) { System.out.println(name(e)); }
+        }
+    }
+  codeLang: java
+  short: >-
+    First the bare IllegalStateException, after one more step a CompletionException around it. join throws a CompletionException, get an ExecutionException. exceptionNow gives the real one. For a cancelled future, join throws the CancellationException itself, and one step later it is wrapped as well. So always unwrap before you check the type.
+  answer: |
+    ```text
+    IllegalStateException
+    CompletionException of IllegalStateException
+    CompletionException of IllegalStateException
+    ExecutionException of IllegalStateException
+    IllegalStateException
+    CancellationException
+    CompletionException of CancellationException
+    ```
+
+    | Where | You get |
+    |---|---|
+    | handler directly at the failed future | the original, if it was put in with `completeExceptionally` or `failedFuture` |
+    | handler one step later | `CompletionException` around it |
+    | `join()`, `getNow()` | `CompletionException` |
+    | `get()` | `ExecutionException` |
+    | `exceptionNow()` | the original |
+
+    With `supplyAsync(() -> { throw … })`, the exception is already wrapped in the first handler.
+
+    So this check works in the test and fails after the next refactoring, when somebody inserts a `thenApply`:
+
+    ```java
+    .exceptionally(e -> { if (e instanceof IllegalStateException) … })
+    ```
+
+    A small helper solves it:
+
+    ```java
+    static Throwable unwrap(Throwable e) {
+        while ((e instanceof CompletionException || e instanceof ExecutionException) && e.getCause() != null) {
+            e = e.getCause();
+        }
+        return e;
+    }
+    ```
+
+    Why is there any wrapping at all? The exception arose in another thread. The wrapper shows where it was **fetched**, and the cause where it **arose**. In a log, you need both stack traces. And `join` couldn't throw a checked exception such as `IOException` directly.
+  followUps:
+    - Why does get throw a checked exception, and join doesn't?
+    - What does the stack trace of a CompletableFuture not show?
+  mistakes:
+    - Checking the type without unwrapping.
+    - Logging only getMessage of the wrapper.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/CompletionException.html
+  tags: [completablefuture, exceptions, debugging]
+
+- id: who-does-the-work
+  level: hard
+  type: output
+  question: Which thread executes the function in thenApply? What does this print?
+  code: |
+    import java.util.concurrent.*;
+
+    public class Who {
+        static String here() {
+            String n = Thread.currentThread().getName();
+            return n.startsWith("ForkJoinPool.commonPool") ? "common pool" : n;
+        }
+
+        public static void main(String[] args) {
+            ExecutorService pool = Executors.newFixedThreadPool(1, r -> new Thread(r, "mine"));
+            CountDownLatch gate = new CountDownLatch(1);
+            CompletableFuture<Integer> source = CompletableFuture.supplyAsync(() -> {
+                try { gate.await(); } catch (InterruptedException e) { }
+                return 1;
+            }, pool);
+
+            CompletableFuture<String> before = source.thenApply(x -> here());
+            gate.countDown();
+            System.out.println(before.join());
+
+            System.out.println(source.thenApply(x -> here()).join());
+            System.out.println(source.thenApplyAsync(x -> here(), pool).join());
+            System.out.println(source.thenApplyAsync(x -> here()).join());
+            pool.shutdown();
+        }
+    }
+  codeLang: java
+  short: >-
+    mine, main, mine, common pool. Without Async, whoever completes the source runs the function. If the source is already complete, it is the thread that calls thenApply. With Async, it is the given pool, and without a given one the common pool, even if the source ran elsewhere. So a slow function in thenApply can block the wrong thread.
+  answer: |
+    ```text
+    mine
+    main
+    mine
+    common pool
+    ```
+
+    | Call | Thread |
+    |---|---|
+    | `thenApply`, source still running | the one that finishes the source |
+    | `thenApply`, source finished | the caller, here `main` |
+    | `thenApplyAsync(f, pool)` | a thread of `pool` |
+    | `thenApplyAsync(f)` | a thread of the common pool |
+
+    So with `thenApply`, it depends on **chance**. Usually the source is still running. Now and then, it's faster, and then the work lands in your thread.
+
+    Rules that follow from it:
+
+    1. **`thenApply` only for short calculations** that never wait: converting, taking out a field.
+    2. **Everything slow with `Async` and its own pool:** files, database, HTTP.
+    3. **Never without a pool for waiting work.** The common pool has one thread fewer than there are processors, 7 on this laptop, and the whole program shares it, including the parallel streams.
+
+    An example where it hurts: an HTTP client completes the future in its network thread. If your `thenApply` now makes a database query, this network thread can't process any other answers.
+
+    A machine with one or two processors behaves differently. If the common pool has a parallelism of less than two, `CompletableFuture` starts a **new thread** for each `Async` call instead. Small containers are such machines.
+  followUps:
+    - How do you set the pool for all steps of a chain?
+    - What happens with ThreadLocal values in such a chain?
+  mistakes:
+    - Saying that thenApply always runs in the pool of supplyAsync.
+    - Using Async everywhere without a pool.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/CompletableFuture.html
+  tags: [completablefuture, threads, common-pool]
+
+- id: list-of-futures
+  level: hard
+  type: code
+  question: You have a list of futures and need one future with the list of all results. allOf returns only Void. Write it. What happens if one fails?
+  code: |
+    // CompletableFuture<List<T>> all(List<CompletableFuture<T>> parts)
+  codeLang: java
+  short: >-
+    allOf waits for all of them. In thenApply after it, join on each part returns at once, as all are finished. If one fails, the whole future fails with its error, but only after all the others have finished. If you want to stop at the first error, you have to add that yourself.
+  answer: |
+    ```java
+    static <T> CompletableFuture<List<T>> all(List<CompletableFuture<T>> parts) {
+        return CompletableFuture.allOf(parts.toArray(CompletableFuture[]::new))
+            .thenApply(done -> parts.stream().map(CompletableFuture::join).toList());
+    }
+    ```
+
+    `allOf` returns `Void`, because the parts could have different types. The results are still in the parts, and you fetch them from there. The order is that of the list.
+
+    **Give up at the first error:**
+
+    ```java
+    static <T> CompletableFuture<List<T>> allOrFirstError(List<CompletableFuture<T>> parts) {
+        CompletableFuture<List<T>> result = all(parts);
+        for (CompletableFuture<T> p : parts) {
+            p.whenComplete((v, e) -> { if (e != null) result.completeExceptionally(e); });
+        }
+        return result;
+    }
+    ```
+
+    Whoever completes `result` first wins. The other tasks nevertheless go on, since nobody stops them.
+
+    **Take what works:**
+
+    ```java
+    static <T> CompletableFuture<List<T>> onlyGood(List<CompletableFuture<T>> parts) {
+        return CompletableFuture.allOf(parts.toArray(CompletableFuture[]::new))
+            .handle((done, e) -> parts.stream()
+                .filter(p -> !p.isCompletedExceptionally())
+                .map(CompletableFuture::join).toList());
+    }
+    ```
+
+    The mistake that you see most often:
+
+    ```java
+    ids.stream().map(id -> loadAsync(id)).map(CompletableFuture::join).toList();
+    ```
+
+    A stream works element by element. So the first is started and waited for, then the second. Everything runs one after another. First collect the futures with `toList()`, and then `join`.
+  followUps:
+    - What does anyOf do if the fastest one fails?
+    - How do you prevent 10,000 ids from starting 10,000 requests?
+  mistakes:
+    - Writing map(join) in the same stream that starts the tasks.
+    - Thinking that allOf cancels the others after an error.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/CompletableFuture.html#allOf(java.util.concurrent.CompletableFuture...)
+  tags: [completablefuture, allof, coding]
+
+- id: answer-in-200-ms
+  level: hard
+  type: code
+  question: Recommendations are nice to have. If the service doesn't answer within 200 ms or fails, show the bestsellers. Write it with CompletableFuture. What goes on running nonetheless?
+  code: |
+    // recommend(() -> slowService(), List.of("bestseller"), pool, 200)
+  codeLang: java
+  short: >-
+    completeOnTimeout puts in the replacement after the time, and exceptionally does so for an error. orTimeout would fail with a TimeoutException instead. The call to the slow service goes on in its thread and only its result is ignored. So the HTTP client also needs a time limit, otherwise the pool fills up.
+  answer: |
+    ```java
+    static <T> CompletableFuture<T> recommend(Supplier<T> service, T replacement, Executor pool, long millis) {
+        return CompletableFuture.supplyAsync(service, pool)
+            .completeOnTimeout(replacement, millis, TimeUnit.MILLISECONDS)
+            .exceptionally(e -> replacement);
+    }
+    ```
+
+    | Method | After the time |
+    |---|---|
+    | `completeOnTimeout(x, 200, MILLISECONDS)` | successful with `x` |
+    | `orTimeout(200, MILLISECONDS)` | fails with a `TimeoutException` |
+    | `get(200, MILLISECONDS)` | only the **waiting** ends, the future stays open |
+
+    Both exist since Java 9.
+
+    **What isn't stopped:** the call itself. The thread in the pool stays busy until the service answers, or forever. An example: 10 threads, 50 requests per second, and the service hangs. After 0.2 seconds, all threads are stuck. From then on, all tasks wait in the queue, and everybody gets the bestsellers. That's all right for the user. But if the queue has no limit, the memory fills up.
+
+    So there are three protections:
+
+    1. A time limit in the **HTTP client**, which really frees the thread.
+    2. A pool of its own with a queue that has a limit.
+    3. After many errors, don't even ask any more for a while. That's a *circuit breaker*. Libraries such as Resilience4j have it.
+
+    Also count how often the replacement is shown. Otherwise, the recommendations are broken for weeks, and nobody notices.
+
+    Not everything may have a replacement. *Bestsellers instead of recommendations* is fine. *0 € instead of the account balance* isn't.
+  followUps:
+    - What does the user see if the service answers after 201 ms?
+    - Why is the pool passed as a parameter?
+  mistakes:
+    - Believing that the timeout ends the work.
+    - Waiting with join in the thread of the request, although the framework accepts a future.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/CompletableFuture.html#completeOnTimeout(T,long,java.util.concurrent.TimeUnit)
+  tags: [completablefuture, timeout, resilience, coding]
+
+- id: cancelled-but-running
+  level: hard
+  type: output
+  question: Both tasks are cancelled with cancel(true) while they are sleeping. What does this print?
+  code: |
+    import java.util.concurrent.*;
+
+    public class Cancel {
+        static String work(CountDownLatch started, String name) {
+            started.countDown();
+            try {
+                Thread.sleep(300);
+                System.out.println(name + " finished its work");
+            } catch (InterruptedException e) {
+                System.out.println(name + " was interrupted");
+            }
+            return name;
+        }
+
+        public static void main(String[] args) throws Exception {
+            try (ExecutorService pool = Executors.newFixedThreadPool(1)) {
+                CountDownLatch s1 = new CountDownLatch(1);
+                Future<String> f = pool.submit(() -> work(s1, "Future"));
+                s1.await();
+                boolean cancelled = f.cancel(true);
+                pool.close();
+                System.out.println(cancelled + " " + f.isCancelled());
+            }
+            try (ExecutorService pool = Executors.newFixedThreadPool(1)) {
+                CountDownLatch s2 = new CountDownLatch(1);
+                CompletableFuture<String> c = CompletableFuture.supplyAsync(() -> work(s2, "CompletableFuture"), pool);
+                s2.await();
+                boolean cancelled = c.cancel(true);
+                pool.close();
+                System.out.println(cancelled + " " + c.isCancelled() + " " + c.isCompletedExceptionally());
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Future was interrupted, true true, then CompletableFuture finished its work, true true true. The Future of a pool knows its thread and interrupts it. A CompletableFuture doesn't know who is working for it. cancel only completes it with a CancellationException, and the parameter true has no effect.
+  answer: |
+    ```text
+    Future was interrupted
+    true true
+    CompletableFuture finished its work
+    true true true
+    ```
+
+    `close()` waits until the task has ended. That's why its line comes first. The second task slept for its full 300 ms, although `cancel` had already returned `true`.
+
+    | | `Future` from `submit` | `CompletableFuture` |
+    |---|---|---|
+    | `cancel(true)` | interrupts the thread | completes only the future |
+    | Task hasn't started yet | will never start | won't run its function either |
+    | Depending steps | – | fail with a `CompletionException` |
+
+    The Javadoc says so directly: the parameter `mayInterruptIfRunning` has no effect here, since interrupts aren't used for control.
+
+    And even with the first one, it's only an **interrupt**. A task that just calculates and never asks goes on.
+
+    `cancel` also doesn't go **backwards** in a chain. If you cancel `b = a.thenApply(…)`, `a` goes on running.
+
+    If you want to stop the work, you need a connection to it:
+
+    ```java
+    static <T> CompletableFuture<T> cancellable(Callable<T> task, ExecutorService pool) {
+        CompletableFuture<T> result = new CompletableFuture<>();
+        Future<?> running = pool.submit(() -> {
+            try {
+                result.complete(task.call());
+            } catch (Throwable e) {
+                result.completeExceptionally(e);
+            }
+        });
+        result.whenComplete((v, e) -> { if (result.isCancelled()) running.cancel(true); });
+        return result;
+    }
+    ```
+
+    *Structured concurrency* solves this properly: if the parent gives up, the children are interrupted.
+  followUps:
+    - What does orTimeout do with the running task?
+    - How do you interrupt a thread that is reading from a socket?
+  mistakes:
+    - Relying on cancel(true) with a CompletableFuture.
+    - Thinking that a cancelled task has definitely ended.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/CompletableFuture.html#cancel(boolean)
+  tags: [completablefuture, cancellation, interrupt]
+
+- id: try-the-second-lock
+  level: hard
+  type: code
+  question: Two objects have to be locked, and there is no order for them that all agree on. Avoid a deadlock with tryLock. Which new problem arises, and what do you do against it?
+  code: |
+    // boolean withBoth(Lock a, Lock b, Duration limit, Runnable work)
+  codeLang: java
+  short: >-
+    Take the first lock, and try the second one only for a short time. If it isn't free, release the first and start again after a pause of random length. So nobody holds one lock and waits forever for the other. Without the random pause, two threads can get in each other's way again and again, which is a livelock.
+  answer: |
+    ```java
+    static boolean withBoth(Lock a, Lock b, Duration limit, Runnable work) throws InterruptedException {
+        long end = System.nanoTime() + limit.toNanos();
+        do {
+            if (a.tryLock()) {
+                try {
+                    if (b.tryLock()) {
+                        try {
+                            work.run();
+                            return true;
+                        } finally {
+                            b.unlock();
+                        }
+                    }
+                } finally {
+                    a.unlock();
+                }
+            }
+            Thread.sleep(0, ThreadLocalRandom.current().nextInt(1_000, 500_000));
+        } while (System.nanoTime() - end < 0);
+        return false;
+    }
+    ```
+
+    One of the conditions for a deadlock is *hold and wait*. It's broken here: whoever doesn't get the second lock gives the first one back.
+
+    | Solution | Condition | Disadvantage |
+    |---|---|---|
+    | fixed order | no circle | you need an order |
+    | `tryLock` and release | no *hold and wait* | trying again, livelock, can fail |
+    | one lock for all | only one lock | less parallel work |
+
+    **The random pause** is necessary. If both wait for the same time, they meet again and again.
+
+    **The result can be `false`.** The caller has to handle it. An endless loop would only hide the problem.
+
+    A fixed order is simpler and always works. So look for one first: an id, a name. If there's really nothing, two objects can be ordered by `System.identityHashCode`, with a third lock for the rare case that both are equal.
+
+    Two details: `tryLock()` without a time takes the lock even if others are waiting in a fair lock. And `work` runs under two locks, so it should be short and shouldn't call foreign code.
+  followUps:
+    - How does a database solve the same problem?
+    - Why is it a problem if work takes a third lock?
+  mistakes:
+    - Waiting for the second lock with lock.
+    - Forgetting to release the first lock before the pause.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/locks/Lock.html#tryLock(long,java.util.concurrent.TimeUnit)
+  tags: [locks, deadlock, trylock, coding]
+
+- id: from-read-to-write
+  level: hard
+  type: output
+  question: A thread has the read lock and now wants to write. Is it allowed to? And the other way round? What does this print?
+  code: |
+    import java.util.concurrent.locks.*;
+
+    public class Upgrade {
+        public static void main(String[] args) throws InterruptedException {
+            ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+
+            lock.readLock().lock();
+            System.out.println("read to write: " + lock.writeLock().tryLock());
+            Thread other = new Thread(() -> System.out.println("second reader: " + lock.readLock().tryLock()));
+            other.start();
+            other.join();
+            lock.readLock().unlock();
+            System.out.println("readers left: " + lock.getReadLockCount());
+        }
+    }
+  codeLang: java
+  short: >-
+    read to write false, second reader true, readers left 1. From reading to writing doesn't work, and with lock instead of tryLock, the thread would wait for itself forever. If two readers could do it, each would wait for the other. From writing to reading is allowed. The remaining reader is the other thread, which never released its lock.
+  answer: |
+    ```text
+    read to write: false
+    second reader: true
+    readers left: 1
+    ```
+
+    | From … to … | Possible? |
+    |---|---|
+    | read → write | **no**, `lock()` waits forever |
+    | write → read | yes, *downgrading* |
+    | read → read | yes, reentrant |
+    | write → write | yes, reentrant |
+
+    Why isn't it possible? Writing requires that **nobody** reads. If two readers both want to upgrade, each waits until the other stops reading. A deadlock.
+
+    The right way: release the read lock, take the write lock, and then **check again**. In between, somebody else can have done it:
+
+    ```java
+    final class LazyTable<K, V> {
+        private final Map<K, V> data = new HashMap<>();
+        private final ReadWriteLock lock = new ReentrantReadWriteLock();
+
+        V get(K key, Function<K, V> load) {
+            lock.readLock().lock();
+            try {
+                V v = data.get(key);
+                if (v != null) return v;
+            } finally {
+                lock.readLock().unlock();
+            }
+            lock.writeLock().lock();
+            try {
+                return data.computeIfAbsent(key, load);        // checks again
+            } finally {
+                lock.writeLock().unlock();
+            }
+        }
+    }
+    ```
+
+    The last line of the output shows another bug: the other thread ended **without** releasing. The lock now has one reader forever, and nobody will ever be able to write again.
+
+    Is a `ReadWriteLock` worth it? Only if reading takes long and is much more frequent than writing. For a simple lookup in a map, managing the readers costs more than it brings. Take a `ConcurrentHashMap`.
+  followUps:
+    - What is downgrading good for?
+    - How does StampedLock solve the upgrade?
+  mistakes:
+    - Writing without checking again after taking the write lock.
+    - Expecting a read-write lock to be always faster.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/locks/ReentrantReadWriteLock.html
+  tags: [locks, readwritelock, deadlock]
+
+- id: never-below-zero
+  level: hard
+  type: code
+  question: There are n tickets. Any number of threads take one, and never more than n may be sold. Write it without a lock, once with compareAndSet and once with a method of AtomicInteger.
+  code: |
+    // Tickets t = new Tickets(100);
+    // t.take() → true a hundred times, then false
+  codeLang: java
+  short: >-
+    Read the number, return false at zero, otherwise try to replace it with one less by compareAndSet. If that fails, another thread was faster, so read again. getAndUpdate contains this loop. A simple check and then decrementAndGet would be wrong, as several threads could pass the check at the same time.
+  answer: |
+    ```java
+    final class Tickets {
+        private final AtomicInteger free;
+
+        Tickets(int count) { free = new AtomicInteger(count); }
+
+        boolean take() {
+            while (true) {
+                int now = free.get();
+                if (now == 0) return false;
+                if (free.compareAndSet(now, now - 1)) return true;
+            }
+        }
+        boolean takeShort() {
+            return free.getAndUpdate(n -> n > 0 ? n - 1 : 0) > 0;
+        }
+        int free() { return free.get(); }
+    }
+    ```
+
+    The pattern is always the same: **read → calculate → compare and set → otherwise again.**
+
+    | Version | Right? |
+    |---|---|
+    | `if (free.get() > 0) free.decrementAndGet();` | no, falls below 0 |
+    | `if (free.decrementAndGet() >= 0) return true;` | sells correctly, but the number becomes negative, and `free()` shows nonsense |
+    | loop with `compareAndSet` | yes |
+
+    Can the loop run forever? One thread can lose several times. But each time, **another** one has won. The program as a whole moves on. That's called *lock-free*.
+
+    The advantage over a lock: a thread that's stopped in the middle holds up nobody. The disadvantage: it works for **one** variable. If the name of the buyer has to be stored in the same step, you need a lock, or an immutable object with both in an `AtomicReference`.
+
+    With several servers, neither helps. Then the database decides:
+
+    ```sql
+    UPDATE event SET free = free - 1 WHERE id = 7 AND free > 0;
+    ```
+
+    If the result is *1 row changed*, you have the ticket. It's the same idea: check and change in one step.
+  followUps:
+    - What is the difference between lock-free and wait-free?
+    - How would you take three tickets at once?
+  mistakes:
+    - Checking first and decreasing in a second call.
+    - Reading the value only once, before the loop.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/atomic/AtomicInteger.html#compareAndSet(int,int)
+  tags: [atomics, cas, lock-free, coding]
+
+- id: safe-map-unsafe-list
+  level: hard
+  type: debug
+  question: Messages are collected for each room. The map is a ConcurrentHashMap and computeIfAbsent is atomic. Still, messages are missing under load. Where is the hole?
+  code: |
+    private final Map<String, List<String>> rooms = new ConcurrentHashMap<>();
+
+    void add(String room, String message) {
+        rooms.computeIfAbsent(room, r -> new ArrayList<>()).add(message);
+    }
+  codeLang: java
+  short: >-
+    computeIfAbsent creates the list only once, that part is safe. But then it returns a normal ArrayList, and add runs outside the map, from several threads at once. The map protects its entries, not what is behind them. Do the add inside compute, or use a collection that is itself safe.
+  answer: |
+    With 8 threads and 160,000 messages for one room, about 94,000 were left in a test, without any exception.
+
+    Three repairs:
+
+    ```java
+    static void addInside(ConcurrentMap<String, List<String>> rooms, String room, String message) {
+        rooms.compute(room, (r, list) -> {
+            List<String> l = list == null ? new ArrayList<>() : list;
+            l.add(message);
+            return l;
+        });
+    }
+    static void addToQueue(ConcurrentMap<String, Queue<String>> rooms, String room, String message) {
+        rooms.computeIfAbsent(room, r -> new ConcurrentLinkedQueue<>()).add(message);
+    }
+    static void addNewList(ConcurrentMap<String, List<String>> rooms, String room, String message) {
+        rooms.merge(room, List.of(message), (old, one) -> {
+            List<String> l = new ArrayList<>(old);
+            l.addAll(one);
+            return List.copyOf(l);
+        });
+    }
+    ```
+
+    | | Adding | Reading |
+    |---|---|---|
+    | 1. inside `compute` | safe | **not** safe, someone reads the list while it's changing |
+    | 2. safe collection | safe | safe, but the content may move on |
+    | 3. new immutable list | safe, copies each time | safe, a snapshot |
+
+    The first one is often seen as the solution, and it only solves half of it. Whoever calls `rooms.get("a")` and goes through the list doesn't hold the lock of the map.
+
+    2 is the best for many messages, 3 for few and much reading.
+
+    Removing empty rooms makes 2 difficult:
+
+    ```java
+    if (rooms.get(room).isEmpty()) rooms.remove(room);     // a message can come in between
+    ```
+
+    It has to be `rooms.computeIfPresent(room, (r, q) -> q.isEmpty() ? null : q)`, and then adding must also happen inside `compute`. Otherwise, the message ends up in a queue that's no longer in the map.
+  followUps:
+    - How would you store only the last 100 messages for each room?
+    - Why must the function in compute be short?
+  mistakes:
+    - Thinking that a concurrent map makes its values safe.
+    - Protecting only the writers.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ConcurrentHashMap.html#computeIfAbsent(K,java.util.function.Function)
+  tags: [concurrenthashmap, race-condition, collections, debugging]
+
+- id: last-parcel
+  level: hard
+  type: code
+  question: One thread reads lines, three others process them through a queue. How do the three learn that nothing more is coming? Write it so that no line is lost and no thread hangs.
+  code: |
+    // process(lines, 3, line -> work(line)) returns when everything is processed
+  codeLang: java
+  short: >-
+    Put a special object into the queue at the end, a poison pill. Whoever takes it puts it back for the others and stops. A flag would not be enough, because a consumer can already be waiting in take. The limited queue slows down the reader if the workers are too slow.
+  answer: |
+    ```java
+    static void process(Iterator<String> lines, int workers, Consumer<String> work) throws InterruptedException {
+        final String end = new String("end");                       // compared with ==, so it can't be a real line
+        BlockingQueue<String> queue = new ArrayBlockingQueue<>(100);
+        List<Thread> threads = new ArrayList<>();
+        for (int i = 0; i < workers; i++) {
+            Thread t = new Thread(() -> {
+                try {
+                    for (String line; (line = queue.take()) != end; ) {
+                        try {
+                            work.accept(line);
+                        } catch (RuntimeException e) {
+                            System.err.println("line failed: " + e.getMessage());
+                        }
+                    }
+                    queue.put(end);                                 // for the next worker
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }, "worker-" + i);
+            t.start();
+            threads.add(t);
+        }
+        try {
+            while (lines.hasNext()) queue.put(lines.next());
+        } finally {
+            queue.put(end);
+            for (Thread t : threads) t.join();
+        }
+    }
+    ```
+
+    Three details:
+
+    1. **`new String("end")` and `==`**, on purpose. A line with the text `end` would otherwise stop everything. This is one of the few places where comparing the reference is right.
+    2. **The inner `catch`.** Without it, one bad line would kill a worker. If all three died, the reader would wait in `put` forever.
+    3. **`finally`:** if reading fails, the workers must be told as well.
+
+    | Way | Problem |
+    |---|---|
+    | flag `done` | a worker waiting in `take` never looks at it |
+    | `poll` with a time limit and a flag | works, but wakes up for nothing |
+    | interrupting the workers | can hit one in the middle of its work |
+    | poison pill | works, if the order in the queue is kept |
+
+    With **several** producers, count them. Only the last one puts in the pill.
+
+    The same thing in short, with a pool that has a limited queue and `CallerRunsPolicy`: `submit` for each line, and `close` at the end. Then you don't need the pill. In interviews, the version with the queue is asked for.
+  followUps:
+    - What do you do if the order of the results matters?
+    - How would you stop everything at the first error?
+  mistakes:
+    - Putting in one pill for three workers without passing it on.
+    - Using an endless queue, so that the whole file ends up in memory.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/BlockingQueue.html#put(E)
+  tags: [producer-consumer, blockingqueue, shutdown, coding]
+
+- id: at-most-five-calls
+  level: hard
+  type: code
+  question: A foreign service allows at most five calls at the same time. Your calls are asynchronous and return a CompletableFuture. Write a limiter. Where does the permit have to be returned?
+  code: |
+    // Limiter five = new Limiter(5);
+    // CompletableFuture<Answer> a = five.call(() -> client.sendAsync(request));
+  codeLang: java
+  short: >-
+    A Semaphore with five permits. Take one before the call and return it when the future is complete, in whenComplete and not directly after the call. An asynchronous call returns at once, so a finally block would release the permit far too early. If starting the call throws an exception, it also has to be returned.
+  answer: |
+    ```java
+    final class Limiter {
+        private final Semaphore permits;
+
+        Limiter(int max) { permits = new Semaphore(max); }
+
+        <T> CompletableFuture<T> call(Supplier<CompletableFuture<T>> start) throws InterruptedException {
+            permits.acquire();
+            CompletableFuture<T> running;
+            try {
+                running = start.get();
+            } catch (RuntimeException | Error e) {
+                permits.release();
+                throw e;
+            }
+            return running.whenComplete((v, e) -> permits.release());
+        }
+    }
+    ```
+
+    The usual pattern would be wrong here:
+
+    ```java
+    permits.acquire();
+    try {
+        return client.sendAsync(request);     // returns at once
+    } finally {
+        permits.release();                    // the call is still running
+    }
+    ```
+
+    The limiter would limit nothing. In a test with a fast service, you don't notice it.
+
+    That **another** thread returns the permit is no problem. A semaphore has no owner. With a `ReentrantLock`, it wouldn't work.
+
+    What about waiting?
+
+    | Behaviour | Method |
+    |---|---|
+    | the caller waits | `acquire()` |
+    | it waits for a limited time | `tryAcquire(1, SECONDS)` |
+    | it's refused at once | `tryAcquire()` |
+
+    `acquire` blocks the calling thread. In a purely asynchronous program, that's undesirable. There, you'd keep the waiting calls in a queue of your own and start the next one in `whenComplete`.
+
+    *Five at the same time* is something different from *five per second*. For the second, you need a rate limiter, which gives out permits by time.
+
+    The limit applies to **one** process. With four instances, the service sees up to twenty.
+  followUps:
+    - How would you test that there are never more than five?
+    - What happens if a call never completes?
+  mistakes:
+    - Releasing in finally.
+    - Forgetting the case that starting the call already fails.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/Semaphore.html#release()
+  tags: [semaphore, completablefuture, limits, coding]
+
+- id: one-does-not-come
+  level: hard
+  type: output
+  question: Two threads meet at a barrier. In the third round, the second one doesn't come. What does this print?
+  code: |
+    import java.util.concurrent.*;
+
+    public class Rounds {
+        static CyclicBarrier barrier = new CyclicBarrier(2, () -> System.out.println("both here"));
+
+        static String meet() {
+            try {
+                barrier.await(200, TimeUnit.MILLISECONDS);
+                return "met";
+            } catch (TimeoutException | BrokenBarrierException e) {
+                return e.getClass().getSimpleName();
+            } catch (InterruptedException e) {
+                return "interrupted";
+            }
+        }
+
+        public static void main(String[] args) throws InterruptedException {
+            Thread partner = new Thread(() -> { meet(); meet(); });
+            partner.start();
+            System.out.println(meet() + " " + meet());
+            partner.join();
+            System.out.println(barrier.getNumberWaiting() + " " + barrier.isBroken());
+
+            System.out.println(meet());
+            System.out.println(meet() + " " + barrier.isBroken());
+            barrier.reset();
+            System.out.println(barrier.isBroken());
+        }
+    }
+  codeLang: java
+  short: >-
+    both here twice, then met met, then 0 false, then TimeoutException, then BrokenBarrierException true, then false. The barrier closes again after each round. If one waits too long or is interrupted, the barrier breaks for everybody, and each further await fails at once. reset makes it usable again.
+  answer: |
+    ```text
+    both here
+    both here
+    met met
+    0 false
+    TimeoutException
+    BrokenBarrierException true
+    false
+    ```
+
+    | | `CountDownLatch` | `CyclicBarrier` |
+    |---|---|---|
+    | Waiting | those who call `await` | all who arrive |
+    | Reusable | no | yes, by itself |
+    | Action at the end of a round | no | yes, once, by the last one who arrives |
+    | One fails | the others wait on | the others are told |
+
+    **Broken** is on purpose. If one of four threads fails, the other three would wait for it forever. So they get a `BrokenBarrierException`: *it's no use waiting any more.*
+
+    Everybody who's already waiting is woken up in this case as well.
+
+    The action runs **before** the others go on. During it, all are standing still. So it can read the results of all threads without a lock and put them together.
+
+    When do you use it? In simulations and calculations in rounds, in which each step needs the results of all from the step before: *Game of Life*, heat distribution, image filters.
+
+    ```java
+    static void rounds(int threads, int rounds, IntConsumer part, Runnable afterEach) throws InterruptedException {
+        CyclicBarrier barrier = new CyclicBarrier(threads, afterEach);
+        List<Thread> all = new ArrayList<>();
+        for (int i = 0; i < threads; i++) {
+            int number = i;
+            Thread t = new Thread(() -> {
+                try {
+                    for (int r = 0; r < rounds; r++) { part.accept(number); barrier.await(); }
+                } catch (InterruptedException | BrokenBarrierException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            all.add(t);
+            t.start();
+        }
+        for (Thread t : all) t.join();
+    }
+    ```
+
+    In a pool with fewer threads than participants, a barrier never opens. Those who wait occupy all threads, and the missing ones don't get one.
+  followUps:
+    - What happens if the action throws an exception?
+    - How would you do the same with invokeAll?
+  mistakes:
+    - Expecting that the next await works normally again after a timeout.
+    - Using a barrier with more participants than the pool has threads.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/CyclicBarrier.html
+  tags: [cyclicbarrier, timeout, coordination]
+
+- id: pool-waits-for-itself
+  level: hard
+  type: debug
+  question: With one request, everything works. As soon as four come at the same time, the service hangs forever, without load on the processor. There is no lock in the code. What is blocked?
+  code: |
+    ExecutorService pool = Executors.newFixedThreadPool(4);
+
+    Future<Page> page(int id) {
+        return pool.submit(() -> {
+            Future<Image> image = pool.submit(() -> loadImage(id));
+            return new Page(image.get());
+        });
+    }
+  codeLang: java
+  short: >-
+    The four outer tasks occupy all four threads and wait in get for their inner tasks. Those are in the queue and never get a thread. It is a deadlock without a lock. Never wait in a pool for a task of the same pool. Take a second pool, or join the steps with CompletableFuture so that nobody waits.
+  answer: |
+    ```text
+    thread 1: page 1 waits for image 1 ─┐
+    thread 2: page 2 waits for image 2  │  queue: image 1, image 2,
+    thread 3: page 3 waits for image 3  │         image 3, image 4
+    thread 4: page 4 waits for image 4 ─┘
+    ```
+
+    A larger pool only moves the limit. With 100 threads, it hangs with 100 requests at the same time, that is, on the most important day.
+
+    **Without waiting:**
+
+    ```java
+    static CompletableFuture<String> page(int id, IntFunction<String> loadImage, Executor pool) {
+        return CompletableFuture.supplyAsync(() -> loadImage.apply(id), pool)
+            .thenApply(image -> "page with " + image);
+    }
+    ```
+
+    No thread stands still while the image is loading. This works even with a single thread.
+
+    | Solution | |
+    |---|---|
+    | `CompletableFuture`, no `get` in the pool | the cleanest |
+    | a second pool for the images | also separates slow from fast |
+    | do it in the same thread | if there's only one inner task, a second thread brings nothing |
+    | virtual threads | no fixed number, so nobody occupies the last one |
+
+    In the thread dump, you see it at once: all threads of the pool are `WAITING` in `FutureTask.get`. The JVM doesn't report *Found one Java-level deadlock*, since no lock is involved.
+
+    A `ForkJoinPool` helps itself when you use `join` of a `ForkJoinTask`: the waiting thread does other tasks from the queue in the meantime. That's why recursion works there. With `newFixedThreadPool`, it doesn't.
+
+    The same picture exists with database connections: a request holds one and needs a second one, and the pool is empty.
+  followUps:
+    - Why does a time limit in get only help a little?
+    - Which other limited things can lead to the same problem?
+  mistakes:
+    - Making the pool larger.
+    - Looking for synchronized.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html
+  tags: [thread-pool, deadlock, completablefuture, debugging]
+
+# ---------- Advanced ----------
+
+- id: queue-that-never-empties
+  level: advanced
+  type: scenario
+  question: 200 orders arrive per second, each needs 50 ms, and the pool has 8 threads. In the test with 100 per second, everything was fine. Calculate what happens, and choose the number of threads and the length of the queue.
+  code: |
+    arrivals:     200 per second
+    each takes:   0.05 s
+    threads:      8
+    a customer waits at most 1 second
+  codeLang: text
+  short: >-
+    By Little's law, 200 times 0.05 is 10 busy threads. With 8, only 160 per second are possible, so the queue grows by 40 each second and never gets shorter. After ten minutes, 24,000 are waiting, the last one for two and a half minutes. Take about 14 to 16 threads and a queue of around 200, and reject the rest.
+  answer: |
+    **Little's law:** *L = λ × W*. The number in the system is the rate of arrival times the time that each stays.
+
+    ```text
+    busy threads      = 200/s × 0.05 s  = 10
+    8 threads manage  = 8 / 0.05 s      = 160/s
+    too much          = 200 − 160       = 40/s
+    after 10 minutes  = 40 × 600        = 24,000 waiting
+    the last one waits  24,000 / 160    = 150 s
+    ```
+
+    The dangerous thing is that it doesn't get stable. Even *slightly too little* means that the queue grows without end.
+
+    **Why not exactly 10 threads?** Arrivals aren't even. At 100 % load, each small wave builds up a queue that never disappears. Plan for 60 to 75 %:
+
+    ```text
+    10 / 0.7 ≈ 14 threads
+    ```
+
+    **The length of the queue** follows from the longest waiting time:
+
+    ```text
+    1 s × 14 / 0.05 s = 280, minus some reserve → about 200
+    ```
+
+    Whoever comes later is told *too much* at once. That's better than an answer after 150 seconds that nobody is waiting for any more. Many customers click again in the meantime, and the load doubles.
+
+    **What has to be checked:**
+
+    1. Are the 50 ms computing or waiting? With 8 processors, 14 threads that compute don't manage more than 160 per second. Then only faster code or more machines help.
+    2. Can the database handle 14 at the same time?
+    3. Do the 50 ms also apply under load? Usually it takes longer then.
+
+    In the monitoring, watch the **waiting time in the queue** and not only the number. It shows the problem first.
+  followUps:
+    - What changes if one in a hundred orders takes 5 seconds?
+    - How does Little's law help with the size of a connection pool?
+  mistakes:
+    - Making the queue longer. It only extends the wait.
+    - Planning with the average and without a reserve.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html
+  tags: [sizing, thread-pool, littles-law, performance]
+
+- id: put-without-a-big-lock
+  level: advanced
+  type: internals
+  question: Many threads write to a ConcurrentHashMap at the same time. What does put do step by step, where is a lock taken, and what happens when the table grows during this?
+  code: |
+    ConcurrentHashMap<String, Integer> map = new ConcurrentHashMap<>();
+    // many threads: map.put(key, value)
+  codeLang: java
+  short: >-
+    If the bin is empty, the new node is put in with a compareAndSet, without a lock. Otherwise, put locks only the first node of this bin and searches the chain or the tree. If the map is just growing, the thread finds a forwarding node and helps with moving. Reading never takes a lock. The size is counted in several cells.
+  answer: |
+    The loop in `putVal`, in simplified form:
+
+    ```text
+    1. no table yet      → one thread creates it, decided by CAS
+    2. bin is empty      → CAS the new node into it, done
+    3. forwarding node   → the table is growing: help, then again in the new table
+    4. otherwise         → synchronized (first node of the bin) { search, replace or append }
+    5. chain of 8 or more → tree, or grow if there are fewer than 64 bins
+    6. count             → like a LongAdder, spread over cells
+    ```
+
+    | | `HashMap` | `Hashtable` | `ConcurrentHashMap` |
+    |---|---|---|---|
+    | Locks | none | one for all | one for each bin |
+    | Reading | – | with the lock | without a lock |
+    | `null` | allowed | no | no |
+    | Iterating while writing | fails | fails | shows some state |
+
+    **Growing.** The new table is twice as large. Each helper takes a range of at least 16 bins, moves them, and leaves a *forwarding node* in the old place. Readers follow it to the new table. So nobody waits until everything is moved.
+
+    **Reading.** `val` and `next` in the node are `volatile`, and the places in the table are read with volatile effect. So a reader sees every finished `put`, without a lock.
+
+    **`size()`** adds the cells while others go on counting. That's an estimate. For more than two billion entries, there's `mappingCount()`, which returns a `long`.
+
+    **What was it like before Java 8?** 16 *segments*, each with a lock of its own. So at most 16 threads could write at the same time. Many articles still describe this version.
+
+    **What follows for you:**
+
+    - Many keys that all land in one bin (bad `hashCode`) also mean competition for one lock.
+    - `compute` holds the lock of the bin while your function runs. A slow function also blocks **other** keys in the same bin.
+    - Why no `null`? With `get(k) == null`, you couldn't tell *not there* from *null is stored*. Asking a second time with `containsKey` could give the answer for a different moment.
+  followUps:
+    - What does ConcurrentSkipListMap offer in addition?
+    - Why is the first node the lock and not a separate object?
+  mistakes:
+    - Describing the segments of Java 7 as the present state.
+    - Saying that the map works completely without locks.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ConcurrentHashMap.html
+  tags: [concurrenthashmap, internals, cas, resize]
+
+- id: changed-and-changed-back
+  level: advanced
+  type: output
+  question: The slow thread wants to remove a from a stack and is stopped before its compareAndSet. In the meantime, others take a and b out and put a back. What does this print, and what is broken?
+  code: |
+    import java.util.concurrent.atomic.*;
+
+    public class Aba {
+        static class Node {
+            final String name;
+            Node next;
+            Node(String name, Node next) { this.name = name; this.next = next; }
+        }
+
+        public static void main(String[] args) {
+            Node c = new Node("c", null), b = new Node("b", c), a = new Node("a", b);
+
+            AtomicReference<Node> top = new AtomicReference<>(a);
+            Node seen = top.get(), next = seen.next;             // slow thread: a, then b
+            a.next = c;                                          // others: a and b out, a in again
+            top.set(a);
+            System.out.println(top.compareAndSet(seen, next) + " " + top.get().name);
+
+            a.next = b;
+            AtomicStampedReference<Node> safe = new AtomicStampedReference<>(a, 0);
+            int[] stamp = new int[1];
+            seen = safe.get(stamp);
+            next = seen.next;
+            safe.set(b, 1);
+            safe.set(c, 2);
+            a.next = c;
+            safe.set(a, 3);
+            System.out.println(safe.compareAndSet(seen, next, stamp[0], stamp[0] + 1) + " " + safe.getReference().name);
+        }
+    }
+  codeLang: java
+  short: >-
+    true b, then false a. compareAndSet sees the same object a and believes that nothing has happened. So it sets the top to b, which was taken out long ago, and somebody uses b already. This is the ABA problem. A version number that goes up with each change reveals it. With new, immutable nodes for each push, it can't arise in Java.
+  answer: |
+    ```text
+    true b
+    false a
+    ```
+
+    The name comes from the sequence: the value was **A**, became **B** and is **A** again. `compareAndSet` compares the value and not the history.
+
+    ```text
+    start:        a → b → c
+    others:       a → c             b is taken out and in use
+    slow thread:  top = b           b is in the stack again
+    ```
+
+    The correct result would have been `c`.
+
+    | Remedy | How |
+    |---|---|
+    | `AtomicStampedReference` | reference and a version number, both compared |
+    | a **new** node for each `push` | then the old A can never appear again |
+    | not reusing objects | the garbage collector gives an address free only when nobody uses it |
+
+    In Java, the second way is the normal one. As long as the slow thread still has a reference to `a`, no other object can get this address. The problem arises only if you **reuse** nodes yourself, for example from a pool. In C and C++, it's a constant topic, as freed memory is given out again.
+
+    With **numbers**, ABA is often harmless. If a counter goes from 5 to 6 and back to 5, then `5 → 4` is still right. It's dangerous if the value stands for a state with more behind it.
+
+    The same thing with another trap: `AtomicReference<Integer>` and `AtomicStampedReference<Integer>` compare with `==`. With values above 127, `compareAndSet(1000, 1001)` fails, as each `1000` is a new object. For numbers, take `AtomicInteger`.
+
+    Databases know the idea as **optimistic locking**: `UPDATE … SET version = version + 1 WHERE id = ? AND version = ?`. `@Version` in JPA does exactly that.
+  followUps:
+    - Can the version number overflow, and would that be bad?
+    - What does AtomicMarkableReference do?
+  mistakes:
+    - Thinking that compareAndSet notices each change in between.
+    - Using AtomicReference with boxed numbers.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/atomic/AtomicStampedReference.html
+  tags: [atomics, cas, aba, lock-free]
+
+- id: stack-without-locks
+  level: advanced
+  type: code
+  question: Write a stack for many threads without a lock. Which places can go wrong, and why can't you simply add a size method?
+  code: |
+    // LockFreeStack<String> s = new LockFreeStack<>();
+    // s.push("a"); s.push("b"); s.pop() → Optional[b]
+  codeLang: java
+  short: >-
+    An AtomicReference to the top node. push creates a new node that points to the current top, and sets it with compareAndSet. pop sets the top to the next node. If somebody was faster, both start again. The nodes are immutable and never reused, so there is no ABA problem. A size would be a second variable, and the two can't be changed in one step.
+  answer: |
+    ```java
+    final class LockFreeStack<T> {
+        private record Node<T>(T value, Node<T> next) { }
+        private final AtomicReference<Node<T>> top = new AtomicReference<>();
+
+        void push(T value) {
+            Objects.requireNonNull(value);
+            Node<T> old;
+            do {
+                old = top.get();
+            } while (!top.compareAndSet(old, new Node<>(value, old)));
+        }
+
+        Optional<T> pop() {
+            Node<T> old;
+            do {
+                old = top.get();
+                if (old == null) return Optional.empty();
+            } while (!top.compareAndSet(old, old.next()));
+            return Optional.of(old.value());
+        }
+    }
+    ```
+
+    It's known as the *Treiber stack*.
+
+    **Why is it correct?** There's exactly **one** place where something becomes visible, the `compareAndSet`. Before it, nobody knows the new node. After it, it's completely there. This point is called the *linearization point*.
+
+    **What can go wrong:**
+
+    1. Reading `top` twice in one round. Between the two, it can change. So: read once, and work with `old`.
+    2. In `pop`, reading `next` from a node that's reused. Here, the nodes are immutable.
+    3. Putting a side effect into the loop. It would run several times.
+
+    **`size()`:** with a counter, two variables would have to change together. In between, a reader could see 3 elements and the number 4. Possible solutions: store the size **in the node** (`old.size() + 1`), then it's always consistent. Or go through the chain, which is O(n) but correct, since the nodes are immutable.
+
+    **Is it faster?** With few threads, hardly. With many, all fight for the one `top`, and most attempts fail. A lock-free stack is good if threads may be stopped at any time, and not because of the speed.
+
+    In practice, take `ConcurrentLinkedDeque`, or a `LinkedBlockingDeque` if you want to wait.
+  followUps:
+    - Why is a queue without locks much harder?
+    - What does lock-free guarantee, and what doesn't it?
+  mistakes:
+    - Checking for null outside the loop.
+    - Creating the node once with an outdated next.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/atomic/AtomicReference.html
+  tags: [lock-free, cas, data-structures, coding]
+
+- id: stamp-without-owner
+  level: advanced
+  type: output
+  question: StampedLock works with numbers instead of an owner. What does this print?
+  code: |
+    import java.util.concurrent.locks.*;
+
+    public class Stamps {
+        public static void main(String[] args) {
+            StampedLock lock = new StampedLock();
+
+            long look = lock.tryOptimisticRead();
+            System.out.println((look != 0) + " " + lock.validate(look));
+
+            long write = lock.writeLock();
+            System.out.println(lock.validate(look) + " " + lock.tryOptimisticRead() + " " + lock.tryWriteLock());
+            lock.unlockWrite(write);
+            System.out.println(lock.validate(look));
+
+            long read = lock.readLock();
+            long up = lock.tryConvertToWriteLock(read);
+            System.out.println(up != 0);
+            lock.unlockWrite(up);
+
+            long r1 = lock.readLock(), r2 = lock.readLock();
+            System.out.println(lock.tryConvertToWriteLock(r1) + " " + lock.getReadLockCount());
+            try {
+                lock.unlockWrite(write);
+            } catch (IllegalMonitorStateException e) {
+                System.out.println("old stamp");
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    true true, then false 0 0, then false, then true, then 0 2, then old stamp. An optimistic read takes no lock and only remembers a version. After any write, validate says false, and you have to read again. The lock isn't reentrant, so the same thread can't take the write lock twice. A single reader can upgrade, two can't.
+  answer: |
+    ```text
+    true true
+    false 0 0
+    false
+    true
+    0 2
+    old stamp
+    ```
+
+    `0` always means *didn't work*.
+
+    | | `ReentrantReadWriteLock` | `StampedLock` |
+    |---|---|---|
+    | Reentrant | yes | **no**, `writeLock()` twice hangs forever |
+    | Has an owner | yes | no, the stamp is the key |
+    | Upgrade | never | `tryConvertToWriteLock`, if you're the only reader |
+    | Reading without a lock | no | `tryOptimisticRead` |
+    | `Condition` | yes, for writing | no |
+
+    The pattern for reading:
+
+    ```java
+    final class Place {
+        private final StampedLock lock = new StampedLock();
+        private double x, y;
+
+        void move(double dx, double dy) {
+            long s = lock.writeLock();
+            try { x += dx; y += dy; } finally { lock.unlockWrite(s); }
+        }
+        double distance() {
+            long s = lock.tryOptimisticRead();
+            double cx = x, cy = y;                     // 1. copy
+            if (!lock.validate(s)) {                   // 2. check
+                s = lock.readLock();                   // 3. otherwise properly
+                try { cx = x; cy = y; } finally { lock.unlockRead(s); }
+            }
+            return Math.hypot(cx, cy);                 // 4. use only now
+        }
+    }
+    ```
+
+    The **order** decides. Until `validate`, `cx` and `cy` can be from two different states. So don't calculate with them before, don't use them as an index, and follow no references.
+
+    The advantage: a reader writes nothing. With a normal read lock, each reader changes the counter, and the processors fight for this one place in memory.
+
+    When is it worth it? For small, frequently read values that rarely change. Alternatively, an immutable record in a `volatile` field does the same with less risk. If you're unsure, take that one.
+  followUps:
+    - Why is the read of x and y without a lock allowed here?
+    - What happens to a StampedLock if a thread is interrupted while waiting?
+  mistakes:
+    - Using the values before validate.
+    - Calling another method that takes the same lock.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/locks/StampedLock.html
+  tags: [stampedlock, locks, optimistic-reading]
+
+- id: one-loads-all-wait
+  level: advanced
+  type: code
+  question: At midnight, the cache entry expires. A thousand requests notice it at the same moment, and all of them ask the database. Write a cache in which only one loads and the others wait for its result. Why not simply computeIfAbsent?
+  code: |
+    // OnceCache<Integer, Product> cache = new OnceCache<>(id -> loadFromDatabase(id));
+    // 1000 threads: cache.get(7) → one query
+  codeLang: java
+  short: >-
+    Don't store the value but a CompletableFuture. With putIfAbsent, exactly one thread puts its future in and loads. All others find it and wait with join. Errors must be removed, otherwise they stay in the cache forever. computeIfAbsent would also load only once, but it holds the lock of the bin during that time and blocks other keys.
+  answer: |
+    ```java
+    final class OnceCache<K, V> {
+        private final ConcurrentMap<K, CompletableFuture<V>> entries = new ConcurrentHashMap<>();
+        private final Function<K, V> loader;
+
+        OnceCache(Function<K, V> loader) { this.loader = loader; }
+
+        V get(K key) {
+            CompletableFuture<V> found = entries.get(key);
+            if (found == null) {
+                CompletableFuture<V> mine = new CompletableFuture<>();
+                found = entries.putIfAbsent(key, mine);
+                if (found == null) {
+                    try {
+                        V value = loader.apply(key);
+                        mine.complete(value);
+                        return value;
+                    } catch (RuntimeException | Error e) {
+                        entries.remove(key, mine);          // let the next one try again
+                        mine.completeExceptionally(e);
+                        throw e;
+                    }
+                }
+            }
+            return found.join();
+        }
+        void forget(K key) { entries.remove(key); }
+    }
+    ```
+
+    The effect has many names: *cache stampede*, *thundering herd*. The solution is often called *single flight*.
+
+    | | Loads | Blocks others |
+    |---|---|---|
+    | `get`, then `put` | up to 1000 times | nobody |
+    | `computeIfAbsent` | once | also **different** keys in the same bin |
+    | future in the map | once | only those with the same key |
+
+    With a quick calculation, `computeIfAbsent` is entirely right. With a database query of 200 ms, it isn't.
+
+    **The order in the error case** matters: first out of the map, then complete. The other way round, someone could still fetch the failed future after the error is already known.
+
+    `remove(key, mine)` with two parameters removes only the own entry and not the one that somebody else has put in since.
+
+    What's still missing: an expiry time, a maximum size, and refreshing **before** the expiry. For that, take **Caffeine**, whose `LoadingCache` has all of this. In an interview, the version above is what's expected.
+
+    With several servers, each one loads once. If that's too much, you need a lock in the shared cache, or slightly different expiry times for each entry.
+  followUps:
+    - What happens if loader itself calls get with the same key?
+    - How would you add an expiry time?
+  mistakes:
+    - Leaving failed futures in the cache.
+    - Calling the loader inside computeIfAbsent, although it takes long.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ConcurrentMap.html
+  tags: [cache, completablefuture, concurrenthashmap, coding]
+
+- id: thieves-at-work
+  level: advanced
+  type: internals
+  question: What does a ForkJoinPool do differently from a normal pool? Why do the threads take their own tasks from one end and stolen ones from the other?
+  code: |
+    ForkJoinPool pool = new ForkJoinPool(4);
+    long sum = pool.invoke(new SumTask(array, 0, array.length));
+  codeLang: java
+  short: >-
+    Each thread has its own queue with two ends. It puts new parts in front and takes them from the front again, the newest first, whose data is still in the cache. If it has nothing left, it steals from the back of another one, where the oldest and largest parts are. And whoever waits in join does other work in the meantime.
+  answer: |
+    ```text
+    worker 1:   [ large | medium | small ]  ← puts in and takes out here
+                  ↑
+    worker 2 steals here
+    ```
+
+    | | `ThreadPoolExecutor` | `ForkJoinPool` |
+    |---|---|---|
+    | Queue | one for all | one for each thread |
+    | Competition | all at the same queue | only when stealing |
+    | Waiting for subtasks | blocks the thread | does other tasks |
+    | For | independent tasks | tasks that divide themselves |
+
+    **Own tasks from the front (LIFO):** the smallest and newest part. Its data is probably still in the processor's cache. And the queue stays short, as it goes into depth first.
+
+    **Stolen ones from the back (FIFO):** the oldest part, that is, the largest. One theft brings work for a long time, so you rarely have to steal. And owner and thief seldom meet at the same end.
+
+    **`join` doesn't simply wait.** The thread first tries to do the task itself or to help. That's why a recursion with a thousand levels of tasks works with four threads. In a normal pool, it would hang.
+
+    The parallel streams, `CompletableFuture` without a pool and `Arrays.parallelSort` use the **common pool**. Virtual threads also run on a `ForkJoinPool`, but on a separate one, in the mode *first in, first out*. You can get this mode with the parameter `asyncMode = true`. It suits tasks that nobody waits for with `join`.
+
+    **The weakness:** the pool assumes that tasks compute. If a task waits for the network, the thread is gone. For that, there's `ForkJoinPool.managedBlock`. With it, a task tells the pool that it's going to wait, and the pool can start a replacement thread. Better: do waiting work in a different pool.
+  followUps:
+    - How large should the smallest part be?
+    - What does getStealCount tell you?
+  mistakes:
+    - Thinking that a ForkJoinPool is always faster.
+    - Doing database calls in the common pool.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ForkJoinPool.html
+  tags: [forkjoinpool, work-stealing, internals]
+
+- id: fork-then-join-at-once
+  level: advanced
+  type: debug
+  question: The parallel sum gives the right result but isn't faster than the loop. Two mistakes are in compute. Which ones?
+  code: |
+    protected Long compute() {
+        if (to - from == 1) return (long) data[from];
+        int mid = (from + to) >>> 1;
+        SumTask left = new SumTask(data, from, mid), right = new SumTask(data, mid, to);
+        left.fork();
+        long a = left.join();
+        long b = right.compute();
+        return a + b;
+    }
+  codeLang: java
+  short: >-
+    join directly after fork waits for the left half before the right one starts, so nothing runs in parallel. The order must be left.fork, right.compute, left.join. And dividing down to a single element creates a task object for each number, which costs far more than an addition. Below a limit of a few thousand, use a normal loop.
+  answer: |
+    ```java
+    static final class SumTask extends RecursiveTask<Long> {
+        private static final int SMALL = 10_000;
+        private final int[] data;
+        private final int from, to;
+
+        SumTask(int[] data, int from, int to) { this.data = data; this.from = from; this.to = to; }
+
+        @Override protected Long compute() {
+            if (to - from <= SMALL) {
+                long sum = 0;
+                for (int i = from; i < to; i++) sum += data[i];
+                return sum;
+            }
+            int mid = (from + to) >>> 1;
+            SumTask left = new SumTask(data, from, mid), right = new SumTask(data, mid, to);
+            left.fork();                      // others can do it
+            long b = right.compute();         // I do this one in the meantime
+            return left.join() + b;           // now collect
+        }
+    }
+    ```
+
+    | Order | Effect |
+    |---|---|
+    | `left.fork(); left.join(); right.compute();` | one after another |
+    | `left.fork(); right.fork(); left.join(); right.join();` | right, but this thread has nothing of its own to do |
+    | `left.fork(); right.compute(); left.join();` | good |
+    | `invokeAll(left, right);` | good, and nothing can be mixed up |
+
+    **The limit.** Without it, a million numbers create almost two million task objects. A rule of thumb from the Javadoc of `ForkJoinTask`: a task should do more than 100 and fewer than 10,000 basic steps. For a simple addition, you can go higher. Measure it.
+
+    Is it worth it here? With an addition for each element, memory is often the limit and not the processor. With expensive calculations for each element, the gain is much larger.
+
+    You get the same thing without a class of your own:
+
+    ```java
+    static long parallelSum(int[] data) {
+        return Arrays.stream(data).asLongStream().parallel().sum();
+    }
+    ```
+
+    You need your own task if dividing is more complicated than *half and half*: in trees, when sorting, or if one part can stop the search.
+  followUps:
+    - What is RecursiveAction for?
+    - How would you stop all tasks when one has found the result?
+  mistakes:
+    - Calling join directly after fork.
+    - Dividing down to one element.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/RecursiveTask.html
+  tags: [forkjoinpool, recursivetask, performance, debugging]
+
+- id: try-again-later
+  level: advanced
+  type: code
+  question: An asynchronous call sometimes fails. Try it again up to n times, with longer and longer pauses, and without a thread sleeping in the meantime.
+  code: |
+    // retry(() -> client.sendAsync(request), 4, Duration.ofMillis(100))
+    // pauses of about 100, 200 and 400 ms
+  codeLang: java
+  short: >-
+    exceptionallyCompose reacts to an error with a new future. It starts the next attempt through delayedExecutor, which runs a task after a delay without blocking a thread. Double the pause each time and add some chance, so that not all clients come back at the same moment. Only repeat what may be repeated.
+  answer: |
+    ```java
+    static <T> CompletableFuture<T> retry(Supplier<CompletableFuture<T>> call, int attempts, Duration pause) {
+        return call.get().exceptionallyCompose(error -> {
+            if (attempts <= 1) return CompletableFuture.failedFuture(error);
+            long millis = pause.toMillis() / 2 + ThreadLocalRandom.current().nextLong(pause.toMillis() + 1);
+            Executor later = CompletableFuture.delayedExecutor(millis, TimeUnit.MILLISECONDS);
+            return CompletableFuture.supplyAsync(() -> retry(call, attempts - 1, pause.multipliedBy(2)), later)
+                .thenCompose(next -> next);
+        });
+    }
+    ```
+
+    `call` is a `Supplier`, since each attempt needs a **new** call. A finished future can't be started again.
+
+    `supplyAsync(…).thenCompose(next -> next)` makes one future out of a future in a future.
+
+    **Why does the pause grow?** If the service is overloaded, fast repetitions make it worse. **Why the chance?** A thousand clients that failed at the same moment would otherwise all come back after exactly 100 ms. That's called *jitter*.
+
+    **When may you repeat at all?**
+
+    | Error | Repeat? |
+    |---|---|
+    | no connection, 503, 429 | yes, and respect `Retry-After` |
+    | 400, 401, 404 | no, it will fail again |
+    | time limit exceeded | careful, the call may have **worked** |
+
+    The last row is the most important one. If a payment is repeated, it's perhaps made twice. For that, send the same *idempotency key* with each attempt, so that the server recognizes the repetition.
+
+    Also limit the whole thing: with four attempts of 2 seconds each, a user has long given up. An `orTimeout` around everything helps.
+
+    If each of three layers repeats three times, 27 calls arrive at the bottom. So repeat in **one** place only.
+
+    `exceptionallyCompose` exists since Java 12. In real projects, take Resilience4j or the retry of your framework.
+  followUps:
+    - Where does the first attempt run, and where do the others?
+    - How do you prevent retries when the service has been down for an hour?
+  mistakes:
+    - Sleeping with Thread.sleep in a thread of the pool.
+    - Repeating each error, even those that can't get better.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/CompletableFuture.html#delayedExecutor(long,java.util.concurrent.TimeUnit)
+  tags: [completablefuture, retry, backoff, resilience, coding]
+
+- id: fair-is-slow
+  level: advanced
+  type: scenario
+  question: Someone changes all locks to new ReentrantLock(true), so that nobody has to wait longer than others. The throughput collapses. Explain why, and when a fair lock makes sense.
+  code: |
+    private final Lock lock = new ReentrantLock(true);
+  codeLang: java
+  short: >-
+    A fair lock hands over to the one waiting longest. That one is asleep and first has to be woken up, and nobody works in the meantime. A normal lock lets the thread go on that is just running and asks. In a test with 8 threads, an access took about 2000 ns instead of 8. Fairness makes sense only for long work and strict requirements.
+  answer: |
+    Measured with 8 threads that all want the same lock all the time:
+
+    | | One thread | 8 threads |
+    |---|---|---|
+    | `ReentrantLock()` | about 5 ns | about 8 ns |
+    | `ReentrantLock(true)` | about 8 to 20 ns | **about 2,000 ns** |
+
+    With a normal lock, *barging* is allowed: a running thread that comes along just at the right moment may take the lock, although others are waiting. It's already on the processor, and its data is in the cache.
+
+    With a fair one, each handover looks like this:
+
+    ```text
+    A releases → B is woken → the system gives B a processor → B works for 5 ns → …
+    ```
+
+    The waking costs several hundred times as much as the work.
+
+    **What fairness doesn't promise:**
+
+    - The operating system decides who gets a processor. Fair refers only to the order in the queue of the lock.
+    - `tryLock()` without a time jumps the queue, even with a fair lock.
+    - Whoever holds the lock for long still blocks everybody else.
+
+    **When does it make sense?** If the work under the lock takes much longer than the handover, milliseconds for example. And if you've really measured that individual threads starve.
+
+    **Usually the cause is a different one.** If threads wait for a long time, the lock is held for too long, or too many want the same one. So:
+
+    1. Make the block shorter: prepare outside, only swap inside.
+    2. Divide the lock: one for each key instead of one for all.
+    3. Avoid it: `ConcurrentHashMap`, `LongAdder`, immutable data.
+    4. If the **order** matters, put the tasks into a queue. That's the honest solution.
+
+    `Semaphore`, `ReentrantReadWriteLock` and `ArrayBlockingQueue` have the same parameter, and it costs the same. `synchronized` knows no fairness.
+  followUps:
+    - Can a thread starve forever with a normal lock?
+    - How do you find out how many threads are waiting for a lock?
+  mistakes:
+    - Choosing fair because the word sounds good.
+    - Thinking that fairness makes the waiting time shorter.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html
+  tags: [locks, fairness, performance, measurement]
+
+- id: same-number-twice
+  level: advanced
+  type: debug
+  question: To save time, AtomicLong was replaced by the faster LongAdder everywhere. Since then, two orders sometimes have the same number. Why? What is LongAdder good for?
+  code: |
+    private final LongAdder next = new LongAdder();
+
+    long newOrderNumber() {
+        next.increment();
+        return next.sum();
+    }
+  codeLang: java
+  short: >-
+    Adding and reading are two steps here. Two threads add first, and then both read the same sum. LongAdder has no incrementAndGet, on purpose, because it spreads the value over several cells to avoid competition. It is made for counters that are written often and read rarely. For numbers, AtomicLong is right.
+  answer: |
+    ```java
+    static long newOrderNumber(AtomicLong next) { return next.incrementAndGet(); }
+    ```
+
+    | | `AtomicLong` | `LongAdder` |
+    |---|---|---|
+    | Inside | one variable | a base and several cells |
+    | 1 thread, measured | about 2 ns | about 5 ns |
+    | 8 threads, measured | about 30 ns | about 1 to 2 ns |
+    | New value after adding | yes | **no** |
+    | `sum()` during writing | exact | a value that perhaps never existed |
+    | Memory | small | larger, with padding between the cells |
+
+    With 8 threads and 160,000 numbers, the version with `LongAdder` gave only about 130,000 different ones in a test.
+
+    With an `AtomicLong`, all threads want to write to the **same** place in memory. Only one succeeds at a time, and the others try again. `LongAdder` gives threads that collide different cells, and `sum()` adds them up.
+
+    **When which one?**
+
+    - number of requests, bytes, errors → `LongAdder`
+    - unique numbers, limits, *the 100th gets something* → `AtomicLong`
+
+    `sumThenReset()` has the same problem if others are writing in the meantime. Then it isn't guaranteed that each addition appears exactly once. For *requests per minute*, that's usually acceptable. For money, it isn't.
+
+    `LongAccumulator` is the general form, for example for a maximum:
+
+    ```java
+    static long highest(long[] values) {
+        LongAccumulator max = new LongAccumulator(Math::max, Long.MIN_VALUE);
+        Arrays.stream(values).parallel().forEach(max::accumulate);
+        return max.get();
+    }
+    ```
+
+    And the order numbers? After a restart, the counter begins at 0 again. And with two servers, there are two counters. Real numbers come from a **sequence** in the database, or you take a `UUID`.
+  followUps:
+    - Why does LongAdder need more memory?
+    - Which class of the JDK uses the same idea for its size?
+  mistakes:
+    - Replacing AtomicLong everywhere, because LongAdder is faster.
+    - Making a decision with sum.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/atomic/LongAdder.html
+  tags: [atomics, longadder, race-condition, performance, debugging]
+
+- id: request-id-is-gone
+  level: advanced
+  type: debug
+  question: Each log line contains the number of the request. As soon as the work goes into a pool, the number is missing, or it is that of another request. Explain both, and repair it.
+  code: |
+    static final ThreadLocal<String> REQUEST = new ThreadLocal<>();
+
+    void handle(String id) {
+        REQUEST.set(id);
+        pool.submit(() -> log(REQUEST.get() + " working"));
+    }
+  codeLang: java
+  short: >-
+    A ThreadLocal belongs to a thread, and the task runs in another one. There, the value is missing, or an old one from an earlier task is still there. Take the value along when submitting, set it in the pool thread before the work, and restore the old state afterwards in finally. InheritableThreadLocal doesn't help, as it copies only when a thread is created.
+  answer: |
+    ```java
+    static Runnable carrying(ThreadLocal<String> local, Runnable task) {
+        String mine = local.get();                    // runs in the caller
+        return () -> {                                // runs in the pool
+            String before = local.get();
+            local.set(mine);
+            try {
+                task.run();
+            } finally {
+                if (before == null) local.remove(); else local.set(before);
+            }
+        };
+    }
+    // pool.submit(carrying(REQUEST, () -> log(REQUEST.get() + " working")));
+    ```
+
+    So that nobody forgets it, put it into the pool:
+
+    ```java
+    static Executor carryingExecutor(ThreadLocal<String> local, Executor target) {
+        return task -> target.execute(carrying(local, task));
+    }
+    ```
+
+    **Why restore and not simply `remove`?** With `CallerRunsPolicy`, the task runs in the **caller's** thread. A `remove` would delete the number there, and the rest of the request would be without one.
+
+    **Why is it sometimes the wrong number?** A task has set a value and not cleaned up. The pool reuses the thread, and the next task finds it. If it isn't a number but the **user who's signed in**, that's a security problem.
+
+    | Where it occurs | Ready-made solution |
+    |---|---|
+    | MDC in SLF4J/Logback | `MDC.getCopyOfContextMap()` and a wrapper |
+    | Spring Security | `DelegatingSecurityContextExecutor` |
+    | `@Async` in Spring | `TaskDecorator` |
+    | transactions | don't go along at all, on purpose |
+
+    The last row is important. A transaction is bound to its connection. A task in another thread works **outside** the transaction, sees nothing of it, and isn't rolled back with it.
+
+    With `CompletableFuture`, each `…Async` step can run in a different thread. That's why the executor has to do it, and not a single lambda.
+
+    The simplest solution is often to pass the number as a **parameter**. *Scoped values* solve the problem for virtual threads and structured concurrency.
+  followUps:
+    - Why does InheritableThreadLocal work in the test and not in production?
+    - What do you do with a library that uses ThreadLocal itself?
+  mistakes:
+    - Setting the value in the pool and never removing it.
+    - Reading the ThreadLocal inside the lambda instead of before.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/Executor.html
+  tags: [threadlocal, executors, logging, debugging]
+
+- id: from-hand-to-hand
+  level: advanced
+  type: output
+  question: A SynchronousQueue has no room at all. What is it good for, and which well-known pool uses it? What does this print?
+  code: |
+    import java.util.concurrent.*;
+
+    public class HandOver {
+        public static void main(String[] args) throws InterruptedException {
+            SynchronousQueue<String> q = new SynchronousQueue<>();
+            System.out.println(q.offer("a") + " " + q.poll() + " " + q.size() + " " + q.remainingCapacity());
+
+            Thread taker = new Thread(() -> {
+                try {
+                    System.out.println("got " + q.take());
+                } catch (InterruptedException e) { }
+            });
+            taker.start();
+            q.put("b");
+            taker.join();
+
+            ThreadPoolExecutor cached = (ThreadPoolExecutor) Executors.newCachedThreadPool();
+            CountDownLatch gate = new CountDownLatch(1);
+            for (int i = 0; i < 5; i++) {
+                cached.execute(() -> { try { gate.await(); } catch (InterruptedException e) { } });
+            }
+            System.out.println(cached.getPoolSize() + " " + cached.getQueue().size() + " " + cached.getCorePoolSize());
+            gate.countDown();
+            cached.close();
+            System.out.println(cached.getLargestPoolSize());
+        }
+    }
+  codeLang: java
+  short: >-
+    false null 0 0, then got b, then 5 0 0, then 5. offer succeeds only if somebody is already waiting to take. put waits until the element is handed over. The cached pool uses it as its queue. Since the queue never accepts anything that nobody takes at once, each task without a free thread gets a new one.
+  answer: |
+    ```text
+    false null 0 0
+    got b
+    5 0 0
+    5
+    ```
+
+    The queue doesn't store. It's a **meeting point**: `put` and `take` wait for each other.
+
+    How does this make a cached pool? `newCachedThreadPool()` is
+
+    ```java
+    new ThreadPoolExecutor(0, Integer.MAX_VALUE, 60, TimeUnit.SECONDS, new SynchronousQueue<>())
+    ```
+
+    1. Fewer than 0 core threads? No.
+    2. Does the queue take it? `offer` succeeds only if a free thread is just waiting in `poll`. Then **that one** gets the task.
+    3. Otherwise a new thread.
+
+    The rules of the pool are the same as always. Only the queue is different.
+
+    With a **limit** for the threads, it becomes a useful pool for servers:
+
+    ```java
+    static ExecutorService noWaiting(int max) {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(0, max, 60, TimeUnit.SECONDS, new SynchronousQueue<>());
+        return pool;            // the default policy rejects task number max + 1
+    }
+    ```
+
+    Nothing waits here. Either a task starts at once, or it's refused. That suits calls for which an answer after a waiting time is worthless.
+
+    | Queue | Under load |
+    |---|---|
+    | `LinkedBlockingQueue` without a limit | latency grows without end |
+    | `ArrayBlockingQueue(n)` | latency grows up to a limit, then rejected |
+    | `SynchronousQueue` | new thread, or rejected at once |
+
+    Between two of your own threads, it's good if the producer should know that the element has **really** been taken over. `LinkedTransferQueue` offers both: `put` stores it, `transfer` waits for the handover.
+  followUps:
+    - Why does size always return 0?
+    - What happens to the cached pool when tasks come faster than they are finished?
+  mistakes:
+    - Thinking that a SynchronousQueue has room for one element.
+    - Using a cached pool without a limit in a server.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/SynchronousQueue.html
+  tags: [blockingqueue, synchronousqueue, thread-pool]
+
+- id: customer-in-order
+  level: advanced
+  type: code
+  question: Events of one customer must be processed in order, those of different customers in parallel. There are 100,000 customers and 8 threads. Write an executor for that.
+  code: |
+    // KeyedExecutor x = new KeyedExecutor(pool);
+    // x.execute("cem", first); x.execute("cem", second); x.execute("asha", other);
+    // second starts only after first has ended
+  codeLang: java
+  short: >-
+    Remember the last task as a CompletableFuture for each key. A new task is attached behind it with thenRunAsync, atomically inside compute. So one key forms a chain, and different keys run in parallel in the common pool of threads. After the end, remove the entry, but only if no newer task has been attached.
+  answer: |
+    ```java
+    final class KeyedExecutor {
+        private final Executor pool;
+        private final ConcurrentMap<Object, CompletableFuture<Void>> last = new ConcurrentHashMap<>();
+
+        KeyedExecutor(Executor pool) { this.pool = pool; }
+
+        void execute(Object key, Runnable task) {
+            CompletableFuture<Void> mine = last.compute(key, (k, before) ->
+                before == null
+                    ? CompletableFuture.runAsync(task, pool)
+                    : before.handle((v, error) -> null).thenRunAsync(task, pool));
+            mine.whenComplete((v, error) -> last.remove(key, mine));
+        }
+        int waitingKeys() { return last.size(); }
+    }
+    ```
+
+    **`handle((v, error) -> null)`** swallows the error of the task before. Without it, one failed event would skip all later ones of this customer. In real code, log it here.
+
+    **`compute`** is necessary. With `get` and `put`, two events could attach themselves to the same one before.
+
+    **`remove(key, mine)` stands outside of `compute`** and has two parameters. If the task is already finished, `whenComplete` runs at once. Inside `compute`, that would be a change of the map within its own function, and the result would be an `IllegalStateException`. And with the two parameters, only the own entry disappears and not a newer one.
+
+    **The simple alternative:** 8 executors with one thread each, and the key decides:
+
+    ```java
+    static ExecutorService lane(ExecutorService[] lanes, Object key) {
+        return lanes[Math.floorMod(key.hashCode(), lanes.length)];
+    }
+    ```
+
+    | | Chain for each key | Fixed lanes |
+    |---|---|---|
+    | A slow customer blocks | only themselves | everybody in the same lane |
+    | Use of the threads | even | uneven |
+    | Complexity | higher | very low |
+
+    Kafka works like the second one: the key decides the partition, and each partition is processed in order.
+
+    The pool must not use `CallerRunsPolicy`. Otherwise, the task runs inside `compute` and holds the lock of the bin. And the chains have no limit here. For a server, add a `Semaphore`.
+  followUps:
+    - What happens if there are several servers?
+    - How do you wait until everything is finished?
+  mistakes:
+    - Taking a separate thread for each customer.
+    - Forgetting to remove finished keys, so that the map grows forever.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/CompletableFuture.html
+  tags: [executors, ordering, completablefuture, coding]
+
+- id: update-inside-an-update
+  level: advanced
+  type: output
+  question: The function in computeIfAbsent asks the same map for another key. What does this print, and why is the first line the most dangerous one?
+  code: |
+    import java.util.*;
+    import java.util.concurrent.*;
+
+    public class Recursive {
+        static String attempt(Map<Integer, Integer> map, int outer, int inner) {
+            try {
+                map.computeIfAbsent(outer, k -> map.computeIfAbsent(inner, x -> 1) + 1);
+                return map.toString();
+            } catch (RuntimeException e) {
+                return e.getClass().getSimpleName() + ": " + e.getMessage();
+            }
+        }
+
+        public static void main(String[] args) {
+            System.out.println(attempt(new ConcurrentHashMap<>(), 1, 2));
+            System.out.println(attempt(new ConcurrentHashMap<>(), 1, 17));
+            System.out.println(attempt(new ConcurrentHashMap<>(), 1, 1));
+            System.out.println(attempt(new HashMap<>(), 1, 2));
+        }
+    }
+  codeLang: java
+  short: >-
+    {1=2, 2=1}, then twice IllegalStateException Recursive update, then ConcurrentModificationException null. The outer call holds the lock of its bin. 1 and 17 land in the same bin of 16, so the inner call finds the reserved place. With 1 and 2, it works by luck, and it fails when other keys come or the table has a different size.
+  answer: |
+    ```text
+    {1=2, 2=1}
+    IllegalStateException: Recursive update
+    IllegalStateException: Recursive update
+    ConcurrentModificationException: null
+    ```
+
+    What happens in the `ConcurrentHashMap`: for an empty bin, `computeIfAbsent` first puts in a placeholder, a *ReservationNode*, and locks it. Then your function runs. If it comes to the same bin, it finds the placeholder and reports the error.
+
+    | Keys | Bins (16) | Result |
+    |---|---|---|
+    | 1 and 2 | 1 and 2 | works, by luck |
+    | 1 and 17 | 1 and 1 | error |
+
+    The Javadoc forbids it in general: the function must not modify this map while it's running. So the **first line** is the dangerous one. The test is green, and with real data it breaks some day.
+
+    With **two threads**, it's worse still. One computes 1 and needs 2, the other computes 2 and needs 1. Each holds its own bin and waits for the other. That's a deadlock without any `synchronized` in your code.
+
+    Not every case is detected. In Java 8, the same mistake could lead to an endless loop instead of an exception (JDK-8062841).
+
+    **Do it like this:** calculate outside, and only store inside.
+
+    ```java
+    static int cached(ConcurrentMap<Integer, Integer> map, int key, IntUnaryOperator calculate) {
+        Integer known = map.get(key);
+        if (known != null) return known;
+        int value = calculate.applyAsInt(key);              // may use the map
+        Integer other = map.putIfAbsent(key, value);
+        return other == null ? value : other;
+    }
+    ```
+
+    The price: two threads can calculate the same value at the same time. For pure calculations, that's harmless.
+
+    Hidden forms of the same mistake: a listener that's called inside `compute` and asks the cache, or two caches that load from each other.
+  followUps:
+    - Why does the exception not always come?
+    - What does a HashMap check exactly here?
+  mistakes:
+    - Considering the code correct because the test passes.
+    - Making the table larger so that the keys don't collide.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ConcurrentHashMap.html#computeIfAbsent(K,java.util.function.Function)
+  tags: [concurrenthashmap, recursion, deadlock, debugging]

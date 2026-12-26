@@ -1,0 +1,193 @@
+## TL;DR
+
+- Give tasks to an **`ExecutorService`** and don't start threads yourself.
+- A pool needs **two limits**: the number of threads and the length of the queue.
+- The order is **core threads → queue → extra threads → reject**. With an endless queue, the maximum never matters.
+- `submit` puts an exception into the `Future`. If nobody calls `get`, nobody sees it.
+- **`CompletableFuture`** joins steps without waiting: `thenApply`, `thenCompose`, `thenCombine`.
+- **`ReentrantLock`** can do what `synchronized` can't: a time limit, several conditions, fairness. Unlock in `finally`.
+- **Atomics** change one variable without a lock, by *compare and set*.
+- Single methods of **`ConcurrentHashMap`** are atomic, two in a row aren't. Use `merge` and `compute`.
+
+## The idea
+
+You describe **what** has to be done. A pool decides **which thread** does it and when. A new task tries these four places in turn:
+
+```mermaid
+flowchart LR
+  A["Core threads<br/>start first"] --> B["Queue<br/>if all are busy"]
+  B --> C["Extra threads<br/>if the queue is full"]
+  C --> D["Reject<br/>if max is reached"]
+```
+
+| You need | Take |
+|---|---|
+| to run tasks | `ExecutorService` |
+| a result later | `Future`, `CompletableFuture` |
+| to hand over data | `BlockingQueue` |
+| a counter | `AtomicInteger`, `LongAdder` |
+| a shared map | `ConcurrentHashMap` |
+| to wait for others | `CountDownLatch`, `CyclicBarrier` |
+| at most n at a time | `Semaphore` |
+| a lock with extras | `ReentrantLock` |
+
+## Under the hood
+
+### 1. The thread pool
+
+`ThreadPoolExecutor` has threads that take tasks from a `BlockingQueue` in a loop. For 20,000 tiny tasks, a pool needed about 8 ms on a laptop, and a new thread for each one about 550 ms.
+
+| Factory | Threads | Queue | Danger |
+|---|---|---|---|
+| `newFixedThreadPool(n)` | n | without a limit | memory fills up |
+| `newSingleThreadExecutor()` | 1 | without a limit | the same |
+| `newCachedThreadPool()` | without a limit | none | too many threads |
+| `newScheduledThreadPool(n)` | n | without a limit | the same |
+
+For a server, build it yourself with an `ArrayBlockingQueue` and a rejection policy.
+
+| Policy | If everything is full |
+|---|---|
+| `AbortPolicy` (default) | `RejectedExecutionException` |
+| `CallerRunsPolicy` | the caller does it, which slows down the caller |
+| `DiscardPolicy` | the task disappears silently |
+| `DiscardOldestPolicy` | the oldest waiting task disappears |
+
+### 2. How many threads?
+
+- **Computing:** about as many as processors.
+- **Waiting:** `processors × (1 + waiting time / computing time)` as a first value.
+- **Little's law:** *tasks in the system = arrivals per second × time for each*. 200 requests per second of 50 ms each keep 10 threads busy.
+
+Then measure. The limit is often a different one, such as the number of database connections.
+
+### 3. CompletableFuture
+
+| Method | The function returns | For |
+|---|---|---|
+| `thenApply` | a value | changing the result |
+| `thenCompose` | another future | the next asynchronous step |
+| `thenCombine` | a value from two results | two independent steps |
+| `exceptionally` | a replacement value | only errors |
+| `handle` | a value | success and error |
+| `whenComplete` | nothing | looking, for example for a log |
+
+- Without `Async`, the thread that finishes the step before does the work. If that step is already finished, it's the thread that calls `thenApply`.
+- With `Async` and without your own executor, the **common pool** does it. All parts of the program share this one. Pass your own pool for anything that waits.
+- `cancel` doesn't stop the running work. It only completes the future.
+
+### 4. Locks
+
+| | `synchronized` | `ReentrantLock` |
+|---|---|---|
+| Released | by itself | in `finally`, by you |
+| With a time limit | no | `tryLock(1, SECONDS)` |
+| Can be interrupted while waiting | no | `lockInterruptibly()` |
+| Conditions | one | as many as you like |
+| Fair | no | possible, but slow |
+
+- **`ReentrantReadWriteLock`:** many readers or one writer. You can go from writing to reading, but not from reading to writing.
+- **`StampedLock`:** also allows reading without a lock and checking afterwards. It isn't reentrant.
+
+### 5. Atomics
+
+`compareAndSet(expected, new)` writes only if the old value is still there. If it fails, somebody was faster, and you try again:
+
+```text
+do { old = value; next = f(old); } while (!compareAndSet(old, next));
+```
+
+`updateAndGet(f)` contains this loop. So `f` can run several times and mustn't have side effects.
+
+With many threads, they get in each other's way. `LongAdder` spreads the additions over several cells. With 8 threads, an addition took about 1 to 2 ns instead of about 30 ns with `AtomicLong`. In return, `sum()` is no exact snapshot.
+
+### 6. ConcurrentHashMap
+
+- Reading takes no lock.
+- Writing into an empty bin takes one `compareAndSet`.
+- Writing into a used bin locks **only this bin**, by its first node.
+- When it grows, other writers help to move the entries.
+- No `null`, neither as key nor as value.
+- `size()` is an estimate while others are writing.
+
+## Code
+
+A pool with limits. The names help in a thread dump:
+
+```java
+static ThreadPoolExecutor boundedPool(String name, int threads, int waiting) {
+    AtomicInteger number = new AtomicInteger();
+    return new ThreadPoolExecutor(threads, threads, 0, TimeUnit.SECONDS,
+        new ArrayBlockingQueue<>(waiting),
+        task -> new Thread(task, name + "-" + number.incrementAndGet()),
+        new ThreadPoolExecutor.CallerRunsPolicy());
+}
+```
+
+A buffer with two conditions. So a producer wakes only consumers, and the other way round:
+
+```java
+final class TwoSidedBuffer<T> {
+    private final Queue<T> items = new ArrayDeque<>();
+    private final int max;
+    private final Lock lock = new ReentrantLock();
+    private final Condition notFull = lock.newCondition(), notEmpty = lock.newCondition();
+
+    TwoSidedBuffer(int max) { this.max = max; }
+
+    void put(T item) throws InterruptedException {
+        lock.lockInterruptibly();
+        try {
+            while (items.size() == max) notFull.await();
+            items.add(item);
+            notEmpty.signal();
+        } finally {
+            lock.unlock();
+        }
+    }
+    T take() throws InterruptedException {
+        lock.lockInterruptibly();
+        try {
+            while (items.isEmpty()) notEmpty.await();
+            T item = items.remove();
+            notFull.signal();
+            return item;
+        } finally {
+            lock.unlock();
+        }
+    }
+}
+```
+
+`ArrayBlockingQueue` in the JDK works in the same way.
+
+Two questions at the same time, and an answer for the error case:
+
+```java
+static CompletableFuture<String> greeting(Supplier<String> name, Supplier<Integer> points, Executor pool) {
+    return CompletableFuture.supplyAsync(name, pool)
+        .thenCombine(CompletableFuture.supplyAsync(points, pool), (n, p) -> n + " has " + p)
+        .exceptionally(e -> "not available");
+}
+```
+
+## Gotchas
+
+- **A pool that nobody closes** keeps the program alive.
+- **A task that waits for another task in the same pool** can block forever.
+- **`scheduleAtFixedRate`** stops for good after the first exception, without a message.
+- **`computeIfAbsent(k, …)` returns a normal list.** The map is safe, the list isn't.
+- **`compute` inside `compute`** of the same map: `IllegalStateException: Recursive update`.
+- **`lock()` without `finally`:** one exception, and everybody waits forever.
+- **`release()` of a semaphore** without `acquire()` creates an additional permit.
+- **`LongAdder`** is for counting and not for unique numbers.
+- **`ThreadLocal` values** don't go with a task into the pool.
+
+## What changed
+
+- **Java 5:** the package itself.
+- **Java 7:** `ForkJoinPool`, `Phaser`, `LinkedTransferQueue`.
+- **Java 8:** `CompletableFuture`, `LongAdder`, `StampedLock`, `ConcurrentHashMap` with locks for each bin.
+- **Java 9:** `orTimeout`, `completeOnTimeout`, `delayedExecutor`, and `Flow` (JEP 266).
+- **Java 19:** `ExecutorService` is `AutoCloseable`. `Future` has `state()` and `resultNow()`.
+- **Java 21:** virtual threads (JEP 444). For tasks that mainly wait, they replace the pool, but not the limits.
