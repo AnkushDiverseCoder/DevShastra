@@ -1,0 +1,178 @@
+## TL;DR
+
+- **Reflection** lets a program look at classes while it's running: fields, methods, constructors, annotations.
+- The way in is a **`Class`** object: `User.class`, `obj.getClass()` or `Class.forName("app.User")`.
+- `getMethods()` gives the **public** ones, with the inherited. `getDeclaredMethods()` gives **all of this class** and nothing inherited.
+- If the called method throws, you get an **`InvocationTargetException`**. The real exception is its cause.
+- An **annotation** does nothing by itself. Somebody has to read it, and for that, it needs `@Retention(RUNTIME)`.
+- A **dynamic proxy** is an object that implements interfaces and sends every call to **one** method of yours.
+- Proxies see only calls from **outside**. A call to `this` goes past them.
+- Reflection moves errors from compile time to run time. Use it for frameworks and tools, not for everyday code.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["Your class<br/>with annotations"] --> B["Framework reads it<br/>reflection"]
+  B --> C["Creates objects<br/>constructor"]
+  C --> D["Puts a proxy<br/>around them"]
+```
+
+A test library has never heard of your test class. All the same, it finds your methods, calls them and reports the errors. Spring, Jackson and Hibernate work in the same way.
+
+| Question | Answer |
+|---|---|
+| Which methods are there? | `c.getMethods()`, `c.getDeclaredMethods()` |
+| Which fields? | `c.getDeclaredFields()` |
+| Create an object | `c.getDeclaredConstructor().newInstance()` |
+| Call a method | `m.invoke(target, args)` |
+| Read a field | `f.get(target)` |
+| Is an annotation there? | `m.isAnnotationPresent(Check.class)` |
+
+## Under the hood
+
+### 1. The Class object
+
+For each loaded class, there's one `Class` object in each class loader. So `==` is fine for comparing.
+
+- `User.class` doesn't run the static initializer. `Class.forName("User")` does.
+- `int.class` and `Integer.class` are different.
+- `forName` wants the **binary** name: `java.util.Map$Entry`, not `java.util.Map.Entry`.
+
+### 2. Members
+
+| | Private too? | Inherited too? |
+|---|---|---|
+| `getMethods`, `getFields` | no | yes |
+| `getDeclaredMethods`, `getDeclaredFields` | yes | no |
+
+For the private fields of a parent class, go up with `getSuperclass()`.
+
+The **order** of the returned methods and fields isn't defined. Only `getRecordComponents()` promises the order from the source.
+
+### 3. Calling
+
+`m.invoke(target, args)` checks the target and the arguments, and it packs and unpacks primitive values. For a static method, `target` is `null`.
+
+| Exception | Reason |
+|---|---|
+| `NoSuchMethodException` | name or parameter types don't match **exactly** |
+| `IllegalArgumentException` | wrong target, or wrong arguments |
+| `IllegalAccessException` | private, and `setAccessible(true)` is missing |
+| `InaccessibleObjectException` | the module doesn't open the package |
+| `InvocationTargetException` | the method itself threw something |
+
+### 4. Annotations
+
+An annotation is a special interface. Its methods are the values you may give.
+
+- **Where:** `@Target(ElementType.METHOD)`
+- **How long:** `@Retention`
+
+| Retention | Is in the class file? | Visible at run time? | Example |
+|---|---|---|---|
+| `SOURCE` | no | no | `@Override` |
+| `CLASS` (the default) | yes | no | tools for bytecode |
+| `RUNTIME` | yes | yes | `@Test`, `@Entity` |
+
+Allowed types: primitives, `String`, `Class`, enums, other annotations, and arrays of these. All values must be constants, and `null` isn't possible.
+
+`@Inherited` works only from class to class. It doesn't work for interfaces or for methods that are overridden.
+
+### 5. Dynamic proxies
+
+`Proxy.newProxyInstance(loader, interfaces, handler)` creates a class at run time. It's called something like `$Proxy0`. Each of its methods does the same: pack the arguments into an array and call `handler.invoke(proxy, method, args)`.
+
+- `equals`, `hashCode` and `toString` go to the handler too.
+- Only **interfaces** are possible. For classes, libraries generate a subclass.
+- If the handler throws a checked exception that the interface method doesn't declare, the caller gets an `UndeclaredThrowableException`.
+
+| | JDK proxy | Subclass proxy |
+|---|---|---|
+| Needs | an interface | a class that isn't final |
+| Catches | methods of the interface | methods that can be overridden |
+| Cast to your class | impossible | possible |
+
+In both cases, there are **two** ways to a method. From outside, it goes through the proxy. With `this.save()` from inside, it doesn't. That's why `@Transactional` on such a method has no effect in Spring.
+
+### 6. What it costs
+
+Measured on one laptop, for one call of a getter:
+
+| | About |
+|---|---|
+| directly | 0.3 ns |
+| `Method` in a `static final` field | 0.3 ns |
+| `Method` in a normal field | 4 ns |
+| `getMethod` before each call | 20 ns |
+
+So looking up is the expensive part. Do it once and keep the result. Compared with a database query, none of these numbers matter.
+
+## Code
+
+A small validator. First the annotation, then the part that reads it:
+
+```java
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.FIELD)
+@interface Range {
+    int min() default 0;
+    int max();
+}
+
+final class Validator {
+    static List<String> check(Object bean) throws IllegalAccessException {
+        List<String> errors = new ArrayList<>();
+        for (Field f : bean.getClass().getDeclaredFields()) {
+            Range r = f.getAnnotation(Range.class);
+            if (r == null) continue;
+            f.setAccessible(true);
+            int value = f.getInt(bean);
+            if (value < r.min() || value > r.max()) {
+                errors.add(f.getName() + " must be from " + r.min() + " to " + r.max());
+            }
+        }
+        return errors;
+    }
+}
+```
+
+A proxy that measures every call of any interface:
+
+```java
+static <T> T timed(Class<T> type, T target, BiConsumer<String, Long> report) {
+    InvocationHandler handler = (proxy, method, args) -> {
+        long start = System.nanoTime();
+        try {
+            return method.invoke(target, args);
+        } catch (InvocationTargetException e) {
+            throw e.getCause();                    // the real exception, not the wrapper
+        } finally {
+            report.accept(method.getName(), System.nanoTime() - start);
+        }
+    };
+    return type.cast(Proxy.newProxyInstance(
+        type.getClassLoader(), new Class<?>[] {type}, handler));
+}
+```
+
+## Gotchas
+
+- **Forgotten `@Retention(RUNTIME)`:** the annotation is there in the source and invisible for the program.
+- **`getMethod("add", Integer.class)`** doesn't find `add(int)`. The types must be exact.
+- **`e.getMessage()` of an `InvocationTargetException`** is `null`. Look at the cause.
+- **`return null` in a handler** for a method that returns `int`: `NullPointerException`.
+- **Casting a JDK proxy** to your class: `ClassCastException`.
+- **Renaming** a method breaks reflection without a compile error.
+- **Bridge methods** appear in `getDeclaredMethods()`, with the annotations of the original. Skip them with `isBridge()`.
+- **A class name from outside** never belongs in `Class.forName`. Use a fixed list.
+- **`Method` objects as a key in a static map** can keep whole class loaders alive.
+
+## What changed
+
+- **Java 8:** `@Repeatable`, and parameter names with `javac -parameters`.
+- **Java 16:** the JDK's internals are closed for reflection by default (JEP 396). `InvocationHandler.invokeDefault` was added.
+- **Java 17:** the option to open them all again is gone (JEP 403).
+- **Java 18:** `Method.invoke` works with method handles inside (JEP 416).
+- **Java 23:** `javac` runs annotation processors only if you ask for it.
+- **Java 26:** a warning when reflection changes a `final` field (JEP 500).
