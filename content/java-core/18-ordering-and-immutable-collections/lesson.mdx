@@ -1,0 +1,144 @@
+## TL;DR
+
+- **`Comparable`** is the one natural order, built into the class. **`Comparator`** is any other order, written outside.
+- Both return a **negative number, zero or a positive number**. Never calculate it with `a - b`.
+- Build comparators from parts: `comparing(…).thenComparing(…)`. `reversed()` turns round **everything** before it.
+- Sorting objects is **stable**: equal elements keep their order.
+- A normal collection throws a **`ConcurrentModificationException`** if you change it while you're going through it. One thread is enough for that.
+- **`CopyOnWriteArrayList`** shows a snapshot, **`ConcurrentHashMap`** a weakly consistent state. Neither of them throws.
+- **`Collections.unmodifiableList`** is a window onto a list that can still change. **`List.copyOf`** is a copy that can't.
+
+## The idea
+
+Three questions about the same thing: *what may I rely on?*
+
+```mermaid
+flowchart TB
+  Q["What may I rely on?"] --> O["The order<br/>Comparable, Comparator"]
+  Q --> L["The loop<br/>fail-fast, snapshot"]
+  Q --> C["The content<br/>view or copy"]
+```
+
+## Under the hood
+
+### 1. The rules of compareTo
+
+| Rule | Meaning |
+|---|---|
+| signs match | if `a` comes before `b`, then `b` comes after `a` |
+| transitive | `a` before `b` and `b` before `c` gives `a` before `c` |
+| zero is consistent | if `a` and `b` are equal in order, both behave the same towards `c` |
+| recommended | `compareTo` returns 0 exactly when `equals` is true |
+
+Only the **sign** counts, not the size of the number.
+
+The last one isn't a must. `BigDecimal` breaks it: `1.0` and `1.00` compare as 0 but aren't equal. So a `HashSet` keeps both, and a `TreeSet` only one.
+
+### 2. Sorting
+
+`List.sort` uses TimSort. It looks for parts that are already in order and merges them.
+
+- 1000 sorted numbers need 999 comparisons, 1000 shuffled ones about 8,700.
+- It's stable. You can sort by name first and then by city, and within a city the names stay in order.
+- If a comparator contradicts itself, it can fail with *Comparison method violates its general contract!* It can also go unnoticed and give a wrong order. Lists with fewer than 32 elements never show the error.
+
+### 3. Why the loop throws
+
+An `ArrayList` counts its changes in a field, `modCount`. The iterator remembers the number at the start, and each `next()` compares.
+
+```java
+static <T> void sketch(List<T> list) {
+    Iterator<T> it = list.iterator();       // remembers modCount
+    while (it.hasNext()) {                  // position != size
+        T item = it.next();                 // modCount changed? throw
+        System.out.println(item);
+    }
+}
+```
+
+Counted is what changes the **structure**: `add`, `remove`, `clear`. For an `ArrayList`, `sort` counts too. `set` doesn't, and neither does `put` with an existing key.
+
+It's a help for finding bugs, not a promise. If you remove the second-to-last element, the loop just ends, and nothing is thrown.
+
+### 4. Three kinds of iterators
+
+| | Fail-fast | Snapshot | Weakly consistent |
+|---|---|---|---|
+| Example | `ArrayList`, `HashMap` | `CopyOnWriteArrayList` | `ConcurrentHashMap` |
+| Change during the loop | exception, if noticed | allowed, not visible | allowed, perhaps visible |
+| `iterator.remove()` | yes | `UnsupportedOperationException` | yes |
+| Price | none | each change copies the array | none for the loop |
+
+People like to say *fail-safe* for the last two. The official documentation doesn't use this word.
+
+### 5. View, copy, immutable
+
+| | Own data? | Original changes | `null` | Change |
+|---|---|---|---|---|
+| `Collections.unmodifiableList(list)` | no, a view | you see it | allowed | exception |
+| `List.copyOf(list)` | yes | no effect | forbidden | exception |
+| `List.of(a, b)` | yes | – | forbidden | exception |
+| `stream.toList()` | yes | no effect | allowed | exception |
+| `Arrays.asList(array)` | no, a view | you see it | allowed | `set` yes, `add` no |
+
+All of them protect only the **list**. If an element itself can be changed, it still can. A really immutable list needs immutable elements, such as `String`, `LocalDate` or a record of such values.
+
+`List.copyOf` doesn't copy if the list already comes from `List.of` or `List.copyOf`. So calling it twice costs nothing.
+
+## Code
+
+An order by several criteria, readable from left to right:
+
+```java
+record Employee(String name, String city, int salary) {
+    static final Comparator<Employee> BY_CITY_THEN_SALARY =
+        Comparator.comparing(Employee::city)
+            .thenComparing(Comparator.comparingInt(Employee::salary).reversed())
+            .thenComparing(Employee::name);
+}
+```
+
+Missing values at the end:
+
+```java
+static List<String> sortedNullsLast(Collection<String> names) {
+    List<String> result = new ArrayList<>(names);
+    result.sort(Comparator.nullsLast(String.CASE_INSENSITIVE_ORDER));
+    return result;
+}
+```
+
+An immutable class with a list. The copy in the constructor is enough, and the getter can return the list itself:
+
+```java
+record Team(String name, List<String> members) {
+    Team {
+        members = List.copyOf(members);
+    }
+    Team with(String member) {
+        List<String> more = new ArrayList<>(members);
+        more.add(member);
+        return new Team(name, more);
+    }
+}
+```
+
+## Gotchas
+
+- **`a - b`** overflows, and so does `-a` for `Integer.MIN_VALUE`. Use `Integer.compare` and `reversed()`.
+- **`nullsFirst(x).reversed()`** puts the `null`s last.
+- **A comparator that can return 0** for different elements loses elements in a `TreeSet`.
+- **`List.of(…).contains(null)`** throws a `NullPointerException`.
+- **`Set.of("a", "a")`** throws, `Set.copyOf` with duplicates doesn't.
+- **`Collections.synchronizedList`** protects single calls, not the loop.
+- **`collect(toList())`** gives a list that you can change today. `toList()` doesn't. Replacing one by the other can break callers.
+- **Page by page from a database** needs a unique order. Otherwise rows appear twice or never.
+
+## What changed
+
+- **Java 5:** `CopyOnWriteArrayList`, `ConcurrentHashMap`.
+- **Java 7:** TimSort for objects. It can detect a broken comparator.
+- **Java 8:** `Comparator.comparing`, `thenComparing`, `nullsFirst`, `List.sort`, `removeIf`.
+- **Java 9:** `List.of`, `Set.of`, `Map.of`.
+- **Java 10:** `List.copyOf`, `Collectors.toUnmodifiableList`.
+- **Java 16:** `Stream.toList()`.
