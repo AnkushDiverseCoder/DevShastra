@@ -1,0 +1,145 @@
+## TL;DR
+
+- A **stream** isn't a collection. It describes what should happen to the elements of a source.
+- **Intermediate** operations (`filter`, `map`, `sorted`) are lazy. Nothing runs until a **terminal** one (`toList`, `count`, `forEach`) starts it.
+- Elements go through the pipeline **one by one**, not step by step. So `findFirst` can stop early.
+- A stream can be used **once**.
+- **Collectors** build the result: `groupingBy`, `toMap`, `joining`, `partitioningBy`.
+- **`parallel()`** pays off only for much work, a source that splits well, and functions without shared state.
+- **`Optional`** is a return type for *maybe nothing*. Not for fields, not for parameters.
+
+## The idea
+
+You say **what** you want, and not how the loop runs.
+
+```mermaid
+flowchart LR
+  S["Source<br/>list, array, range"] --> I["Intermediate<br/>filter, map, sorted"]
+  I --> T["Terminal<br/>toList, count, collect"]
+  T --> R["Result"]
+```
+
+| Kind | Examples | Runs at once? |
+|---|---|---|
+| Source | `list.stream()`, `IntStream.range(0, 9)`, `Stream.iterate(…)` | no |
+| Intermediate, stateless | `filter`, `map`, `flatMap`, `peek` | no |
+| Intermediate, stateful | `sorted`, `distinct`, `limit`, `skip` | no |
+| Terminal | `toList`, `collect`, `reduce`, `count`, `forEach` | **yes** |
+| Terminal, can stop early | `findFirst`, `anyMatch`, `allMatch` | **yes** |
+
+## Under the hood
+
+### 1. Lazy and one by one
+
+`list.stream().filter(…).map(…)` only builds a chain of stages. The terminal operation then pulls the source through it.
+
+For `[1, 2, 3, 4]` with `filter(even)`, `map(…)` and `findFirst()`, this happens:
+
+```text
+filter 1   → rejected
+filter 2   → map 2 → found, stop
+```
+
+3 and 4 are never looked at. All steps share **one** pass over the source.
+
+### 2. sorted needs everything
+
+`sorted` can't pass on anything before it has seen the last element. So it collects all of them first. Even `sorted().limit(1)` reads the whole source, and on an endless stream it never finishes.
+
+`distinct` remembers what it has already seen. That needs memory too, but the elements keep flowing.
+
+### 3. reduce or collect
+
+- **`reduce`** combines values into a **new** value: sum, maximum, product.
+- **`collect`** fills a **container** that changes: a list, a map, a `StringBuilder`.
+
+`reduce("", String::concat)` copies the text in each step. For 20,000 short texts, that was more than 100 times slower than `Collectors.joining()`.
+
+`reduce(identity, op)` has two rules: `op(identity, x)` must be `x`, and `(a op b) op c` must be the same as `a op (b op c)`. In a sequential stream, a wrong identity gives a wrong sum. In a parallel one, it's added several times.
+
+### 4. A collector has four parts
+
+| Part | For `joining` |
+|---|---|
+| supplier | create an empty container |
+| accumulator | add one element |
+| combiner | join two containers, only needed in parallel |
+| finisher | turn the container into the result |
+
+`groupingBy(f, downstream)` applies a second collector to each group. That's how you count, sum or list per group.
+
+### 5. Parallel
+
+`parallel()` splits the source, processes the parts in the **common pool**, and combines the results.
+
+- The pool is shared by the whole program. Its size is the number of processors minus one, and the calling thread helps.
+- `ArrayList`, arrays and `IntStream.range` split in half cheaply. `LinkedList` and `Stream.iterate` split badly.
+- The order of `toList` stays right. The order of `forEach` doesn't.
+- A normal `ArrayList` filled in `forEach` loses elements.
+
+### 6. Optional
+
+An `Optional` holds one value or none. `map` works on the value if it's there, and `orElse`, `orElseGet` and `orElseThrow` end the chain.
+
+`orElse(create())` calls `create()` **always**. `orElseGet(() -> create())` only if it's needed.
+
+## Code
+
+Group, count and add up:
+
+```java
+record Order(String customer, String city, long cents, boolean paid) { }
+
+static Map<String, Long> openPerCity(List<Order> orders) {
+    return orders.stream()
+        .filter(o -> !o.paid())
+        .collect(Collectors.groupingBy(Order::city, TreeMap::new,
+            Collectors.summingLong(Order::cents)));
+}
+```
+
+The largest order of each customer, without an `Optional` in the result:
+
+```java
+static Map<String, Order> largestPerCustomer(List<Order> orders) {
+    return orders.stream().collect(Collectors.toMap(
+        Order::customer,
+        o -> o,
+        BinaryOperator.maxBy(Comparator.comparingLong(Order::cents)),
+        TreeMap::new));
+}
+```
+
+A search that may find nothing:
+
+```java
+static String cityOf(List<Order> orders, String customer) {
+    return orders.stream()
+        .filter(o -> o.customer().equals(customer))
+        .findFirst()
+        .map(Order::city)
+        .orElse("unknown");
+}
+```
+
+## Gotchas
+
+- **Used twice:** `IllegalStateException`. Create a new stream, or keep the list.
+- **`toMap`** fails for duplicate keys, and for `null` values with a `NullPointerException`.
+- **`peek`** is for debugging. `count()` may skip it completely.
+- **`Stream.iterate(1, x -> x + 1).filter(x -> x < 10)`** never ends. Use `takeWhile`.
+- **`stream.toList()`** can't be changed. `Collectors.toList()` promises nothing about that.
+- **`IntStream.sum()`** overflows silently. Use `mapToLong`.
+- **`allMatch` on an empty stream** is `true`.
+- **Blocking calls in a parallel stream** hold up everyone who uses the common pool.
+- **`Optional.get()`** without a check is only another way to an exception.
+- **Streams from files and databases** must be closed.
+
+## What changed
+
+- **Java 8:** streams, `Collectors`, `Optional`.
+- **Java 9:** `takeWhile`, `dropWhile`, `iterate` with a condition, `Stream.ofNullable`, `filtering`, `flatMapping`, `Optional.or`, `ifPresentOrElse`, `Optional.stream`.
+- **Java 10:** `toUnmodifiableList`, `orElseThrow()`.
+- **Java 12:** `teeing`.
+- **Java 16:** `Stream.toList()`, `mapMulti`.
+- **After Java 21:** `gather` and `Gatherers`, final in Java 24, for windows and other steps of your own.
