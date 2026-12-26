@@ -1,0 +1,191 @@
+## TL;DR
+
+- A **build tool** downloads libraries, compiles, tests and packs, with the same steps on every computer.
+- **Maven** runs phases in a fixed order. `mvn verify` also does everything that comes before it.
+- If two versions of a library meet, **Maven takes the nearest**, **Gradle the highest**. Exactly one is on the classpath.
+- **JUnit** creates a **new object for each test method**. Tests must work alone and in any order.
+- **Mockito** replaces the neighbours of a class. A mock returns `0`, `null` or something empty until you tell it more.
+- Test **what** comes out, and not **how** the class does it.
+- Never measure speed with a loop and `nanoTime`. The JVM removes work that nobody needs. **JMH** prevents that.
+
+## The idea
+
+```mermaid
+flowchart LR
+  C["compile<br/>src/main"] --> T["test<br/>unit tests"]
+  T --> P["package<br/>jar"]
+  P --> V["verify<br/>integration tests"]
+```
+
+If one step fails, the next ones don't run. So a JAR exists only if the unit tests were green.
+
+| | Maven | Gradle |
+|---|---|---|
+| File | `pom.xml` | `build.gradle.kts` |
+| Model | fixed phases, plugins hang their goals on them | tasks that depend on each other |
+| Only the changed parts | the compiler plugin checks, the rest runs again | each task compares its inputs and outputs |
+| Two versions of a library | the nearest wins | the highest wins |
+| Everything checked | `./mvnw verify` | `./gradlew build` |
+
+## Under the hood
+
+### 1. Coordinates and scopes
+
+A library has a name with three parts: `groupId:artifactId:version`. The tool downloads it, together with the libraries that it needs itself. These are the **transitive** dependencies.
+
+| Maven scope | Gradle | Compile | Tests | Running |
+|---|---|---|---|---|
+| `compile` | `implementation`, `api` | yes | yes | yes |
+| `provided` | `compileOnly` | yes | Maven only | no |
+| `runtime` | `runtimeOnly` | no | yes | yes |
+| `test` | `testImplementation` | no | yes | no |
+
+### 2. Two versions meet
+
+Your shop needs `mail`, which needs `json 1.0`, and `invoice`, which needs `json 2.0`:
+
+```text
+dev.shop:shop:jar:1.0
++- dev.shop:mail:jar:1.0:compile
+|  \- dev.shop:json:jar:1.0:compile
+\- dev.shop:invoice:jar:1.0:compile
+   \- (dev.shop:json:jar:2.0:compile - omitted for conflict with 1.0)
+```
+
+Both are at the same depth, so Maven takes the one that's declared **first**. `invoice` calls a method that exists only in 2.0. Compiling works, and the program fails with `NoSuchMethodError`.
+
+- **See it:** `mvn dependency:tree -Dverbose`, `gradle dependencyInsight --dependency json`
+- **Solve it:** put the version into `<dependencyManagement>`, or into `constraints` in Gradle
+- **Avoid it:** import a **BOM**, a list of versions that fit together
+
+### 3. The lifecycle of a test class
+
+```text
+@BeforeAll                      once, static
+  new object, @BeforeEach, @Test, @AfterEach
+  new object, @BeforeEach, @Test, @AfterEach
+@AfterAll                       once, static
+```
+
+A new object for each test keeps fields from leaking. `static` fields, files and databases leak nevertheless.
+
+A test ends in one of four ways: **passed**, **failed**, **skipped** (`@Disabled`) or **aborted** (`assumeTrue` wasn't fulfilled).
+
+### 4. A good test
+
+1. **Given:** build the situation.
+2. **When:** one call.
+3. **Then:** check the result.
+
+It's fast, needs no other test, gives the same result each time, and its name says what's broken.
+
+Write many small tests, fewer with a real database, and only a few through the whole application. That's the **test pyramid**.
+
+### 5. What Mockito does
+
+`mock(Prices.class)` creates an object that remembers every call.
+
+- `when(prices.of("pen")).thenReturn(120)` sets an answer. That's **stubbing**.
+- `verify(mailer).send("a@example.com")` checks that a call took place.
+- `spy(list)` is a copy of a real object whose methods really run. Set answers with `doReturn(x).when(spy).get(0)`.
+
+Use a mock at the **borders**: mail, payment, a clock. For values and simple classes, use the real thing.
+
+### 6. Why measuring is hard
+
+The JVM optimizes while the program is running. Measured with plain Java on one laptop:
+
+| Trap | Without care | With care |
+|---|---|---|
+| result not used, 10 million calls | 0.17 ms | 17 ms |
+| cold, the first call or call 50,000 | 112,000 ns | 780 ns |
+| the same class, alone or after two others | 0.3 ns | 2 ns |
+
+In the first row, the compiler has removed the work. **JMH** starts new JVMs, warms up, uses up the results and repeats.
+
+## Code
+
+A service with its neighbours behind interfaces:
+
+```java
+interface Prices { int of(String item); }
+interface Mailer { void send(String to, String text); }
+
+final class Checkout {
+    private final Prices prices;
+    private final Mailer mailer;
+
+    Checkout(Prices prices, Mailer mailer) { this.prices = prices; this.mailer = mailer; }
+
+    int buy(String customer, List<String> items) {
+        if (items.isEmpty()) throw new IllegalArgumentException("nothing to buy");
+        int total = items.stream().mapToInt(prices::of).sum();
+        mailer.send(customer, "Total " + total);
+        return total;
+    }
+}
+```
+
+The tests for it:
+
+```java
+@ExtendWith(MockitoExtension.class)
+class CheckoutTest {
+    @Mock Prices prices;
+    @Mock Mailer mailer;
+    @InjectMocks Checkout checkout;
+
+    @Test
+    void addsThePricesAndSendsOneMail() {
+        when(prices.of("pen")).thenReturn(120);
+        when(prices.of("ink")).thenReturn(300);
+
+        int total = checkout.buy("a@example.com", List.of("pen", "ink"));
+
+        assertEquals(420, total);
+        verify(mailer).send("a@example.com", "Total 420");
+    }
+
+    @Test
+    void refusesAnEmptyOrder() {
+        assertThrows(IllegalArgumentException.class, () -> checkout.buy("a@example.com", List.of()));
+        verifyNoInteractions(mailer);
+    }
+}
+```
+
+One test for many values:
+
+```java
+class ShippingTest {
+    static int shipping(int total) { return total >= 5000 ? 0 : 499; }
+
+    @ParameterizedTest
+    @CsvSource({"0, 499", "4999, 499", "5000, 0", "5001, 0"})
+    void freeFromFiftyOn(int total, int expected) {
+        assertEquals(expected, shipping(total));
+    }
+}
+```
+
+Test both sides of the border. That's where the mistakes are.
+
+## Gotchas
+
+- **The class is called `PriceCheck`:** Maven looks for `*Test`, `Test*`, `*Tests` and `*TestCase`. Others don't run, without a warning.
+- **`-DskipTests`** still compiles the tests, `-Dmaven.test.skip=true` doesn't.
+- **`assertEquals(actual, expected)`** in the wrong order gives a misleading message.
+- **`assertThrows(Exception.class, …)`** is also happy with a `NullPointerException` from a bug.
+- **`any()` next to a plain value:** with matchers, *all* arguments must be matchers.
+- **`when(spy.get(0))`** calls the real method. Use `doReturn`.
+- **`Thread.sleep` in a test** is too short at some point, and too long always.
+- **The JAR of a test library with scope `compile`** ends up in production.
+- **100 % coverage** says which lines ran, not whether anybody checked the result.
+
+## What changed
+
+- **JUnit 5 (2017):** new packages `org.junit.jupiter.api`, extensions instead of runners.
+- **JUnit 6 (September 2025):** needs Java 17. Writing tests stays nearly the same, old and deprecated parts are gone.
+- **Mockito 5:** can replace `final` classes by default.
+- **Java 21:** warns if a library loads an agent at run time (JEP 451). For Mockito, pass `-javaagent` in the test configuration.
+- **Maven 3.10:** the same source gives the same JAR by default.
