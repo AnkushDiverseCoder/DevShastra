@@ -1,0 +1,184 @@
+## TL;DR
+
+- A **thread** is a path through the program with its own stack. All threads share the **heap**.
+- `start()` creates a new path. `run()` is just a method call.
+- If two threads change the same data without a lock, updates get lost. That's a **race condition**.
+- **`synchronized`** lets only one thread at a time into all blocks with the **same lock object**.
+- **`wait()`** releases the lock and sleeps until a `notify`. Always call it in a `while` loop.
+- **`interrupt()`** is a request to stop. The thread itself decides when it ends.
+- **Deadlock:** each waits for the other. Take several locks always in the same order.
+- The best lock is the one you don't need: local variables, immutable objects, data that belongs to one thread.
+
+## The idea
+
+```mermaid
+flowchart TB
+  N["NEW<br/>created"] -->|start| R["RUNNABLE<br/>runs or could run"]
+  R -->|lock is taken| B["BLOCKED<br/>waits for a lock"]
+  R -->|wait, join, sleep| W["WAITING,<br/>TIMED_WAITING"]
+  B -->|gets the lock| R
+  W -->|signal or time| R
+  R -->|run ends| T["TERMINATED"]
+```
+
+| State | Typical reason |
+|---|---|
+| `NEW` | `start()` not called yet |
+| `RUNNABLE` | is computing, waits for a processor, or for the network |
+| `BLOCKED` | wants into a `synchronized` block that's taken |
+| `WAITING` | `wait()`, `join()` without a time limit |
+| `TIMED_WAITING` | `sleep(ms)`, `wait(ms)`, `join(ms)` |
+| `TERMINATED` | `run` has ended, normally or with an exception |
+
+`getState()` is good for looking and debugging. Never control a program with it, as the answer can be old already.
+
+## Under the hood
+
+### 1. What a thread is
+
+A platform thread is a thread of the operating system. It has its own stack with its local variables. Objects, static fields and arrays are on the heap, and everybody sees them.
+
+The operating system decides which thread runs when. It can stop one **between any two steps**, also in the middle of `count++`. So the order between two threads is unknown, unless you create one.
+
+Starting a thread took about 30 µs on a laptop. That's a lot for a tiny task. Real programs therefore reuse threads in a pool (topic 24), or take virtual threads (topic 25).
+
+### 2. Race conditions
+
+`count++` consists of three steps: read, add, write.
+
+```text
+thread A: reads 5
+thread B: reads 5
+thread A: writes 6
+thread B: writes 6        one addition is lost
+```
+
+Four threads with 100,000 additions each didn't give 400,000 here, but 394,850, then 397,038, then 397,126.
+
+There are two patterns to look for:
+
+- **read, change, write:** `count++`, `list.add(x)`, `total += x`
+- **check, then act:** `if (!map.containsKey(k)) map.put(k, v)`
+
+### 3. synchronized
+
+Every object can serve as a lock.
+
+| Code | Lock |
+|---|---|
+| `synchronized void m()` | `this` |
+| `static synchronized void m()` | the `Class` object |
+| `synchronized (lock) { … }` | the object `lock` |
+
+- Only threads that want the **same** object exclude each other.
+- The lock is released at the end of the block, also with `return` or an exception.
+- A thread may take a lock again that it already has. The lock is **reentrant**.
+- Leaving a block also makes the changes visible for the next thread that takes the same lock. More about it in the topic on the memory model.
+
+So protect **all** accesses to the same data with the same lock, the reading ones too.
+
+### 4. wait and notify
+
+`wait()` does three things in one step: release the lock, sleep, and get the lock back before it returns.
+
+- You must hold the lock. Otherwise: `IllegalMonitorStateException: current thread is not owner`.
+- Always `while (!condition) wait();`. When the thread wakes up, the condition may be false again. A thread may also wake up without any signal.
+- `notify()` wakes one waiting thread, `notifyAll()` wakes all of them. If threads wait for **different** things, only `notifyAll` is safe.
+- A `notify` that nobody is waiting for is lost. So the condition has to be in a field.
+
+### 5. Interrupting
+
+`t.interrupt()` sets a flag. If the thread is in `sleep`, `wait` or `join`, it wakes up with an `InterruptedException`, and the flag is **cleared**.
+
+- Pass the exception on, or set the flag again with `Thread.currentThread().interrupt()`.
+- A loop that only computes has to ask itself: `isInterrupted()`.
+- `Thread.stop()` only throws an `UnsupportedOperationException` nowadays.
+
+### 6. When nothing moves
+
+| | What happens | Sign |
+|---|---|---|
+| **Deadlock** | A holds 1 and wants 2, B holds 2 and wants 1 | `BLOCKED`, no CPU |
+| **Livelock** | all react to each other, and nobody gets on | a lot of activity, no result |
+| **Starvation** | one never gets its turn | one thread waits, the others work |
+
+A **thread dump** shows what each thread is doing and which lock it's waiting for:
+
+```bash
+jcmd <pid> Thread.print
+```
+
+It even writes `Found one Java-level deadlock`, if the cycle consists of locks.
+
+## Code
+
+A buffer with a limited size. Producers wait if it's full, consumers wait if it's empty:
+
+```java
+final class Buffer<T> {
+    private final Deque<T> items = new ArrayDeque<>();
+    private final int max;
+
+    Buffer(int max) { this.max = max; }
+
+    synchronized void put(T item) throws InterruptedException {
+        while (items.size() == max) wait();
+        items.addLast(item);
+        notifyAll();
+    }
+    synchronized T take() throws InterruptedException {
+        while (items.isEmpty()) wait();
+        T item = items.removeFirst();
+        notifyAll();
+        return item;
+    }
+}
+```
+
+In real code, you take an `ArrayBlockingQueue`. In interviews, you write this one.
+
+Two locks always in the same order, so no deadlock is possible:
+
+```java
+final class Account {
+    final int id;
+    private long cents;
+
+    Account(int id, long cents) { this.id = id; this.cents = cents; }
+    synchronized long cents() { return cents; }
+
+    static boolean transfer(Account from, Account to, long amount) {
+        if (from == to) return true;
+        Account first = from.id < to.id ? from : to;
+        Account second = first == from ? to : from;
+        synchronized (first) {
+            synchronized (second) {
+                if (from.cents < amount) return false;
+                from.cents -= amount;
+                to.cents += amount;
+                return true;
+            }
+        }
+    }
+}
+```
+
+## Gotchas
+
+- **`run()` instead of `start()`:** no new thread, and no error message.
+- **A lock on a `String` or an `Integer`:** strangers may use the same object, or `count++` replaces it.
+- **A static field with an instance lock:** each object has its own lock, so nothing is protected.
+- **`sleep` in a `synchronized` block** keeps the lock.
+- **A synchronized list** protects single calls, not *check, then add* and not a loop.
+- **Unknown code under a lock:** a listener can take other locks. That's how deadlocks arise.
+- **Daemon threads** are cut off at the end of the program, without `finally`.
+- **`ThreadLocal`** values in a pool stay for the next task. Call `remove()` in `finally`.
+- **Priorities** are only a hint. Never rely on them.
+
+## What changed
+
+- **Java 5:** `java.util.concurrent` with pools, locks and queues.
+- **Java 15:** biased locking is switched off by default (JEP 374).
+- **Java 19:** `Thread.sleep(Duration)`, `threadId()`.
+- **Java 21:** virtual threads are final (JEP 444). `stop`, `suspend` and `resume` only throw an exception.
+- **Java 24:** a virtual thread can wait in `synchronized` without occupying its carrier thread (JEP 491).
