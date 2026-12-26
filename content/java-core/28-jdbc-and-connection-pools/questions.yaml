@@ -1,0 +1,3115 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Every output, message and SQLState below was run on JDK 21.0.13 with
+# PostgreSQL 17, pgJDBC 42.7.14 and HikariCP 7.1.0.
+# In the programs, Db.open() opens a new connection to an empty test database,
+# and Db.config() is a HikariConfig with the address and the user of it.
+# Times were measured on one computer, without a network in between.
+
+- id: who-does-what
+  level: medium
+  type: concept
+  question: Name the task of each of these types. Which of them come from the JDK, and who writes the classes behind them?
+  code: |
+    DriverManager   DataSource   Connection
+    PreparedStatement   ResultSet   SQLException
+  codeLang: text
+  short: >-
+    All of them are in the JDK, most as interfaces. The driver of the database implements them. DriverManager and DataSource create connections, a Connection is a session with its transaction, a PreparedStatement is SQL with parameters, a ResultSet goes through the rows. DataSource is the preferred way, since a pool can stand behind it.
+  answer: |
+    | Type | Task |
+    |---|---|
+    | `DriverManager` | finds the driver for a URL and opens a **new** connection |
+    | `DataSource` | gives a connection, from wherever |
+    | `Connection` | a session with the database, carries the transaction |
+    | `PreparedStatement` | SQL with places for values |
+    | `ResultSet` | goes through the rows |
+    | `SQLException` | the error, with a code of five characters |
+
+    Your code knows only the interfaces from `java.sql`. The JAR of the driver has classes such as `PgConnection`. So the same code can talk to PostgreSQL or Oracle. The **SQL** itself often differs, though.
+
+    Why `DataSource` and not `DriverManager`?
+
+    - Address, user and password are in one place and not in every method.
+    - A pool is a `DataSource`. You can put one in without changing the code that uses it.
+    - In a test, you can pass a different one.
+
+    ```java
+    final class ProductStore {
+        private final DataSource ds;
+        ProductStore(DataSource ds) { this.ds = ds; }
+    }
+    ```
+
+    How is the driver found? Since JDBC 4.0, its JAR contains a file for the `ServiceLoader`. `Class.forName("org.postgresql.Driver")` is no longer necessary.
+
+    If you see `No suitable driver found for jdbc:…`, either the JAR is missing or the URL has a typing error.
+  followUps:
+    - What does JPA do on top of this?
+    - Why shouldn't you store a Connection in a field?
+  mistakes:
+    - Saying that JDBC is a library for PostgreSQL.
+    - Calling Class.forName out of habit.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.sql/javax/sql/DataSource.html
+  tags: [jdbc, datasource, driver, basics]
+
+- id: name-from-the-login-form
+  level: medium
+  type: debug
+  question: What happens if somebody types the second line into the name field? How do you repair it, and why isn't checking the text enough?
+  code: |
+    String sql = "SELECT id FROM users WHERE name = '" + name + "'";
+    // name:  ' OR '1'='1
+    ResultSet rs = con.createStatement().executeQuery(sql);
+  codeLang: java
+  short: >-
+    The text becomes a part of the command, and the condition is true for every row. That is SQL injection. With a PreparedStatement and a question mark, the value is sent separately from the SQL and can never become a command. Checking or escaping yourself always misses a case.
+  answer: |
+    What the database receives:
+
+    ```sql
+    SELECT id FROM users WHERE name = '' OR '1'='1'
+    ```
+
+    That finds **all** users. With other inputs, somebody can read other tables or change data.
+
+    ```java
+    static List<Integer> idsOf(Connection con, String name) throws SQLException {
+        try (PreparedStatement ps = con.prepareStatement("SELECT id FROM users WHERE name = ?")) {
+            ps.setString(1, name);
+            try (ResultSet rs = ps.executeQuery()) {
+                List<Integer> ids = new ArrayList<>();
+                while (rs.next()) ids.add(rs.getInt(1));
+                return ids;
+            }
+        }
+    }
+    ```
+
+    The same input now finds nothing, because no user has this strange name. The SQL is fixed before the value arrives.
+
+    Why not remove the `'` characters yourself?
+
+    - `O'Hara` is a real name.
+    - Numbers need no quotes: `"… WHERE id = " + id` is open as well.
+    - There are more ways than you can think of. One forgotten place is enough.
+
+    What else belongs to it:
+
+    - A `PreparedStatement` protects only the values with `?`. If you join text into its SQL, it's as open as before.
+    - Names of tables and columns can't be parameters. Take them from a fixed list.
+    - The database user of the application should have few rights. Then a mistake does less damage.
+
+    JPA and Spring Data are safe in the same way, as long as you use parameters there too.
+  followUps:
+    - Does a stored procedure protect against it?
+    - What does the log show if somebody tries this?
+  mistakes:
+    - Replacing characters instead of using parameters.
+    - Thinking that only text fields are dangerous.
+  docs: https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html
+  tags: [sql-injection, security, preparedstatement]
+
+- id: before-the-first-row
+  level: medium
+  type: output
+  question: Db.open() opens a connection to PostgreSQL. Where does a ResultSet stand at the beginning, and how are columns counted? What does this print?
+  code: |
+    import java.sql.*;
+
+    public class FirstRow {
+        public static void main(String[] args) throws SQLException {
+            try (Connection con = Db.open(); Statement st = con.createStatement()) {
+                ResultSet rs = st.executeQuery(
+                    "SELECT * FROM (VALUES (1, 'pen'), (2, 'ink')) AS t(id, name)");
+                try { rs.getInt(1); } catch (SQLException e) { System.out.println(e.getMessage()); }
+
+                rs.next();
+                System.out.println(rs.getInt("id") + " " + rs.getString(2));
+                try { rs.getInt(0); } catch (SQLException e) { System.out.println(e.getMessage()); }
+                System.out.println(rs.next() + " " + rs.next());
+
+                rs = st.executeQuery("SELECT 1");
+                ResultSet second = st.executeQuery("SELECT 2");
+                try { rs.next(); } catch (SQLException e) { System.out.println(e.getMessage()); }
+                second.next();
+                System.out.println(second.getInt(1));
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    First an error, since the ResultSet stands before the first row. Then 1 pen, an error for column 0, then true false. A new query on the same Statement closes its old ResultSet, so rs.next() fails, and the second one gives 2.
+  answer: |
+    ```text
+    ResultSet not positioned properly, perhaps you need to call next.
+    1 pen
+    The column index is out of range: 0, number of columns: 2.
+    true false
+    This ResultSet is closed.
+    2
+    ```
+
+    Three rules:
+
+    1. **First `next()`.** It moves to the next row and returns whether there is one. So the usual loop is `while (rs.next())`, and for at most one row `if (rs.next())`.
+    2. **Columns and parameters start at 1.** That's different from everywhere else in Java.
+    3. **One `Statement` has one open `ResultSet`.** For a query inside a loop over another one, you need a second statement. Better is a join.
+
+    `getInt("id")` or `getInt(1)`? The name is easier to read and survives a change of the order. The number is a bit faster and is common for a single column. With `SELECT *`, never use numbers: a new column in the table moves them.
+
+    The texts are those of pgJDBC. Another driver says the same in different words. So don't compare the message in your program.
+
+    With a normal result, you can only go forwards. `rs.last()` or `rs.previous()` fail, unless you create the statement as *scrollable*.
+  followUps:
+    - How do you find out how many rows there are?
+    - What does rs.close() do to the statement?
+  mistakes:
+    - Forgetting next() for a query with exactly one row, such as COUNT(*).
+    - Starting to count at 0.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.sql/java/sql/ResultSet.html#next()
+  tags: [resultset, basics, exceptions]
+
+- id: zero-or-nothing
+  level: medium
+  type: output
+  question: The age of one person is unknown, and another one is 0 years old. How do you tell them apart? What does this print?
+  code: |
+    import java.sql.*;
+
+    public class Ages {
+        public static void main(String[] args) throws SQLException {
+            try (Connection con = Db.open(); Statement st = con.createStatement()) {
+                st.execute("CREATE TEMP TABLE person(name TEXT, age INT)");
+                st.execute("INSERT INTO person VALUES ('Asha', 30), ('Ben', NULL), ('Cem', 0)");
+
+                try (ResultSet rs = st.executeQuery("SELECT name, age FROM person ORDER BY name")) {
+                    while (rs.next()) {
+                        int age = rs.getInt("age");
+                        boolean unknown = rs.wasNull();
+                        Integer boxed = rs.getObject("age", Integer.class);
+                        System.out.println(age + " " + unknown + " " + boxed);
+                    }
+                }
+                try (ResultSet rs = st.executeQuery("SELECT count(*), count(age), avg(age) FROM person")) {
+                    rs.next();
+                    System.out.println(rs.getInt(1) + " " + rs.getInt(2) + " " + rs.getInt(3));
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    30 false 30, then 0 true null, then 0 false 0, then 3 2 15. An int can't be null, so getInt returns 0. wasNull tells whether the value read last was NULL. getObject with Integer.class returns a real null. In SQL, count(age) and avg(age) leave NULL out.
+  answer: |
+    ```text
+    30 false 30
+    0 true null
+    0 false 0
+    3 2 15
+    ```
+
+    | Method | For `NULL` |
+    |---|---|
+    | `getInt`, `getLong`, `getDouble` | `0` |
+    | `getBoolean` | `false` |
+    | `getString`, `getBigDecimal`, `getObject` | `null` |
+
+    `wasNull()` always refers to the column that was read **last**. If you read another one in between, the answer belongs to that one.
+
+    With `getObject(…, Integer.class)`, you don't have to think of it. But the `null` can fail later when it's unboxed: `int a = rs.getObject("age", Integer.class)`.
+
+    The average is 15 and not 10, as the database divides by two ages and not by three people. That's right, but surprises many.
+
+    When writing, it's the other way round:
+
+    ```java
+    static void setAge(PreparedStatement ps, int index, Integer age) throws SQLException {
+        if (age == null) ps.setNull(index, Types.INTEGER); else ps.setInt(index, age);
+    }
+    ```
+
+    `ps.setInt(1, age)` with an `Integer` that's `null` throws a `NullPointerException`. `ps.setObject(1, age, Types.INTEGER)` handles both.
+
+    The best solution is often in the table: if an age must be known, make the column `NOT NULL`.
+  followUps:
+    - What does SUM return if there is no row at all?
+    - How do you store this in a record?
+  mistakes:
+    - Saving the 0 back and turning unknown into zero years.
+    - Calling wasNull before reading the column.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.sql/java/sql/ResultSet.html#wasNull()
+  tags: [resultset, "null", types]
+
+- id: who-closes-it
+  level: medium
+  type: debug
+  question: After some hours, the application gets no more connections. What is wrong with this method, and in which order do you close things?
+  code: |
+    String nameOf(int id) throws SQLException {
+        Connection con = ds.getConnection();
+        PreparedStatement ps = con.prepareStatement("SELECT name FROM users WHERE id = ?");
+        ps.setInt(1, id);
+        ResultSet rs = ps.executeQuery();
+        if (!rs.next()) throw new NoSuchElementException("user " + id);
+        String name = rs.getString(1);
+        con.close();
+        return name;
+    }
+  codeLang: java
+  short: >-
+    If there is no such user or a query fails, close is never reached, and the connection is lost for the pool. try-with-resources closes in every case, in the reverse order of opening, first the ResultSet, then the statement, then the connection. A return inside is fine too.
+  answer: |
+    ```java
+    static String nameOf(DataSource ds, int id) throws SQLException {
+        try (Connection con = ds.getConnection();
+             PreparedStatement ps = con.prepareStatement("SELECT name FROM users WHERE id = ?")) {
+            ps.setInt(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) throw new NoSuchElementException("user " + id);
+                return rs.getString(1);
+            }
+        }
+    }
+    ```
+
+    Why two `try` blocks? The parameter has to be set between preparing and executing. That's a statement and can't stand in the brackets.
+
+    What happens if you forget something?
+
+    | Not closed | Consequence |
+    |---|---|
+    | `ResultSet` | is closed together with its statement |
+    | `Statement` | stays in memory as long as the connection. HikariCP closes it when the connection comes back |
+    | `Connection` | is missing from the pool **forever** |
+
+    So the connection is the important one. With ten connections in the pool, ten unknown users are enough, and then nobody gets in any more.
+
+    A `finally` block would also work, but it's long. You'd have to check three variables for `null` and close three times, each time with its own error handling.
+
+    An open connection isn't collected reliably by the garbage collector. The pool still knows it, so it never becomes garbage.
+
+    In Spring, `JdbcClient` does the closing for you.
+  followUps:
+    - How do you find such a place in a large program?
+    - What happens if close itself throws an exception?
+  mistakes:
+    - Making the pool larger instead of closing.
+    - Closing only in the normal case.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.sql/java/sql/Connection.html#close()
+  tags: [resources, try-with-resources, connection-leak, debugging]
+
+- id: which-execute
+  level: medium
+  type: concept
+  question: There are three methods for sending SQL. Which one do you take for each of the five commands, and what do you get back?
+  code: |
+    1. SELECT count(*) FROM product
+    2. UPDATE product SET price = price * 1.1
+    3. CREATE TABLE product (id INT)
+    4. INSERT INTO product VALUES (1) RETURNING id
+    5. a text that the user of an SQL tool has typed in
+  codeLang: sql
+  short: >-
+    1 and 4 return rows, so executeQuery. 2 and 3 take executeUpdate, which returns the number of changed rows, and 0 for CREATE TABLE. For 5, you don't know what comes, so execute. It returns true if there is a ResultSet. With the wrong method, pgJDBC throws an exception.
+  answer: |
+    | Method | For | Returns |
+    |---|---|---|
+    | `executeQuery` | whatever gives rows | `ResultSet`, never `null` |
+    | `executeUpdate` | `INSERT`, `UPDATE`, `DELETE`, `CREATE` | number of changed rows |
+    | `executeLargeUpdate` | the same for huge tables | `long` |
+    | `execute` | unknown | `boolean`: is there a `ResultSet`? |
+    | `executeBatch` | many inserts at once | array with the numbers |
+
+    `RETURNING` in 4 turns the `INSERT` into a command that gives rows.
+
+    If you mix them up, pgJDBC says:
+
+    ```text
+    executeQuery("UPDATE …")   No results were returned by the query.
+    executeUpdate("SELECT 1")  A result was returned when none was expected.
+    ```
+
+    Careful: the `UPDATE` in the first line has been **executed** nevertheless. The error comes only when the driver misses the result.
+
+    The number from `executeUpdate` is too often ignored:
+
+    ```java
+    static void rename(Connection con, int id, String name) throws SQLException {
+        try (PreparedStatement ps = con.prepareStatement("UPDATE users SET name = ? WHERE id = ?")) {
+            ps.setString(1, name);
+            ps.setInt(2, id);
+            if (ps.executeUpdate() == 0) throw new NoSuchElementException("user " + id);
+        }
+    }
+    ```
+
+    An `UPDATE` that finds no row isn't an error for the database. Only you know whether it's one.
+
+    Don't confuse the methods of `Statement` and `PreparedStatement`: with a prepared one, the SQL is there already, so call `ps.executeQuery()` **without** a text.
+  followUps:
+    - What does executeUpdate count if the new value equals the old one?
+    - How do you read several results of one command?
+  mistakes:
+    - Taking execute for everything.
+    - Not looking at the number of changed rows.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.sql/java/sql/Statement.html#executeUpdate(java.lang.String)
+  tags: [statement, basics, sql]
+
+- id: id-of-the-new-row
+  level: medium
+  type: code
+  question: Store a customer and return the id that the database has given to the new row. Why is SELECT max(id) wrong?
+  code: |
+    // CREATE TABLE customer (
+    //   id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name TEXT NOT NULL)
+    // int id = insert(con, "Asha");
+  codeLang: java
+  short: >-
+    Pass the name of the column to prepareStatement and read getGeneratedKeys after executeUpdate. In PostgreSQL, INSERT … RETURNING id with executeQuery does the same. max(id) can already belong to a row that somebody else has inserted in the meantime, and it doesn't see rows that aren't committed yet.
+  answer: |
+    ```java
+    static int insert(Connection con, String name) throws SQLException {
+        String sql = "INSERT INTO customer(name) VALUES (?)";
+        try (PreparedStatement ps = con.prepareStatement(sql, new String[] {"id"})) {
+            ps.setString(1, name);
+            ps.executeUpdate();
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                keys.next();
+                return keys.getInt(1);
+            }
+        }
+    }
+    ```
+
+    The shorter way for PostgreSQL:
+
+    ```java
+    static int insertReturning(Connection con, String name) throws SQLException {
+        try (PreparedStatement ps = con.prepareStatement("INSERT INTO customer(name) VALUES (?) RETURNING id")) {
+            ps.setString(1, name);
+            try (ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                return rs.getInt(1);
+            }
+        }
+    }
+    ```
+
+    | Variant | Remark |
+    |---|---|
+    | `new String[] {"id"}` | says clearly which column you want |
+    | `Statement.RETURN_GENERATED_KEYS` | with pgJDBC, **all** columns of the row come back |
+    | nothing specified | `getGeneratedKeys()` is empty |
+    | `RETURNING` | several columns too, but not in every database |
+
+    **Why not `max(id)`?** Between your `INSERT` and your `SELECT`, somebody else can insert a row. Then you get their id, and your order belongs to the wrong customer. It works in every test with one user.
+
+    If you need the id **before** storing, create it yourself: `UUID.randomUUID()`. Then you don't need a trip to the database for it.
+  followUps:
+    - What do you get for a batch with several rows?
+    - What comes back with ON CONFLICT DO NOTHING?
+  mistakes:
+    - Reading the highest id with a second query.
+    - Forgetting keys.next().
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.sql/java/sql/Statement.html#getGeneratedKeys()
+  tags: [generated-keys, insert, coding]
+
+- id: rows-to-records
+  level: medium
+  type: code
+  question: Read all open orders as a list of records. The delivery date can be missing. Separate the query from the translation of one row.
+  code: |
+    record Order(int id, String customer, BigDecimal total, LocalDate delivery) { }
+
+    // SELECT id, customer, total, delivery FROM orders WHERE done = false
+  codeLang: java
+  short: >-
+    One method turns the current row into an Order and doesn't call next itself. The loop is in the method with the query. Use getBigDecimal for money and getObject with LocalDate.class for dates, which returns null for a missing date. Return a finished list and never the ResultSet.
+  answer: |
+    ```java
+    record Order(int id, String customer, BigDecimal total, LocalDate delivery) {
+        static Order from(ResultSet rs) throws SQLException {
+            return new Order(rs.getInt("id"), rs.getString("customer"),
+                rs.getBigDecimal("total"), rs.getObject("delivery", LocalDate.class));
+        }
+    }
+
+    static List<Order> openOrders(Connection con) throws SQLException {
+        String sql = "SELECT id, customer, total, delivery FROM orders WHERE done = false ORDER BY id";
+        try (PreparedStatement ps = con.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
+            List<Order> result = new ArrayList<>();
+            while (rs.next()) result.add(Order.from(rs));
+            return result;
+        }
+    }
+    ```
+
+    Why this division?
+
+    - `from` can be used by every query that reads orders: one, all, those of a customer.
+    - `from` never calls `next()`. Otherwise, every second row would be missing.
+    - The method returns finished objects. A `ResultSet` is useless after the connection has been closed.
+
+    Details that people look at:
+
+    - **Name the columns** instead of `SELECT *`. A new column with a large text would otherwise be loaded every time.
+    - **`ORDER BY`**, if the order matters. Without it, the database may return the rows as it likes.
+    - **`BigDecimal`** for money, never `double`.
+
+    `Optional<LocalDate>` as a component would be unusual. `null` in the record and a method `Optional<LocalDate> deliveryDate()` are the common compromise.
+
+    In Spring, a method such as `Order::from` fits directly as a `RowMapper`, apart from the number of the row as a second parameter.
+  followUps:
+    - How would you load the items of each order as well?
+    - What do you do if there are a million orders?
+  mistakes:
+    - Returning the ResultSet to the caller.
+    - Calling next both in the loop and in the mapping.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.sql/java/sql/ResultSet.html#getObject(int,java.lang.Class)
+  tags: [resultset, records, mapping, coding]
+
+- id: both-or-none
+  level: medium
+  type: code
+  question: Move money from one account to another. Either both changes are stored or none. What goes wrong without a transaction?
+  code: |
+    // account(id INT PRIMARY KEY, cents BIGINT CHECK (cents >= 0))
+    // transfer(con, 1, 2, 500);
+  codeLang: java
+  short: >-
+    Switch auto-commit off, make both changes on the same connection and commit at the end. In every error case, roll back. Without a transaction, a crash between the two updates would make the money disappear. Also check that each update really changed one row.
+  answer: |
+    ```java
+    static void transfer(Connection con, int from, int to, long cents) throws SQLException {
+        if (cents <= 0) throw new IllegalArgumentException("cents: " + cents);
+        con.setAutoCommit(false);
+        try {
+            add(con, from, -cents);
+            add(con, to, cents);
+            con.commit();
+        } catch (SQLException | RuntimeException e) {
+            con.rollback();
+            throw e;
+        } finally {
+            con.setAutoCommit(true);
+        }
+    }
+
+    static void add(Connection con, int account, long cents) throws SQLException {
+        try (PreparedStatement ps = con.prepareStatement("UPDATE account SET cents = cents + ? WHERE id = ?")) {
+            ps.setLong(1, cents);
+            ps.setInt(2, account);
+            if (ps.executeUpdate() != 1) throw new SQLException("no account " + account);
+        }
+    }
+    ```
+
+    What each part is good for:
+
+    - **`cents = cents + ?`**: the database calculates. If you read the amount first and write it back, two transfers at the same time overwrite each other.
+    - **`!= 1`**: an account that doesn't exist changes 0 rows and isn't an error for the database. The money would be gone.
+    - **`CHECK (cents >= 0)`**: the last safety net. The error has the SQLState `23514`, and everything is rolled back.
+    - **`RuntimeException`** as well: a bug in your code must not leave half a transfer behind.
+
+    Two transfers in opposite directions can block each other: one has locked account 1 and wants 2, the other the reverse. PostgreSQL notices the deadlock and ends one of them with `40P01`. Changing the account with the smaller id first avoids it.
+
+    For money, a table with bookings (*debit*, *credit*) is better than a single number. Then you can see later how an amount came about.
+  followUps:
+    - What is stored if the program crashes directly before commit?
+    - How do you prevent the same transfer from being executed twice?
+  mistakes:
+    - Using a separate connection for each step.
+    - Catching the exception and still calling commit.
+  docs: https://docs.oracle.com/javase/tutorial/jdbc/basics/transactions.html
+  tags: [transactions, commit, rollback, coding]
+
+- id: when-others-see-it
+  level: medium
+  type: output
+  question: Two connections look at the same table. When does the second one see the changes of the first? What does this print?
+  code: |
+    import java.sql.*;
+
+    public class WhoSees {
+        static int count(Connection con) throws SQLException {
+            try (Statement st = con.createStatement(); ResultSet rs = st.executeQuery("SELECT count(*) FROM note")) {
+                rs.next();
+                return rs.getInt(1);
+            }
+        }
+        static void run(Connection con, String sql) throws SQLException {
+            try (Statement st = con.createStatement()) { st.execute(sql); }
+        }
+
+        public static void main(String[] args) throws SQLException {
+            try (Connection a = Db.open(); Connection b = Db.open()) {
+                run(a, "CREATE TABLE note(text TEXT)");
+                try {
+                    run(a, "INSERT INTO note VALUES ('one')");
+                    System.out.println(a.getAutoCommit() + " " + count(b));
+
+                    a.setAutoCommit(false);
+                    run(a, "INSERT INTO note VALUES ('two')");
+                    System.out.println(count(a) + " " + count(b));
+                    a.rollback();
+                    System.out.println(count(a) + " " + count(b));
+
+                    run(a, "INSERT INTO note VALUES ('three')");
+                    a.setAutoCommit(true);
+                    System.out.println(count(a) + " " + count(b));
+                } finally {
+                    run(a, "DROP TABLE note");
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    true 1, then 2 1, then 1 1, then 2 2. A new connection is in auto-commit mode, so each statement is stored at once. In a transaction, only your own connection sees the change, until commit. Switching auto-commit on again commits the open transaction, and many don't expect that.
+  answer: |
+    ```text
+    true 1
+    2 1
+    1 1
+    2 2
+    ```
+
+    | Step | `a` sees | `b` sees |
+    |---|---|---|
+    | insert with auto-commit | 1 | 1 |
+    | insert in a transaction | 2 | 1 |
+    | rollback | 1 | 1 |
+    | insert, then `setAutoCommit(true)` | 2 | 2 |
+
+    The last line is written in the Javadoc of `setAutoCommit`: if the mode is changed during a transaction, the transaction is **committed**. So a method that switches auto-commit on *to clean up* can store half a change. Always `commit` or `rollback` first.
+
+    With auto-commit on, `commit()` and `rollback()` fail in pgJDBC: *Cannot commit when autoCommit is enabled.*
+
+    There's no `begin()` in JDBC. The transaction starts by itself with the first statement after `setAutoCommit(false)` or after the last `commit`.
+
+    What if the connection is closed without `commit`? The Javadoc leaves that open. With pgJDBC, the database rolls back, and HikariCP rolls back too before the next one gets the connection. Don't rely on it.
+
+    When is auto-commit good? For a single statement. A single `UPDATE` is always completely stored or not at all.
+  followUps:
+    - Can b see the row two earlier with a different isolation level?
+    - What does a SELECT do in a transaction?
+  mistakes:
+    - Calling setAutoCommit(true) in finally without a rollback before it.
+    - Thinking that each connection starts with a transaction that must be committed.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.sql/java/sql/Connection.html#setAutoCommit(boolean)
+  tags: [transactions, auto-commit, isolation]
+
+- id: dates-from-the-database
+  level: medium
+  type: output
+  question: The modern date classes work with getObject. What does this print, and why does the last line fail?
+  code: |
+    import java.sql.*;
+    import java.time.*;
+
+    public class Dates {
+        public static void main(String[] args) throws SQLException {
+            String sql = """
+                SELECT DATE '2026-03-15',
+                       TIMESTAMP '2026-03-15 10:00',
+                       TIMESTAMPTZ '2026-03-15 10:00+05:30'""";
+            try (Connection con = Db.open();
+                 Statement st = con.createStatement();
+                 ResultSet rs = st.executeQuery(sql)) {
+                rs.next();
+                System.out.println(rs.getObject(1, LocalDate.class).plusDays(20));
+                System.out.println(rs.getObject(2, LocalDateTime.class));
+
+                OffsetDateTime moment = rs.getObject(3, OffsetDateTime.class);
+                System.out.println(moment);
+                System.out.println(moment.atZoneSameInstant(ZoneId.of("Asia/Kolkata")).toLocalTime());
+                try {
+                    rs.getObject(3, Instant.class);
+                } catch (SQLException e) {
+                    System.out.println(e.getMessage());
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    2026-04-04, then 2026-03-15T10:00, then 2026-03-15T04:30Z, then 10:00, then an error. timestamptz stores a moment and not the zone, so pgJDBC always returns it in UTC. Instant isn't one of the classes that JDBC 4.2 names, so take an OffsetDateTime and call toInstant.
+  answer: |
+    ```text
+    2026-04-04
+    2026-03-15T10:00
+    2026-03-15T04:30Z
+    10:00
+    conversion to class java.time.Instant from timestamptz not supported
+    ```
+
+    | Column | Class | Good for |
+    |---|---|---|
+    | `date` | `LocalDate` | birthday, due date |
+    | `timestamp` | `LocalDateTime` | a time without a place, rarely what you want |
+    | `timestamptz` | `OffsetDateTime` | something that has happened: ordered, paid, logged in |
+
+    In spite of its name, `timestamptz` doesn't remember a time zone. The database converts to UTC when storing. The `+05:30` is gone, and only the moment is left.
+
+    In your program, `Instant` is the best type for moments. So convert at the border:
+
+    ```java
+    static Instant readInstant(ResultSet rs, String column) throws SQLException {
+        OffsetDateTime t = rs.getObject(column, OffsetDateTime.class);
+        return t == null ? null : t.toInstant();
+    }
+    static void setInstant(PreparedStatement ps, int index, Instant t) throws SQLException {
+        ps.setObject(index, t == null ? null : t.atOffset(ZoneOffset.UTC), Types.TIMESTAMP_WITH_TIMEZONE);
+    }
+    ```
+
+    The old classes `java.sql.Date` and `java.sql.Timestamp` still work, but they calculate with the time zone of the computer. That's how birthdays move to the day before.
+
+    PostgreSQL stores microseconds. A `LocalDateTime` with nanoseconds is rounded, and after reading, it's no longer `equals` to the original.
+  followUps:
+    - How do you store an appointment next year in Paris?
+    - Why does a test with Instant.now() fail after reading back?
+  mistakes:
+    - Storing moments in a column of type timestamp.
+    - Expecting the offset to come back.
+  docs: https://jdbc.postgresql.org/documentation/query/#using-java-8-date-and-time-classes
+  tags: [java-time, resultset, types, timezone]
+
+- id: why-not-open-each-time
+  level: medium
+  type: concept
+  question: Why does nearly every application keep its connections in a pool? What does a pool do between getConnection and close?
+  code: |
+    DriverManager.getConnection(url, user, password);   // about 2 ms here
+    pool.getConnection();                                // a few microseconds
+  codeLang: java
+  short: >-
+    Opening is expensive, with a network connection, the login, perhaps encryption, and a new process in PostgreSQL. A pool keeps a few connections open and lends them. close gives one back. It also limits how many there are, tests whether they still live, and cleans them before the next user.
+  answer: |
+    What happens when a connection is opened:
+
+    1. connect over the network, often with TLS
+    2. log in with a password, which is slow on purpose
+    3. PostgreSQL starts its own process with its own memory
+
+    Two milliseconds is the good case, with the database on the same computer and without a password. Over a network with TLS, it's many times that. A simple query took less than 0.1 ms.
+
+    What a pool does:
+
+    | Task | Why |
+    |---|---|
+    | lend and take back | nobody waits for opening |
+    | limit the number | the database isn't flooded |
+    | let others wait | short peaks are smoothed |
+    | test and replace | firewalls and restarts cut connections |
+    | clean up | open transactions are rolled back, auto-commit is reset |
+
+    The second point is at least as important as the speed. Without a limit, a peak of 1000 requests would open 1000 connections. PostgreSQL refuses at `max_connections`, usually 100.
+
+    Rules for using it:
+
+    - **one** pool for the whole program, created at the start
+    - borrow late, give back early
+    - always with `try (…)`
+
+    You don't write a pool yourself in a project. HikariCP is the standard in Spring Boot. As an interview question, though, it's popular.
+
+    When do you need none? For a small tool that starts, makes one query and ends.
+  followUps:
+    - What does the pool do if all connections are lent?
+    - Why doesn't a larger pool make everything faster?
+  mistakes:
+    - Creating a new pool in each method.
+    - Naming only the speed and forgetting the limit.
+  docs: https://docs.oracle.com/javase/tutorial/jdbc/basics/sqldatasources.html
+  tags: [connection-pool, hikaricp, performance]
+
+- id: close-means-give-back
+  level: medium
+  type: output
+  question: The pool has room for one connection. pg_backend_pid() returns the number of the process that serves the connection in the database. What does this print?
+  code: |
+    import com.zaxxer.hikari.*;
+    import java.sql.*;
+
+    public class GiveBack {
+        static int pid(Connection con) throws SQLException {
+            try (Statement st = con.createStatement(); ResultSet rs = st.executeQuery("SELECT pg_backend_pid()")) {
+                rs.next();
+                return rs.getInt(1);
+            }
+        }
+
+        public static void main(String[] args) throws SQLException {
+            HikariConfig config = Db.config();
+            config.setMaximumPoolSize(1);
+            try (HikariDataSource pool = new HikariDataSource(config)) {
+                Connection first = pool.getConnection();
+                int pid = pid(first);
+                first.close();
+                first.close();
+                System.out.println(first.isClosed());
+
+                try (Connection second = pool.getConnection()) {
+                    System.out.println(pid(second) == pid);
+                    System.out.println(first == second);
+                    try {
+                        first.createStatement();
+                    } catch (SQLException e) {
+                        System.out.println(e.getMessage());
+                    }
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    true, true, false, Connection is closed. close doesn't end the session. It gives the real connection back, and the next one gets the same session. But each borrower gets a wrapper of their own, and yours is dead after close. So you can't accidentally use a connection that somebody else has now.
+  answer: |
+    ```text
+    true
+    true
+    false
+    Connection is closed
+    ```
+
+    The pool doesn't hand out the connection of the driver but a **proxy**, an object with the same interface:
+
+    ```text
+    your code ─▶ HikariProxyConnection ─▶ PgConnection ─▶ process 4711
+                 new for each loan         stays
+    ```
+
+    `close()` of the proxy gives the inner one back and marks the proxy as closed. That's why
+
+    - your code looks the same with and without a pool,
+    - a second `close()` does no harm. JDBC demands that,
+    - an old reference can't disturb the next borrower.
+
+    That the session stays the same has a second side. What you've set in it with SQL stays as well: `SET statement_timeout …`, temporary tables, advisory locks. The pool doesn't know about them.
+
+    If you need the real connection, for a special feature of PostgreSQL: `con.unwrap(PGConnection.class)`. Use it only as long as you hold the proxy.
+
+    When is a session really ended? After `maxLifetime` (30 minutes by default), after an error that shows a broken connection, or with `pool.close()`.
+  followUps:
+    - What does the pool do with a statement you forgot to close?
+    - Why does the pool replace connections after 30 minutes?
+  mistakes:
+    - Thinking that close costs time because the connection is ended.
+    - Keeping a connection in a field and using it again and again.
+  docs: https://github.com/brettwooldridge/HikariCP
+  tags: [connection-pool, proxy, hikaricp]
+
+- id: ten-thousand-rows-in
+  level: medium
+  type: debug
+  question: The import of 10,000 rows takes a second on the developer's computer, and minutes against the real database. What is the reason, and what are the steps to make it faster?
+  code: |
+    try (PreparedStatement ps = con.prepareStatement("INSERT INTO item VALUES (?, ?)")) {
+        for (Item i : items) {
+            ps.setInt(1, i.id());
+            ps.setString(2, i.name());
+            ps.executeUpdate();
+        }
+    }
+  codeLang: java
+  short: >-
+    Each row is a separate trip over the network and a separate transaction. With 5 ms for a trip, 10,000 rows take 50 seconds. Use one transaction, and addBatch with executeBatch for about a thousand rows each. In pgJDBC, reWriteBatchedInserts=true makes it faster again.
+  answer: |
+    ```java
+    static void insertAll(Connection con, List<Item> items) throws SQLException {
+        con.setAutoCommit(false);
+        try (PreparedStatement ps = con.prepareStatement("INSERT INTO item VALUES (?, ?)")) {
+            int waiting = 0;
+            for (Item i : items) {
+                ps.setInt(1, i.id());
+                ps.setString(2, i.name());
+                ps.addBatch();
+                if (++waiting == 1_000) { ps.executeBatch(); waiting = 0; }
+            }
+            if (waiting > 0) ps.executeBatch();
+            con.commit();
+        } catch (SQLException | RuntimeException e) {
+            con.rollback();
+            throw e;
+        }
+    }
+    ```
+
+    10,000 rows, with the database on the **same** computer:
+
+    | Way | Time |
+    |---|---|
+    | each on its own, with auto-commit | about 1,000 ms |
+    | one transaction | 400 to 600 ms |
+    | batches of 1,000 | 40 to 100 ms |
+    | the same with `reWriteBatchedInserts=true` | about 30 ms |
+
+    Over a network, the difference is far larger, since the trips count then. That's why it wasn't noticed during development.
+
+    What the switch in the URL does: it joins `VALUES (1,'a')`, `VALUES (2,'b')` into one `INSERT` with many rows. Its disadvantage: `executeBatch` then returns `-2` for many rows, *successful, number unknown*.
+
+    Why blocks of 1,000 and not everything at once? The driver collects the values in memory.
+
+    For millions of rows, there's `COPY`, which pgJDBC offers with its `CopyManager`.
+  followUps:
+    - What happens if one row in the batch is wrong?
+    - Is one transaction for ten million rows a good idea?
+  mistakes:
+    - Forgetting the last incomplete block.
+    - Preparing the statement anew inside the loop.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.sql/java/sql/PreparedStatement.html#addBatch()
+  tags: [batch, performance, insert, debugging]
+
+- id: question-mark-for-a-column
+  level: medium
+  type: debug
+  question: The user chooses the column to sort by. The first attempt fails, the second one runs but doesn't sort. Why, and what is safe?
+  code: |
+    con.prepareStatement("SELECT * FROM ?");              // ps.setString(1, "product")
+    // ERROR: syntax error at or near "$1"
+
+    con.prepareStatement("SELECT * FROM product ORDER BY ?");   // ps.setString(1, "price")
+    // no error, but the order doesn't change
+  codeLang: java
+  short: >-
+    A question mark stands for a value and never for a name or a keyword. In the second case, the database sorts by the text price, which is the same for each row. Translate the user's choice through a fixed map to a column name that you have written yourself. Everything else is rejected.
+  answer: |
+    ```java
+    static final Map<String, String> SORT = Map.of(
+        "price", "price",
+        "name", "lower(name)",
+        "newest", "created_at DESC");
+
+    static String sortedBy(String choice) {
+        String column = SORT.get(choice);
+        if (column == null) throw new IllegalArgumentException("unknown sort order: " + choice);
+        return "SELECT id, name, price FROM product ORDER BY " + column + ", id";
+    }
+    ```
+
+    Joining text is fine here, since the **text comes from your own map**. The input only selects.
+
+    Why can't names be parameters? The database plans a query before it knows the values. For the plan, it needs the tables and columns.
+
+    What the second attempt means:
+
+    ```sql
+    SELECT * FROM product ORDER BY 'price'    -- a constant, the same for all rows
+    ```
+
+    It's treacherous, as there's no error message. In a test with few rows, the order may even be right by chance.
+
+    | Can be a `?` | Can't |
+    |---|---|
+    | values in `WHERE`, `VALUES`, `SET` | names of tables and columns |
+    | `LIMIT ?`, `OFFSET ?` | `ASC`, `DESC` |
+    | an array in `= ANY (?)` | parts of the command such as `AND …` |
+
+    `Statement.enquoteIdentifier` puts a name in quotes. It helps for tools in which the user may see any table. For a web page, the fixed list is better, as it also hides columns that nobody should sort by.
+  followUps:
+    - Why does the query also sort by id at the end?
+    - How would you offer ascending and descending?
+  mistakes:
+    - Joining the input into the SQL, because parameters don't work here.
+    - Removing special characters and considering it safe.
+  docs: https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html#allow-list-input-validation
+  tags: [preparedstatement, sorting, security, debugging]
+
+# ---------- Hard ----------
+
+- id: list-in-a-condition
+  level: hard
+  type: code
+  question: Load all users whose ids are in a list. The list can have any length and can also be empty. Why does one question mark in IN not work?
+  code: |
+    // SELECT id, name FROM users WHERE id IN (?)
+    // List<Integer> ids = List.of(3, 7, 12);
+  codeLang: java
+  short: >-
+    One question mark is exactly one value. In PostgreSQL, take = ANY (?) and pass an array. The SQL is then the same for every length and for the empty list. In other databases, create as many question marks as there are values, and treat the empty list separately, since IN () is a syntax error.
+  answer: |
+    ```java
+    static Map<Integer, String> names(Connection con, Collection<Integer> ids) throws SQLException {
+        String sql = "SELECT id, name FROM users WHERE id = ANY (?)";
+        try (PreparedStatement ps = con.prepareStatement(sql)) {
+            ps.setArray(1, con.createArrayOf("int4", ids.toArray()));
+            try (ResultSet rs = ps.executeQuery()) {
+                Map<Integer, String> result = new HashMap<>();
+                while (rs.next()) result.put(rs.getInt(1), rs.getString(2));
+                return result;
+            }
+        }
+    }
+    ```
+
+    The way for all databases:
+
+    ```java
+    static String withPlaceholders(int count) {
+        if (count == 0) throw new IllegalArgumentException("empty list");
+        return "SELECT id, name FROM users WHERE id IN (" + String.join(", ", Collections.nCopies(count, "?")) + ")";
+    }
+    ```
+
+    | | `= ANY (?)` | many `?` |
+    |---|---|---|
+    | Empty list | finds nothing | syntax error |
+    | SQL text | always the same | different for each length |
+    | Prepared plans | one | one for each length, fills the cache |
+    | Upper limit | the memory | 65,535 parameters in pgJDBC |
+
+    With 70,000 question marks, pgJDBC says itself that you should take an array.
+
+    What does **not** work: `ps.setString(1, "3, 7, 12")`. The database then compares the id with a single text.
+
+    The order of the results isn't the order of the list. If you need it, sort in Java with the map, or use `ORDER BY array_position(…)`.
+
+    Often the ids come from another query before. Then a single query with a `JOIN` is even better, and nothing goes back and forth.
+  followUps:
+    - How do you say not in this list?
+    - What changes for a list with a million ids?
+  mistakes:
+    - Joining the numbers into the SQL.
+    - Forgetting the empty list.
+  docs: https://www.postgresql.org/docs/17/functions-comparisons.html#FUNCTIONS-COMPARISONS-ANY-SOME
+  tags: [preparedstatement, arrays, sql, coding]
+
+- id: nothing-equals-nothing
+  level: hard
+  type: output
+  question: Two of the four tasks have no owner. How many rows does each query find? What does this print?
+  code: |
+    import java.sql.*;
+
+    public class NoOwner {
+        static int count(Connection con, String condition, String owner) throws SQLException {
+            try (PreparedStatement ps = con.prepareStatement("SELECT count(*) FROM task WHERE " + condition)) {
+                ps.setString(1, owner);
+                try (ResultSet rs = ps.executeQuery()) {
+                    rs.next();
+                    return rs.getInt(1);
+                }
+            }
+        }
+
+        public static void main(String[] args) throws SQLException {
+            try (Connection con = Db.open(); Statement st = con.createStatement()) {
+                st.execute("CREATE TEMP TABLE task(name TEXT, owner TEXT)");
+                st.execute("INSERT INTO task VALUES ('a', 'Asha'), ('b', 'Ben'), ('c', NULL), ('d', NULL)");
+
+                System.out.println(count(con, "owner = ?", "Asha") + " " + count(con, "owner = ?", null));
+                System.out.println(count(con, "owner <> ?", "Asha"));
+                System.out.println(count(con, "owner IS NOT DISTINCT FROM ?", null) + " "
+                    + count(con, "owner IS NOT DISTINCT FROM ?", "Ben"));
+                System.out.println(count(con, "owner IS DISTINCT FROM ?", "Asha"));
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    1 0, then 1, then 2 1, then 3. In SQL, a comparison with NULL is neither true nor false but unknown, and such rows are left out. So = ? with null finds nothing, and <> leaves out the tasks without an owner. IS NOT DISTINCT FROM treats NULL like a normal value.
+  answer: |
+    ```text
+    1 0
+    1
+    2 1
+    3
+    ```
+
+    SQL has three answers: true, false and **unknown**. `WHERE` keeps only the rows for which the answer is true.
+
+    | Condition | `'Asha'` | `'Ben'` | `NULL` |
+    |---|---|---|---|
+    | `owner = 'Asha'` | true | false | unknown |
+    | `owner <> 'Asha'` | false | true | **unknown** |
+    | `owner IS DISTINCT FROM 'Asha'` | false | true | true |
+
+    The second row is the dangerous one. *All tasks that aren't Asha's* should probably contain those without an owner. There's no error, only a list that's too short.
+
+    How do you write a method that may get `null`?
+
+    ```java
+    static String ownerCondition(String owner) {
+        return owner == null ? "owner IS NULL" : "owner = ?";
+    }
+    ```
+
+    or `IS NOT DISTINCT FROM ?`, which works for both. Disadvantage: PostgreSQL 17 doesn't use a normal index for it. For large tables, take the version with the two conditions.
+
+    A related trap: `NOT IN (SELECT …)` finds **nothing** as soon as the inner query contains a single `NULL`. `NOT EXISTS` doesn't have this problem.
+
+    A search field that may be empty is something else again: there, `null` means *don't filter*, and the condition should be left out completely.
+  followUps:
+    - Why does a UNIQUE column allow several NULL values?
+    - What does WHERE NOT (owner = 'Asha') return?
+  mistakes:
+    - Expecting that setNull turns = into IS NULL.
+    - Overlooking the missing rows with <>.
+  docs: https://www.postgresql.org/docs/17/functions-comparison.html
+  tags: ["null", sql, preparedstatement]
+
+- id: one-error-stops-all
+  level: hard
+  type: output
+  question: The second insert violates a rule, and the program catches the error. What does this print?
+  code: |
+    import java.sql.*;
+
+    public class Broken {
+        static void run(Connection con, String sql) throws SQLException {
+            try (Statement st = con.createStatement()) { st.execute(sql); }
+        }
+        static void insert(Connection con, int n) {
+            try {
+                run(con, "INSERT INTO num VALUES (" + n + ")");
+                System.out.println(n + " ok");
+            } catch (SQLException e) {
+                System.out.println(n + " " + e.getSQLState());
+            }
+        }
+
+        public static void main(String[] args) throws SQLException {
+            try (Connection con = Db.open()) {
+                run(con, "CREATE TEMP TABLE num(n INT UNIQUE)");
+                con.setAutoCommit(false);
+                insert(con, 1);
+                insert(con, 1);
+                insert(con, 2);
+                con.rollback();
+
+                insert(con, 1);
+                Savepoint before = con.setSavepoint();
+                insert(con, 1);
+                con.rollback(before);
+                insert(con, 2);
+                con.commit();
+                try (Statement st = con.createStatement(); ResultSet rs = st.executeQuery("SELECT count(*) FROM num")) {
+                    rs.next();
+                    System.out.println(rs.getInt(1) + " rows");
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    1 ok, 1 23505, 2 25P02, then 1 ok, 1 23505, 2 ok, 2 rows. After an error, PostgreSQL rejects everything in this transaction until a rollback, even correct statements. With a savepoint before the risky statement, you can go back to just there and carry on.
+  answer: |
+    ```text
+    1 ok
+    1 23505
+    2 25P02
+    1 ok
+    1 23505
+    2 ok
+    2 rows
+    ```
+
+    `23505` is the double value. `25P02` is the consequence. Its message says that the current transaction is aborted and that commands are ignored until its end.
+
+    So if you find `25P02` in the log, look **further up**. The real error came before it, and somebody has swallowed it. pgJDBC helps: the first error is attached as the cause.
+
+    PostgreSQL is strict here. Other databases let you go on after a failed statement. Code that was developed with them can break after a move.
+
+    What can you do?
+
+    | Situation | Solution |
+    |---|---|
+    | the value may exist already | `INSERT … ON CONFLICT DO NOTHING`, no error at all |
+    | one step may fail | a savepoint before it |
+    | the whole thing has failed | `rollback()` |
+
+    A savepoint costs a trip to the database each time. One before each row of an import makes it noticeably slower.
+
+    In Spring, `Propagation.NESTED` works with savepoints. Catching an exception inside a `@Transactional` method without that leads to exactly this problem.
+  followUps:
+    - What does commit do in the broken state?
+    - Why is ON CONFLICT better than checking first?
+  mistakes:
+    - Looking for the cause in the statement that reports 25P02.
+    - Catching SQLException in the middle of a transaction and carrying on.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.sql/java/sql/Connection.html#setSavepoint()
+  tags: [transactions, savepoint, sqlstate, postgresql]
+
+- id: numbers-with-gaps
+  level: hard
+  type: output
+  question: The accountant complains about missing invoice numbers. Nobody has deleted anything. What does this print?
+  code: |
+    import java.sql.*;
+
+    public class Gaps {
+        static int insert(Connection con, String text) throws SQLException {
+            String sql = "INSERT INTO invoice(text) VALUES (?) ON CONFLICT DO NOTHING";
+            try (PreparedStatement ps = con.prepareStatement(sql, new String[] {"id"})) {
+                ps.setString(1, text);
+                ps.executeUpdate();
+                try (ResultSet keys = ps.getGeneratedKeys()) {
+                    return keys.next() ? keys.getInt(1) : -1;
+                }
+            }
+        }
+
+        public static void main(String[] args) throws SQLException {
+            try (Connection con = Db.open()) {
+                try (Statement st = con.createStatement()) {
+                    st.execute("""
+                        CREATE TEMP TABLE invoice(
+                          id INT GENERATED ALWAYS AS IDENTITY, text TEXT UNIQUE)""");
+                }
+                con.setAutoCommit(false);
+                System.out.println(insert(con, "a"));
+                con.commit();
+                System.out.println(insert(con, "b"));
+                con.rollback();
+                System.out.println(insert(con, "c"));
+                con.commit();
+                System.out.println(insert(con, "c"));
+                System.out.println(insert(con, "d"));
+                con.commit();
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    1, 2, 3, -1, 5. The numbers come from a sequence, and a sequence isn't rolled back. Number 2 is lost with the rollback, and 4 was used up by the insert that found c already there. So ids are unique but not without gaps. Invoice numbers need their own solution.
+  answer: |
+    ```text
+    1
+    2
+    3
+    -1
+    5
+    ```
+
+    The table contains 1, 3 and 5.
+
+    Why isn't the sequence rolled back? If it were, everybody else would have to wait until your transaction has ended. Only then would it be clear which number is next. Sequences therefore hand out numbers immediately and never take them back.
+
+    More reasons for gaps: a restart after a crash, and sequences with a cache, in which each connection takes several numbers at once.
+
+    **Consequences:**
+
+    - `id` says neither how many rows there are nor for sure which one was stored first.
+    - Never show them to customers as an *order number*. From two orders, somebody could estimate your turnover.
+    - With `INT`, the end is at about 2.1 billion. Failed inserts use up numbers too. Take `BIGINT` for new tables.
+
+    **If numbers without gaps are required**, use a counter in a table, in the same transaction as the invoice:
+
+    ```sql
+    UPDATE counter SET last = last + 1 WHERE name = 'invoice' RETURNING last;
+    ```
+
+    With a rollback, the counter goes back as well. The price: the row is locked until the commit, so invoices are written one after the other. That's right for invoices and wrong for a table with log entries.
+  followUps:
+    - Why is the counter in a table slower with many users?
+    - Which number does the next insert get after a restart?
+  mistakes:
+    - Repairing the gaps by changing ids.
+    - Using max(id) + 1.
+  docs: https://www.postgresql.org/docs/17/functions-sequence.html
+  tags: [sequences, transactions, rollback, postgresql]
+
+- id: half-a-transfer
+  level: hard
+  type: output
+  question: Both accounts start with 100. The first transfer fails with an exception, and the program catches it and carries on. What does this print?
+  code: |
+    import java.sql.*;
+
+    public class HalfTransfer {
+        static void run(Connection con, String sql) throws SQLException {
+            try (Statement st = con.createStatement()) { st.execute(sql); }
+        }
+        static void transfer(Connection con, int amount, boolean closed) throws SQLException {
+            run(con, "UPDATE acc SET money = money - " + amount + " WHERE id = 1");
+            if (closed) throw new IllegalStateException("account 2 is closed");
+            run(con, "UPDATE acc SET money = money + " + amount + " WHERE id = 2");
+            con.commit();
+        }
+
+        public static void main(String[] args) throws SQLException {
+            try (Connection con = Db.open()) {
+                run(con, "CREATE TEMP TABLE acc(id INT, money INT)");
+                run(con, "INSERT INTO acc VALUES (1, 100), (2, 100)");
+                con.setAutoCommit(false);
+                try {
+                    transfer(con, 50, true);
+                } catch (IllegalStateException e) {
+                    System.out.println(e.getMessage());
+                }
+                transfer(con, 10, false);
+
+                try (Statement st = con.createStatement();
+                     ResultSet rs = st.executeQuery("SELECT money FROM acc ORDER BY id")) {
+                    while (rs.next()) System.out.println(rs.getInt(1));
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    account 2 is closed, then 40 and 110. 50 have disappeared. The exception came from Java, so the database doesn't know about it, and the transaction stayed open. The commit of the second transfer stored the half first one as well. A rollback is needed for every exception and not only for SQLException.
+  answer: |
+    ```text
+    account 2 is closed
+    40
+    110
+    ```
+
+    200 before, 150 after.
+
+    An error **in the database** would have been less harmful here: PostgreSQL blocks the transaction then. For an exception in Java, everything is fine from the database's point of view. It waits for the next statement.
+
+    ```java
+    static void safely(Connection con, SqlAction action) throws SQLException {
+        try {
+            action.run();
+            con.commit();
+        } catch (Throwable t) {
+            con.rollback();
+            throw t;
+        }
+    }
+    interface SqlAction { void run() throws SQLException; }
+    ```
+
+    Two more points:
+
+    - **Whoever begins the transaction ends it.** `transfer` should not call `commit` itself. Otherwise, two transfers can never be one unit. Begin, commit and rollback belong in one place on the outside.
+    - **Check first, change afterwards.** If the check for *closed* came before the first `UPDATE`, nothing would have happened.
+
+    With a pool, the mistake is less visible. HikariCP rolls back when a connection comes back with an open transaction. That helps, as long as each operation takes its own connection.
+
+    In Spring, watch the rule of `@Transactional`: it rolls back for `RuntimeException` and `Error`, but **commits** for checked exceptions, unless you set `rollbackFor`.
+  followUps:
+    - How would you write a test that finds this bug?
+    - Why does Spring treat checked exceptions differently?
+  mistakes:
+    - Catching only SQLException for the rollback.
+    - Calling commit in the innermost method.
+  docs: https://docs.oracle.com/javase/tutorial/jdbc/basics/transactions.html#call_rollback
+  tags: [transactions, rollback, exceptions, debugging]
+
+- id: template-with-rollback
+  level: hard
+  type: code
+  question: Twenty methods contain the same lines for commit, rollback and close. Write them once, so that a method contains only the SQL. What do you do if the rollback itself fails?
+  code: |
+    // int id = inTransaction(ds, con -> {
+    //     int order = insertOrder(con, customer);
+    //     insertItems(con, order, items);
+    //     return order;
+    // });
+  codeLang: java
+  short: >-
+    A method takes the work as a function with the connection as its parameter. It fetches the connection, switches auto-commit off, calls the function and commits. For every Throwable, it rolls back and throws the same exception on. If the rollback fails too, attach that exception with addSuppressed, so that the real cause isn't lost.
+  answer: |
+    ```java
+    interface SqlWork<T> { T run(Connection con) throws SQLException; }
+
+    static <T> T inTransaction(DataSource ds, SqlWork<T> work) throws SQLException {
+        try (Connection con = ds.getConnection()) {
+            con.setAutoCommit(false);
+            try {
+                T result = work.run(con);
+                con.commit();
+                return result;
+            } catch (Throwable t) {
+                try {
+                    con.rollback();
+                } catch (SQLException r) {
+                    t.addSuppressed(r);
+                }
+                throw t;
+            }
+        }
+    }
+    ```
+
+    - **Why an interface of its own?** `Function` allows no `SQLException`.
+    - **Why `Throwable`?** An `OutOfMemoryError` in the middle must not leave an open transaction behind either. The compiler still allows `throw t`, as it knows that only `SQLException` and unchecked ones can come.
+    - **Why `addSuppressed`?** If the connection is broken, the rollback fails as well. Without the inner `try`, its exception would replace the real one, and you'd never learn the reason.
+    - **Auto-commit back on?** A pool does that. Without a pool, the connection is closed anyway.
+
+    The function gets the connection as a parameter, and that's important. If `insertItems` fetched its own connection, it would be outside the transaction.
+
+    **Its limits:** if a method with a transaction calls another one with a transaction, there are two separate ones, and two connections. Frameworks solve that by binding the connection to the thread: `@Transactional` finds the open transaction and joins in. The price is that it isn't visible in the code, and that a different thread doesn't have it.
+  followUps:
+    - How would you add a parameter for the isolation level?
+    - Why does @Transactional not work for calls within the same class?
+  mistakes:
+    - Committing in finally.
+    - Fetching a second connection inside the work.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.sql/java/sql/Connection.html#rollback()
+  tags: [transactions, higher-order-functions, exceptions, coding]
+
+- id: a-million-in-memory
+  level: hard
+  type: debug
+  question: The export writes each row to a file immediately and keeps nothing. Still, it ends with an OutOfMemoryError. The fetch size is set. What is missing?
+  code: |
+    try (Connection con = ds.getConnection();
+         PreparedStatement ps = con.prepareStatement("SELECT * FROM event ORDER BY id")) {
+        ps.setFetchSize(1000);
+        try (ResultSet rs = ps.executeQuery()) {     // fails here
+            while (rs.next()) writeLine(rs);
+        }
+    }
+  codeLang: java
+  short: >-
+    By default, pgJDBC loads the whole result into memory before executeQuery returns. The fetch size works only if auto-commit is off, because the cursor lives in a transaction. Otherwise, the driver ignores it without a message. With setAutoCommit(false), 1000 rows at a time come in.
+  answer: |
+    ```java
+    static long export(DataSource ds, Appendable out) throws SQLException, IOException {
+        try (Connection con = ds.getConnection()) {
+            con.setAutoCommit(false);
+            con.setReadOnly(true);
+            try (PreparedStatement ps = con.prepareStatement("SELECT id, name FROM event ORDER BY id")) {
+                ps.setFetchSize(1_000);
+                long rows = 0;
+                try (ResultSet rs = ps.executeQuery()) {
+                    for (; rs.next(); rows++) out.append(rs.getString(1)).append(';').append(rs.getString(2)).append('\n');
+                }
+                con.commit();
+                return rows;
+            }
+        }
+    }
+    ```
+
+    A million rows with about 50 characters:
+
+    | Auto-commit | Fetch size | Memory after `executeQuery` |
+    |---|---|---|
+    | on | 0 | 149 MB |
+    | on | 1000 | **149 MB** |
+    | off | 0 | 149 MB |
+    | off | 1000 | below 1 MB |
+
+    Only the last row is what you want, and nothing warns you in the second one.
+
+    The pgJDBC documentation lists the conditions: no auto-commit, a result that only goes forwards, and a single statement in the SQL.
+
+    **What you have to know:**
+
+    - After a `commit` in the middle, the cursor is gone: `ERROR: portal "C_1" does not exist`. So don't commit in this loop.
+    - The transaction stays open during the whole export. For hours, that's a burden on the database, as it can't clean up old versions of rows in this time.
+    - The connection is lent for that long, too. A second, small pool for such jobs is a good idea.
+
+    The alternative without a long transaction: read in portions, `WHERE id > ? ORDER BY id LIMIT 1000`, each with its own short transaction.
+
+    Other drivers behave differently. Look it up for each database.
+  followUps:
+    - What happens to a stream of rows that is processed after the connection has been closed?
+    - How large should the fetch size be?
+  mistakes:
+    - Giving the program more memory.
+    - Setting only the fetch size and not checking the effect.
+  docs: https://jdbc.postgresql.org/documentation/query/#getting-results-based-on-a-cursor
+  tags: [fetch-size, memory, cursor, postgresql, debugging]
+
+- id: five-characters
+  level: hard
+  type: code
+  question: The registration should tell the user if the e-mail address is taken. All other errors should go on. Why don't you look at the message, and why isn't a SELECT before the INSERT enough?
+  code: |
+    // users(id …, email TEXT NOT NULL CONSTRAINT users_email_key UNIQUE)
+    // register(con, "asha@example.com") → true, the second time → false
+  codeLang: java
+  short: >-
+    Insert and react to SQLState 23505, the code for a violated unique rule. The message depends on the language and the version. A SELECT before leaves a gap in which somebody else can register the same address. Only the unique constraint in the database is certain. Simpler still is ON CONFLICT DO NOTHING.
+  answer: |
+    ```java
+    static boolean register(Connection con, String email) throws SQLException {
+        try (PreparedStatement ps = con.prepareStatement("INSERT INTO users(email) VALUES (?)")) {
+            ps.setString(1, email);
+            ps.executeUpdate();
+            return true;
+        } catch (SQLException e) {
+            if ("23505".equals(e.getSQLState())) return false;
+            throw e;
+        }
+    }
+    ```
+
+    or without an exception:
+
+    ```java
+    static boolean registerQuietly(Connection con, String email) throws SQLException {
+        String sql = "INSERT INTO users(email) VALUES (?) ON CONFLICT (email) DO NOTHING";
+        try (PreparedStatement ps = con.prepareStatement(sql)) {
+            ps.setString(1, email);
+            return ps.executeUpdate() == 1;
+        }
+    }
+    ```
+
+    The second one has an advantage in a longer transaction: with an error, PostgreSQL would block the transaction.
+
+    The first two characters are the class:
+
+    | Class | Meaning |
+    |---|---|
+    | `08` | connection |
+    | `22` | wrong data: too long, division by zero |
+    | `23` | rule violated: `23505` unique, `23503` foreign key, `23502` `NULL`, `23514` check |
+    | `40` | the transaction was rolled back, try again |
+    | `42` | wrong SQL or missing rights: `42P01` unknown table, `42601` syntax |
+    | `57` | intervention: `57014` cancelled, `57P01` shut down |
+
+    - **`"23505".equals(…)`** in this order, as `getSQLState()` can be `null`. The timeout of HikariCP, for example, has none.
+    - JDBC has subclasses such as `SQLIntegrityConstraintViolationException`. pgJDBC always threw a `PSQLException` in the tests. So rely on the code.
+    - If a table has several rules, ask which one: `((PSQLException) e).getServerErrorMessage().getConstraint()`.
+
+    *This address is taken* also tells strangers who has an account. For sensitive services, send a mail instead and always show the same page.
+  followUps:
+    - What does upper and lower case do to the rule?
+    - Which SQLState does a failed login to the database have?
+  mistakes:
+    - Checking e.getMessage().contains("duplicate").
+    - Asking first with SELECT and leaving out the constraint.
+  docs: https://www.postgresql.org/docs/17/errcodes-appendix.html
+  tags: [sqlstate, exceptions, unique-constraint, coding]
+
+- id: last-one-overwrites
+  level: hard
+  type: code
+  question: Two employees open the same customer, and both change something. The second one to save overwrites the change of the first. Prevent it without locking the row while somebody is at lunch.
+  code: |
+    // customer(id, name, phone, version INT NOT NULL DEFAULT 0)
+    record Customer(int id, String name, String phone, int version) { }
+  codeLang: java
+  short: >-
+    Optimistic locking. Each row has a version number that you read along. When saving, the condition is id and the old version, and the version goes up by one. If the update changes 0 rows, somebody was faster, and the user has to look at the new state. No lock is held while people think.
+  answer: |
+    ```java
+    static Customer save(Connection con, Customer c) throws SQLException {
+        String sql = """
+            UPDATE customer SET name = ?, phone = ?, version = version + 1
+            WHERE id = ? AND version = ?""";
+        try (PreparedStatement ps = con.prepareStatement(sql)) {
+            ps.setString(1, c.name());
+            ps.setString(2, c.phone());
+            ps.setInt(3, c.id());
+            ps.setInt(4, c.version());
+            if (ps.executeUpdate() == 0) {
+                throw new ConcurrentModificationException("customer " + c.id() + " was changed in the meantime");
+            }
+            return new Customer(c.id(), c.name(), c.phone(), c.version() + 1);
+        }
+    }
+    ```
+
+    The check and the change are **one** statement. If two arrive at the same time, the database lets the second one wait, checks the condition again, and it no longer matches.
+
+    | | Optimistic | Pessimistic |
+    |---|---|---|
+    | How | version in the `WHERE` | `SELECT … FOR UPDATE` |
+    | Lock | only during the `UPDATE` | until the end of the transaction |
+    | Good if | conflicts are rare, people edit | conflicts are frequent, only milliseconds |
+    | In a conflict | the second one has to repeat | the second one waits |
+
+    `FOR UPDATE` isn't possible here. The transaction, and with it the connection, would be busy while somebody is at lunch.
+
+    **What does the user see?** *Changed in the meantime* alone is annoying. Show both versions, or save only the fields that were changed.
+
+    On the web, the version travels along in the form or as an `ETag`. A `PUT` with `If-Match` then gets the answer `412`.
+
+    In JPA, one annotation does it: `@Version`. The exception there is an `OptimisticLockException`.
+
+    A time stamp instead of a number has a weakness: two changes within the same tick.
+  followUps:
+    - How do you tell a conflict from a deleted customer?
+    - When isn't a version necessary, because the UPDATE itself calculates?
+  mistakes:
+    - Reading the version first and comparing it in Java.
+    - Ignoring the number of changed rows.
+  docs: https://www.postgresql.org/docs/17/transaction-iso.html#XACT-READ-COMMITTED
+  tags: [optimistic-locking, concurrency, update, coding]
+
+- id: thousand-short-trips
+  level: hard
+  type: debug
+  question: The page with 1,000 orders takes 66 milliseconds in the test and five seconds in production. Each single query takes less than a millisecond. What is the problem called, and what are the two ways out?
+  code: |
+    for (Order o : loadOrders(con)) {                 // 1 query
+        o.setItems(loadItems(con, o.id()));            // 1,000 queries
+    }
+  codeLang: java
+  short: >-
+    The N+1 problem. One query for the list and one more for each entry. Every one is a trip over the network, and with 5 ms, 1,000 trips take five seconds. Load everything with a JOIN, or fetch all items with one second query and = ANY, and put them together in Java with a map.
+  answer: |
+    ```java
+    static Map<Integer, List<String>> itemsOf(Connection con, Collection<Integer> orderIds) throws SQLException {
+        String sql = "SELECT order_id, name FROM item WHERE order_id = ANY (?) ORDER BY order_id, id";
+        try (PreparedStatement ps = con.prepareStatement(sql)) {
+            ps.setArray(1, con.createArrayOf("int4", orderIds.toArray()));
+            try (ResultSet rs = ps.executeQuery()) {
+                Map<Integer, List<String>> result = new HashMap<>();
+                while (rs.next()) {
+                    result.computeIfAbsent(rs.getInt(1), k -> new ArrayList<>()).add(rs.getString(2));
+                }
+                return result;
+            }
+        }
+    }
+    ```
+
+    1,000 orders with 3 items each, with the database on the same computer:
+
+    | | Queries | Time |
+    |---|---|---|
+    | in the loop | 1,001 | 66 ms and more |
+    | `JOIN` | 1 | 2 ms |
+
+    Without a network, a trip is cheap. That's why the problem hides during development and in tests.
+
+    **`JOIN` or two queries?**
+
+    - A `JOIN` is right for one kind of children. The data of the order is repeated in each row.
+    - With two kinds, items **and** comments, a `JOIN` multiplies them: 10 × 20 = 200 rows for one order. Then one query for each kind.
+    - An order without items disappears with a `JOIN`. `LEFT JOIN` keeps it.
+
+    **How do you find it?** Count the queries for each request. In the log or in `pg_stat_statements`, a fast query with a huge number of calls stands out. In a test, you can even check that a page makes at most five queries.
+
+    JPA does this easily without you noticing, as `order.getItems()` looks like a normal getter. There, the remedies are `JOIN FETCH`, `@EntityGraph` or a batch size.
+  followUps:
+    - Why doesn't a parallel stream help here?
+    - What if only the first 20 orders are displayed?
+  mistakes:
+    - Making each single query faster with an index.
+    - Enlarging the pool.
+  docs: https://www.postgresql.org/docs/17/functions-comparisons.html#FUNCTIONS-COMPARISONS-ANY-SOME
+  tags: [n-plus-one, performance, join, debugging]
+
+- id: message-of-an-empty-pool
+  level: hard
+  type: debug
+  question: Since this morning, the log is full of this message. What do the numbers say, and what do you look at before you enlarge the pool?
+  code: |
+    java.sql.SQLTransientConnectionException: HikariPool-1 - Connection is not available,
+    request timed out after 30001ms (total=10, active=10, idle=0, waiting=47)
+  codeLang: text
+  short: >-
+    All 10 connections are lent, 47 threads are waiting, and one has given up after 30 seconds. Either connections don't come back, a leak, or they are held too long, by slow queries, locks, or calls to other services. A larger pool only delays both. Find out who holds the connections and why.
+  answer: |
+    | Number | Meaning |
+    |---|---|
+    | `total=10` | the pool is at its maximum |
+    | `active=10` | all are lent |
+    | `idle=0` | none is free |
+    | `waiting=47` | that many threads are waiting |
+
+    If `total` were below the maximum, it would be a different problem: no **new** connections can be opened, because of the network, the password or `max_connections`.
+
+    Look in this order:
+
+    1. **What does the database say?**
+
+    ```sql
+    SELECT pid, state, wait_event_type, now() - xact_start AS open_for, left(query, 60)
+    FROM pg_stat_activity WHERE application_name = 'shop' ORDER BY xact_start;
+    ```
+
+    | `state` | Suspicion |
+    |---|---|
+    | `active` for a long time | slow query, missing index |
+    | `active` with `wait_event_type = Lock` | waits for another transaction |
+    | `idle in transaction` | your code is doing something else in the meantime, for example an HTTP call |
+    | `idle`, though lent | leak: taken and never given back |
+
+    2. **What does the program say?** In a thread dump, look for the threads that have a connection and see what they're waiting for.
+    3. **What has changed since yesterday?** A new version, more data, more visitors?
+
+    A small calculation helps: with 10 connections and 50 ms for each request, 200 requests per second are possible. If the time rises to 500 ms, only 20 are.
+
+    `connectionTimeout` should be short, about 2 to 5 seconds. Whoever has waited for 30 seconds has long since closed the page. And while the threads wait, the whole server fills up.
+  followUps:
+    - Why does a slow external service lead to this message?
+    - Which value would you watch permanently?
+  mistakes:
+    - Setting maximumPoolSize to 100 as the first step.
+    - Restarting without having looked at pg_stat_activity.
+  docs: https://github.com/brettwooldridge/HikariCP
+  tags: [connection-pool, hikaricp, debugging, monitoring]
+
+- id: who-kept-the-connection
+  level: hard
+  type: debug
+  question: With leakDetectionThreshold=20000, this appears in the log. What does it mean, where is the mistake, and is it always one?
+  code: |
+    WARN ProxyLeakTask - Connection leak detection triggered for org.postgresql.jdbc.PgConnection@70e9c95d
+    on thread http-7, stack trace follows
+    java.lang.Exception: Apparent connection leak detected
+        at com.zaxxer.hikari.HikariDataSource.getConnection(HikariDataSource.java:99)
+        at shop.ReportService.monthly(ReportService.java:41)
+
+    // ReportService, from line 41
+    Connection con = ds.getConnection();
+    Statement st = con.createStatement();
+    ResultSet rs = st.executeQuery(sql);
+    if (!rs.next()) return Report.EMPTY;
+    Report r = build(rs);
+    con.close();
+    return r;
+  codeLang: text
+  short: >-
+    A connection was away for more than 20 seconds. The stack trace shows where it was borrowed, line 41, and not where it is stuck. The early return for an empty month never closes it. try-with-resources repairs that. A slow but correct report would cause the same message, so it is only a suspicion.
+  answer: |
+    ```java
+    static String monthly(DataSource ds, String sql) throws SQLException {
+        try (Connection con = ds.getConnection();
+             Statement st = con.createStatement();
+             ResultSet rs = st.executeQuery(sql)) {
+            return rs.next() ? rs.getString(1) : "empty";
+        }
+    }
+    ```
+
+    How the detection works: when lending, the pool remembers the stack trace and starts a timer. If the connection hasn't come back after the time, it writes the message. It **doesn't take the connection away**.
+
+    So there are two cases:
+
+    | Case | What you see |
+    |---|---|
+    | real leak | the message appears once and the connection never returns |
+    | slow, but correct | the connection comes back later, and Hikari reports that as well |
+
+    For the second, set the threshold above the longest normal duration.
+
+    - 0 is the default, *off*. The smallest value is 2,000 ms. A smaller one is switched off with a warning.
+    - It costs a little for each loan, as a stack trace has to be created. Most systems can afford that permanently.
+
+    Why did it take so long to be noticed? Only months without data lose a connection. After ten of them, the pool is empty, and then **other** places report errors that are entirely innocent.
+
+    What you find in a review: search for `getConnection()` that's not in the brackets of a `try`. Tools such as SonarQube or the inspections of the IDE do it automatically.
+  followUps:
+    - Why does the pool not simply take the connection back?
+    - How would you simulate this in a test?
+  mistakes:
+    - Looking for the mistake in the place that gets no connection.
+    - Raising the threshold until the message is gone.
+  docs: https://github.com/brettwooldridge/HikariCP#infrequently-used
+  tags: [connection-leak, hikaricp, try-with-resources, debugging]
+
+- id: mail-between-two-updates
+  level: hard
+  type: scenario
+  question: The method stores an order, charges the card through an external service, and sends a mail, all in one transaction. List what can go wrong. How do you arrange the steps?
+  code: |
+    inTransaction(ds, con -> {
+        int id = insertOrder(con, order);
+        payment.charge(order.card(), order.total());   // HTTP, usually 300 ms
+        reduceStock(con, order);
+        mail.send(order.email(), "Thank you!");
+        return id;
+    });
+  codeLang: java
+  short: >-
+    A rollback undoes neither the charge nor the mail. If the stock is empty afterwards, the customer has paid and has no order. And during the HTTP call, the connection and the locks are held, so a slow payment service blocks the whole application. Use short transactions with a state between them, and do external calls outside.
+  answer: |
+    **Two problems:**
+
+    1. **No common rollback.** The database can only undo its own changes.
+    2. **Held resources.** If the payment service takes 10 seconds instead of 0.3, ten orders occupy the whole pool. Then even pages that have nothing to do with payments stand still.
+
+    **A better order:**
+
+    | Step | Where |
+    |---|---|
+    | 1. store the order as `PENDING`, reserve the stock | transaction 1, a few ms |
+    | 2. charge, with the order number as an *idempotency key* | outside, with a time limit |
+    | 3. set the order to `PAID` or `FAILED`, release the stock if necessary | transaction 2 |
+    | 4. send the mail | outside, may be repeated |
+
+    What if the program crashes between 2 and 3? The order stays `PENDING`. A regular job looks for such old orders and asks the payment service what became of them. With the idempotency key, you can even send the request again, and the customer still pays only once.
+
+    A state such as `PENDING` isn't a makeshift. It's the truth: for a moment, nobody knows whether the payment will succeed.
+
+    For the mail, there's the *outbox*: in transaction 2, you also write a row *send a mail* into a table. A separate job sends it. So the mail is never lost and is never sent for an order that doesn't exist.
+
+    A rule for reviews: between `getConnection()` and `close()`, there should be only SQL and simple calculation. No HTTP, no mail, no large file, and no waiting for a person.
+  followUps:
+    - What does the customer see while the order is pending?
+    - How do you undo a charge if the stock is empty after all?
+  mistakes:
+    - Moving the payment to the end of the transaction and considering it solved.
+    - Setting no time limit for the HTTP call.
+  docs: https://www.postgresql.org/docs/17/runtime-config-client.html#GUC-IDLE-IN-TRANSACTION-SESSION-TIMEOUT
+  tags: [transactions, external-calls, design, connection-pool]
+
+- id: five-kinds-of-waiting
+  level: hard
+  type: concept
+  question: A request to the database can get stuck in many places. Which time limit applies to which one, who watches it, and what are the defaults?
+  code: |
+    connectionTimeout     connectTimeout      setQueryTimeout
+    statement_timeout     lock_timeout        socketTimeout
+  codeLang: text
+  short: >-
+    connectionTimeout is waiting for a free connection in the pool, 30 seconds. connectTimeout is opening one, 10 seconds in pgJDBC. The others are off by default, so a query may run forever. setQueryTimeout and statement_timeout end a query, lock_timeout the waiting for a lock, socketTimeout cuts the connection if the network is silent.
+  answer: |
+    | Limit | Watched by | Default | Afterwards |
+    |---|---|---|---|
+    | `connectionTimeout` | pool | 30 s | exception, nothing was sent |
+    | `connectTimeout` | driver | 10 s | no connection |
+    | `setQueryTimeout(5)` | driver | off | query is cancelled, `57014`, the connection stays usable |
+    | `statement_timeout` | database | off | the same, `57014` |
+    | `lock_timeout` | database | off | `55P03`, only for waiting for locks |
+    | `idle_in_transaction_session_timeout` | database | off | session is ended, `25P03` |
+    | `socketTimeout` | driver | off | **connection is destroyed**, `08006` |
+
+    The most important ones are off. If a cable is pulled, a thread without `socketTimeout` can wait for hours.
+
+    **They have to fit together:** from the inside to the outside, longer each time.
+
+    ```text
+    lock 2 s  <  statement 5 s  <  socket 30 s
+    ```
+
+    If `socketTimeout` were shorter than the query limit, the driver would cut the line, but the database would go on calculating. It notices only when it wants to send the result. So `socketTimeout` is the emergency exit for the network and not a tool for slow queries. HikariCP recommends two to three times the longest transaction, but at least 30 seconds.
+
+    Where do you set them? In the URL, for all connections:
+
+    ```text
+    jdbc:postgresql://db/shop?connectTimeout=3&socketTimeout=30&options=-c%20statement_timeout=5000
+    ```
+
+    `connectTimeout` and `socketTimeout` are in **seconds** there, `statement_timeout` in milliseconds, like everything in HikariCP. Mixing these up is a popular mistake.
+
+    For a report that may take longer, set it for one transaction: `SET LOCAL statement_timeout = '60s'`.
+  followUps:
+    - What does Thread.interrupt do to a running query?
+    - Which of these limits would you set first in an existing application?
+  mistakes:
+    - Setting only the timeout of the pool.
+    - Using socketTimeout to end slow queries.
+  docs: https://www.postgresql.org/docs/17/runtime-config-client.html#GUC-STATEMENT-TIMEOUT
+  tags: [timeouts, configuration, postgresql, hikaricp]
+
+- id: judge-this-configuration
+  level: hard
+  type: scenario
+  question: This configuration is in the review. The application runs on 8 servers, and PostgreSQL allows 100 connections. The firewall cuts connections after 10 minutes. What do you say to each line?
+  code: |
+    maximumPoolSize=50
+    minimumIdle=5
+    connectionTimeout=60000
+    maxLifetime=1800000
+    connectionTestQuery=SELECT 1
+    password=…            # in the file, in git
+  codeLang: text
+  short: >-
+    8 times 50 is 400 connections, but only 100 are allowed. maxLifetime of 30 minutes is longer than the 10 of the firewall. Waiting for 60 seconds helps nobody. Leave out minimumIdle and the test query, as the README recommends. And a password never belongs in git.
+  answer: |
+    | Line | Assessment |
+    |---|---|
+    | `maximumPoolSize=50` | 8 × 50 = 400 is more than 100. When it gets busy, some servers get no connection. About 10 for each server |
+    | `minimumIdle=5` | leave it out. With a fixed size, all connections are there when the rush begins |
+    | `connectionTimeout=60000` | far too long. 2 to 5 seconds, then a clear error |
+    | `maxLifetime=1800000` | must be shorter than the firewall: 540000, that's 9 minutes |
+    | `connectionTestQuery` | leave it out. Modern drivers have `isValid()`, which is faster |
+    | password | from an environment variable or a secret store. And **change** the one in git, since it's in the history |
+
+    What's missing:
+
+    ```java
+    static HikariConfig reviewed(String url, String user, String password) {
+        HikariConfig c = new HikariConfig();
+        c.setJdbcUrl(url);
+        c.setUsername(user);
+        c.setPassword(password);
+        c.setPoolName("shop");
+        c.setMaximumPoolSize(10);
+        c.setConnectionTimeout(3_000);
+        c.setMaxLifetime(540_000);
+        c.setLeakDetectionThreshold(20_000);
+        c.addDataSourceProperty("socketTimeout", "30");
+        c.addDataSourceProperty("ApplicationName", "shop");
+        return c;
+    }
+    ```
+
+    `ApplicationName` appears in `pg_stat_activity`. Then you see at once which application holds the connections.
+
+    **Leave room in the 100.** During a deployment, old and new servers run at the same time: 16 × 10 = 160 would be too much again. So 5 for each server, or fewer servers at once during the change. Migrations, monitoring and an administrator need a place as well.
+
+    HikariCP corrects some mistakes itself. A `maxLifetime` below 30 seconds is replaced by the default, with a warning in the log. So read the log at the start.
+  followUps:
+    - What does a pooler such as PgBouncer change in this calculation?
+    - Why should all connections not expire at the same moment?
+  mistakes:
+    - Raising max_connections to 1,000 instead of making the pool smaller.
+    - Looking only at one server.
+  docs: https://github.com/brettwooldridge/HikariCP#frequently-used
+  tags: [hikaricp, configuration, connection-pool, review]
+
+- id: what-the-next-one-inherits
+  level: hard
+  type: output
+  question: The pool has one connection. One user changes four things, and the next one gets the same connection. What does this print?
+  code: |
+    import com.zaxxer.hikari.*;
+    import java.sql.*;
+
+    public class Inherit {
+        static String show(Connection con, String what) throws SQLException {
+            try (Statement st = con.createStatement(); ResultSet rs = st.executeQuery("SHOW " + what)) {
+                rs.next();
+                return rs.getString(1);
+            }
+        }
+        static void run(Connection con, String sql) throws SQLException {
+            try (Statement st = con.createStatement()) { st.execute(sql); }
+        }
+
+        public static void main(String[] args) throws SQLException {
+            HikariConfig config = Db.config();
+            config.setMaximumPoolSize(1);
+            try (HikariDataSource pool = new HikariDataSource(config)) {
+                try (Connection con = pool.getConnection()) {
+                    con.setAutoCommit(false);
+                    con.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+                    run(con, "SET lock_timeout = '7s'");
+                    run(con, "SET LOCAL statement_timeout = '3s'");
+                    System.out.println(show(con, "lock_timeout") + " " + show(con, "statement_timeout"));
+                    con.commit();
+                }
+                try (Connection con = pool.getConnection()) {
+                    System.out.println(con.getAutoCommit() + " "
+                        + (con.getTransactionIsolation() == Connection.TRANSACTION_READ_COMMITTED));
+                    System.out.println(show(con, "lock_timeout") + " " + show(con, "statement_timeout"));
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    7s 3s, then true true, then 7s 0. The pool resets what was set through methods of JDBC, such as auto-commit and the isolation level. It knows nothing of SQL commands, so SET lock_timeout stays for the next user. SET LOCAL applies only until the end of the transaction and is therefore the right one.
+  answer: |
+    ```text
+    7s 3s
+    true true
+    7s 0
+    ```
+
+    | Changed with | Reset by the pool? |
+    |---|---|
+    | `setAutoCommit`, `setReadOnly`, `setTransactionIsolation` | yes |
+    | transaction after `setAutoCommit(false)` | yes, rollback |
+    | transaction after the SQL command `BEGIN` | **no**. In the test, the next user was in the middle of it |
+    | `SET …` | **no** |
+    | `SET LOCAL …` | not necessary, ends with the transaction |
+    | temporary table | **no**, stays until the session ends |
+    | `pg_advisory_lock` | **no**, stays locked |
+    | `setSchema` | only if the pool has a `schema` configured. Without one, it stayed in the test |
+
+    Such a mistake is hard to find. The effect appears in a **different** place, only sometimes, and disappears after a restart. *Every tenth request has the wrong language* is a typical description. Ten is the size of the pool.
+
+    It gets serious with a variable for the current customer that PostgreSQL uses for *row level security*: a forgotten reset shows somebody else's data. So always:
+
+    ```sql
+    SELECT set_config('app.customer', ?, true);   -- true = only for this transaction
+    ```
+
+    `set_config` is a normal function. So it takes a parameter, whereas `SET LOCAL` doesn't.
+
+    Things that should apply to **all** connections belong in the configuration of the pool: `connectionInitSql`, or `options=-c lock_timeout=7s` in the URL.
+
+    If you really need a session of your own, for example for `LISTEN` or a long import with temporary tables, open one outside the pool.
+  followUps:
+    - Why doesn't the pool execute DISCARD ALL each time?
+    - What happens to SET if the transaction is rolled back?
+  mistakes:
+    - Trusting that the pool cleans up everything.
+    - Resetting by hand at the end and forgetting the error case.
+  docs: https://www.postgresql.org/docs/17/sql-set.html
+  tags: [connection-pool, session-state, postgresql, hikaricp]
+
+- id: one-bad-row-in-the-batch
+  level: hard
+  type: output
+  question: The third of four rows is wrong. Which rows are stored, and what does the exception tell you? What does this print with pgJDBC?
+  code: |
+    import java.sql.*;
+    import java.util.*;
+
+    public class BadRow {
+        static void run(Connection con, String sql) throws SQLException {
+            try (Statement st = con.createStatement()) { st.execute(sql); }
+        }
+
+        public static void main(String[] args) throws SQLException {
+            try (Connection con = Db.open()) {
+                run(con, "CREATE TEMP TABLE num(n INT UNIQUE)");
+                try (PreparedStatement ps = con.prepareStatement("INSERT INTO num VALUES (?)")) {
+                    for (int n : new int[] {1, 2, 3}) { ps.setInt(1, n); ps.addBatch(); }
+                    System.out.println(Arrays.toString(ps.executeBatch()));
+
+                    for (int n : new int[] {4, 5, 5, 6}) { ps.setInt(1, n); ps.addBatch(); }
+                    try {
+                        ps.executeBatch();
+                    } catch (BatchUpdateException e) {
+                        System.out.println(e.getSQLState() + " " + Arrays.toString(e.getUpdateCounts()));
+                    }
+                }
+                try (Statement st = con.createStatement(); ResultSet rs = st.executeQuery("SELECT max(n) FROM num")) {
+                    rs.next();
+                    System.out.println(rs.getInt(1));
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    [1, 1, 1], then 23505 [-3, -3, -3, -3], then 3. The error of one row discarded the whole second batch here, even with auto-commit. -3 is the constant EXECUTE_FAILED. JDBC leaves it to the driver whether the others are stored. So put a batch in a transaction of your own, and then the result is clear.
+  answer: |
+    ```text
+    [1, 1, 1]
+    23505 [-3, -3, -3, -3]
+    3
+    ```
+
+    | Number | Constant | Meaning |
+    |---|---|---|
+    | 0 or more | | changed rows |
+    | -2 | `SUCCESS_NO_INFO` | successful, number unknown |
+    | -3 | `EXECUTE_FAILED` | failed |
+
+    pgJDBC sends all entries together, and the database treats them as one unit here. Other drivers may store rows 4 and 5, or 4, 5 and 6. The Javadoc of `BatchUpdateException` says that a driver may go on after an error or not.
+
+    So don't rely on it. Switch auto-commit off, and roll back if there's an error. Then the same thing happens with every driver.
+
+    **Which row was it?** With `reWriteBatchedInserts`, you can't see it from the numbers. What helps:
+
+    - `e.getNextException()` has the message of the database, with `Key (n)=(5) already exists`.
+    - Divide the batch and try the halves. After a few steps, you've found the row.
+
+    **What if bad rows are normal?** In an import from outside, you don't want to discard 999 good ones because of a single bad one.
+
+    1. Check in Java beforehand what can be checked.
+    2. `ON CONFLICT DO NOTHING` for duplicates.
+    3. Load everything into a table without rules first. Then take over the good ones with a single `INSERT … SELECT … WHERE` and report the rest. For large amounts, that's the best way.
+  followUps:
+    - What does the array contain if the batch is rewritten and succeeds?
+    - Is the batch empty after the exception?
+  mistakes:
+    - Assuming that the rows before the error are stored.
+    - Logging only the first line of the exception.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.sql/java/sql/BatchUpdateException.html
+  tags: [batch, exceptions, transactions]
+
+- id: ten-o-clock-where
+  level: hard
+  type: output
+  question: The same local time is stored twice into a timestamptz column, once from a session in UTC and once from one in India. What does this print?
+  code: |
+    import java.sql.*;
+    import java.time.*;
+
+    public class TenOClock {
+        public static void main(String[] args) throws SQLException {
+            LocalDateTime local = LocalDateTime.of(2026, 3, 15, 10, 0);
+            OffsetDateTime exact = local.atOffset(ZoneOffset.UTC);
+            try (Connection con = Db.open(); Statement st = con.createStatement()) {
+                st.execute("CREATE TEMP TABLE visit(n INT GENERATED ALWAYS AS IDENTITY, at TIMESTAMPTZ)");
+                try (PreparedStatement ps = con.prepareStatement("INSERT INTO visit(at) VALUES (?)")) {
+                    for (String zone : new String[] {"UTC", "Asia/Kolkata"}) {
+                        st.execute("SET TIME ZONE '" + zone + "'");
+                        ps.setObject(1, local);
+                        ps.executeUpdate();
+                        ps.setObject(1, exact);
+                        ps.executeUpdate();
+                    }
+                }
+                try (ResultSet rs = st.executeQuery("SELECT at FROM visit ORDER BY n")) {
+                    while (rs.next()) System.out.println(rs.getObject(1, OffsetDateTime.class));
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    10:00Z, 10:00Z, 04:30Z, 10:00Z, each on 15 March 2026. A LocalDateTime says nothing about the place. For a timestamptz column, the database fills in the time zone of the session. An OffsetDateTime is a clear moment and gives the same result everywhere. So send moments only with an offset.
+  answer: |
+    ```text
+    2026-03-15T10:00Z
+    2026-03-15T10:00Z
+    2026-03-15T04:30Z
+    2026-03-15T10:00Z
+    ```
+
+    The third row is the trap. *10 o'clock* became *10 o'clock in India*, that's 04:30 in UTC.
+
+    Where does the time zone of the session come from? pgJDBC sets it when opening the connection, to the zone of the **JVM**. So the same program stores different moments, depending on where it runs:
+
+    | Computer | Zone of the JVM | 10:00 becomes |
+    |---|---|---|
+    | laptop in Delhi | Asia/Kolkata | 04:30Z |
+    | server in the cloud | UTC | 10:00Z |
+
+    Every test on the laptop is right, since writing and reading make the same mistake.
+
+    **What helps:**
+
+    1. In the program: `Instant` for moments. For the database, `instant.atOffset(ZoneOffset.UTC)`.
+    2. In the table: `timestamptz`.
+    3. Convert only for display: `instant.atZone(zoneOfTheUser)`.
+    4. As a safety net, start all servers with `-Duser.timezone=UTC`, and run the tests with a **different** zone. Then such places show up.
+
+    When is `LocalDateTime` right? For appointments in the future at a place: *on 15 March at 10 in the shop in Paris*. Store the local time in `timestamp` and the zone in a second column. If the rules for summer time change by then, the appointment is still at 10.
+  followUps:
+    - What happens on the day on which the clocks go back?
+    - Which zone does now() use in the database?
+  mistakes:
+    - Repairing the difference by adding hours.
+    - Taking timestamp without a time zone for moments.
+  docs: https://www.postgresql.org/docs/17/datatype-datetime.html#DATATYPE-TIMEZONES
+  tags: [java-time, timezone, timestamptz, postgresql]
+
+- id: one-helper-for-queries
+  level: hard
+  type: code
+  question: Write a small helper so that a query with parameters becomes one line. The caller only says how a row turns into an object. Why does it return a List and not a Stream?
+  code: |
+    // List<String> names = query(con,
+    //     "SELECT name FROM users WHERE age > ? AND city = ?",
+    //     rs -> rs.getString(1), 30, "Pune");
+  codeLang: java
+  short: >-
+    A generic method with the SQL, a function from ResultSet to T, and the parameters as varargs. It sets them with setObject, goes through the rows and closes everything. A Stream would read only later, when the ResultSet is already closed. The caller would have to close it, and that gets forgotten.
+  answer: |
+    ```java
+    interface RowMapper<T> { T map(ResultSet rs) throws SQLException; }
+
+    static <T> List<T> query(Connection con, String sql, RowMapper<T> mapper, Object... params) throws SQLException {
+        try (PreparedStatement ps = con.prepareStatement(sql)) {
+            for (int i = 0; i < params.length; i++) ps.setObject(i + 1, params[i]);
+            try (ResultSet rs = ps.executeQuery()) {
+                List<T> result = new ArrayList<>();
+                while (rs.next()) result.add(mapper.map(rs));
+                return result;
+            }
+        }
+    }
+
+    static <T> Optional<T> queryOne(Connection con, String sql, RowMapper<T> mapper, Object... params) throws SQLException {
+        List<T> rows = query(con, sql, mapper, params);
+        if (rows.size() > 1) throw new SQLException("expected at most one row, got " + rows.size());
+        return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
+    }
+    ```
+
+    That's the core of `JdbcTemplate` and `JdbcClient` in Spring. Writing it once shows that there's no magic in it.
+
+    **Where are the traps?**
+
+    - `i + 1`, because parameters start at 1.
+    - `setObject` knows `String`, `Integer`, `BigDecimal`, `LocalDate`, `OffsetDateTime`. It doesn't know an `Instant`, an `enum` or a `List`. A real library translates them.
+    - `setObject(1, null)` works for `WHERE x = ?`. For `? IS NULL`, PostgreSQL can't find out the type: *could not determine data type of parameter $1*. Then write `?::int`.
+    - A call with a single `null`, `query(con, sql, m, null)`, passes a `null` **array** and fails. Cast it: `(Object) null`.
+    - `queryOne` reports two rows instead of silently taking the first. Two rows for one id are a bug that you want to see.
+
+    For large results, add a method that calls a `Consumer<T>` for each row and sets the fetch size. Then nothing accumulates, and the closing stays in one place.
+  followUps:
+    - How would you support names such as :city for the parameters?
+    - How do you add the SQL to the error message without revealing values?
+  mistakes:
+    - Offering a version in which values are joined into the text.
+    - Returning rows.get(0) without a check.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.sql/java/sql/PreparedStatement.html#setObject(int,java.lang.Object)
+  tags: [generics, higher-order-functions, mapping, coding]
+
+- id: read-calculate-write
+  level: hard
+  type: debug
+  question: With many orders at the same time, more pieces are sold than there were in stock. Everything runs in a transaction. Why isn't that enough?
+  code: |
+    con.setAutoCommit(false);
+    int stock = readStock(con, product);          // SELECT stock FROM product WHERE id = ?
+    if (stock < wanted) { con.rollback(); return false; }
+    writeStock(con, product, stock - wanted);     // UPDATE product SET stock = ? WHERE id = ?
+    con.commit();
+    return true;
+  codeLang: java
+  short: >-
+    Two transactions can both read 1, both find it sufficient, and both write 0. At the default level, Read Committed, reading locks nothing. Let the database check and calculate in one statement, UPDATE … SET stock = stock - ? WHERE id = ? AND stock >= ?, and look at the number of changed rows.
+  answer: |
+    ```java
+    static boolean take(Connection con, int product, int wanted) throws SQLException {
+        String sql = "UPDATE product SET stock = stock - ? WHERE id = ? AND stock >= ?";
+        try (PreparedStatement ps = con.prepareStatement(sql)) {
+            ps.setInt(1, wanted);
+            ps.setInt(2, product);
+            ps.setInt(3, wanted);
+            return ps.executeUpdate() == 1;
+        }
+    }
+    ```
+
+    How the loss comes about:
+
+    ```text
+    A: reads 1
+    B: reads 1
+    A: writes 0, commit
+    B: writes 0, commit       two sold, one was there
+    ```
+
+    A transaction guarantees *all or nothing*. How much parallel transactions see of each other is decided by the **isolation level**. The default in PostgreSQL is *Read Committed*.
+
+    Why does the single `UPDATE` help? It locks the row. The second one waits, and then PostgreSQL checks the condition again with the **new** value.
+
+    | Way | When |
+    |---|---|
+    | a single `UPDATE` with a condition | if the calculation fits into SQL. The best way |
+    | `SELECT … FOR UPDATE` | if Java has to decide something in between |
+    | `REPEATABLE READ` or `SERIALIZABLE` | the second one fails with `40001` and is repeated |
+    | version column | if people edit in between |
+
+    In addition: `CHECK (stock >= 0)` in the table. Then the last mistake becomes an error message and not a negative stock.
+
+    `synchronized` in Java doesn't help. The second server doesn't know this lock.
+  followUps:
+    - What does the customer see who comes second?
+    - What if an order contains several products?
+  mistakes:
+    - Believing that a transaction prevents parallel access.
+    - Solving it with synchronized.
+  docs: https://www.postgresql.org/docs/17/transaction-iso.html#XACT-READ-COMMITTED
+  tags: [lost-update, isolation, concurrency, transactions, debugging]
+
+# ---------- Advanced ----------
+
+- id: commit-that-saves-nothing
+  level: advanced
+  type: output
+  question: One insert fails, the error is only logged, and at the end the program calls commit. commit throws no exception. What does this print with pgJDBC 42.7.14?
+  code: |
+    import java.sql.*;
+
+    public class SilentCommit {
+        static void run(Connection con, String sql) throws SQLException {
+            try (Statement st = con.createStatement()) { st.execute(sql); }
+        }
+
+        public static void main(String[] args) throws SQLException {
+            try (Connection con = Db.open()) {
+                run(con, "CREATE TEMP TABLE entry(n INT CHECK (n > 0))");
+                con.setAutoCommit(false);
+                run(con, "INSERT INTO entry VALUES (1)");
+                try {
+                    run(con, "INSERT INTO entry VALUES (-1)");
+                } catch (SQLException e) {
+                    System.out.println("logged: " + e.getSQLState());
+                }
+                con.commit();
+                System.out.println("saved");
+
+                try (Statement st = con.createStatement(); ResultSet rs = st.executeQuery("SELECT count(*) FROM entry")) {
+                    rs.next();
+                    System.out.println(rs.getInt(1) + " rows");
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    logged 23514, saved, 0 rows. After an error, PostgreSQL can only end the transaction with a rollback. It answers COMMIT with ROLLBACK, and that isn't an error in its protocol. The driver doesn't report it here either. So the program says saved, and nothing is stored, not even the first row.
+  answer: |
+    ```text
+    logged: 23514
+    saved
+    0 rows
+    ```
+
+    In `psql`, you see it at once:
+
+    ```text
+    shop=*# INSERT INTO entry VALUES (-1);
+    ERROR:  new row for relation "entry" violates check constraint "entry_n_check"
+    shop=!# COMMIT;
+    ROLLBACK
+    ```
+
+    `COMMIT` is answered with the word `ROLLBACK`. The `!` in the prompt shows the broken transaction. In Java, you see none of it.
+
+    The mistake isn't the `commit`. It's the `catch` in the middle. Whoever swallows an error in a transaction has lost the whole transaction in PostgreSQL.
+
+    **The rules that follow:**
+
+    1. Inside a transaction, catch a `SQLException` only to roll back and throw it on.
+    2. If a step may fail, put a savepoint before it, or write the SQL in such a way that no error arises.
+    3. If you write *best effort* data, such as a log entry, use a **separate** connection. Otherwise, a failed log entry destroys the order.
+
+    How do you find such places? Search for `catch` blocks that only log and stand between `setAutoCommit(false)` and `commit`. A test helps too: provoke the error, and then read with a **second** connection what's there.
+
+    Do other drivers and versions behave in the same way? Not necessarily. This output was run with 42.7.14. The safe code is the same everywhere.
+  followUps:
+    - What does Spring do with an exception that is caught inside a transactional method?
+    - How could you detect the state before the commit?
+  mistakes:
+    - Trusting commit if it throws no exception.
+    - Thinking that at least the first row must be there.
+  docs: https://www.postgresql.org/docs/17/tutorial-transactions.html
+  tags: [transactions, commit, postgresql, exceptions]
+
+- id: try-the-whole-thing-again
+  level: advanced
+  type: code
+  question: At the level SERIALIZABLE, a transaction can fail with 40001 although nothing is wrong. Write a method that repeats it. What must be inside the repetition, and what must never be there?
+  code: |
+    // T result = withRetry(ds, 5, con -> { … });
+  codeLang: java
+  short: >-
+    Repeat only for 40001 and 40P01, a limited number of times, with a pause that grows and has some chance in it. The whole transaction has to run again, including the reading, because decisions were based on old data. Nothing that can't be rolled back may be inside, no mail, no payment.
+  answer: |
+    ```java
+    interface SqlWork<T> { T run(Connection con) throws SQLException; }
+
+    static <T> T withRetry(DataSource ds, int attempts, SqlWork<T> work) throws SQLException {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return once(ds, work);
+            } catch (SQLException e) {
+                boolean again = "40001".equals(e.getSQLState()) || "40P01".equals(e.getSQLState());
+                if (!again || attempt >= attempts) throw e;
+            }
+            LockSupport.parkNanos(ThreadLocalRandom.current().nextLong(5_000_000L << attempt));
+        }
+    }
+
+    private static <T> T once(DataSource ds, SqlWork<T> work) throws SQLException {
+        try (Connection con = ds.getConnection()) {
+            con.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+            con.setAutoCommit(false);
+            try {
+                T result = work.run(con);
+                con.commit();
+                return result;
+            } catch (Throwable t) {
+                try { con.rollback(); } catch (SQLException r) { t.addSuppressed(r); }
+                throw t;
+            }
+        }
+    }
+    ```
+
+    - **The `commit` can fail, too.** With `SERIALIZABLE`, the error often comes only there. So it has to be inside the `try`.
+    - **The pause is outside the connection.** While waiting, nobody should occupy a place in the pool.
+    - **Chance in the pause.** Otherwise, both try again at the same moment and disturb each other again.
+    - **`"40001".equals(…)`** and not `Set.of(…).contains(state)`: `Set.of` throws a `NullPointerException` if you ask for `null`, and the state can be `null`.
+
+    The PostgreSQL documentation stresses that the **complete** transaction must be repeated, with all the logic that decides what to write.
+
+    **What must not be inside:** anything with an effect outside the database. Also be careful with your own variables. If the lambda adds to a list outside, everything is in there twice after the second attempt.
+
+    What if the connection breaks during the `commit`, class `08`? Then you **don't know** whether it was stored. Repeating blindly could book twice. That needs its own answer.
+  followUps:
+    - How would you count how often it is repeated?
+    - Why is a lock sometimes better than repeating?
+  mistakes:
+    - Repeating only the last statement.
+    - Repeating every SQLException, including syntax errors.
+  docs: https://www.postgresql.org/docs/17/mvcc-serialization-failure-handling.html
+  tags: [retry, serializable, deadlock, sqlstate, coding]
+
+- id: nobody-on-duty
+  level: advanced
+  type: output
+  question: At least one doctor must be on duty. Both sign off at the same moment, and each transaction checks beforehand that there are still two. What does this print for the two isolation levels?
+  code: |
+    import java.sql.*;
+
+    public class OnDuty {
+        static int count(Connection con) throws SQLException {
+            try (Statement st = con.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT count(*) FROM duty WHERE active")) {
+                rs.next();
+                return rs.getInt(1);
+            }
+        }
+        static void run(Connection con, String sql) throws SQLException {
+            try (Statement st = con.createStatement()) { st.execute(sql); }
+        }
+
+        public static void main(String[] args) throws SQLException {
+            try (Connection a = Db.open(); Connection b = Db.open(); Connection look = Db.open()) {
+                run(look, "CREATE TABLE duty(name TEXT PRIMARY KEY, active BOOLEAN)");
+                try {
+                    run(look, "INSERT INTO duty VALUES ('Asha', true), ('Ben', true)");
+                    for (int level : new int[] {Connection.TRANSACTION_REPEATABLE_READ, Connection.TRANSACTION_SERIALIZABLE}) {
+                        run(look, "UPDATE duty SET active = true");
+                        for (Connection con : new Connection[] {a, b}) {
+                            con.setTransactionIsolation(level);
+                            con.setAutoCommit(false);
+                        }
+                        if (count(a) == 2) run(a, "UPDATE duty SET active = false WHERE name = 'Asha'");
+                        if (count(b) == 2) run(b, "UPDATE duty SET active = false WHERE name = 'Ben'");
+                        a.commit();
+                        try {
+                            b.commit();
+                            System.out.println("both stored");
+                        } catch (SQLException e) {
+                            b.rollback();
+                            System.out.println("second fails: " + e.getSQLState());
+                        }
+                        System.out.println("on duty: " + count(look));
+                        a.setAutoCommit(true);
+                        b.setAutoCommit(true);
+                    }
+                } finally {
+                    run(look, "DROP TABLE duty");
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    both stored, on duty 0, then second fails 40001, on duty 1. With REPEATABLE READ, each works on its own snapshot, and as they change different rows, there is no conflict. This is called write skew. SERIALIZABLE notices that the decision of one was based on data that the other changed, and aborts one.
+  answer: |
+    ```text
+    both stored
+    on duty: 0
+    second fails: 40001
+    on duty: 1
+    ```
+
+    Each transaction alone is right. Together, they break the rule. No row was changed by both, so there's no lost update either.
+
+    | Anomaly | Read Committed | Repeatable Read | Serializable |
+    |---|---|---|---|
+    | the same query gives something different | possible | no | no |
+    | lost update after reading | possible | no, `40001` | no |
+    | **write skew** | possible | **possible** | no, `40001` |
+
+    That's how it is in PostgreSQL. `SERIALIZABLE` means that the result is as if the transactions had run one after the other, in some order.
+
+    PostgreSQL locks nothing for this. It remembers who has read what, and aborts a transaction if a dangerous pattern appears. So nobody waits, but you have to **repeat**.
+
+    **Three solutions:**
+
+    1. `SERIALIZABLE` with a repetition. It protects against cases that you haven't thought of.
+    2. A common lock: `SELECT … FROM shift WHERE id = ? FOR UPDATE` on the row of the shift. The second one waits and then counts correctly.
+    3. Express the rule in the table, if possible: a unique index, a `CHECK`, an exclusion constraint against overlapping bookings.
+
+    The pattern is always the same: *read several rows, decide, write a **different** row*. Bookings of a room, limits for an account with several parts, the last administrator who removes their own rights.
+  followUps:
+    - Why doesn't FOR UPDATE on the own row help?
+    - Must all transactions use SERIALIZABLE for the protection to work?
+  mistakes:
+    - Considering REPEATABLE READ sufficient for every rule.
+    - Switching to SERIALIZABLE without a repetition.
+  docs: https://www.postgresql.org/docs/17/transaction-iso.html#XACT-SERIALIZABLE
+  tags: [isolation, write-skew, serializable, concurrency]
+
+- id: ten-thousand-users-ten-connections
+  level: advanced
+  type: scenario
+  question: A colleague calculates with 10,000 users and wants 1,000 connections. The database server has 8 cores and SSDs. Which number do you begin with, and how do you explain that fewer are faster?
+  code: |
+    maximumPoolSize = 1000 ?
+    queries: 5 ms each, 200 ms of thinking and waiting in the application
+  codeLang: text
+  short: >-
+    Begin with about 16 to 20 for all servers together. 8 cores can calculate only 8 queries at the same time. 1,000 at once would only take turns, compete for locks and memory, and each would get slower. 20 connections with 5 ms each already manage 4,000 queries per second. The rest waits briefly in the pool.
+  answer: |
+    **The calculation:** one connection manages 1000 ms / 5 ms = 200 queries per second. 20 connections manage 4,000. Do 10,000 users need more? If each of them clicks once every 10 seconds, that's 1,000 per second. So 20 are plenty.
+
+    That's *Little's law*: number at the same time = rate × duration. 1,000 per second × 0.005 s = **5** connections busy on average.
+
+    **The starting point** that the HikariCP wiki quotes from the PostgreSQL project:
+
+    ```text
+    connections = cores × 2 + number of disks
+    8 × 2 + 1 = 17
+    ```
+
+    Cores are those of the database, without hyper-threading. It's an old rule of thumb, and the wiki itself says that there's no analysis for SSDs. So measure around this number.
+
+    **Why does it get slower with more?** Imagine a kitchen with 8 stoves. With 20 cooks, somebody is always chopping while another one is cooking. With 1,000 cooks, nobody can move.
+
+    - The operating system switches between the processes, and that costs time.
+    - Each PostgreSQL connection is a process with its own memory.
+    - More transactions at the same time mean more waiting for the same locks.
+
+    A queue in front of the database is faster than a crowd inside.
+
+    **What else belongs to it:**
+
+    - The number counts for **all** servers together. 5 servers with 4 each make 20.
+    - Hold connections briefly. If the 200 ms of waiting happen *while* holding a connection, you need 40 times as many.
+    - Long reports get a small pool of their own. Otherwise, three of them block everything.
+
+    How do you measure? Raise the load, with 10, 20 and 40 connections, and watch the throughput and the p99 time. If the throughput no longer grows, you've gone past the best size.
+  followUps:
+    - What does the measurement look like if the pool is too small?
+    - Does the calculation change if the data doesn't fit into memory?
+  mistakes:
+    - Taking one connection for each user.
+    - Calculating with the cores of the application server.
+  docs: https://github.com/brettwooldridge/HikariCP/wiki/About-Pool-Sizing#the-formula
+  tags: [connection-pool, sizing, performance, estimation]
+
+- id: everybody-needs-a-second-one
+  level: advanced
+  type: debug
+  question: Under load, the application stands still for 30 seconds, and then timeouts come. The database has nothing to do. All ten connections are lent. What is happening here?
+  code: |
+    void placeOrder(Order o) {
+        inTransaction(ds, con -> {
+            insertOrder(con, o);
+            audit("order placed");      // ds.getConnection() inside
+            return null;
+        });
+    }
+  codeLang: java
+  short: >-
+    Each request holds one connection and needs a second one for the audit entry. If ten requests arrive together, each has its first, and all wait for a second that nobody gives back. It is a deadlock with the pool as the resource. Pass the connection on, or do the second thing after giving back the first.
+  answer: |
+    ```text
+    request 1: has connection 1, waits for another
+    request 2: has connection 2, waits for another
+    …
+    request 10: has connection 10, waits for another       nobody can go on
+    ```
+
+    The database doesn't notice, since nobody is waiting for a row. In `pg_stat_activity`, you see ten sessions with `idle in transaction`. In the thread dump, all ten stand in `HikariPool.getConnection`, called from `audit`.
+
+    In a test with three connections and three threads, one thread ran into the timeout, and only then could the other two go on. With 30 seconds of `connectionTimeout`, that's the standstill.
+
+    With a **single** user, everything works. The bug needs as many requests at the same time as the pool has places.
+
+    **Solutions, best first:**
+
+    1. **The same connection:** `audit(con, "order placed")`. Then the entry also belongs to the transaction.
+    2. If the audit entry must stay even after a rollback: collect the text and write it **after** giving back the first connection.
+    3. A separate, small pool for audit entries. Then there's no circle.
+
+    How large must a pool be so that it can't happen? The HikariCP wiki gives a formula:
+
+    ```text
+    size = threads × (connections for each thread − 1) + 1
+    ```
+
+    With 200 threads and 2 connections each: 201. That shows that size isn't the solution.
+
+    In Spring, `Propagation.REQUIRES_NEW` does exactly this: it takes a second connection while the first is on hold. Hidden places are also a second `getConnection()` for an id, or a query in a listener.
+  followUps:
+    - Why does a semaphore with fewer permits than the pool size help?
+    - How would you find this with a test?
+  mistakes:
+    - Doubling the pool, which only moves the limit.
+    - Looking for a lock in the database.
+  docs: https://github.com/brettwooldridge/HikariCP/wiki/About-Pool-Sizing#pool-locking
+  tags: [connection-pool, deadlock, transactions, debugging]
+
+- id: first-request-in-the-morning
+  level: advanced
+  type: scenario
+  question: Every morning, the first requests fail with an I/O error, or they hang for minutes. During the day, everything is fine. What happens at night, and which settings help?
+  code: |
+    org.postgresql.util.PSQLException: An I/O error occurred while sending to the backend.
+    SQLState: 08006
+  codeLang: text
+  short: >-
+    At night, the connections are unused, and a firewall or load balancer drops them without telling anyone. The pool still considers them alive. Set maxLifetime and keepaliveTime shorter than the limit of the network, and a socketTimeout, so that nobody hangs forever. The pool tests connections before lending, but not if they were used just now.
+  answer: |
+    A network connection is only an agreement between two computers. A device in the middle can forget it. The next packet then disappears, and nobody answers.
+
+    | Symptom | Cause |
+    |---|---|
+    | error at once | the device answers with *reset* |
+    | hangs for minutes | the packet is silently thrown away, and the operating system repeats it |
+
+    **What helps:**
+
+    | Setting | Value | Effect |
+    |---|---|---|
+    | `maxLifetime` | shorter than each limit on the way, by some seconds | connections are replaced in time |
+    | `keepaliveTime` | for example 2 minutes, which is the default | free connections are tested, and there's traffic on the line |
+    | `socketTimeout` | above the longest query, for example 30 s | nobody hangs forever |
+    | `tcpKeepAlive=true` | in the URL | the operating system tests as well |
+    | `connectTimeout` | 3 to 5 s | opening a new one doesn't hang either |
+
+    The HikariCP README strongly recommends setting `maxLifetime`, a few seconds shorter than any limit of the database or the infrastructure.
+
+    **How does the pool notice broken connections?** Before lending, it calls `isValid()`. If a query fails with an SQLState of class `08` or with `57P01` (*terminating connection due to administrator command*), it throws the connection away. The request that had it fails, and the next one gets a new connection. That's what happened in a test in which the session was ended by force.
+
+    So a single failure after a restart of the database is normal. Reading requests can simply be repeated. For writing ones, you first have to know whether the first attempt has arrived.
+
+    How do you prove the cause? Find out after how many minutes of rest it fails. If it's always more than 10 and never less, look for a limit of 10 minutes on the way.
+  followUps:
+    - Why does the pool vary the lifetime of each connection a little?
+    - What does a failover to another database server do to the pool?
+  mistakes:
+    - Restarting the application every morning.
+    - Setting maxLifetime to 0, so that connections never expire.
+  docs: https://github.com/brettwooldridge/HikariCP/wiki/Rapid-Recovery
+  tags: [hikaricp, network, timeouts, keepalive, debugging]
+
+- id: plan-that-no-longer-fits
+  level: advanced
+  type: debug
+  question: Someone added a column to the table while the application was running. Since then, some requests fail, and after a while the errors disappear by themselves. What is a cached plan, and how do you avoid it?
+  code: |
+    ERROR: cached plan must not change result type        SQLState 0A000
+
+    SELECT * FROM customer WHERE id = ?
+  codeLang: text
+  short: >-
+    After five executions, pgJDBC keeps a query prepared on the server, for each connection. With SELECT *, the result has one more column after the change, and the prepared plan no longer fits. In auto-commit mode, the driver repairs it silently, but not in a transaction. Name the columns instead of using the star.
+  answer: |
+    **How it comes about:**
+
+    1. The same SQL runs for the fifth time on one connection. From then on, pgJDBC uses a plan that's stored in the database (`prepareThreshold`, default 5).
+    2. `ALTER TABLE customer ADD COLUMN …` changes what `*` means.
+    3. The next execution would return a different number of columns than agreed. PostgreSQL refuses.
+
+    In a test, with the change made by a **second** connection:
+
+    | Mode | What happened |
+    |---|---|
+    | auto-commit | the driver prepared the query anew, nothing was noticed |
+    | in a transaction | error `0A000`, the transaction was lost |
+
+    In a transaction, the driver can't repeat, because after an error PostgreSQL accepts nothing more until the rollback.
+
+    That explains the strange picture: each connection fails **once** and then prepares anew. With ten connections on eight servers, that's up to 80 failed requests, spread over some time.
+
+    **How to avoid it:**
+
+    - `SELECT id, name, phone FROM …`: a new column changes nothing. The pgJDBC documentation recommends the same.
+    - Avoid changing the type of a column. Add a new one, copy, and switch over.
+    - For a transaction with SQLState `0A000`, a repetition of the whole transaction succeeds.
+
+    You could also switch it off with `prepareThreshold=0`. Then you lose the advantage of prepared plans, and the real cause, the star, is still there.
+
+    Many ORMs name all columns by themselves. Hand-written queries with `*`, views with `*` and functions with `RETURNS SETOF` are the candidates.
+  followUps:
+    - In which order do you deploy a new column and the code that needs it?
+    - Why does a different search path cause the same error?
+  mistakes:
+    - Restarting all servers after each migration.
+    - Switching prepared statements off everywhere.
+  docs: https://jdbc.postgresql.org/documentation/server-prepare/#server-prepared-statements
+  tags: [prepared-plans, migration, postgresql, debugging]
+
+- id: pooler-in-the-middle
+  level: advanced
+  type: scenario
+  question: 40 small services with 10 connections each are too much for PostgreSQL. PgBouncer in transaction mode is to go in between. What changes for your code, and do you still need HikariCP?
+  code: |
+    services (400 connections) ─▶ PgBouncer ─▶ PostgreSQL (30 connections)
+  codeLang: text
+  short: >-
+    In transaction mode, a real connection belongs to you only for one transaction. Everything that belongs to the session breaks, SET, advisory locks for a session, LISTEN, temporary tables. Prepared statements of the driver work if max_prepared_statements is set. HikariCP remains useful, since opening a connection to the pooler also costs time.
+  answer: |
+    Three modes of PgBouncer:
+
+    | Mode | The real connection is yours |
+    |---|---|
+    | session | until you disconnect. Little gain with a pool in front |
+    | **transaction** | until `COMMIT` or `ROLLBACK` |
+    | statement | for one statement, no transactions possible |
+
+    In transaction mode, your next statement can land on a **different** session:
+
+    | Feature | In transaction mode |
+    |---|---|
+    | `SET …`, `RESET` | never |
+    | `SET LOCAL` in a transaction | yes |
+    | `LISTEN` | never |
+    | `pg_advisory_lock` for the session | never. `pg_advisory_xact_lock` works |
+    | `PREPARE` as an SQL command | never |
+    | prepared statements of the driver | yes, if `max_prepared_statements` isn't 0 |
+
+    The list comes from the feature table of PgBouncer.
+
+    **Prepared statements** used to be the classic problem: pgJDBC prepares a query from the fifth execution on, on the session it has at that moment. The sixth lands on another one, which doesn't know the name. Newer versions of PgBouncer translate the names themselves. For older ones, set `prepareThreshold=0` in the URL.
+
+    **Is HikariCP still necessary?** Yes, but smaller. It saves opening and logging in for each request, and it gives you the waiting with a time limit and the detection of leaks. The limit for the database is now in PgBouncer.
+
+    **Before you add it**, calculate: 40 services × 3 connections = 120. Perhaps smaller pools and `max_connections = 150` are enough. One component less that can fail is worth something.
+
+    Look for candidates in the code: `SET `, `LISTEN`, `CREATE TEMP`, `pg_advisory_lock`, `connectionInitSql`. For those, take a second, direct address to the database. Migrations also use the direct one, as tools for it often work with session locks.
+  followUps:
+    - Where do you see how many clients are waiting?
+    - What happens to a long transaction in this model?
+  mistakes:
+    - Inserting PgBouncer without looking for SET in the code.
+    - Expecting that slow queries get faster by it.
+  docs: https://www.pgbouncer.org/features.html
+  tags: [pgbouncer, connection-pool, postgresql, architecture]
+
+- id: jobs-for-several-workers
+  level: advanced
+  type: code
+  question: Several servers work off jobs from one table. No job may run twice at the same time, nobody should wait for the others, and after a crash a job must not be lost. Which three words of SQL solve it?
+  code: |
+    // job(id BIGINT PRIMARY KEY, payload TEXT, done_at TIMESTAMPTZ)
+    // while (runNext(ds, payload -> …)) { }
+  codeLang: java
+  short: >-
+    FOR UPDATE SKIP LOCKED. The query takes the first open job, locks its row and skips rows that others have locked. The job is processed in the same transaction and then marked as done. If the server crashes, the lock ends with the connection, and the job is free again.
+  answer: |
+    ```java
+    static boolean runNext(DataSource ds, Consumer<String> handler) throws SQLException {
+        try (Connection con = ds.getConnection()) {
+            con.setAutoCommit(false);
+            try (PreparedStatement next = con.prepareStatement("""
+                     SELECT id, payload FROM job WHERE done_at IS NULL
+                     ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED""");
+                 PreparedStatement done = con.prepareStatement("UPDATE job SET done_at = now() WHERE id = ?")) {
+                try (ResultSet rs = next.executeQuery()) {
+                    if (!rs.next()) { con.rollback(); return false; }
+                    handler.accept(rs.getString("payload"));
+                    done.setLong(1, rs.getLong("id"));
+                }
+                done.executeUpdate();
+                con.commit();
+                return true;
+            } catch (SQLException | RuntimeException e) {
+                con.rollback();
+                throw e;
+            }
+        }
+    }
+    ```
+
+    | Variant | Several workers |
+    |---|---|
+    | without a lock | both take the same job |
+    | `FOR UPDATE` | the second one **waits** for the first. In practice, only one works |
+    | `FOR UPDATE SKIP LOCKED` | the second one takes the next job |
+
+    **What does it guarantee?** *At least once.* If the handler has done its work and the server crashes before the `commit`, the job runs again. So the work itself must be repeatable without damage.
+
+    **What does it cost?** The connection is held during the work. For jobs of a few milliseconds, that's fine. For long ones, do it in two steps: set `taken_until = now() + interval '5 minutes'` in a short transaction, work without a connection, and then mark as done. A job whose time is up may be taken by somebody else.
+
+    Two additions for real life:
+
+    - Count the attempts. A job that always fails would otherwise come first forever.
+    - A partial index `CREATE INDEX ON job(id) WHERE done_at IS NULL` stays small, even if millions are done.
+
+    For some hundred jobs per second, a table is enough. You don't need a message broker for it, and the job is created in the same transaction as the order.
+  followUps:
+    - How do you process jobs of one customer strictly in order?
+    - How do workers learn about new jobs without asking all the time?
+  mistakes:
+    - Marking the job as done before the work.
+    - Using a lock in Java, although there are several servers.
+  docs: https://www.postgresql.org/docs/17/sql-select.html#SQL-FOR-UPDATE-SHARE
+  tags: [job-queue, skip-locked, concurrency, postgresql, coding]
+
+- id: build-a-small-pool
+  level: advanced
+  type: code
+  question: Write a pool with a fixed size for an interview. Waiting has a time limit, a forgotten rollback must not reach the next user, and broken connections are replaced. How do you avoid leaks from the start?
+  code: |
+    // SmallPool pool = new SmallPool(5, () -> DriverManager.getConnection(url));
+    // int n = pool.use(1000, con -> count(con));
+  codeLang: java
+  short: >-
+    A BlockingQueue holds the free connections. poll with a time limit does the waiting. Instead of handing out the connection, the pool takes the work as a function, so that it always comes back in finally. Before the work, isValid is checked, and a dead one is replaced. Afterwards, an open transaction is rolled back.
+  answer: |
+    ```java
+    interface SqlWork<T> { T run(Connection con) throws SQLException; }
+    interface Opener { Connection open() throws SQLException; }
+
+    static final class SmallPool implements AutoCloseable {
+        private final BlockingQueue<Connection> free;
+        private final Opener opener;
+
+        SmallPool(int size, Opener opener) throws SQLException {
+            this.free = new ArrayBlockingQueue<>(size);
+            this.opener = opener;
+            for (int i = 0; i < size; i++) free.add(opener.open());
+        }
+
+        <T> T use(long millis, SqlWork<T> work) throws SQLException, InterruptedException {
+            Connection con = free.poll(millis, TimeUnit.MILLISECONDS);
+            if (con == null) throw new SQLTransientConnectionException("no connection within " + millis + " ms");
+            try {
+                if (!con.isValid(1)) {
+                    con.close();
+                    con = opener.open();
+                }
+                return work.run(con);
+            } finally {
+                clean(con);
+                free.add(con);
+            }
+        }
+
+        private static void clean(Connection con) {
+            try {
+                if (!con.isClosed() && !con.getAutoCommit()) {
+                    con.rollback();
+                    con.setAutoCommit(true);
+                }
+            } catch (SQLException e) {
+                // broken: isValid finds it the next time
+            }
+        }
+
+        @Override public void close() throws SQLException {
+            for (Connection con; (con = free.poll()) != null; ) con.close();
+        }
+    }
+    ```
+
+    What people look at:
+
+    - **The place never gets lost.** Even if `opener.open()` fails, the old, dead connection goes back into the queue. The next one tries again. Otherwise, the pool would get smaller with each failure.
+    - **Exactly one `add` for each `poll`.** So the queue can never be too full.
+    - **`InterruptedException`** goes on to the caller.
+    - If opening fails in the constructor, the ones already open stay open. A real version closes them.
+
+    **The function instead of `getConnection()`** makes leaks impossible, but the class isn't a `DataSource` then. HikariCP gives out a wrapper whose `close()` gives back. With `java.lang.reflect.Proxy`, you could do that as well.
+
+    What's missing compared with HikariCP: maximum lifetime, test of free connections, detection of leaks, numbers for monitoring, and a special collection that gives a thread the connection it had last, without a lock. That's why you use it and don't write your own.
+
+    `isValid` costs a trip to the database each time. HikariCP leaves it out if the connection was used just before.
+  followUps:
+    - How would you let the pool grow and shrink?
+    - Is the order in which waiting threads are served fair?
+  mistakes:
+    - Opening a new connection when none is free.
+    - Giving back only if the work was successful.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.sql/java/sql/Connection.html#isValid(int)
+  tags: [connection-pool, blockingqueue, data-structures, coding]
+
+- id: virtual-threads-same-pool
+  level: advanced
+  type: scenario
+  question: After switching to virtual threads, 10,000 requests run at the same time, and suddenly the pool reports timeouts. Before, with 200 threads, there were none. What was the thread pool secretly doing, and what do you change?
+  code: |
+    spring.threads.virtual.enabled=true
+    // HikariPool-1 - Connection is not available, request timed out after 30000ms
+    // (total=10, active=10, idle=0, waiting=6312)
+  codeLang: text
+  short: >-
+    The 200 threads were also a limit. No more than 200 requests could ever ask for a connection. Virtual threads take this limit away, and now thousands wait for ten connections. The database hasn't become faster. Limit the number of requests with a semaphore, hold connections more briefly, and reject early what can't be served in time.
+  answer: |
+    | | 200 platform threads | virtual threads |
+    |---|---|---|
+    | requests at the same time | at most 200, the others wait at the door | all |
+    | waiting for the pool | at most 190 | thousands |
+    | manageable in 30 s, with 20 ms each | 10 × 50 × 30 = 15,000 | the same 15,000 |
+
+    With 10 connections and 20 ms for each request, 500 requests per second are possible. Virtual threads change nothing about that. They only make **waiting** cheap.
+
+    **What you do:**
+
+    1. **Set the limit explicitly.** JEP 444 advises against pools of virtual threads and recommends a `Semaphore` for limiting:
+
+    ```java
+    static <T> T limited(Semaphore permits, Duration patience, Callable<T> work) throws Exception {
+        if (!permits.tryAcquire(patience.toMillis(), TimeUnit.MILLISECONDS)) {
+            throw new RejectedExecutionException("too busy");          // answer 503
+        }
+        try { return work.call(); } finally { permits.release(); }
+    }
+    ```
+
+    2. **Shorten `connectionTimeout`.** 6,000 requests that wait for 30 seconds and then fail are of no use to anybody. An early *503* is more honest.
+    3. **Shorten the time of holding.** Borrow the connection only directly before the query, and no HTTP call in between.
+
+    **What you don't do:** set the pool to 1,000. Then the crowd is in the database.
+
+    Something else to watch with JDK 21: if a virtual thread waits inside a `synchronized` block, it occupies its carrier thread. Up-to-date drivers use other locks for that. Since JDK 24, the problem has gone (JEP 491). So keep the driver and the pool up to date.
+
+    When do virtual threads really help? If requests mostly wait for **other services** and need the database only briefly.
+  followUps:
+    - Where would you put the limit, around the request or around the query?
+    - What happens to ThreadLocal values with so many threads?
+  mistakes:
+    - Making the pool as large as the number of requests.
+    - Expecting that virtual threads speed up the database.
+  docs: https://openjdk.org/jeps/444
+  tags: [virtual-threads, connection-pool, semaphore, load]
+
+- id: stop-that-query
+  level: advanced
+  type: concept
+  question: The user presses Cancel while a report runs for minutes. What do these three attempts achieve, in Java and in the database?
+  code: |
+    thread.interrupt();
+    statement.cancel();       // from another thread
+    connection.close();       // from another thread
+  codeLang: java
+  short: >-
+    interrupt doesn't stop a query. A platform thread doesn't react to it, and for a virtual thread it destroys the connection. cancel is the right one. The driver sends the request over a second connection, the query ends with 57014, and the connection stays usable. Closing the connection frees your thread, but the database may calculate on for a while.
+  answer: |
+    Tried out with `SELECT pg_sleep(…)`:
+
+    | Attempt | In Java | In the database |
+    |---|---|---|
+    | `interrupt()`, platform thread | nothing. The query ran to its end, and the flag was still set | goes on |
+    | `interrupt()`, virtual thread | `08006` at once, connection is destroyed | may go on |
+    | `cancel()` | `SQLException`, `57014`, *canceling statement due to user request* | query is ended |
+    | `setQueryTimeout(1)` | the same, triggered by the driver after a second | query is ended |
+    | `socketTimeout` | `08006`, connection is destroyed | may go on |
+
+    **Why must `cancel` be called from another thread?** The first one is waiting in `executeQuery`. The Javadoc says expressly that this method is meant for that.
+
+    ```java
+    static final class Cancellable {
+        private volatile Statement running;
+
+        long run(Connection con, String sql) throws SQLException {
+            try (Statement st = con.createStatement()) {
+                running = st;
+                try (ResultSet rs = st.executeQuery(sql)) {
+                    long rows = 0;
+                    while (rs.next()) rows++;
+                    return rows;
+                } finally {
+                    running = null;
+                }
+            }
+        }
+        void cancel() throws SQLException {
+            Statement st = running;
+            if (st != null) st.cancel();
+        }
+    }
+    ```
+
+    A small gap remains: the cancel can arrive when the query has just ended. With pgJDBC, it then normally hits nothing. Through a pool, somebody else could have the connection by that time. So cancel before you give it back.
+
+    **What happens in a transaction?** A cancelled query is an error like any other. After it, you have to roll back.
+
+    For a web page, the harder part is the way there: how does the server learn that the user has left? Often it doesn't. That's why a fixed limit with `statement_timeout` is more important than a cancel button. An administrator has `pg_cancel_backend(pid)` for the same thing.
+
+    Why is a virtual thread different? An interrupt closes the socket on which it's waiting. So the connection is lost, and the pool has to open a new one. `cancel()` works in the same way for both kinds of threads.
+  followUps:
+    - Why does the driver need a second connection for cancelling?
+    - What does cancelling a large UPDATE leave behind?
+  mistakes:
+    - Trusting future.cancel(true) to stop the query.
+    - Going on in the same transaction after the cancel.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.sql/java/sql/Statement.html#cancel()
+  tags: [cancellation, timeouts, interruption, jdbc]
+
+- id: event-in-the-same-transaction
+  level: advanced
+  type: code
+  question: When an order is stored, other services have to be told through a message broker. If you send before the commit, the order may not exist. If you send after it, the message can get lost. How do you get both or neither?
+  code: |
+    // outbox(id BIGINT GENERATED ALWAYS AS IDENTITY, topic TEXT, payload TEXT, sent_at TIMESTAMPTZ)
+    // long id = placeOrder(ds, "Asha");
+    // publish(ds, broker, 100);          a job calls this every second
+  codeLang: java
+  short: >-
+    The transactional outbox. In the same transaction as the order, you write the message into a table of your own database. A separate job reads the table, sends, and marks the row as sent. If the job crashes in between, it sends again. So the message arrives at least once, and receivers must cope with duplicates.
+  answer: |
+    ```java
+    interface Broker { void send(String topic, long messageId, String payload); }
+
+    static long placeOrder(DataSource ds, String customer) throws SQLException {
+        try (Connection con = ds.getConnection()) {
+            con.setAutoCommit(false);
+            try (PreparedStatement order = con.prepareStatement("INSERT INTO orders(customer) VALUES (?) RETURNING id");
+                 PreparedStatement event = con.prepareStatement("INSERT INTO outbox(topic, payload) VALUES ('order-placed', ?)")) {
+                order.setString(1, customer);
+                long id;
+                try (ResultSet rs = order.executeQuery()) { rs.next(); id = rs.getLong(1); }
+                event.setString(1, "{\"order\":" + id + "}");
+                event.executeUpdate();
+                con.commit();
+                return id;
+            } catch (SQLException | RuntimeException e) {
+                con.rollback();
+                throw e;
+            }
+        }
+    }
+
+    static int publish(DataSource ds, Broker broker, int max) throws SQLException {
+        try (Connection con = ds.getConnection()) {
+            con.setAutoCommit(false);
+            try (PreparedStatement open = con.prepareStatement(
+                     "SELECT id, topic, payload FROM outbox WHERE sent_at IS NULL ORDER BY id LIMIT ? FOR UPDATE SKIP LOCKED");
+                 PreparedStatement sent = con.prepareStatement("UPDATE outbox SET sent_at = now() WHERE id = ?")) {
+                open.setInt(1, max);
+                int count = 0;
+                try (ResultSet rs = open.executeQuery()) {
+                    for (; rs.next(); count++) {
+                        broker.send(rs.getString("topic"), rs.getLong("id"), rs.getString("payload"));
+                        sent.setLong(1, rs.getLong("id"));
+                        sent.addBatch();
+                    }
+                }
+                if (count > 0) sent.executeBatch();
+                con.commit();
+                return count;
+            } catch (SQLException | RuntimeException e) {
+                con.rollback();
+                throw e;
+            }
+        }
+    }
+    ```
+
+    | Crash … | Result |
+    |---|---|
+    | before the commit of the order | neither order nor message |
+    | after it, before sending | the job sends later |
+    | after sending, before `sent_at` | is sent **twice** |
+
+    The third row can't be avoided. That's why the message has an **id**, and the receiver remembers which ones it has seen, for example with `INSERT … ON CONFLICT DO NOTHING` in the same transaction as its own work.
+
+    - **Order:** `ORDER BY id` helps, but ids are assigned before the commit. A transaction that takes longer can appear later with a smaller id. With several publishers and `SKIP LOCKED`, the order is lost anyway.
+    - **Cleaning up:** delete sent rows after some days.
+    - **Holding the connection while sending:** acceptable for a single background job with a time limit for sending. It isn't in the request of a user.
+
+    Instead of the job, a tool such as Debezium can read the changes from the log of the database.
+  followUps:
+    - How does the receiver recognize a duplicate?
+    - Why doesn't a common transaction over database and broker get used more often?
+  mistakes:
+    - Sending directly after the commit and hoping.
+    - Promising exactly-once delivery.
+  docs: https://www.postgresql.org/docs/17/sql-select.html#SQL-FOR-UPDATE-SHARE
+  tags: [outbox, messaging, transactions, coding]
+
+- id: did-the-commit-arrive
+  level: advanced
+  type: scenario
+  question: The connection breaks exactly during the commit of a payment. The program gets an exception with SQLState 08006. Is the payment stored? What do you do?
+  code: |
+    insertPayment(con, account, amount);
+    con.commit();         // An I/O error occurred while sending to the backend.
+  codeLang: java
+  short: >-
+    You can't know. Either the command never arrived, or it was executed and only the answer got lost. Repeating could book twice, giving up could lose it. So each request gets a unique key from the client, stored with a unique constraint in the same transaction. Then you may repeat, and the second attempt finds the first.
+  answer: |
+    ```text
+    program ── COMMIT ──✗            database       not stored
+    program ── COMMIT ──────────▶    database       stored
+            ✗────── answer ──────
+    ```
+
+    On your side, both look the same. This isn't a weakness of JDBC. No protocol can remove this uncertainty completely.
+
+    **The solution is a key** that's created **before** the first attempt:
+
+    ```java
+    static long pay(Connection con, UUID requestId, int account, long cents) throws SQLException {
+        try (PreparedStatement insert = con.prepareStatement("""
+                 INSERT INTO payment(request_id, account, cents) VALUES (?, ?, ?)
+                 ON CONFLICT (request_id) DO NOTHING""")) {
+            insert.setObject(1, requestId);
+            insert.setInt(2, account);
+            insert.setLong(3, cents);
+            insert.executeUpdate();
+        }
+        try (PreparedStatement find = con.prepareStatement("SELECT id FROM payment WHERE request_id = ?")) {
+            find.setObject(1, requestId);
+            try (ResultSet rs = find.executeQuery()) {
+                rs.next();
+                return rs.getLong(1);
+            }
+        }
+    }
+    ```
+
+    The first call books, each further one returns the same id. That's **idempotent**: once or five times gives the same result.
+
+    | Who creates the key? | Protects against |
+    |---|---|
+    | the server, for each attempt | nothing |
+    | the server, once before the loop | a break between server and database |
+    | the **client**, for each click | that too, and also a break between browser and server, and a double click |
+
+    So the client sends it along. Payment services do the same with a header such as `Idempotency-Key`.
+
+    **Details:**
+
+    - If the same key comes with a **different** amount, that's a mistake of the caller. Store the amount, compare, and reject.
+    - The two statements belong in one transaction with the rest of the booking.
+    - All SQLStates of class `08`, and also `57P01`, can leave this uncertainty during a commit. With `40001`, on the other hand, it's certain that nothing was stored.
+  followUps:
+    - How long do you have to keep the keys?
+    - What does the second request get while the first is still running?
+  mistakes:
+    - Repeating every failed commit automatically.
+    - Creating a new key for each attempt.
+  docs: https://www.postgresql.org/docs/17/sql-insert.html#SQL-ON-CONFLICT
+  tags: [idempotency, commit, reliability, transactions]
+
+- id: search-with-optional-fields
+  level: advanced
+  type: code
+  question: A search form has five fields, and each can be empty. Build the SQL from the fields that are filled in, without any danger of injection. What is special about the text search?
+  code: |
+    record Filter(String name, BigDecimal minPrice, BigDecimal maxPrice, List<Integer> categories, String sort) { }
+
+    // new Filter("50%", null, new BigDecimal("20"), List.of(), "price")
+  codeLang: java
+  short: >-
+    Collect the conditions as fixed pieces of text in one list and the values in a second, in the same order. Join them with AND, and set the values as parameters. The sorting comes from a fixed map. For LIKE, percent and underscore in the input must be escaped, as they would otherwise match anything.
+  answer: |
+    ```java
+    record Query(String sql, List<Object> params) { }
+
+    static final Map<String, String> SORT = Map.of("price", "price", "name", "name", "newest", "id DESC");
+
+    static Query build(Filter f) {
+        List<String> where = new ArrayList<>();
+        List<Object> params = new ArrayList<>();
+        if (f.name() != null && !f.name().isBlank()) {
+            where.add("name ILIKE ?");
+            params.add("%" + escapeLike(f.name().strip()) + "%");
+        }
+        if (f.minPrice() != null) { where.add("price >= ?"); params.add(f.minPrice()); }
+        if (f.maxPrice() != null) { where.add("price <= ?"); params.add(f.maxPrice()); }
+        if (!f.categories().isEmpty()) {
+            where.add("category = ANY (?)");
+            params.add(f.categories().stream().mapToInt(Integer::intValue).toArray());
+        }
+        String sql = "SELECT id, name, price FROM product"
+            + (where.isEmpty() ? "" : " WHERE " + String.join(" AND ", where))
+            + " ORDER BY " + SORT.getOrDefault(f.sort(), "id") + ", id LIMIT 100";
+        return new Query(sql, params);
+    }
+
+    static String escapeLike(String text) {
+        return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+    }
+    ```
+
+    For the example, this gives:
+
+    ```sql
+    SELECT id, name, price FROM product
+    WHERE name ILIKE ? AND price <= ?          -- %50\%%  and  20
+    ORDER BY price, id LIMIT 100
+    ```
+
+    Every text that ends up in the SQL is **written in your source code**. The input goes only into `params`.
+
+    **Why escape?** A parameter protects against injection, but inside `LIKE`, `%` and `_` still have their meaning. Without escaping, a search for `50%` also finds `500 off`. Not dangerous, but wrong.
+
+    The often-seen alternative is a fixed SQL:
+
+    ```sql
+    WHERE (?::numeric IS NULL OR price >= ?)
+    ```
+
+    One SQL for everything, but the database has to find a plan that suits all cases, and often doesn't use the index. In addition, `? IS NULL` without a type fails with *could not determine data type*.
+
+    `ILIKE '%…%'` can't use a normal index either. For large tables: the extension `pg_trgm` with a GIN index, or full-text search.
+
+    pgJDBC accepts an `int[]` with `setObject`. For other drivers, use `createArrayOf`.
+  followUps:
+    - How would you test that each filter works alone and in combination?
+    - How do you add paging that doesn't get slower on later pages?
+  mistakes:
+    - Beginning with WHERE 1 = 1 and joining values into the text.
+    - Mixing up the order of conditions and parameters.
+  docs: https://www.postgresql.org/docs/17/functions-matching.html#FUNCTIONS-LIKE
+  tags: [dynamic-sql, preparedstatement, search, security, coding]

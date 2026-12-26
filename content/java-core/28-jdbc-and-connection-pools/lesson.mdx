@@ -1,0 +1,194 @@
+## TL;DR
+
+- **JDBC** is a set of interfaces in `java.sql`. The **driver** of your database implements them.
+- Values go into the SQL only as **parameters** of a `PreparedStatement`. Never join them into the text.
+- Close `Connection`, `Statement` and `ResultSet` with `try (…)`.
+- A new connection is in **auto-commit** mode: each statement is its own transaction.
+- For several statements that belong together: `setAutoCommit(false)`, then `commit()` or `rollback()`.
+- A **pool** keeps connections open and lends them. `close()` gives one back.
+- Small pools are fast. The default of HikariCP is **10**, and that's often enough.
+- Hold a connection only briefly. Never call another service in between.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["Your code<br/>java.sql"] --> P["Pool<br/>HikariCP"]
+  P --> D["Driver<br/>pgJDBC"]
+  D --> B["PostgreSQL"]
+```
+
+| Type | What it is |
+|---|---|
+| `DataSource` | gives you connections, usually from a pool |
+| `Connection` | one session with the database, carries the transaction |
+| `PreparedStatement` | SQL with places for values |
+| `ResultSet` | the rows, one after the other |
+
+`DriverManager.getConnection(url)` opens a new connection each time. The Javadoc recommends a `DataSource` instead, and all pools are one.
+
+## Under the hood
+
+### 1. A query
+
+```java
+record Product(int id, String name, BigDecimal price) { }
+
+static List<Product> cheaperThan(DataSource ds, BigDecimal limit) throws SQLException {
+    String sql = "SELECT id, name, price FROM product WHERE price < ? ORDER BY price, id";
+    try (Connection con = ds.getConnection();
+         PreparedStatement ps = con.prepareStatement(sql)) {
+        ps.setBigDecimal(1, limit);
+        try (ResultSet rs = ps.executeQuery()) {
+            List<Product> result = new ArrayList<>();
+            while (rs.next()) {
+                result.add(new Product(rs.getInt("id"), rs.getString("name"), rs.getBigDecimal("price")));
+            }
+            return result;
+        }
+    }
+}
+```
+
+- Parameters and columns are counted **from 1**.
+- The `ResultSet` stands **before** the first row at the beginning. `next()` moves on and says whether there's a row.
+- The value is sent separately from the SQL. So it can never become a part of the command, and that prevents **SQL injection**.
+- A `?` stands for a **value** only. It can't replace a table, a column or `DESC`.
+
+### 2. Types
+
+| Java | PostgreSQL | Methods |
+|---|---|---|
+| `int`, `long` | `integer`, `bigint` | `getInt`, `getLong` |
+| `BigDecimal` | `numeric` | `getBigDecimal` |
+| `LocalDate` | `date` | `getObject(i, LocalDate.class)` |
+| `LocalDateTime` | `timestamp` | `getObject(i, LocalDateTime.class)` |
+| `OffsetDateTime` | `timestamptz` | `getObject(i, OffsetDateTime.class)` |
+
+- `getInt` returns `0` for `NULL`. Ask `wasNull()` afterwards, or take `getObject(i, Integer.class)`.
+- pgJDBC doesn't take an `Instant` directly. Use `instant.atOffset(ZoneOffset.UTC)`.
+
+### 3. Transactions
+
+```java
+static void transfer(DataSource ds, int from, int to, long cents) throws SQLException {
+    try (Connection con = ds.getConnection()) {
+        con.setAutoCommit(false);
+        try {
+            change(con, from, -cents);
+            change(con, to, cents);
+            con.commit();
+        } catch (SQLException | RuntimeException e) {
+            con.rollback();
+            throw e;
+        }
+    }
+}
+
+static void change(Connection con, int account, long cents) throws SQLException {
+    try (PreparedStatement ps = con.prepareStatement("UPDATE account SET cents = cents + ? WHERE id = ?")) {
+        ps.setLong(1, cents);
+        ps.setInt(2, account);
+        if (ps.executeUpdate() != 1) throw new SQLException("no account " + account);
+    }
+}
+```
+
+- A transaction belongs to the **connection**. So all steps must use the same one.
+- In PostgreSQL, a failed statement breaks the whole transaction. Everything after it fails with SQLState `25P02`, until you roll back.
+- A **savepoint** lets you go back only a part of the way.
+- Look at the number that `executeUpdate` returns. 0 rows are not an error for the database.
+
+### 4. When something fails
+
+`SQLException.getSQLState()` is a code with five characters. It's the same in every language of the message:
+
+| SQLState | Meaning | What to do |
+|---|---|---|
+| `23505` | value exists already | tell the user |
+| `23503` | foreign key is missing | tell the user, or a bug |
+| `40001`, `40P01` | serialization failure, deadlock | repeat the **whole** transaction |
+| `57014` | cancelled, for example by a timeout | report it, look for the slow query |
+| `08…` | connection lost | take a new connection |
+
+### 5. Many rows
+
+- **Writing:** collect with `addBatch()`, send with `executeBatch()`. With `reWriteBatchedInserts=true` in the URL, pgJDBC joins the inserts to a few large ones.
+- **Reading:** pgJDBC loads **all** rows into memory by default. For large results: `setAutoCommit(false)` **and** `setFetchSize(1000)`.
+
+A million rows took about 150 MB of memory without this, and less than 1 MB with it.
+
+### 6. The pool
+
+Opening a connection took about 2 ms on one computer, without a network and without encryption. PostgreSQL starts a process for it. Borrowing one from the pool took a few microseconds.
+
+```java
+static HikariDataSource pool() {
+    HikariConfig config = new HikariConfig();
+    config.setJdbcUrl(System.getenv("DB_URL"));
+    config.setUsername(System.getenv("DB_USER"));
+    config.setPassword(System.getenv("DB_PASSWORD"));
+    config.setMaximumPoolSize(10);
+    config.setConnectionTimeout(3_000);           // wait at most 3 seconds
+    config.setLeakDetectionThreshold(20_000);     // report who keeps one for 20 seconds
+    return new HikariDataSource(config);          // create it once for the whole program
+}
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `maximumPoolSize` | 10 | most connections, free and lent |
+| `minimumIdle` | same | leave it, then the size is fixed |
+| `connectionTimeout` | 30 s | how long `getConnection()` waits |
+| `maxLifetime` | 30 min | then the connection is replaced. Set it shorter than any limit in the network |
+| `keepaliveTime` | 2 min | tests free connections |
+| `leakDetectionThreshold` | 0, off | logs where a connection was taken |
+
+**How large?** The HikariCP wiki quotes a starting point from the PostgreSQL project: *cores × 2 + disks*. It means the cores of the **database**. For 4 cores and one disk, that's 9. Then measure.
+
+Count all instances: 10 servers × 10 connections = 100. That's the standard limit of PostgreSQL (`max_connections`).
+
+## Code
+
+A template, so that nobody forgets the rollback:
+
+```java
+interface SqlWork<T> { T run(Connection con) throws SQLException; }
+
+static <T> T inTransaction(DataSource ds, SqlWork<T> work) throws SQLException {
+    try (Connection con = ds.getConnection()) {
+        con.setAutoCommit(false);
+        try {
+            T result = work.run(con);
+            con.commit();
+            return result;
+        } catch (Throwable t) {
+            try { con.rollback(); } catch (SQLException r) { t.addSuppressed(r); }
+            throw t;
+        }
+    }
+}
+```
+
+This is roughly what `@Transactional` in Spring does for you.
+
+## Gotchas
+
+- **`"… WHERE name = '" + name + "'"`** is an open door for attackers.
+- **`WHERE x = ?` with `null`** never finds anything. Use `IS NOT DISTINCT FROM ?`.
+- **A list in `IN (?)`** doesn't work. In PostgreSQL: `= ANY (?)` with an array.
+- **`commit()` after an error that was swallowed** saves nothing. pgJDBC 42.7 doesn't even complain.
+- **`setFetchSize` with auto-commit** has no effect in pgJDBC.
+- **A query in a loop** (N+1): a thousand short trips instead of one.
+- **`SET …` on a borrowed connection** stays for the next user. Use `SET LOCAL` in a transaction.
+- **A second connection while holding the first** can block the whole pool.
+- **Mail or HTTP calls in a transaction** keep the connection and can't be rolled back.
+- **A pool for each request** is worse than no pool. Create it once.
+
+## What changed
+
+- **JDBC 4.0 (Java 6):** drivers are found automatically. No `Class.forName` any more.
+- **JDBC 4.1 (Java 7):** `try (…)` closes connections, statements and results.
+- **JDBC 4.2 (Java 8):** `java.time` with `setObject` and `getObject`.
+- **JDBC 4.3 (Java 9):** `enquoteIdentifier`, `beginRequest` and `endRequest`.
+- **Java 21:** virtual threads make waiting cheap, but the number of connections stays the limit.
