@@ -1,0 +1,3247 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Every output, message and report below was produced on JDK 21.0.13 with
+# Spring Boot 4.2.0 and Spring Framework 7.1.0.
+# Times were measured on one computer with 8 cores.
+
+- id: boot-three-annotations
+  level: medium
+  type: concept
+  question: Which three annotations are inside @SpringBootApplication, and what does each one do? When would you write them separately?
+  code: |
+    @SpringBootApplication
+    public class ShopApplication {
+        public static void main(String[] args) {
+            SpringApplication.run(ShopApplication.class, args);
+        }
+    }
+  codeLang: java
+  short: >-
+    SpringBootConfiguration marks the class as a configuration that tests can find. EnableAutoConfiguration loads the auto-configurations from the jars. ComponentScan finds your components in the package of the class and below. Separately, you can leave out the scan and import the configurations by hand.
+  answer: |
+    | Annotation | Effect |
+    |---|---|
+    | `@SpringBootConfiguration` | a `@Configuration`, so `@Bean` methods work here. Tests look for it to find the application |
+    | `@EnableAutoConfiguration` | loads the auto-configurations that fit the classpath |
+    | `@ComponentScan` | registers `@Component`, `@Service`, `@Controller` and so on, from **this package and below** |
+
+    So the **place** of the class matters. Put it into the root package, for example `com.acme.shop`. Everything in `com.acme.shop.orders` is then found.
+
+    There should be only **one** class with this annotation, and it's the entry point.
+
+    You can write the parts yourself:
+
+    ```java
+    @SpringBootConfiguration(proxyBeanMethods = false)
+    @EnableAutoConfiguration
+    @Import({OrderConfiguration.class, MailConfiguration.class})
+    public class ShopApplication { }
+    ```
+
+    Now only the imported configurations are used. Nobody can add a bean by accident, just because a class lies in the right package. That's stricter, but more work.
+
+    The annotation also has attributes for its parts: `exclude`, `excludeName`, `scanBasePackages`, `scanBasePackageClasses` and `proxyBeanMethods`.
+
+    What `run` returns is the finished `ApplicationContext`. You seldom need it, but it's handy for a program that does one job and ends.
+  followUps:
+    - What does proxyBeanMethods change?
+    - How does @SpringBootTest find this class?
+  mistakes:
+    - Saying that the annotation starts the web server. The server comes from an auto-configuration.
+    - Putting the class into the default package without a name.
+  docs: https://docs.spring.io/spring-boot/reference/using/using-the-springbootapplication-annotation.html
+  tags: [spring-boot, annotations, component-scan]
+
+- id: boot-who-wins
+  level: medium
+  type: output
+  question: An auto-configuration offers a Clock. One application defines its own. What does this print, and why don't the two beans clash?
+  code: |
+    package shop;
+
+    import org.springframework.boot.*;
+    import org.springframework.boot.autoconfigure.*;
+    import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+    import org.springframework.boot.builder.SpringApplicationBuilder;
+    import org.springframework.context.annotation.*;
+
+    public class WhoWins {
+        record Clock(String name) { }
+
+        @AutoConfiguration
+        static class ClockAutoConfiguration {
+            @Bean @ConditionalOnMissingBean
+            Clock defaultClock() { return new Clock("default"); }
+        }
+
+        @Configuration @ImportAutoConfiguration(ClockAutoConfiguration.class)
+        static class Plain { }
+
+        @Configuration @ImportAutoConfiguration(ClockAutoConfiguration.class)
+        static class WithOwn {
+            @Bean Clock myClock() { return new Clock("mine"); }
+        }
+
+        static void show(Class<?> config) {
+            try (var context = new SpringApplicationBuilder(config).web(WebApplicationType.NONE)
+                    .bannerMode(Banner.Mode.OFF).properties("logging.level.root=off").run()) {
+                context.getBeansOfType(Clock.class).forEach((id, c) -> System.out.println(id + " " + c.name()));
+            }
+        }
+
+        public static void main(String[] args) {
+            show(Plain.class);
+            show(WithOwn.class);
+        }
+    }
+  codeLang: java
+  short: >-
+    defaultClock default, then myClock mine. The auto-configuration is read after the beans of the application. Its method has ConditionalOnMissingBean, so it steps back as soon as there is already a bean of the type Clock.
+  answer: |
+    ```text
+    defaultClock default
+    myClock mine
+    ```
+
+    The type counts here, not the name. `myClock` and `defaultClock` have different names, but both are a `Clock`.
+
+    The order makes it work:
+
+    1. Spring reads **your** configurations and components.
+    2. Then it reads the **auto-configurations**.
+    3. `@ConditionalOnMissingBean` asks whether there's already a definition of this type.
+
+    That's the most important idea of Spring Boot: you get a default, and you replace it by simply defining your own bean. There's nothing to switch off.
+
+    `@ImportAutoConfiguration` loads just the named classes. It's useful in small programs and tests. A real application finds them through `@SpringBootApplication`.
+
+    What happens without the condition? Then there would be two beans. Whoever needs one `Clock` would get this error at the start:
+
+    ```text
+    required a single bean, but 2 were found
+    ```
+
+    Note that your bean replaces the **whole** default. If you only want to change a detail, look for a setting or a *customizer* first. Many auto-configurations offer one, for example `JsonMapperBuilderCustomizer` for Jackson.
+  followUps:
+    - What if both beans have the same name?
+    - How do you find out that a default has stepped back?
+  mistakes:
+    - Thinking that the last definition wins.
+    - Replacing a complete DataSource only to change the size of the pool.
+  docs: https://docs.spring.io/spring-boot/reference/using/auto-configuration.html#using.auto-configuration.replacing
+  tags: [auto-configuration, conditional-on-missing-bean]
+
+- id: boot-order-of-sources
+  level: medium
+  type: output
+  question: The same setting comes from several places. What does this print, and which argument is ignored?
+  code: |
+    package shop;
+
+    import java.nio.file.*;
+    import org.springframework.boot.*;
+    import org.springframework.boot.builder.SpringApplicationBuilder;
+
+    public class WhichValue {
+        public static void main(String[] args) throws Exception {
+            Path file = Files.createTempFile("app", ".properties");
+            Files.writeString(file, "city=Pune\nstreet=MG Road\ncountry=India\n");
+            System.setProperty("street", "Lake Road");
+            System.setProperty("city", "Delhi");
+
+            try (var context = new SpringApplicationBuilder(WhichValue.class).web(WebApplicationType.NONE)
+                    .bannerMode(Banner.Mode.OFF)
+                    .properties("logging.level.root=off", "country=Nepal", "planet=Earth")
+                    .run("--spring.config.location=file:" + file, "--city=Agra", "street=Hill Road")) {
+                var env = context.getEnvironment();
+                for (String key : new String[] {"city", "street", "country", "planet"}) {
+                    System.out.println(key + " = " + env.getProperty(key));
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Agra, Lake Road, India, Earth. The command line beats system properties, these beat the file, and the file beats the default properties. The argument street=Hill Road is ignored as a setting, because it doesn't start with two dashes.
+  answer: |
+    ```text
+    city = Agra
+    street = Lake Road
+    country = India
+    planet = Earth
+    ```
+
+    | Key | Found in | Winner |
+    |---|---|---|
+    | `city` | file, system property, command line | command line |
+    | `street` | file, system property | system property |
+    | `country` | default property, file | file |
+    | `planet` | default property | default property |
+
+    The order from weak to strong:
+
+    1. default properties from the code
+    2. `@PropertySource`
+    3. `application.properties` and `application.yaml`
+    4. environment variables
+    5. system properties, `-Dname=value`
+    6. `SPRING_APPLICATION_JSON`
+    7. command line, `--name=value`
+
+    (JNDI and servlet parameters stand between 5 and 6. They matter only on an application server.) Tests can override everything.
+
+    The idea behind it: the closer to the start of this one process, the stronger. The jar contains sensible defaults, the server sets environment variables, and for a quick try you add an argument.
+
+    An argument without `--` is not a setting. You get it with `ApplicationArguments.getNonOptionArgs()`.
+  followUps:
+    - Where does a file beside the jar stand in this list?
+    - How do you find out at run time where a value came from?
+  mistakes:
+    - Writing -Dcity=Agra after the name of the jar. Then it's an argument for the program and not a system property.
+    - Expecting default properties to override the file.
+  docs: https://docs.spring.io/spring-boot/reference/features/external-config.html
+  tags: [configuration, property-sources, precedence]
+
+- id: boot-names-that-match
+  level: medium
+  type: output
+  question: How exactly must the name of a setting match? For five spellings, this prints what the binder finds, and what getProperty finds with a dash and in camel case.
+  code: |
+    package shop;
+
+    import java.util.Map;
+    import org.springframework.boot.context.properties.bind.Binder;
+    import org.springframework.boot.context.properties.source.ConfigurationPropertySources;
+    import org.springframework.core.env.*;
+
+    public class RelaxedNames {
+        record Person(String firstName) { }
+
+        static void test(String name, boolean environment) {
+            var env = new StandardEnvironment();
+            Map<String, Object> values = Map.of(name, "Asha");
+            env.getPropertySources().addFirst(environment
+                    ? new SystemEnvironmentPropertySource("test-systemEnvironment", values)
+                    : new MapPropertySource("file", values));
+            ConfigurationPropertySources.attach(env);
+
+            String bound = Binder.get(env).bind("my.main-project.person", Person.class)
+                    .map(Person::firstName).orElse("-");
+            String kebab = env.getProperty("my.main-project.person.first-name", "-");
+            String camel = env.getProperty("my.main-project.person.firstName", "-");
+            System.out.println(bound + " " + kebab + " " + camel);
+        }
+
+        public static void main(String[] args) {
+            test("my.main-project.person.first-name", false);
+            test("my.main-project.person.firstName", false);
+            test("my.main-project.person.first_name", false);
+            test("MY_MAINPROJECT_PERSON_FIRSTNAME", true);
+            test("MY_MAIN_PROJECT_PERSON_FIRST_NAME", true);
+        }
+    }
+  codeLang: java
+  short: >-
+    The binder finds the value with all five names. getProperty with the kebab case name also finds all of them. With the camel case name, getProperty only finds the second one, because it's spelled the same way. So always ask with dashes and small letters.
+  answer: |
+    ```text
+    Asha Asha -
+    Asha Asha Asha
+    Asha Asha -
+    Asha Asha -
+    Asha Asha -
+    ```
+
+    The first column is **relaxed binding**, which `@ConfigurationProperties` uses. Dashes, underscores and capital letters don't matter.
+
+    | Spelling | Where |
+    |---|---|
+    | `first-name` | in files, recommended |
+    | `firstName`, `first_name` | in files, works |
+    | `FIRSTNAME` | environment variables |
+
+    The second and third column show `getProperty`. `@Value` works in the same way:
+
+    - Asked with the **canonical** name (small letters and dashes), it's relaxed as well.
+    - Asked with `firstName`, it finds only the exact spelling in a file. The documentation also names the environment variable, but that didn't work here, because `main-project` contains a dash.
+
+    So write `@Value("${my.main-project.person.first-name}")`, never the camel case form.
+
+    The rule for environment variables:
+
+    1. A dot becomes `_`.
+    2. A dash is **removed**.
+    3. All letters are capitals.
+
+    `my.main-project.person.first-name` becomes `MY_MAINPROJECT_PERSON_FIRSTNAME`. The last line shows that this version also accepts `_` for a dash. The documentation doesn't promise that, so use the documented form.
+
+    The prefix in `@ConfigurationProperties("…")` itself must be in kebab case. `"my.mainProject"` stops the start with an error.
+  followUps:
+    - How do you write a list as environment variables?
+    - Why are the keys of a map in small letters when they come from the environment?
+  mistakes:
+    - Replacing the dash by an underscore in every environment variable.
+    - Using camel case in @Value.
+  docs: https://docs.spring.io/spring-boot/reference/features/external-config.html#features.external-config.typesafe-configuration-properties.relaxed-binding
+  tags: [configuration, relaxed-binding, environment-variables]
+
+- id: boot-value-or-properties
+  level: medium
+  type: concept
+  question: Compare @Value with @ConfigurationProperties. Which one do you choose for the five settings of a mail server?
+  code: |
+    @Value("${mail.host}") String host;
+    @Value("${mail.port:25}") int port;
+
+    @ConfigurationProperties("mail")
+    record MailSettings(String host, @DefaultValue("25") int port) { }
+  codeLang: java
+  short: >-
+    ConfigurationProperties for the mail server. It keeps settings that belong together in one type, with full relaxed binding, validation, lists and nested objects, and help in the IDE. Value is fine for one single setting, and it can evaluate expressions.
+  answer: |
+    | | `@ConfigurationProperties` | `@Value` |
+    |---|---|---|
+    | Unit | a group of settings | one value |
+    | Relaxed names | yes | only if asked in kebab case |
+    | Lists, maps, nested objects | yes | awkward |
+    | Validation with `@Validated` | yes | no |
+    | Help in the IDE (metadata) | yes | no |
+    | SpEL, `#{…}` | no | yes |
+
+    For the mail server, take the record:
+
+    - All settings are in **one** place. With `@Value`, the names are spread over many classes, and each one repeats its default value.
+    - A test creates it with `new MailSettings("localhost", 25)`. No Spring is needed.
+    - It's immutable.
+    - A wrong value is found at the start.
+
+    The record needs to be registered, otherwise there's no bean:
+
+    ```java
+    @Configuration(proxyBeanMethods = false)
+    @EnableConfigurationProperties(MailSettings.class)
+    class MailConfiguration {
+        @Bean
+        MailClient mailClient(MailSettings settings) {
+            return new MailClient(settings.host(), settings.port());
+        }
+    }
+    ```
+
+    Or write `@ConfigurationPropertiesScan` once on the main class.
+
+    What if the setting is missing? `@Value("${mail.host}")` stops the start with `Could not resolve placeholder 'mail.host'`. In the record, `host` is simply `null`, unless you add `@NotBlank` and `@Validated`.
+  followUps:
+    - What does @Component on a properties class change?
+    - How do default values get into the generated metadata?
+  mistakes:
+    - Adding @Component to a record with settings. Constructor binding doesn't work with it.
+    - Expecting that a default value from the record can be read with getProperty.
+  docs: https://docs.spring.io/spring-boot/reference/features/external-config.html#features.external-config.typesafe-configuration-properties.vs-value-annotation
+  tags: [configuration, configuration-properties, value]
+
+- id: boot-port-in-use
+  level: medium
+  type: debug
+  question: The application doesn't start. How do you read this text, who writes it, and which ways out are there?
+  code: |
+    ***************************
+    APPLICATION FAILED TO START
+    ***************************
+
+    Description:
+
+    Web server failed to start. Port 8080 was already in use.
+
+    Action:
+
+    Identify and stop the process that's listening on port 8080 or configure this application to listen on another port.
+  codeLang: text
+  short: >-
+    A failure analyzer has recognised the exception and describes it with an action. Another process already uses port 8080, often an older run of the same program. Find it and stop it, or choose another port with server.port. With 0, the system picks a free one.
+  answer: |
+    Spring Boot asks its **failure analyzers** in turn whether one of them knows the exception. If so, you see this text and no stack trace. If not, you see the stack trace.
+
+    Who has the port?
+
+    ```bash
+    lsof -nP -iTCP:8080 -sTCP:LISTEN
+    ```
+
+    Often it's an earlier run in the IDE, a container, or a second project.
+
+    | Way out | How |
+    |---|---|
+    | Stop the other one | end it properly, with its own stop command if there is one |
+    | Another port | `--server.port=8081` or `SERVER_PORT=8081` |
+    | Any free port | `server.port=0` |
+
+    Port 0 is good for tests, since several can run at the same time. The chosen port is in the setting `local.server.port`.
+
+    Before you stop a process, look at what it is. Another program on 8080 may be the one that somebody needs.
+
+    Is the application perhaps no web application at all? Then `spring.main.web-application-type=none` starts it without a server.
+
+    Notice also **when** it fails. The web server is started at the end of the refresh. All beans have already been created then, and jobs in constructors have already run. That's a reason to put real work into a runner.
+  followUps:
+    - How do you write your own failure analyzer?
+    - Which port does the test get with WebEnvironment.RANDOM_PORT?
+  mistakes:
+    - Reading only the last line of a long stack trace and missing this text.
+    - Stopping every Java process on the computer.
+  docs: https://docs.spring.io/spring-boot/reference/features/spring-application.html#features.spring-application.startup-failure
+  tags: [startup-failure, web-server, port]
+
+- id: boot-what-is-a-starter
+  level: medium
+  type: concept
+  question: What is in a starter, and what isn't? What do you get with spring-boot-starter-webmvc, and who decides the versions?
+  code: |
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-webmvc</artifactId>
+    </dependency>
+  codeLang: xml
+  short: >-
+    A starter contains no code. It's a list of dependencies. The webmvc starter brings Spring MVC, an embedded Tomcat, Jackson for JSON, logging and the auto-configurations for them. The versions come from the dependency management of Spring Boot, so you write none.
+  answer: |
+    The jar of this starter has a manifest, a licence and a notice, but not one class. What counts is its `pom.xml`:
+
+    | Dependency | Brings |
+    |---|---|
+    | `spring-boot-starter` | the core, logging, YAML, auto-configuration |
+    | `spring-boot-starter-jackson` | JSON |
+    | `spring-boot-starter-tomcat` | the web server |
+    | `spring-boot-http-converter` | from objects to HTTP bodies and back |
+    | `spring-boot-webmvc` | Spring MVC and its auto-configuration |
+
+    The chain is:
+
+    1. The starter brings the jars.
+    2. The jars bring the auto-configurations.
+    3. Their conditions see the classes and create the beans.
+
+    So a starter doesn't "switch on" anything itself. The effect comes from the classpath. An extra jar can therefore change your application.
+
+    **Versions:** `spring-boot-starter-parent` (or the BOM `spring-boot-dependencies`) fixes the versions of hundreds of libraries that were tested together. If you write a version yourself, you leave this safe set.
+
+    **Names:** official ones are called `spring-boot-starter-…`. Others put their name first, such as `acme-spring-boot-starter`.
+
+    **Since Boot 4**, nearly every technology has its own small module and its own starter, and a second one for tests: `spring-boot-starter-webmvc-test`. The old name `spring-boot-starter-web` is deprecated.
+
+    To see what you really have: `mvn dependency:tree`.
+  followUps:
+    - How do you replace Tomcat by Jetty?
+    - Why isn't it enough to add only the library itself?
+  mistakes:
+    - Saying that the starter contains the configuration classes.
+    - Adding a version number to a starter although the parent manages it.
+  docs: https://docs.spring.io/spring-boot/reference/using/build-systems.html#using.build-systems.starters
+  tags: [starters, dependencies, maven]
+
+- id: boot-runner-order
+  level: medium
+  type: output
+  question: Four places where code can run at the start. In which order do they come, and what do the two kinds of runner receive?
+  code: |
+    package shop;
+
+    import jakarta.annotation.PostConstruct;
+    import org.springframework.boot.*;
+    import org.springframework.boot.builder.SpringApplicationBuilder;
+    import org.springframework.boot.context.event.*;
+    import org.springframework.context.annotation.*;
+    import org.springframework.context.event.EventListener;
+    import org.springframework.core.annotation.Order;
+
+    @Configuration
+    public class StartOrder {
+        @PostConstruct void init() { System.out.println("post construct"); }
+
+        @Bean @Order(2) CommandLineRunner second() {
+            return args -> System.out.println("runner 2: " + String.join(",", args));
+        }
+        @Bean @Order(1) ApplicationRunner first() {
+            return args -> System.out.println("runner 1: " + args.getOptionNames() + " " + args.getNonOptionArgs());
+        }
+        @EventListener(ApplicationStartedEvent.class) void started() { System.out.println("started"); }
+        @EventListener(ApplicationReadyEvent.class) void ready() { System.out.println("ready"); }
+
+        public static void main(String[] args) {
+            var app = new SpringApplicationBuilder(StartOrder.class).web(WebApplicationType.NONE)
+                    .bannerMode(Banner.Mode.OFF).properties("logging.level.root=off");
+            try (var context = app.run("--mode=fast", "report.csv")) {
+                System.out.println("run returned");
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    First post construct, then started, then runner 1 and runner 2, then ready, and at last run returned. An ApplicationRunner gets parsed arguments, a CommandLineRunner the raw strings. The numbers in Order decide, not the order in the file.
+  answer: |
+    ```text
+    post construct
+    started
+    runner 1: [mode] [report.csv]
+    runner 2: --mode=fast,report.csv
+    ready
+    run returned
+    ```
+
+    | Place | When | Good for |
+    |---|---|---|
+    | `@PostConstruct` | while this one bean is created | checking the own fields |
+    | `ApplicationStartedEvent` | all beans exist | seldom needed |
+    | runner | after that, one after the other | loading data, a job |
+    | `ApplicationReadyEvent` | after all runners | "now it's running" |
+
+    Both runners do the same. They differ in the parameter:
+
+    - `ApplicationRunner` gets `ApplicationArguments`. `--mode=fast` is an **option** there, `report.csv` isn't.
+    - `CommandLineRunner` gets a `String[]` as it was typed.
+
+    Why not do everything in `@PostConstruct`? Other beans may not be there yet, and proxies such as the one for `@Transactional` don't work on the own object. The web server isn't running either.
+
+    With a web application, the server already accepts connections **while** the runners work. But readiness answers 503 until they're finished. So a load balancer that asks for readiness sends no traffic yet.
+
+    If a runner throws an exception, `run` fails and the context is closed. The application then doesn't stay up half-finished.
+  followUps:
+    - Where would you put a job that takes ten minutes?
+    - What happens to the runners in a test with @SpringBootTest?
+  mistakes:
+    - Reading a large file in a constructor.
+    - Believing that the order of the methods in the class decides.
+  docs: https://docs.spring.io/spring-boot/reference/features/spring-application.html#features.spring-application.command-line-runner
+  tags: [startup, runners, events]
+
+- id: boot-fat-jar
+  level: medium
+  type: internals
+  question: What is inside an executable jar of Spring Boot, and why does it need its own launcher? What do these two lines of the manifest mean?
+  code: |
+    Main-Class: org.springframework.boot.loader.launch.JarLauncher
+    Start-Class: com.acme.shop.ShopApplication
+  codeLang: text
+  short: >-
+    Your classes are in BOOT-INF/classes and all libraries as whole jars in BOOT-INF/lib. Java can't load jars inside a jar. So java -jar first starts the JarLauncher. It builds a class loader for the nested jars and then calls the main method of the Start-Class.
+  answer: |
+    ```text
+    my-app.jar
+      META-INF/MANIFEST.MF
+      org/springframework/boot/loader/…     the launcher
+      BOOT-INF/classes/                     your classes, application.properties
+      BOOT-INF/lib/                         all libraries as jars
+      BOOT-INF/classpath.idx                the order of the libraries
+      BOOT-INF/layers.idx                   the layers for Docker
+    ```
+
+    What `java -jar my-app.jar` does:
+
+    1. Java reads `Main-Class` and starts the `JarLauncher`.
+    2. The launcher creates a class loader that can read jars inside the jar.
+    3. With it, the launcher loads the class from `Start-Class` and calls its `main`.
+
+    Why not simply unpack all classes into one large jar? That's a **shaded** jar. Files with the same name overwrite each other there, for example in `META-INF`. And nobody can see any more which libraries are inside.
+
+    For the launcher to jump directly into a nested jar, these jars are **stored without compression** in the outer one. Their own content is compressed as usual.
+
+    A consequence: don't use this jar as a **library** for another project. Its classes are under `BOOT-INF/classes`, and the compiler doesn't look there. For this case, the build can create two jars, a normal one and one with a *classifier* such as `exec`.
+  followUps:
+    - Which class loader do your classes have in the jar?
+    - What is faster than starting this jar directly?
+  mistakes:
+    - Saying that all classes are unpacked and mixed.
+    - Adding the executable jar as a Maven dependency.
+  docs: https://docs.spring.io/spring-boot/specification/executable-jar/nested-jars.html
+  tags: [executable-jar, launcher, packaging]
+
+- id: boot-only-health
+  level: medium
+  type: debug
+  question: Actuator is on the classpath. health answers, but metrics gives 404. What is the reason, and what do you change?
+  code: |
+    GET /actuator/health   -> 200 {"groups":["liveness","readiness"],"status":"UP"}
+    GET /actuator/metrics  -> 404
+    GET /actuator          -> 200, links only to health
+  codeLang: text
+  short: >-
+    By default, only health is exposed over HTTP. The other endpoints would tell too much. Name the ones you need in management.endpoints.web.exposure.include, and protect them. The list replaces the default, so health must be in it as well.
+  answer: |
+    ```yaml
+    management:
+      endpoints:
+        web:
+          exposure:
+            include: "health,metrics"
+    ```
+
+    The setting **replaces** the default list. With `include: metrics` alone, `health` would be gone.
+
+    An endpoint needs two things:
+
+    | | Setting | Default |
+    |---|---|---|
+    | **Access** | `management.endpoint.<id>.access` | allowed, except for `shutdown` and `heapdump` |
+    | **Exposure** | `management.endpoints.web.exposure.include` | only `health` |
+
+    So `include: "*"` doesn't open `heapdump`. It still answers 404 until its access is set as well.
+
+    After that, one metric looks like this:
+
+    ```text
+    GET /actuator/metrics/jvm.memory.used?tag=area:heap
+    ```
+
+    Why so careful? `env` shows the names of all settings, `beans` the structure of the program, and `loggers` can even **change** something. Before you open more:
+
+    - put the endpoints on their own port that isn't reachable from outside, `management.server.port`, or
+    - protect them with Spring Security.
+
+    If Spring Security is on the classpath and you haven't defined a `SecurityFilterChain`, everything except `/health` needs a login. With your own chain, **you** decide about these paths too.
+
+    In YAML, the star needs quotation marks.
+  followUps:
+    - Why does health show no details at first?
+    - How does Prometheus get its numbers?
+  mistakes:
+    - Opening everything with a star on the public port.
+    - Looking for the mistake in the version of the library.
+  docs: https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.exposing
+  tags: [actuator, endpoints, exposure]
+
+- id: boot-profile-file
+  level: medium
+  type: output
+  question: Four files with settings, five choices of profiles. What does this print?
+  code: |
+    package shop;
+
+    import java.nio.file.*;
+    import org.springframework.boot.*;
+    import org.springframework.boot.builder.SpringApplicationBuilder;
+
+    public class ProfileFiles {
+        public static void main(String[] args) throws Exception {
+            Path dir = Files.createTempDirectory("config");
+            Files.writeString(dir.resolve("application.properties"), "color=grey\nsize=1\nshape=box\n");
+            Files.writeString(dir.resolve("application-dev.properties"), "color=green\nsize=2\n");
+            Files.writeString(dir.resolve("application-test.properties"), "color=blue\n");
+            Files.writeString(dir.resolve("application-default.properties"), "color=white\n");
+
+            for (String profiles : new String[] {"", "dev", "dev,test", "test,dev", "prod"}) {
+                var app = new SpringApplicationBuilder(ProfileFiles.class).web(WebApplicationType.NONE)
+                        .bannerMode(Banner.Mode.OFF).properties("logging.level.root=off");
+                try (var context = app.run("--spring.config.location=file:" + dir + "/",
+                        "--spring.profiles.active=" + profiles)) {
+                    var env = context.getEnvironment();
+                    System.out.println("[" + profiles + "] " + env.getProperty("color") + " "
+                            + env.getProperty("size") + " " + env.getProperty("shape"));
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Without a profile, the file for default counts, so white 1 box. With dev it's green 2 box. With dev,test the last one wins for the color, blue, and the size stays 2. With test,dev it's green again. For prod there's no file, so grey 1 box.
+  answer: |
+    ```text
+    [] white 1 box
+    [dev] green 2 box
+    [dev,test] blue 2 box
+    [test,dev] green 2 box
+    [prod] grey 1 box
+    ```
+
+    Three rules:
+
+    1. `application.properties` is **always** read. The file of a profile is laid **on top**. So it contains only what's different.
+    2. With several profiles, the **last** one wins: `dev,test` gives blue, `test,dev` gives green.
+    3. If no profile is active, the profile `default` counts. As soon as you name any profile, `application-default` is out.
+
+    An unknown profile isn't an error. A typing mistake such as `--spring.profiles.active=prdo` starts the application with the basic settings. So make sure that these are harmless, or that a needed setting is simply missing there. Then the start fails, which is better than writing to the wrong database.
+
+    The start tells you which profiles are active:
+
+    ```text
+    The following 1 profile is active: "dev"
+    ```
+
+    Several profiles that belong together can be a group:
+
+    ```properties
+    spring.profiles.group.prod=proddb,metrics
+    ```
+
+    The files of profiles inside the jar are weaker than an `application.properties` outside the jar.
+  followUps:
+    - How do you put the settings of several profiles into one YAML file?
+    - Why shouldn't passwords be in application-prod.properties?
+  mistakes:
+    - Copying the complete file for each profile.
+    - Thinking that the profile default is active in addition to dev.
+  docs: https://docs.spring.io/spring-boot/reference/features/external-config.html#features.external-config.files.profile-specific
+  tags: [profiles, configuration]
+
+- id: boot-env-names
+  level: medium
+  type: code
+  question: In the container, you can only set environment variables. Which names do you need for these settings, and what does a list look like?
+  code: |
+    spring.datasource.hikari.maximum-pool-size=7
+    server.port=9000
+    spring.main.log-startup-info=false
+    logging.level.com.acme.shop=debug
+    shop.items[0].name=pen
+    shop.items[1].name=ink
+  codeLang: properties
+  short: >-
+    Dots become underscores, dashes disappear, and all letters are capitals. An index of a list stands between underscores. So SPRING_DATASOURCE_HIKARI_MAXIMUMPOOLSIZE, SERVER_PORT, SPRING_MAIN_LOGSTARTUPINFO, LOGGING_LEVEL_COM_ACME_SHOP, SHOP_ITEMS_0_NAME and SHOP_ITEMS_1_NAME.
+  answer: |
+    ```bash
+    SPRING_DATASOURCE_HIKARI_MAXIMUMPOOLSIZE=7
+    SERVER_PORT=9000
+    SPRING_MAIN_LOGSTARTUPINFO=false
+    LOGGING_LEVEL_COM_ACME_SHOP=debug
+    SHOP_ITEMS_0_NAME=pen
+    SHOP_ITEMS_1_NAME=ink
+    ```
+
+    The rule:
+
+    1. A dot becomes `_`.
+    2. A dash is removed.
+    3. Everything in capitals.
+    4. An index in brackets becomes a number between underscores.
+
+    Where this has limits:
+
+    - **Keys of a map** arrive in small letters. `SHOP_LIMITS_MAXITEMS=5` gives the key `maxitems`.
+    - For the same reason, you can set the log level of a **package**, but not of a single class.
+    - A dash in a map key gets lost.
+
+    For such cases, there's one variable with JSON:
+
+    ```bash
+    SPRING_APPLICATION_JSON='{"logging":{"level":{"com.acme.shop.OrderService":"trace"}}}'
+    ```
+
+    Environment variables beat the files in the jar, so nothing has to be rebuilt.
+
+    For passwords, a mounted file is often better. Environment variables are easily printed, and every child process inherits them:
+
+    ```properties
+    spring.config.import=optional:configtree:/run/secrets/
+    ```
+
+    Then the file `/run/secrets/spring.datasource.password` becomes the setting of the same name.
+  followUps:
+    - What wins if the setting is also on the command line?
+    - What is the prefix of setEnvironmentPrefix good for?
+  mistakes:
+    - Writing MAXIMUM_POOL_SIZE with underscores for the dashes.
+    - Putting a password into the image with ENV.
+  docs: https://docs.spring.io/spring-boot/reference/features/external-config.html#features.external-config.typesafe-configuration-properties.relaxed-binding.environment-variables
+  tags: [configuration, environment-variables, containers]
+
+- id: boot-outside-the-package
+  level: medium
+  type: debug
+  question: Both classes are in the jar, but only one bean exists. Which one, and what are the possible repairs?
+  code: |
+    package com.acme.shop;       // ShopApplication
+    @SpringBootApplication public class ShopApplication { … }
+
+    package com.acme.shop.web;   // Page
+    @Component public class Page { }
+
+    package com.acme.mail;       // Mailer
+    @Component public class Mailer { }
+  codeLang: java
+  short: >-
+    Only Page exists. The component scan starts in the package of the main class and goes down. com.acme.mail is beside com.acme.shop, not below it. Move the main class up to com.acme, or import the class, or name the packages to scan.
+  answer: |
+    There's no error for `Mailer`. It only shows when somebody needs it:
+
+    ```text
+    Parameter 0 of constructor in com.acme.shop.OrderService required a bean of type 'com.acme.mail.Mailer' that could not be found.
+    ```
+
+    | Repair | When |
+    |---|---|
+    | Move `ShopApplication` to `com.acme` | it's all one application. The best way |
+    | `@Import(MailConfiguration.class)` | a module with a clear entrance |
+    | `scanBasePackages = {"com.acme.shop", "com.acme.mail"}` | works, but the list has to be maintained |
+    | An auto-configuration in the other jar | it's a library for several applications |
+
+    With `scanBasePackages`, you **replace** the default. Don't forget your own package.
+
+    The same trap exists for JPA entities and repositories. By default, they're also searched from the package of this class.
+
+    The opposite mistake is a main class that is too high, or in no package at all. Then the scan goes through every library on the classpath. Spring Boot prints a warning for this:
+
+    ```text
+    Your ApplicationContext is unlikely to start due to a @ComponentScan of the default package.
+    ```
+
+    How to check it: `/actuator/beans`, or a small test that asks the context for the bean.
+  followUps:
+    - Why doesn't a library simply rely on the scan?
+    - What does @AutoConfigurationPackage do?
+  mistakes:
+    - Adding @Component a second time or creating the object with new.
+    - Naming only the missing package in scanBasePackages.
+  docs: https://docs.spring.io/spring-boot/reference/using/structuring-your-code.html
+  tags: [component-scan, packages, structure]
+
+- id: boot-log-levels
+  level: medium
+  type: code
+  question: Write the settings for the log. Only warnings by default, your own package with debug, the SQL statements visible, and a file with at most 14 old copies.
+  code: |
+    # your package: com.acme.shop
+    # file: logs/shop.log
+  codeLang: properties
+  short: >-
+    logging.level.root=warn, logging.level.com.acme.shop=debug, and logging.level.sql=debug for the group with the SQL loggers. The file comes from logging.file.name, and the copies from logging.logback.rollingpolicy.max-history=14.
+  answer: |
+    ```properties
+    logging.level.root=warn
+    logging.level.com.acme.shop=debug
+    logging.level.sql=debug
+    logging.file.name=logs/shop.log
+    logging.logback.rollingpolicy.max-history=14
+    ```
+
+    `sql` isn't a package, but a **group**. Spring Boot defines two of them:
+
+    | Group | Contains |
+    |---|---|
+    | `web` | `org.springframework.web`, `org.springframework.http` and a few more |
+    | `sql` | `org.springframework.jdbc.core`, `org.hibernate.SQL` and one more |
+
+    You can define your own: `logging.group.shop=com.acme.shop,com.acme.mail`.
+
+    What you get without any setting:
+
+    - Logback, and only to the console
+    - `INFO` and above
+    - if you name a file: a new one after 10 MB, and 7 old ones are kept
+
+    In a container, usually leave out the file. The platform collects what goes to the console.
+
+    **Without a restart**, you can change a level through Actuator, if `loggers` is exposed:
+
+    ```bash
+    curl -X POST localhost:8081/actuator/loggers/com.acme.shop \
+         -H 'Content-Type: application/json' -d '{"configuredLevel":"DEBUG"}'
+    ```
+
+    Note that `--debug` isn't the same as `logging.level.root=debug`. It only makes a few core loggers talk more, and it prints the condition report.
+  followUps:
+    - Why can't logging be configured with @PropertySource?
+    - How do you get the log as JSON?
+  mistakes:
+    - Setting the root logger to debug in production.
+    - Setting logging.file.name and logging.file.path together. The path is then ignored.
+  docs: https://docs.spring.io/spring-boot/reference/features/logging.html#features.logging.log-levels
+  tags: [logging, configuration]
+
+- id: boot-record-defaults
+  level: medium
+  type: output
+  question: The Binder fills a record from settings. When does a default value count, when is a nested record null, and what does 250 mean for a Duration?
+  code: |
+    package shop;
+
+    import java.time.Duration;
+    import java.util.*;
+    import org.springframework.boot.context.properties.bind.*;
+    import org.springframework.boot.context.properties.source.MapConfigurationPropertySource;
+    import org.springframework.util.unit.DataSize;
+
+    public class MailSettings {
+        record Mail(String host, @DefaultValue("25") int port, @DefaultValue("5s") Duration timeout,
+                    DataSize limit, List<String> to, Retry retry, @DefaultValue Login login) { }
+        record Retry(@DefaultValue("3") int times) { }
+        record Login(@DefaultValue("guest") String user) { }
+
+        static void bind(Map<String, String> values) {
+            var binder = new Binder(new MapConfigurationPropertySource(values));
+            System.out.println(binder.bind("mail", Mail.class).orElse(null));
+        }
+
+        public static void main(String[] args) {
+            bind(Map.of("mail.host", "a.example"));
+            bind(Map.of("mail.host", "b.example", "mail.timeout", "250", "mail.limit", "2MB",
+                    "mail.to", "ann,ben", "mail.retry.times", "0"));
+            bind(Map.of("other", "x"));
+            try {
+                bind(Map.of("mail.port", "many"));
+            } catch (BindException e) {
+                System.out.println(e.getMessage());
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Default values fill what is missing. A nested record without any setting is null, unless it has an empty DefaultValue, as login does. A number without a unit means milliseconds for a Duration, so PT0.25S. If no setting fits at all, there is no object. A wrong number is a BindException.
+  answer: |
+    ```text
+    Mail[host=a.example, port=25, timeout=PT5S, limit=null, to=null, retry=null, login=Login[user=guest]]
+    Mail[host=b.example, port=25, timeout=PT0.25S, limit=2097152B, to=[ann, ben], retry=Retry[times=0], login=Login[user=guest]]
+    null
+    Failed to bind properties under 'mail.port' to int
+    ```
+
+    | Component | Missing setting gives |
+    |---|---|
+    | `host` | `null` |
+    | `port` with `@DefaultValue("25")` | `25` |
+    | `to`, a list | `null` |
+    | `retry`, a record | `null`, although it has defaults inside |
+    | `login` with an empty `@DefaultValue` | an object with its own defaults |
+
+    So use the empty `@DefaultValue` for nested records and lists. It saves you many checks for `null`.
+
+    The text is converted for you:
+
+    - `Duration`: `5s`, `10m`, `2h`, or a number in milliseconds
+    - `DataSize`: `2MB`, or a number in bytes
+    - lists: separated by commas
+
+    Always write the **unit** into the file. `timeout=250` says nothing to the next reader.
+
+    In the third call, nothing begins with `mail`. The `Binder` then returns an empty result. With `@EnableConfigurationProperties`, you'd get an object with defaults instead, since the bean must exist.
+
+    The last case shows the error message. At a real start, a failure analyzer adds the wrong value and the place where it stands.
+  followUps:
+    - What changes with @DurationUnit?
+    - Why must the class be compiled with -parameters if it isn't a record?
+  mistakes:
+    - Calling settings.retry().times() without thinking of null.
+    - Expecting seconds for a number without a unit.
+  docs: https://docs.spring.io/spring-boot/reference/features/external-config.html#features.external-config.typesafe-configuration-properties.constructor-binding.default-values
+  tags: [configuration-properties, records, binder]
+
+- id: boot-run-steps
+  level: hard
+  type: concept
+  question: Describe in order what SpringApplication.run does, from the first line to "ready". At which point is the web server started?
+  code: |
+    ConfigurableApplicationContext context = SpringApplication.run(ShopApplication.class, args);
+  codeLang: java
+  short: >-
+    It collects the settings and chooses the profiles, picks the type of context by the classpath, and loads the bean definitions. Then comes the refresh, where conditions are checked and the beans are created. The web server starts at the end of the refresh. After that the runners are called, and then the application is ready for traffic.
+  answer: |
+    | Step | What happens |
+    |---|---|
+    | 1 | Listeners are read from `META-INF/spring.factories`. |
+    | 2 | The **environment** is built: command line, system properties, environment variables, files. Now the active profiles are known. |
+    | 3 | The banner is printed. |
+    | 4 | The **context** is created. Spring MVC on the classpath gives a servlet context, only WebFlux a reactive one, otherwise a plain one. |
+    | 5 | The main class is registered as the first bean definition. |
+    | 6 | **Refresh:** configurations are read, conditions are checked, all singletons are created. |
+    | 7 | At the end of the refresh, the **web server** opens its port. |
+    | 8 | The state changes to *live*. |
+    | 9 | The runners are called, one after the other. |
+    | 10 | The state changes to *ready*, and `run` returns. |
+
+    Two things follow from this order:
+
+    - Settings come **before** beans. That's why `@ConditionalOnProperty` can work, and why a bean can't add a setting for the start.
+    - The port opens **after** all beans exist. A constructor that takes 20 seconds delays the port by 20 seconds.
+
+    If one step fails, the context is closed, the failure analyzers are asked for an explanation, and `run` throws the exception. The JVM then ends with exit code 1.
+
+    You can choose the type of context yourself, for example for a batch job that has Spring MVC on its classpath:
+
+    ```properties
+    spring.main.web-application-type=none
+    ```
+  followUps:
+    - Which events are sent during these steps?
+    - What does the refresh do in detail?
+  mistakes:
+    - Saying that the web server starts first and the beans are created on the first request.
+    - Forgetting that conditions are checked only once, at the start.
+  docs: https://docs.spring.io/spring-boot/reference/features/spring-application.html#features.spring-application.web-environment
+  tags: [startup, spring-application, context]
+
+- id: boot-events-in-order
+  level: hard
+  type: output
+  question: One listener is registered in main, the other is a bean. Which events does each of them see, and why does the bean miss the first ones?
+  code: |
+    package shop;
+
+    import org.springframework.boot.*;
+    import org.springframework.boot.availability.AvailabilityChangeEvent;
+    import org.springframework.boot.builder.SpringApplicationBuilder;
+    import org.springframework.context.*;
+    import org.springframework.context.annotation.*;
+
+    @Configuration
+    public class EventOrder {
+        @Bean ApplicationListener<ApplicationEvent> inside() { return e -> print("bean", e); }
+        @Bean ApplicationRunner runner() { return args -> System.out.println("     runner"); }
+
+        static void print(String who, ApplicationEvent e) {
+            String name = e.getClass().getSimpleName();
+            if (e instanceof AvailabilityChangeEvent<?> a) name += " " + a.getState();
+            System.out.println(who + " " + name);
+        }
+
+        public static void main(String[] args) {
+            new SpringApplicationBuilder(EventOrder.class).web(WebApplicationType.NONE)
+                    .bannerMode(Banner.Mode.OFF).properties("logging.level.root=off")
+                    .listeners((ApplicationListener<ApplicationEvent>) e -> {
+                        if (e.getClass().getName().contains(".context.event.Application")) print("main", e);
+                    })
+                    .run().close();
+        }
+    }
+  codeLang: java
+  short: >-
+    The listener from main sees all events from Starting to Ready. The bean only begins with ContextRefreshedEvent, because it doesn't exist before the refresh. The runner is called between Started and Ready. The state CORRECT comes before the runner, ACCEPTING_TRAFFIC after it.
+  answer: |
+    ```text
+    main ApplicationStartingEvent
+    main ApplicationEnvironmentPreparedEvent
+    main ApplicationContextInitializedEvent
+    main ApplicationPreparedEvent
+    bean ContextRefreshedEvent
+    main ApplicationStartedEvent
+    bean ApplicationStartedEvent
+    bean AvailabilityChangeEvent CORRECT
+         runner
+    main ApplicationReadyEvent
+    bean ApplicationReadyEvent
+    bean AvailabilityChangeEvent ACCEPTING_TRAFFIC
+    bean ContextClosedEvent
+    ```
+
+    | Event | At this moment |
+    |---|---|
+    | `ApplicationStartingEvent` | nothing exists except the listeners |
+    | `ApplicationEnvironmentPreparedEvent` | settings are known, no context yet |
+    | `ApplicationContextInitializedEvent` | context created, no bean definitions |
+    | `ApplicationPreparedEvent` | definitions loaded, no beans |
+    | `ContextRefreshedEvent` | all beans exist |
+    | `ApplicationStartedEvent` | before the runners |
+    | `ApplicationReadyEvent` | after the runners |
+
+    A listener that is a bean can only hear something once it has been created. For the early events, there are two ways:
+
+    - `SpringApplication.addListeners(…)` or `SpringApplicationBuilder.listeners(…)`
+    - an entry in `META-INF/spring.factories` with the key `org.springframework.context.ApplicationListener`
+
+    `AvailabilityChangeEvent` carries the two states that Actuator shows as liveness and readiness. The runner lies between them. So a long runner keeps the traffic away, but the platform doesn't think that the application is dead.
+
+    If the start fails, `ApplicationFailedEvent` comes instead of the last ones.
+
+    Listeners run in the **same thread**, one after the other. A slow listener makes the start slow.
+  followUps:
+    - Why can a bean listener receive the same kind of event twice when there's a child context?
+    - What do you use instead for work at the start?
+  mistakes:
+    - Writing @EventListener for ApplicationStartingEvent and wondering why it's never called.
+    - Loading data in a listener instead of a runner.
+  docs: https://docs.spring.io/spring-boot/reference/features/spring-application.html#features.spring-application.application-events-and-listeners
+  tags: [events, startup, availability]
+
+- id: boot-bean-in-wrong-order
+  level: hard
+  type: output
+  question: The same two configurations, only in a different order. What does this print, and what does it teach about @ConditionalOnBean?
+  code: |
+    package shop;
+
+    import org.springframework.boot.*;
+    import org.springframework.boot.autoconfigure.condition.*;
+    import org.springframework.boot.builder.SpringApplicationBuilder;
+    import org.springframework.context.annotation.*;
+
+    public class TooEarly {
+        interface Store { }
+        record Report(String text) { }
+
+        @Configuration
+        static class ReportConfig {
+            @Bean @ConditionalOnBean(Store.class) Report full() { return new Report("with store"); }
+            @Bean @ConditionalOnMissingBean(Store.class) Report empty() { return new Report("no store"); }
+        }
+
+        @Configuration
+        static class StoreConfig {
+            @Bean Store store() { return new Store() { }; }
+        }
+
+        static void show(Class<?>... configs) {
+            try (var context = new SpringApplicationBuilder(configs).web(WebApplicationType.NONE)
+                    .bannerMode(Banner.Mode.OFF).properties("logging.level.root=off").run()) {
+                System.out.println(context.getBean(Report.class).text()
+                        + ", stores: " + context.getBeansOfType(Store.class).size());
+            }
+        }
+
+        public static void main(String[] args) {
+            show(ReportConfig.class, StoreConfig.class);
+            show(StoreConfig.class, ReportConfig.class);
+        }
+    }
+  codeLang: java
+  short: >-
+    First no store, then with store, and in both cases there is one Store in the end. The condition looks at the definitions that have been read so far. In the first run, StoreConfig comes later, so the condition sees nothing. Use these conditions only in auto-configurations.
+  answer: |
+    ```text
+    no store, stores: 1
+    with store, stores: 1
+    ```
+
+    The first line is a contradiction: the report says "no store", although a store exists. Nothing fails, and there's no warning. That makes the mistake hard to find.
+
+    Conditions on beans are checked while Spring **reads** the configurations, one after the other. They don't know what comes later.
+
+    | Condition | Depends on the order? |
+    |---|---|
+    | `@ConditionalOnClass` | no |
+    | `@ConditionalOnProperty` | no |
+    | `@ConditionalOnBean` | **yes** |
+    | `@ConditionalOnMissingBean` | **yes** |
+
+    In your own application, the component scan decides the order. Renaming a package can change it.
+
+    **Auto-configurations** are read after all of your own definitions. Among themselves, they have an order that you can state:
+
+    ```java
+    @AutoConfiguration(after = StoreAutoConfiguration.class)
+    @ConditionalOnBean(Store.class)
+    public class ReportAutoConfiguration { }
+    ```
+
+    In normal application code, decide differently:
+
+    - with a setting and `@ConditionalOnProperty`
+    - with `ObjectProvider<Store>`, which asks when the bean is **created**, so after all definitions are known
+  followUps:
+    - What does ObjectProvider.getIfAvailable return if there's no bean?
+    - Does @DependsOn help here?
+  mistakes:
+    - Trying to repair it with @Order on the configurations.
+    - Thinking that the condition is checked again later.
+  docs: https://docs.spring.io/spring-boot/reference/features/developing-auto-configuration.html#features.developing-auto-configuration.condition-annotations.bean-conditions
+  tags: [conditions, conditional-on-bean, order]
+
+- id: boot-own-autoconfig
+  level: hard
+  type: code
+  question: Your company wants a small library that provides a Greeter in every application, configurable, replaceable and possible to switch off. Which files do you need?
+  code: |
+    // Wanted, without any configuration class in the application:
+    //   acme.greeting.text=Namaste      changes the text
+    //   acme.greeting.enabled=false     no Greeter at all
+    //   an own @Bean Greeter            replaces ours
+  codeLang: java
+  short: >-
+    A record for the settings, the class Greeter, and a class with AutoConfiguration. It has a condition on the enabled setting, and the bean method has ConditionalOnMissingBean. The class name goes into the file AutoConfiguration.imports under META-INF/spring.
+  answer: |
+    The settings:
+
+    ```java
+    package com.acme.greeting;
+
+    import org.springframework.boot.context.properties.ConfigurationProperties;
+    import org.springframework.boot.context.properties.bind.DefaultValue;
+
+    @ConfigurationProperties("acme.greeting")
+    public record GreetingProperties(@DefaultValue("Hello") String text) { }
+    ```
+
+    The auto-configuration:
+
+    ```java
+    package com.acme.greeting;
+
+    import org.springframework.boot.autoconfigure.AutoConfiguration;
+    import org.springframework.boot.autoconfigure.condition.*;
+    import org.springframework.boot.context.properties.EnableConfigurationProperties;
+    import org.springframework.context.annotation.Bean;
+
+    @AutoConfiguration
+    @ConditionalOnBooleanProperty(name = "acme.greeting.enabled", matchIfMissing = true)
+    @EnableConfigurationProperties(GreetingProperties.class)
+    public class GreetingAutoConfiguration {
+        @Bean
+        @ConditionalOnMissingBean
+        public Greeter greeter(GreetingProperties properties) {
+            return new Greeter(properties.text());
+        }
+    }
+    ```
+
+    And the file that makes it known, `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports`:
+
+    ```text
+    com.acme.greeting.GreetingAutoConfiguration
+    ```
+
+    With `greeter.greet("Asha")`, an application gets:
+
+    | Application | Result |
+    |---|---|
+    | no settings | `Hello, Asha` |
+    | `acme.greeting.text=Namaste` | `Namaste, Asha` |
+    | `acme.greeting.enabled=false` | no `Greeter` |
+    | own bean `new Greeter("Hi")` | `Hi, Asha` |
+
+    Rules for a good library:
+
+    - The package must **not** be in the scan of an application. It must only be found through the file.
+    - No `@ComponentScan` inside. Name other configurations with `@Import`.
+    - Use your own prefix. `spring`, `server` and `management` belong to Spring Boot.
+    - Name the starter `acme-greeting-spring-boot-starter`, not `spring-boot-starter-…`.
+    - Add `spring-boot-configuration-processor`, so that the IDE knows the settings.
+
+    Test it with `ApplicationContextRunner`. It starts a small context for each case, with the settings and beans that you name.
+  followUps:
+    - When do you split it into an autoconfigure module and a starter?
+    - What does the file ending in .replacements do?
+  mistakes:
+    - Leaving out @ConditionalOnMissingBean, so that nobody can replace the bean.
+    - Registering the class in spring.factories. Boot 3 and later don't read it there any more.
+  docs: https://docs.spring.io/spring-boot/reference/features/developing-auto-configuration.html#features.developing-auto-configuration.locating-auto-configuration-candidates
+  tags: [auto-configuration, starter, library]
+
+- id: boot-debug-report
+  level: hard
+  type: debug
+  question: Somebody misses the Greeter of the library and started with --debug. What does the report say, and what is the likely cause?
+  code: |
+    ============================
+    CONDITIONS EVALUATION REPORT
+    ============================
+
+    Positive matches:
+    -----------------
+       GreetingAutoConfiguration matched:
+          - @ConditionalOnBooleanProperty (acme.greeting.enabled=true) matched (OnPropertyCondition)
+
+    Negative matches:
+    -----------------
+       GreetingAutoConfiguration#greeter:
+          Did not match:
+             - @ConditionalOnMissingBean (types: com.acme.greeting.Greeter; SearchStrategy: all) found beans of type 'com.acme.greeting.Greeter' mine (OnBeanCondition)
+  codeLang: text
+  short: >-
+    The auto-configuration itself was used, since its setting is true or missing. Only its method greeter was skipped, because the application already has a bean of this type with the name mine. So somebody has defined their own Greeter, and that one is used.
+  answer: |
+    Read it from the outside to the inside:
+
+    1. `GreetingAutoConfiguration matched`: the class was found and is active.
+    2. `#greeter … Did not match`: the **method** after the `#` was skipped.
+    3. The reason: a bean of the type `Greeter` exists. Its name is `mine`.
+
+    So search for a method `mine()` in the application. Perhaps it's in a configuration that came in with another module.
+
+    The report has four parts:
+
+    | Part | Contains |
+    |---|---|
+    | Positive matches | what was used, and why |
+    | Negative matches | what was skipped, and why |
+    | Exclusions | what you excluded |
+    | Unconditional classes | what is always loaded |
+
+    What does it mean when the class is **nowhere** in the report? Then Spring Boot doesn't know it. The jar is missing, or the line in `AutoConfiguration.imports` is.
+
+    A typical line for a missing library:
+
+    ```text
+    AopAutoConfiguration.AspectJAutoProxyingConfiguration:
+       Did not match:
+          - @ConditionalOnClass did not find required class 'org.aspectj.weaver.Advice' (OnClassCondition)
+    ```
+
+    Ways to the report: `--debug`, `debug=true` in the file, or `/actuator/conditions` in a running application. If the start fails, Spring Boot points to it by itself.
+  followUps:
+    - Why does the report not name your own @Service classes?
+    - Which logger prints the report?
+  mistakes:
+    - Reading only the positive part.
+    - Concluding from the negative part that something is broken. Most lines there are normal.
+  docs: https://docs.spring.io/spring-boot/how-to/application.html#howto.application.troubleshoot-auto-configuration
+  tags: [auto-configuration, conditions, troubleshooting]
+
+- id: boot-exclude-three-ways
+  level: hard
+  type: code
+  question: An auto-configuration disturbs you. Show the ways to exclude it, and say when which one fits. What happens if you name a class that isn't an auto-configuration?
+  code: |
+    // Get rid of: com.acme.greeting.GreetingAutoConfiguration
+    @SpringBootApplication
+    public class ShopApplication { }
+  codeLang: java
+  short: >-
+    With exclude and the class, with excludeName and a text if the class isn't on the classpath, or with the setting spring.autoconfigure.exclude, for example in one profile only. A class that isn't an auto-configuration stops the start with an IllegalStateException.
+  answer: |
+    ```java
+    @SpringBootApplication(exclude = GreetingAutoConfiguration.class)
+    ```
+
+    ```java
+    @SpringBootApplication(excludeName = "com.acme.greeting.GreetingAutoConfiguration")
+    ```
+
+    ```properties
+    spring.autoconfigure.exclude=com.acme.greeting.GreetingAutoConfiguration
+    ```
+
+    | Way | When |
+    |---|---|
+    | `exclude` | the normal case. The compiler checks the name |
+    | `excludeName` | the class isn't there when you compile |
+    | setting | only in one profile, or without a new build |
+
+    The wrong class is reported clearly:
+
+    ```text
+    java.lang.IllegalStateException: The following classes could not be excluded because they are not auto-configuration classes:
+        - com.acme.greeting.Greeter
+    ```
+
+    Is excluding the right tool at all? Check these first:
+
+    1. **Own bean.** For most defaults, you just define your own.
+    2. **A setting**, such as `acme.greeting.enabled=false`.
+    3. **Remove the dependency.** If nobody uses the library, it shouldn't be in the jar.
+
+    Excluding has a price. The names of these classes are part of the API, but classes move with a major version. In Boot 4, many of them went to new modules and packages. Then the line in the settings doesn't fit any more, and the start fails.
+
+    Excluding also has an effect on others: an auto-configuration with `@ConditionalOnBean` may now be skipped as well.
+  followUps:
+    - Does an exclusion in a test replace the one of the application?
+    - How do you see in the report that it worked?
+  mistakes:
+    - Excluding DataSourceAutoConfiguration because the database settings are missing, although a database is needed.
+    - Trying to exclude a starter by its name.
+  docs: https://docs.spring.io/spring-boot/reference/using/auto-configuration.html#using.auto-configuration.disabling-specific
+  tags: [auto-configuration, exclude]
+
+- id: boot-validate-at-start
+  level: hard
+  type: output
+  question: Four components break a rule, but only three errors are printed. Which one is missing, and why?
+  code: |
+    package shop;
+
+    import jakarta.validation.Valid;
+    import jakarta.validation.constraints.*;
+    import org.springframework.boot.*;
+    import org.springframework.boot.builder.SpringApplicationBuilder;
+    import org.springframework.boot.context.properties.*;
+    import org.springframework.boot.context.properties.bind.validation.BindValidationException;
+    import org.springframework.context.annotation.Configuration;
+    import org.springframework.validation.annotation.Validated;
+
+    @Configuration
+    @EnableConfigurationProperties(CheckAtStart.Shop.class)
+    public class CheckAtStart {
+        @Validated @ConfigurationProperties("shop")
+        record Shop(@NotBlank String name, @Max(100) int discount, @Valid Address address, Contact contact) { }
+        record Address(@NotBlank String city) { }
+        record Contact(@NotBlank String phone) { }
+
+        public static void main(String[] args) {
+            try {
+                new SpringApplicationBuilder(CheckAtStart.class).web(WebApplicationType.NONE)
+                        .bannerMode(Banner.Mode.OFF).properties("logging.level.root=off")
+                        .run("--shop.discount=120", "--shop.address.city=", "--shop.contact.phone=");
+            } catch (Exception e) {
+                Throwable cause = e;
+                while (!(cause instanceof BindValidationException)) cause = cause.getCause();
+                ((BindValidationException) cause).getValidationErrors().getAllErrors().stream()
+                        .map(x -> ((org.springframework.validation.FieldError) x).getField() + " " + x.getDefaultMessage())
+                        .sorted().forEach(System.out::println);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    city, discount and name are reported. The phone isn't, although it's empty and has NotBlank. The component contact has no Valid, so the check doesn't go into the nested record. All errors of the checked part are reported together, not just the first one.
+  answer: |
+    ```text
+    address.city must not be blank
+    discount must be less than or equal to 100
+    name must not be blank
+    ```
+
+    | Component | Rule | Reported |
+    |---|---|---|
+    | `name` | `@NotBlank`, missing | yes |
+    | `discount` | `@Max(100)`, is 120 | yes |
+    | `address.city` | `@NotBlank`, with `@Valid` on `address` | yes |
+    | `contact.phone` | `@NotBlank`, **no `@Valid`** | no |
+
+    `@Validated` on the record switches the check on. `@Valid` on a component passes it on to the nested object. It belongs on every nested record and on the elements of a list, `List<@Valid Item>`.
+
+    The check needs an implementation such as Hibernate Validator on the classpath. `spring-boot-starter-validation` brings it.
+
+    What you gain: the application doesn't start with a wrong setting. In a rolling update, the new version never becomes ready, and the old one keeps working. Without the check, the first customer finds the mistake.
+
+    At a real start, a failure analyzer prints for each error the name, the value, the place and the reason:
+
+    ```text
+    Property: shop.discount
+    Value: "120"
+    Origin: "shop.discount" from property source "commandLineArgs"
+    Reason: must be less than or equal to 100
+    ```
+
+    An optional number is best an `Integer`. `@Max` accepts `null`, so the rule then only counts if there's a value. For a primitive `int`, a missing value becomes 0.
+  followUps:
+    - How do you check a rule between two components, such as from < to?
+    - What does @Validated mean on a service?
+  mistakes:
+    - Relying on @NotBlank without @Validated.
+    - Forgetting @Valid on nested records.
+  docs: https://docs.spring.io/spring-boot/reference/features/external-config.html#features.external-config.typesafe-configuration-properties.validation
+  tags: [configuration-properties, validation]
+
+- id: boot-list-replaced
+  level: hard
+  type: output
+  question: A profile overrides a list, a map and a list of objects. What is left of the old values in each case?
+  code: |
+    package shop;
+
+    import java.nio.file.*;
+    import java.util.*;
+    import org.springframework.boot.*;
+    import org.springframework.boot.builder.SpringApplicationBuilder;
+    import org.springframework.boot.context.properties.bind.Binder;
+
+    public class ListsAndMaps {
+        record Shop(List<String> colors, Map<String, Integer> prices, List<Item> items) { }
+        record Item(String name, String note) { }
+
+        public static void main(String[] args) throws Exception {
+            Path file = Files.createTempFile("app", ".yaml");
+            Files.writeString(file, """
+                    shop:
+                      colors: [red, green, blue]
+                      prices: {pen: 10, ink: 50}
+                      items:
+                        - {name: pen, note: blue}
+                        - {name: ink, note: black}
+                    ---
+                    spring.config.activate.on-profile: sale
+                    shop:
+                      colors: [gold]
+                      prices: {pen: 8}
+                      items:
+                        - {name: cap}
+                    """);
+            for (String profile : new String[] {"normal", "sale"}) {
+                var app = new SpringApplicationBuilder(ListsAndMaps.class).web(WebApplicationType.NONE)
+                        .bannerMode(Banner.Mode.OFF).properties("logging.level.root=off");
+                try (var context = app.run("--spring.config.location=file:" + file, "--spring.profiles.active=" + profile)) {
+                    Shop shop = Binder.get(context.getEnvironment()).bind("shop", Shop.class).get();
+                    System.out.println(shop.colors() + " " + new TreeMap<>(shop.prices()) + " " + shop.items());
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Lists are replaced as a whole. So only gold is left, and only the item cap, without a note. Maps are merged by key. So pen has the new price 8, and ink keeps its 50.
+  answer: |
+    ```text
+    [red, green, blue] {ink=50, pen=10} [Item[name=pen, note=blue], Item[name=ink, note=black]]
+    [gold] {ink=50, pen=8} [Item[name=cap, note=null]]
+    ```
+
+    | Type | Rule |
+    |---|---|
+    | List of values | the strongest source gives the **whole** list |
+    | List of objects | the same. Nothing is taken from the old elements |
+    | Map | key by key, the strongest source wins |
+
+    `Item[name=cap, note=null]` shows it well: the note `blue` of the first element isn't mixed in.
+
+    That's good to know for environment variables. If you set only `SHOP_COLORS_0=gold`, the list has **one** element. You can't change just the first one.
+
+    If a setting is to be extended by several files or profiles, use a map:
+
+    ```yaml
+    shop:
+      items:
+        pen: {note: "blue"}
+        ink: {note: "black"}
+    ```
+
+    A profile can then add an item or change one. What a map can't do is **remove** a key. For that, give the objects a field such as `enabled`.
+
+    `spring.config.activate.on-profile` in the second document says when it counts. The three dashes separate the documents in YAML. In a `.properties` file, `#---` does the same.
+
+    The rule is about the *binder*. If you ask for `shop.colors[1]` with `getProperty`, you still get `green`, since each key is looked up alone.
+  followUps:
+    - What does an empty list in the profile do?
+    - How do you write a map key that contains a dot?
+  mistakes:
+    - Expecting that lists are joined.
+    - Overriding one element of a list with an environment variable.
+  docs: https://docs.spring.io/spring-boot/reference/features/external-config.html#features.external-config.typesafe-configuration-properties.merging-complex-types
+  tags: [configuration, lists, maps, profiles]
+
+- id: boot-import-beats-file
+  level: hard
+  type: output
+  question: One file imports three others. Who wins for a, b and c? And what happens in the second start, when two.properties is gone?
+  code: |
+    package shop;
+
+    import java.nio.file.*;
+    import org.springframework.boot.*;
+    import org.springframework.boot.builder.SpringApplicationBuilder;
+
+    public class Imports {
+        static void start(Path dir) {
+            try (var context = new SpringApplicationBuilder(Imports.class).web(WebApplicationType.NONE)
+                    .bannerMode(Banner.Mode.OFF).properties("logging.level.root=off")
+                    .run("--spring.config.location=file:" + dir + "/")) {
+                for (String key : "a b c".split(" ")) {
+                    System.out.println(key + " = " + context.getEnvironment().getProperty(key));
+                }
+            } catch (Exception e) {
+                System.out.println(e.getClass().getSimpleName());
+            }
+        }
+
+        public static void main(String[] args) throws Exception {
+            Path dir = Files.createTempDirectory("config");
+            Files.writeString(dir.resolve("application.properties"), """
+                    a=file
+                    b=file
+                    c=file
+                    spring.config.import=one.properties,two.properties,optional:none.properties
+                    #---
+                    c=second part
+                    """);
+            Files.writeString(dir.resolve("one.properties"), "a=one\nb=one\nc=one\n");
+            Files.writeString(dir.resolve("two.properties"), "b=two\n");
+            start(dir);
+            Files.delete(dir.resolve("two.properties"));
+            start(dir);
+        }
+    }
+  codeLang: java
+  short: >-
+    An imported file is stronger than the file that imports it, and the last import is the strongest. So a comes from one and b from two. The second document of the file stands below the import and beats it, so c is second part. In the second start, a file without optional is missing, and the start fails.
+  answer: |
+    ```text
+    a = one
+    b = two
+    c = second part
+    ConfigDataResourceNotFoundException
+    ```
+
+    Think of an import as a document that is inserted **directly below** the one that names it:
+
+    1. first document: `a=file b=file c=file`
+    2. `one.properties`: `a=one b=one c=one`
+    3. `two.properties`: `b=two`
+    4. second document: `c=second part`
+
+    Then the usual rule counts: the later one wins. It doesn't matter in which line of the document the import stands.
+
+    `none.properties` doesn't exist either, but it's marked with `optional:`. Without this prefix, a missing file is an error, and that's the better default. A forgotten file with the database address should be noticed.
+
+    Useful imports:
+
+    | Value | For |
+    |---|---|
+    | `file:/etc/shop/extra.yaml` | a file from the server |
+    | `optional:file:./local.yaml` | your own settings while developing. Keep it out of git |
+    | `configtree:/run/secrets/` | one file for each secret |
+
+    Note the relative path here: `one.properties` is searched beside the file that names it.
+
+    `spring.config.location` was used in the program to read **only** this folder. It replaces the default places. `spring.config.additional-location` adds one.
+  followUps:
+    - Can an import depend on a profile?
+    - Which is stronger, an imported file or an environment variable?
+  mistakes:
+    - Thinking that the importing file has the last word.
+    - Marking every import as optional.
+  docs: https://docs.spring.io/spring-boot/reference/features/external-config.html#features.external-config.files.importing.import-property-order
+  tags: [configuration, config-import, precedence]
+
+- id: boot-profile-in-profile
+  level: hard
+  type: debug
+  question: application-prod.properties is supposed to switch on a second profile. The start fails. Why is this forbidden, and what is the right way?
+  code: |
+    # application-prod.properties
+    spring.profiles.active=metrics
+
+    org.springframework.boot.context.config.InvalidConfigDataPropertyException:
+      Property 'spring.profiles.active' … is invalid in a profile specific resource
+  codeLang: text
+  short: >-
+    The active profiles must be known before the files of the profiles are read. If such a file could change the profiles, the result would depend on the order of reading. Use a profile group in the main file, so that prod always brings metrics with it.
+  answer: |
+    ```properties
+    # application.properties
+    spring.profiles.group.prod=proddb,metrics
+    ```
+
+    `--spring.profiles.active=prod` now activates `prod`, `proddb` and `metrics`, in this order. The last one wins if they have the same key.
+
+    Spring Boot works in two steps:
+
+    1. Read the files without a profile, and decide which profiles are active.
+    2. Read the files of these profiles.
+
+    In step 2, the decision is final. So these settings aren't allowed in a file or document for a profile:
+
+    | Setting | Meaning |
+    |---|---|
+    | `spring.profiles.active` | the active profiles. The strongest source wins |
+    | `spring.profiles.default` | the profile when none is active |
+    | `spring.profiles.include` | always add these |
+    | `spring.profiles.group.*` | profiles that belong together |
+
+    A related error shows up in old projects. In YAML, `spring.profiles: prod` once marked a document for a profile. Today it's rejected, and the message names the new key:
+
+    ```yaml
+    spring:
+      config:
+        activate:
+          on-profile: prod
+    ```
+
+    Where should `spring.profiles.active` stand at all? Usually **outside**: as the environment variable `SPRING_PROFILES_ACTIVE` or as an argument. In the file inside the jar, it's easily forgotten, and then the test profile runs in production.
+  followUps:
+    - What is the difference between include and a group?
+    - Can on-profile contain an expression such as prod & eu?
+  mistakes:
+    - Repeating all settings of metrics in the file for prod.
+    - Setting the active profile in the jar for production.
+  docs: https://docs.spring.io/spring-boot/reference/features/profiles.html#features.profiles.groups
+  tags: [profiles, configuration, startup-failure]
+
+- id: boot-lazy
+  level: hard
+  type: output
+  question: The same four beans, first normal and then with lazy initialization. What does this print, and what is the danger of the second way?
+  code: |
+    package shop;
+
+    import org.springframework.boot.*;
+    import org.springframework.boot.builder.SpringApplicationBuilder;
+    import org.springframework.context.annotation.*;
+
+    @Configuration
+    public class LazyStart {
+        static class Part { Part(String name) { System.out.println("  created " + name); } }
+        static class Broken { Broken() { throw new IllegalStateException("no password"); } }
+
+        @Bean Part engine() { return new Part("engine"); }
+        @Bean @Lazy(false) Part alarm() { return new Part("alarm"); }
+        @Bean Part radio() { return new Part("radio"); }
+        @Bean Broken payment() { return new Broken(); }
+
+        static void start(boolean lazy) {
+            System.out.println("lazy " + lazy);
+            try (var context = new SpringApplicationBuilder(LazyStart.class).web(WebApplicationType.NONE)
+                    .bannerMode(Banner.Mode.OFF).properties("logging.level.root=off").lazyInitialization(lazy).run()) {
+                System.out.println("  up");
+                context.getBean("engine");
+                context.getBean("payment");
+            } catch (Exception e) {
+                System.out.println("  failed: " + org.springframework.core.NestedExceptionUtils.getRootCause(e).getMessage());
+            }
+        }
+
+        public static void main(String[] args) {
+            start(false);
+            start(true);
+        }
+    }
+  codeLang: java
+  short: >-
+    Without lazy, all beans are created at the start, and the broken one stops it. With lazy, only alarm is created, because it says Lazy(false). The application is up, engine is created when somebody asks for it, and the mistake in payment only shows on its first use.
+  answer: |
+    ```text
+    lazy false
+      created engine
+      created alarm
+      created radio
+      failed: no password
+    lazy true
+      created alarm
+      up
+      created engine
+      failed: no password
+    ```
+
+    In the first part, `up` is never printed. The application with the mistake doesn't run at all, and that's good: a rolling update stops there.
+
+    In the second part, it's `up` and looks healthy. The mistake comes with the first payment.
+
+    | | Normal | Lazy |
+    |---|---|---|
+    | Start | slower | faster |
+    | Wrong configuration | found at the start | found on first use |
+    | First request | fast | slow, it creates the beans |
+    | Memory | known after the start | grows later |
+
+    `radio` was never needed, so it was never created. For a program with many unused beans, that saves time.
+
+    How to switch it on:
+
+    ```properties
+    spring.main.lazy-initialization=true
+    ```
+
+    A reasonable use is **development**, where you restart often. In production, leave it off, and make the start faster in other ways.
+
+    Some beans must not be lazy, for example one that listens to a queue. Nobody asks for it, so it would never start. `@Lazy(false)` protects such a bean, as here with `alarm`. In a library, define a `LazyInitializationExcludeFilter`. Spring Boot does this itself for beans with `@Scheduled` methods.
+  followUps:
+    - What does @Lazy at an injection point do?
+    - How do you find the beans that need the most time?
+  mistakes:
+    - Switching it on in production to repair a slow start.
+    - Thinking that health finds the broken bean.
+  docs: https://docs.spring.io/spring-boot/reference/features/spring-application.html#features.spring-application.lazy-initialization
+  tags: [lazy-initialization, startup, beans]
+
+- id: boot-health-indicator
+  level: hard
+  type: output
+  question: The printer runs out of paper. What do the four calls return, and why does liveness stay UP?
+  code: |
+    package shop;
+
+    import java.net.URI;
+    import java.net.http.*;
+    import org.springframework.boot.*;
+    import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+    import org.springframework.boot.builder.SpringApplicationBuilder;
+    import org.springframework.boot.health.contributor.*;
+    import org.springframework.context.annotation.*;
+
+    @Configuration
+    @EnableAutoConfiguration
+    public class PrinterHealth {
+        static volatile boolean paper = true;
+
+        @Bean HealthIndicator printerHealthIndicator() {
+            return () -> paper ? Health.up().build() : Health.down().withDetail("paper", 0).build();
+        }
+
+        public static void main(String[] args) throws Exception {
+            try (var context = new SpringApplicationBuilder(PrinterHealth.class).web(WebApplicationType.SERVLET)
+                    .bannerMode(Banner.Mode.OFF).properties("logging.level.root=off", "server.port=0",
+                            "management.health.defaults.enabled=false",
+                            "management.endpoint.health.show-components=always").run()) {
+                String base = "http://localhost:" + context.getEnvironment().getProperty("local.server.port");
+                get(base + "/actuator/health");
+                paper = false;
+                get(base + "/actuator/health");
+                get(base + "/actuator/health/liveness");
+                get(base + "/actuator/info");
+            }
+        }
+
+        static void get(String url) throws Exception {
+            var response = HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(url)).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            System.out.println(response.statusCode() + (response.statusCode() == 404 ? "" : " " + response.body()));
+        }
+    }
+  codeLang: java
+  short: >-
+    First 200 with everything UP, then 503, because one DOWN is enough for the whole. The name printer comes from the bean name without HealthIndicator. liveness stays 200, since the printer isn't in that group. info gives 404, because only health is exposed.
+  answer: |
+    ```text
+    200 {"components":{"livenessState":{"status":"UP"},"printer":{"status":"UP"},"readinessState":{"status":"UP"}},"groups":["liveness","readiness"],"status":"UP"}
+    503 {"components":{"livenessState":{"status":"UP"},"printer":{"status":"DOWN"},"readinessState":{"status":"UP"}},"groups":["liveness","readiness"],"status":"DOWN"}
+    200 {"status":"UP"}
+    404
+    ```
+
+    **The sum** is as bad as its worst part. The order is `DOWN`, `OUT_OF_SERVICE`, `UP`, `UNKNOWN`. For the first two, the status is 503, otherwise 200.
+
+    **The detail** `paper: 0` isn't in the answer. There are two switches:
+
+    | Setting | Shows |
+    |---|---|
+    | `show-components` | the parts and their status |
+    | `show-details` | also the details, such as addresses and numbers |
+
+    Both have the default `never`. Details can tell an attacker something, so use `when-authorized`.
+
+    **The group** `liveness` contains only `livenessState`. A missing sheet of paper isn't cured by a restart.
+
+    Should the whole application be `DOWN` because of the printer? If a load balancer asks `/actuator/health`, it now takes this server out, although customers could still order. So:
+
+    - let the load balancer ask for **readiness**, not for the sum
+    - put into readiness only what every request needs
+    - for the rest, use a metric and an alarm
+
+    The indicator runs on **every** call, in the thread of the request. Keep it short, with a timeout.
+
+    If the lambda throws an exception, the whole answer is a 500. Extend `AbstractHealthIndicator` instead. It catches the exception and reports `DOWN`.
+
+    `management.health.defaults.enabled=false` in the program switches off the built-in indicators, such as the one for the disk. That keeps the output small.
+  followUps:
+    - What is a CompositeHealthContributor good for?
+    - How do you define a group of your own?
+  mistakes:
+    - Letting the load balancer check the sum of everything.
+    - Sending a real order to a partner in the health check.
+  docs: https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.health.writing-custom-health-indicators
+  tags: [actuator, health, custom-indicator]
+
+- id: boot-liveness-with-db
+  level: hard
+  type: scenario
+  question: The database was away for two minutes. After that, all twelve instances of the shop were restarting again and again for a quarter of an hour. What was wrong in this configuration?
+  code: |
+    management:
+      endpoint:
+        health:
+          group:
+            liveness:
+              include: "livenessState,db"
+    # Kubernetes: livenessProbe -> /actuator/health/liveness
+  codeLang: yaml
+  short: >-
+    The database is part of the liveness check. When it was away, every instance counted as dead and was restarted, all at the same time. A restart doesn't repair a database. Take db out of liveness. Whether it belongs into readiness is a decision of its own.
+  answer: |
+    Each probe has its own question and its own consequence:
+
+    | Probe | Question | If the answer is no |
+    |---|---|---|
+    | Liveness | is this process broken beyond repair? | it's **restarted** |
+    | Readiness | can it handle requests now? | it gets **no traffic** |
+
+    What happened here:
+
+    1. The database is away. `db` is `DOWN`, so liveness answers 503.
+    2. Kubernetes restarts all twelve instances.
+    3. They need the database to start, for example for Flyway. The start fails.
+    4. Kubernetes waits longer and longer between the attempts.
+    5. The database is back, but the instances are still waiting. Then all of them open their connections at once.
+
+    Without `db` in liveness, the shop would have shown errors for two minutes, and then it would have worked again. The pool simply opens new connections.
+
+    **Repair:** delete the group. The default contains only `livenessState`.
+
+    **And readiness?** By default, the database isn't in there either.
+
+    | `db` in readiness | Effect |
+    |---|---|
+    | yes | all instances are taken out at once. The customer sees an error page of the load balancer |
+    | no | the application answers itself. It can show a cached catalog or a friendly message |
+
+    If several instances share **one** database, readiness doesn't help much: there's no better instance to send the traffic to. It makes sense for something that only one instance can lose, such as a cache that is still being filled.
+  followUps:
+    - What is a startup probe good for?
+    - How does the application itself change its state to broken?
+  mistakes:
+    - Raising the number of allowed failures and leaving db in liveness.
+    - Using /actuator/health for both probes.
+  docs: https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.kubernetes-probes.external-state
+  tags: [actuator, liveness, readiness, kubernetes]
+
+- id: boot-graceful
+  level: hard
+  type: output
+  question: A request takes one second, and the application is closed in the middle of it. What does the client get with each of the three settings?
+  code: |
+    package shop;
+
+    import java.net.URI;
+    import java.net.http.*;
+    import java.util.concurrent.*;
+    import org.springframework.boot.*;
+    import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+    import org.springframework.boot.builder.SpringApplicationBuilder;
+    import org.springframework.context.annotation.Configuration;
+    import org.springframework.web.bind.annotation.*;
+
+    @Configuration
+    @EnableAutoConfiguration
+    @RestController
+    public class LastRequest {
+        static CountDownLatch arrived;
+
+        @GetMapping("/slow") String slow() throws InterruptedException {
+            arrived.countDown();
+            Thread.sleep(1_000);
+            return "done";
+        }
+
+        static void test(String... settings) throws Exception {
+            arrived = new CountDownLatch(1);
+            var context = new SpringApplicationBuilder(LastRequest.class).web(WebApplicationType.SERVLET)
+                    .bannerMode(Banner.Mode.OFF).properties("logging.level.root=off", "server.port=0")
+                    .properties(settings).run();
+            var request = HttpRequest.newBuilder(URI.create("http://localhost:"
+                    + context.getEnvironment().getProperty("local.server.port") + "/slow")).build();
+            var answer = HttpClient.newHttpClient().sendAsync(request, HttpResponse.BodyHandlers.ofString())
+                    .handle((r, e) -> e == null ? r.statusCode() + " " + r.body() : "no answer");
+            arrived.await();
+            context.close();
+            System.out.println(answer.get());
+        }
+
+        public static void main(String[] args) throws Exception {
+            test("server.shutdown=graceful");
+            test("server.shutdown=immediate");
+            test("spring.lifecycle.timeout-per-shutdown-phase=200ms");
+        }
+    }
+  codeLang: java
+  short: >-
+    With graceful, the client gets its answer, 200 done. With immediate, the connection is cut. In the third case, the shutdown is graceful too, but it waits only 200 milliseconds, and the request needs longer. So there is no answer either.
+  answer: |
+    ```text
+    200 done
+    no answer
+    no answer
+    ```
+
+    What a graceful shutdown does:
+
+    1. The server takes no new requests.
+    2. The running requests may finish.
+    3. After `spring.lifecycle.timeout-per-shutdown-phase`, 30 seconds by default, the waiting ends.
+    4. Only then are the beans closed, for example the connection pool.
+
+    It has been the default since Boot 3.4. It also happens on `SIGTERM`, since Spring Boot registers a shutdown hook. It doesn't happen on `kill -9`.
+
+    **In Kubernetes**, two more things matter:
+
+    - Stopping the process and removing it from the load balancer happen **at the same time**. For a moment, new requests still arrive and are refused. A short pause before the signal helps:
+
+    ```yaml
+    lifecycle:
+      preStop:
+        sleep:
+          seconds: 10
+    ```
+
+    - After 30 seconds, Kubernetes kills the process. The pause counts too. So `terminationGracePeriodSeconds` must be larger than the pause plus the timeout of Spring.
+
+    **In a container**, the signal must reach Java. With `ENTRYPOINT java -jar app.jar`, a shell is process 1 and may not pass it on. Use the form with brackets: `ENTRYPOINT ["java", "-jar", "app.jar"]`.
+  followUps:
+    - What happens to @Async tasks during the shutdown?
+    - Why isn't a long timeout the solution for jobs that take minutes?
+  mistakes:
+    - Stopping the server with kill -9 in a script.
+    - Raising the timeout of Spring but not the one of the platform.
+  docs: https://docs.spring.io/spring-boot/reference/web/graceful-shutdown.html
+  tags: [shutdown, web-server, kubernetes]
+
+- id: boot-docker-layers
+  level: hard
+  type: code
+  question: Every small change makes a new image layer of 60 MB. Improve this Dockerfile, so that only the changed part is new.
+  code: |
+    FROM eclipse-temurin:21-jre
+    COPY target/shop.jar app.jar
+    ENTRYPOINT ["java", "-jar", "/app.jar"]
+  codeLang: dockerfile
+  short: >-
+    Extract the jar into its layers in a first stage and copy each one with its own line, the libraries first and the own code last. The libraries seldom change, so this layer comes from the cache. The start is also faster, because no nested jars have to be read.
+  answer: |
+    ```dockerfile
+    FROM eclipse-temurin:21-jre AS builder
+    WORKDIR /builder
+    COPY target/shop.jar application.jar
+    RUN java -Djarmode=tools -jar application.jar extract --layers --destination extracted
+
+    FROM eclipse-temurin:21-jre
+    WORKDIR /application
+    COPY --from=builder /builder/extracted/dependencies/ ./
+    COPY --from=builder /builder/extracted/spring-boot-loader/ ./
+    COPY --from=builder /builder/extracted/snapshot-dependencies/ ./
+    COPY --from=builder /builder/extracted/application/ ./
+    USER 1000
+    ENTRYPOINT ["java", "-jar", "application.jar"]
+    ```
+
+    The order goes from "seldom changes" to "always changes". Docker reuses a layer only if all layers before it are unchanged.
+
+    | Layer | Contains | Changes |
+    |---|---|---|
+    | `dependencies` | libraries with a fixed version | with an update |
+    | `spring-boot-loader` | the launcher | with a new Boot version |
+    | `snapshot-dependencies` | libraries in development | often |
+    | `application` | your classes and settings | every time |
+
+    `java -Djarmode=tools -jar shop.jar list-layers` shows them. The jar knows them from the file `BOOT-INF/layers.idx`.
+
+    `application.jar` in the second stage is **not** the old jar. It's small, contains only your classes, and its manifest points to the folder `lib/`. So it starts with the normal class loader of Java.
+
+    **Without a Dockerfile:** `mvn spring-boot:build-image` builds an image with buildpacks. It uses the layers too.
+
+    Whether `USER 1000` works depends on the folders that your application writes to.
+  followUps:
+    - How do you add an AOT cache to this image?
+    - Why are there two stages?
+  mistakes:
+    - Copying the complete extracted folder with a single COPY.
+    - Copying the application first.
+  docs: https://docs.spring.io/spring-boot/reference/packaging/container-images/dockerfiles.html
+  tags: [docker, layers, executable-jar]
+
+- id: boot-secrets-in-env
+  level: hard
+  type: scenario
+  question: For an error search, somebody opened more endpoints. In a review, you find these lines. What can a stranger do now, and what do you change?
+  code: |
+    management.endpoints.web.exposure.include=*
+    management.endpoint.env.show-values=always
+    management.endpoint.heapdump.access=unrestricted
+    # no management.server.port, no Spring Security
+  codeLang: properties
+  short: >-
+    Everybody can read all settings with passwords in plain text, download the memory of the process and change log levels. Remove the lines and expose only what is needed. Put Actuator on an internal port or behind a login, and change the passwords, since they may have been read.
+  answer: |
+    | Line | Effect |
+    |---|---|
+    | `include=*` | `env`, `beans`, `mappings`, `loggers`, `threaddump` and more are open |
+    | `show-values=always` | `/actuator/env` shows values instead of `******` |
+    | `heapdump.access` | the whole memory as a file: passwords, sessions, customer data |
+
+    By default, all three are safe: only `health` is exposed, values are hidden, and `heapdump` is closed even with the star.
+
+    **At once:**
+
+    1. Delete the lines and deploy.
+    2. Change **all** passwords and keys that the application knows.
+    3. Search the access logs for `/actuator/`.
+
+    **For the future:**
+
+    ```properties
+    management.endpoints.web.exposure.include=health,metrics
+    management.endpoints.access.max-permitted=read-only
+    management.server.port=8081
+    ```
+
+    `max-permitted` is an upper limit. Even if somebody opens `loggers` later, it can't be used for changes. The port 8081 must not be reachable from outside.
+
+    With Spring Security, you can require a role:
+
+    ```java
+    http.securityMatcher(EndpointRequest.toAnyEndpoint())
+        .authorizeHttpRequests(r -> r.anyRequest().hasRole("OPS"))
+        .httpBasic(withDefaults());
+    ```
+
+    If the values are needed at times, there's `show-values=when-authorized`.
+
+    A test can protect against a repetition: call `/actuator/env` without a login and expect 401 or 404.
+  followUps:
+    - Why is a hidden path for Actuator no protection?
+    - How do you create a heap dump without this endpoint?
+  mistakes:
+    - Only deleting the lines and leaving the passwords as they are.
+    - Believing that values are always hidden in env.
+  docs: https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.sanitization
+  tags: [actuator, security, secrets]
+
+- id: boot-exit-code
+  level: hard
+  type: output
+  question: A batch job should report its result as an exit code. Three generators, one exception. What does this print?
+  code: |
+    package shop;
+
+    import org.springframework.boot.*;
+    import org.springframework.boot.builder.SpringApplicationBuilder;
+    import org.springframework.context.annotation.*;
+
+    public class ExitCodes {
+        @Configuration
+        static class Job {
+            @Bean ExitCodeGenerator noFiles() { return () -> 0; }
+            @Bean ExitCodeGenerator badRows() { return () -> 3; }
+            @Bean ExitCodeGenerator noDisk() { return () -> 8; }
+            @Bean AutoCloseable connection() { return () -> System.out.println("closed"); }
+        }
+
+        static class NoInput extends RuntimeException implements ExitCodeGenerator {
+            @Override public int getExitCode() { return 66; }
+        }
+
+        @Configuration
+        static class Failing {
+            @Bean ApplicationRunner read() { return args -> { throw new NoInput(); }; }
+        }
+
+        static SpringApplicationBuilder app(Class<?> config) {
+            return new SpringApplicationBuilder(config).web(WebApplicationType.NONE)
+                    .bannerMode(Banner.Mode.OFF).properties("logging.level.root=off")
+                    .listeners((org.springframework.context.ApplicationListener<ExitCodeEvent>)
+                            e -> System.out.println("event " + e.getExitCode()));
+        }
+
+        public static void main(String[] args) {
+            var context = app(Job.class).run();
+            int code = SpringApplication.exit(context);
+            System.out.println(code + " " + context.isActive());
+            try {
+                app(Failing.class).run();
+            } catch (NoInput e) {
+                System.out.println("caught " + e.getExitCode());
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    First event 3, then closed, then 3 false. The first generator that isn't zero counts, in their order. exit also closes the context. In the second application, the exception itself carries the code, so event 66, and then it's caught with 66.
+  answer: |
+    ```text
+    event 3
+    closed
+    3 false
+    event 66
+    caught 66
+    ```
+
+    `SpringApplication.exit(context)` does three things:
+
+    1. It asks all beans of the type `ExitCodeGenerator`. The first value that isn't 0 wins: 3, not 8.
+    2. It sends an `ExitCodeEvent`, if the code isn't 0.
+    3. It closes the context. That's why `closed` comes before the last line, and `isActive()` is `false`.
+
+    It does **not** end the JVM. For a real program, you write:
+
+    ```java
+    System.exit(SpringApplication.exit(SpringApplication.run(JobApplication.class, args)));
+    ```
+
+    Without `System.exit`, the program ends with 0, even if a generator says 3. The scheduler then believes that all is well.
+
+    **Exceptions:** if a runner throws an exception that implements `ExitCodeGenerator`, its code is used. For exceptions of other libraries, define a bean of the type `ExitCodeExceptionMapper`. Any other exception gives 1.
+
+    The numbers are yours to define, from 1 to 255 on Linux. Write them down where the operators can find them:
+
+    | Code | Meaning |
+    |---|---|
+    | 0 | fine |
+    | 3 | finished, but with bad rows |
+    | 66 | no input file |
+
+    Don't call `System.exit` in a web application or a library. It ends the whole process.
+  followUps:
+    - Why does a batch job sometimes not end, although main has finished?
+    - How do you test the exit code?
+  mistakes:
+    - Forgetting System.exit around it.
+    - Expecting the largest code to win.
+  docs: https://docs.spring.io/spring-boot/reference/features/spring-application.html#features.spring-application.application-exit
+  tags: [exit-code, batch, spring-application]
+
+- id: boot-modular-flyway
+  level: hard
+  type: debug
+  question: After the update to Boot 4, the application starts without an error, but the new table is missing. The migration was never run. Why?
+  code: |
+    <!-- pom.xml, unchanged since Boot 3 -->
+    <dependency>
+      <groupId>org.flywaydb</groupId>
+      <artifactId>flyway-core</artifactId>
+    </dependency>
+
+    # Log: no line from Flyway
+    # First request: ERROR: relation "coupon" does not exist
+  codeLang: xml
+  short: >-
+    Since Boot 4, the auto-configuration for Flyway is in its own module, spring-boot-flyway. With only flyway-core, the library is there, but nobody creates the bean and starts the migration. Use spring-boot-starter-flyway instead.
+  answer: |
+    ```xml
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-flyway</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.flywaydb</groupId>
+      <artifactId>flyway-database-postgresql</artifactId>
+    </dependency>
+    ```
+
+    Before, one large jar, `spring-boot-autoconfigure`, contained the configurations for all technologies. The conditions chose what fitted. So the library alone was enough.
+
+    Since Boot 4, each technology has a small module of its own:
+
+    | On the classpath | `Flyway` | `FlywayAutoConfiguration` |
+    |---|---|---|
+    | only `flyway-core` | yes | **no** |
+    | the starter | yes | yes |
+
+    The nasty thing is the silence. A missing auto-configuration isn't an error. The class doesn't even appear in the condition report, neither as positive nor as negative. That's the hint you need: *not listed* means *module missing*.
+
+    Go through your `pom.xml` before the update and look for technologies that are included as a plain library. Liquibase is the second well-known case.
+
+    For a step in between, there's `spring-boot-starter-classic`. It brings back all modules at once. After that, replace it step by step.
+
+    Two protections against such surprises:
+
+    - `spring.jpa.hibernate.ddl-auto=validate` compares tables and entities at the start.
+    - A test with a real PostgreSQL that uses the new table.
+  followUps:
+    - What are the advantages of the small modules?
+    - Which starter do tests need for MockMvc in Boot 4?
+  mistakes:
+    - Running the migration by hand and leaving the pom as it is.
+    - Looking for the mistake in the name of the SQL file only.
+  docs: https://github.com/spring-projects/spring-boot/wiki/Spring-Boot-4.0-Migration-Guide#starters
+  tags: [spring-boot-4, modules, flyway, starters]
+
+- id: boot-on-property
+  level: hard
+  type: output
+  question: Four ways to ask for one switch, and five settings. Which beans exist in each case? Look closely at off.
+  code: |
+    package shop;
+
+    import org.springframework.boot.*;
+    import org.springframework.boot.autoconfigure.condition.*;
+    import org.springframework.boot.builder.SpringApplicationBuilder;
+    import org.springframework.context.annotation.*;
+
+    @Configuration
+    public class Switches {
+        @Bean @ConditionalOnProperty("sms.enabled") String plain() { return ""; }
+        @Bean @ConditionalOnProperty(name = "sms.enabled", matchIfMissing = true) String missing() { return ""; }
+        @Bean @ConditionalOnProperty(name = "sms.enabled", havingValue = "true") String having() { return ""; }
+        @Bean @ConditionalOnBooleanProperty("sms.enabled") String bool() { return ""; }
+
+        public static void main(String[] args) {
+            for (String arg : new String[] {"--other=1", "--sms.enabled=true", "--sms.enabled=false",
+                    "--sms.enabled=off", "--sms.enabled=TRUE"}) {
+                try (var context = new SpringApplicationBuilder(Switches.class).web(WebApplicationType.NONE)
+                        .bannerMode(Banner.Mode.OFF).properties("logging.level.root=off").run(arg)) {
+                    System.out.println(arg + " " + String.join(" ", context.getBeanNamesForType(String.class)));
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    If the setting is missing, only the one with matchIfMissing exists. true and TRUE give all four, false gives none. With off, plain and missing still exist, because for them everything counts as on that isn't the word false. The two others want true.
+  answer: |
+    ```text
+    --other=1 missing
+    --sms.enabled=true plain missing having bool
+    --sms.enabled=false
+    --sms.enabled=off plain missing
+    --sms.enabled=TRUE plain missing having bool
+    ```
+
+    | Condition | True if the value is |
+    |---|---|
+    | `@ConditionalOnProperty("x")` | present and not `false` |
+    | with `matchIfMissing = true` | the same, or missing |
+    | with `havingValue = "true"` | `true`, in small or capital letters |
+    | `@ConditionalOnBooleanProperty("x")` | `true` |
+
+    So `sms.enabled=off`, `no` and even a typing mistake such as `flase` switch the feature **on**. For something that costs money for each message, that's unpleasant.
+
+    For real switches, use `@ConditionalOnBooleanProperty` (since Boot 3.5). It has `matchIfMissing` too, for a feature that is on by default:
+
+    ```java
+    @ConditionalOnBooleanProperty(name = "sms.enabled", matchIfMissing = true)
+    ```
+
+    `@ConditionalOnProperty` stays useful for a choice between several values:
+
+    ```java
+    @Bean @ConditionalOnProperty(name = "sms.provider", havingValue = "acme")
+    SmsSender acmeSender() { … }
+
+    @Bean @ConditionalOnProperty(name = "sms.provider", havingValue = "log", matchIfMissing = true)
+    SmsSender logSender() { … }
+    ```
+
+    Write the name in kebab case, `sms.max-retries`. Then all other spellings are found as well.
+
+    All of this is decided **once**, at the start. If a feature should be switched while the application runs, you need an `if` and a value from the database or a flag service.
+  followUps:
+    - Why don't these conditions work in a native image as you may expect?
+    - How do you combine two conditions with "or"?
+  mistakes:
+    - Believing that off means false here.
+    - Naming two properties and expecting that one of them is enough.
+  docs: https://docs.spring.io/spring-boot/api/java/org/springframework/boot/autoconfigure/condition/ConditionalOnProperty.html
+  tags: [conditions, conditional-on-property, feature-switch]
+
+- id: boot-failure-analyzer
+  level: hard
+  type: code
+  question: At the start, your library throws a QuotaExceededException. The user should see a clear text instead of a hundred lines of stack trace. What do you write?
+  code: |
+    package com.acme.quota;
+
+    public class QuotaExceededException extends RuntimeException {
+        private final int limit;
+        public QuotaExceededException(int limit) { super("quota " + limit); this.limit = limit; }
+        public int limit() { return limit; }
+    }
+  codeLang: java
+  short: >-
+    A class that extends AbstractFailureAnalyzer for this exception and returns a FailureAnalysis with a description and an action. It's registered in META-INF/spring.factories, not as a bean, because the context may be broken at that moment.
+  answer: |
+    ```java
+    package com.acme.quota;
+
+    import org.springframework.boot.diagnostics.AbstractFailureAnalyzer;
+    import org.springframework.boot.diagnostics.FailureAnalysis;
+
+    class QuotaFailureAnalyzer extends AbstractFailureAnalyzer<QuotaExceededException> {
+        @Override
+        protected FailureAnalysis analyze(Throwable rootFailure, QuotaExceededException cause) {
+            return new FailureAnalysis("The licence allows only " + cause.limit() + " shops.",
+                    "Remove a shop or set 'acme.licence' to a larger licence.", cause);
+        }
+    }
+    ```
+
+    `META-INF/spring.factories`:
+
+    ```properties
+    org.springframework.boot.diagnostics.FailureAnalyzer=com.acme.quota.QuotaFailureAnalyzer
+    ```
+
+    If a `@Bean` method throws this exception, the start now ends like this:
+
+    ```text
+    ***************************
+    APPLICATION FAILED TO START
+    ***************************
+
+    Description:
+
+    The licence allows only 5 shops.
+
+    Action:
+
+    Remove a shop or set 'acme.licence' to a larger licence.
+    ```
+
+    How it works:
+
+    - Spring wraps exceptions several times, for example in a `BeanCreationException`. `AbstractFailureAnalyzer` searches the whole chain of causes for your type.
+    - If you can't say anything useful, return `null`. Then the next analyzer is asked.
+    - If you need the `Environment` or the `BeanFactory`, take them as constructor parameters.
+
+    Why `spring.factories` and not a bean? The start has failed. Perhaps not one bean was created. The analyzers are loaded without the context.
+
+    A good **description** says what is wrong, with the value. A good **action** says what to do, with the name of the setting. Don't put a password into it, since this text goes to the log.
+
+    The complete stack trace still exists. It's printed with `--debug`, or if you set the level of `org.springframework.boot.diagnostics.LoggingFailureAnalysisReporter` to `debug`.
+  followUps:
+    - Which entries are still read from spring.factories today?
+    - Does this also work for errors after the start?
+  mistakes:
+    - Defining the analyzer with @Component.
+    - Catching the exception and going on with a half-working application.
+  docs: https://docs.spring.io/spring-boot/how-to/application.html#howto.application.failure-analyzer
+  tags: [failure-analyzer, startup-failure, library]
+
+- id: boot-load-order
+  level: advanced
+  type: output
+  question: Three auto-configurations with before and after, and one bean of the application. In which order are the beans created, in which order are they registered, and why do the two differ?
+  code: |
+    package shop;
+
+    import org.springframework.boot.*;
+    import org.springframework.boot.autoconfigure.*;
+    import org.springframework.boot.builder.SpringApplicationBuilder;
+    import org.springframework.context.annotation.*;
+
+    public class LoadOrder {
+        static class Part { Part(String name) { System.out.println("created " + name); } }
+
+        @AutoConfiguration(after = Cache.class)
+        static class Alpha { @Bean Part alpha() { return new Part("alpha"); } }
+
+        @AutoConfiguration
+        static class Beta { @Bean Part beta() { return new Part("beta"); } }
+
+        @AutoConfiguration(before = Beta.class)
+        static class Cache {
+            @Bean Part cache(@org.springframework.beans.factory.annotation.Qualifier("alpha") Part a) {
+                return new Part("cache");
+            }
+        }
+
+        @Configuration @ImportAutoConfiguration({Beta.class, Alpha.class, Cache.class})
+        static class App { @Bean Part own() { return new Part("own"); } }
+
+        public static void main(String[] args) {
+            try (var context = new SpringApplicationBuilder(App.class).web(WebApplicationType.NONE)
+                    .bannerMode(Banner.Mode.OFF).properties("logging.level.root=off").run()) {
+                System.out.println(String.join(" ", context.getBeanNamesForType(Part.class)));
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Registered are own, cache, alpha, beta. That's the order from before and after, with the application first. Created are own, alpha, cache, beta, because cache needs alpha as a parameter. before and after only order the definitions. The creation follows the dependencies.
+  answer: |
+    ```text
+    created own
+    created alpha
+    created cache
+    created beta
+    own cache alpha beta
+    ```
+
+    The last line shows the **definitions**:
+
+    1. The application's own beans always come first: `own`.
+    2. The auto-configurations are first sorted by name: `Alpha`, `Beta`, `Cache`.
+    3. Then `after` and `before` are applied. `Cache` must come before `Alpha` and before `Beta`.
+
+    The order in `@ImportAutoConfiguration({Beta, Alpha, Cache})` doesn't matter.
+
+    The first four lines show the **creation**. Spring goes through the definitions in order. For `cache`, it needs `alpha`, so it creates that one first.
+
+    | Question | Answered by |
+    |---|---|
+    | Which definition is read first? | `before`, `after`, `@AutoConfigureOrder` |
+    | Which bean is created first? | the dependencies, `@DependsOn` |
+
+    What is the order of the definitions good for, then? Only for the conditions on beans. `@ConditionalOnBean(Store.class)` needs the configuration with the store to have been read already.
+
+    If the other class may be missing, write its name as a text. Then there's no problem when it's not on the classpath:
+
+    ```java
+    @AutoConfiguration(afterName = "com.acme.store.StoreAutoConfiguration")
+    ```
+
+    `before` and `after` have an effect only on auto-configurations. On a normal `@Configuration` that is found by the scan, they're ignored.
+  followUps:
+    - What happens with a cycle of before and after?
+    - When do you need @DependsOn although there's no parameter?
+  mistakes:
+    - Using after to have a bean created earlier.
+    - Trying to order your own configurations with @AutoConfigureAfter.
+  docs: https://docs.spring.io/spring-boot/reference/features/developing-auto-configuration.html#features.developing-auto-configuration.locating-auto-configuration-candidates
+  tags: [auto-configuration, order, bean-creation]
+
+- id: boot-why-class-condition-works
+  level: advanced
+  type: internals
+  question: The class Sms isn't on the classpath. Why doesn't the first variant fail with a ClassNotFoundException, but the second one does?
+  code: |
+    // 1. works, the bean is left out
+    @AutoConfiguration
+    public class SmsAutoConfiguration {
+        @Configuration(proxyBeanMethods = false)
+        @ConditionalOnClass(Sms.class)
+        static class SmsConfiguration {
+            @Bean Sms sms() { return new Sms(); }
+        }
+    }
+
+    // 2. the start fails
+    @AutoConfiguration
+    public class SmsAutoConfiguration {
+        @Bean @ConditionalOnClass(Sms.class) Sms sms() { return new Sms(); }
+    }
+  codeLang: java
+  short: >-
+    Spring reads the annotation from the bytes of the class file, without loading the class. In the first variant, the nested class is never loaded if the condition is false. In the second, the outer class has to be loaded and its methods are looked at. The return type Sms is then missing.
+  answer: |
+    An annotation such as `@ConditionalOnClass(Sms.class)` is stored in the class file as a **name**, not as a loaded class. Spring reads the file with a small parser, gets the text `lib.Sms`, and tries to find this class. If it fails, the condition is false.
+
+    | | Variant 1 | Variant 2 |
+    |---|---|---|
+    | Condition is on | the nested class | a method |
+    | If it's false | the nested class isn't touched | the outer class is loaded anyway |
+    | `Sms` in the signature | only in the nested class | in the outer class |
+
+    In a test with the class removed, variant 1 starts and the other beans exist. Variant 2 ends with:
+
+    ```text
+    IllegalStateException, caused by: java.lang.ClassNotFoundException: lib.Sms
+    ```
+
+    The JVM is lazy: a missing class is only a problem when it's needed. But whoever asks a class for its **methods** by reflection needs all types in their signatures. Spring does this for the return types of `@Bean` methods.
+
+    So the rule for libraries: everything that touches an optional class goes into its **own nested configuration**, with the condition at the top.
+
+    In normal applications, `@ConditionalOnClass` is hardly useful. Your code was compiled with the class, so it's normally there at run time as well.
+
+    `@ConditionalOnClass(name = "com.acme.Sms")` with a text avoids the reference in the annotation, but not the return type of the method.
+  followUps:
+    - How do you test an auto-configuration without the optional library?
+    - What does proxyBeanMethods = false save here?
+  mistakes:
+    - Thinking that the annotation itself already loads the class.
+    - Catching NoClassDefFoundError in the bean method.
+  docs: https://docs.spring.io/spring-boot/reference/features/developing-auto-configuration.html#features.developing-auto-configuration.condition-annotations.class-conditions
+  tags: [conditions, conditional-on-class, class-loading]
+
+- id: boot-import-selector
+  level: advanced
+  type: internals
+  question: How does Spring Boot get from @EnableAutoConfiguration to the beans? And why does it cost so little time, although there are many candidates?
+  code: |
+    @AutoConfigurationPackage
+    @Import(AutoConfigurationImportSelector.class)
+    public @interface EnableAutoConfiguration { … }
+  codeLang: java
+  short: >-
+    The annotation imports a deferred selector. It runs after all configurations of the application, reads the imports files of all jars, removes duplicates and exclusions, and throws out most candidates early with an index of the conditions. The rest is sorted and read like a normal configuration.
+  answer: |
+    `AutoConfigurationImportSelector` is a `DeferredImportSelector`. *Deferred* means that Spring asks it only when all other configurations have been read. That's the reason why your beans come first.
+
+    Its steps:
+
+    1. Read `META-INF/spring/…AutoConfiguration.imports` from **every** jar.
+    2. Remove duplicates.
+    3. Remove what is excluded by the annotation or by `spring.autoconfigure.exclude`.
+    4. **Filter early**, with three fast checks: class, bean and web application.
+    5. Sort by name, then by order, `before` and `after`.
+    6. Hand over the rest. Now each class is read, and all of its conditions are checked, also those on the methods.
+
+    Step 4 is the trick. While a library is being built, an annotation processor writes an index:
+
+    ```properties
+    # META-INF/spring-autoconfigure-metadata.properties in spring-boot-webmvc, shortened
+    …DispatcherServletAutoConfiguration.ConditionalOnClass=org.springframework.web.servlet.DispatcherServlet
+    …DispatcherServletAutoConfiguration.ConditionalOnWebApplication=SERVLET
+    ```
+
+    With it, Spring Boot can drop a candidate without even opening its class file.
+
+    An example with MVC and Actuator on the classpath, started without a web server: **91** candidates in the files, **34** remain active.
+
+    For your own library, add the processor, so that your classes are in such an index too:
+
+    ```xml
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-autoconfigure-processor</artifactId>
+      <optional>true</optional>
+    </dependency>
+    ```
+
+    `@AutoConfigurationPackage` is the second part. It remembers the package of your main class, so that JPA and others know where to look for entities.
+  followUps:
+    - What is the difference between ImportSelector and DeferredImportSelector?
+    - Why does a jar with several modules inside lose some of these files?
+  mistakes:
+    - Saying that Spring searches all classes in all jars for @AutoConfiguration.
+    - Believing that the order of the lines in the file decides.
+  docs: https://docs.spring.io/spring-boot/api/java/org/springframework/boot/autoconfigure/AutoConfigurationImportSelector.html
+  tags: [auto-configuration, import-selector, startup]
+
+- id: boot-environment-post-processor
+  level: advanced
+  type: code
+  question: All applications of the company should have the setting cloud.region, computed from cloud.zone. asia-south1-b becomes asia-south1. Somebody can still override it. Where does this code belong?
+  code: |
+    // application.properties
+    // cloud.zone=asia-south1-b
+    //
+    // wanted: ${cloud.region} can be used everywhere, also in conditions
+  codeLang: java
+  short: >-
+    Into an EnvironmentPostProcessor in a shared library, registered in META-INF/spring.factories. It runs after the files have been read, but before the context exists. The value goes to the end of the property sources with addLast, so every other source can override it.
+  answer: |
+    ```java
+    package com.acme.env;
+
+    import java.util.Map;
+    import org.springframework.boot.EnvironmentPostProcessor;
+    import org.springframework.boot.SpringApplication;
+    import org.springframework.core.env.ConfigurableEnvironment;
+    import org.springframework.core.env.MapPropertySource;
+
+    public class RegionPostProcessor implements EnvironmentPostProcessor {
+        @Override
+        public void postProcessEnvironment(ConfigurableEnvironment environment, SpringApplication application) {
+            String zone = environment.getProperty("cloud.zone", "local-1");
+            String region = zone.substring(0, zone.lastIndexOf('-'));
+            environment.getPropertySources().addLast(
+                    new MapPropertySource("region", Map.of("cloud.region", region)));
+        }
+    }
+    ```
+
+    `META-INF/spring.factories`:
+
+    ```properties
+    org.springframework.boot.EnvironmentPostProcessor=com.acme.env.RegionPostProcessor
+    ```
+
+    | Start | `cloud.region` |
+    |---|---|
+    | with the file above | `asia-south1` |
+    | plus `--cloud.region=eu` | `eu` |
+
+    Why not simpler?
+
+    | Alternative | Problem |
+    |---|---|
+    | a bean with `@PostConstruct` | too late. Conditions and placeholders have already been checked |
+    | `@PropertySource` | is read during the refresh. Too late for `logging.*` and `spring.main.*` |
+    | default properties in `main` | has to be repeated in every application |
+
+    **The place matters:**
+
+    - `addLast`: a default. All other sources are stronger.
+    - `addFirst`: stronger than everything, even the command line. That surprises people who search for an error.
+
+    **The order:** the files are read by such a post-processor too. Without an order of its own, yours runs after it. With `Ordered` and a value that is too small, you'd run before it, and `cloud.zone` would be missing.
+
+    There are no beans at this point, and the logging isn't ready either. If you want to log, take a `DeferredLogFactory` as a constructor parameter.
+
+    Since Boot 4, the interface is in `org.springframework.boot`. Before, it was in `org.springframework.boot.env`.
+  followUps:
+    - How would you load values from a secret store?
+    - How do you see in Actuator where the value comes from?
+  mistakes:
+    - Using addFirst for a default value.
+    - Registering the class with @Component.
+  docs: https://docs.spring.io/spring-boot/how-to/application.html#howto.application.customize-the-environment-or-application-context
+  tags: [environment, spring-factories, configuration]
+
+- id: boot-return-type-trap
+  level: advanced
+  type: output
+  question: Both applications define their own MailSender. Why does the first one end up with two beans?
+  code: |
+    package shop;
+
+    import org.springframework.boot.*;
+    import org.springframework.boot.autoconfigure.*;
+    import org.springframework.boot.autoconfigure.condition.*;
+    import org.springframework.boot.builder.SpringApplicationBuilder;
+    import org.springframework.context.annotation.*;
+
+    public class HiddenType {
+        interface Sender { }
+        static class MailSender implements Sender { }
+
+        @AutoConfiguration
+        static class SenderAutoConfiguration {
+            @Bean @ConditionalOnMissingBean MailSender defaultSender() { return new MailSender(); }
+        }
+
+        @Configuration @ImportAutoConfiguration(SenderAutoConfiguration.class)
+        static class ByInterface { @Bean Sender mine() { return new MailSender(); } }
+
+        @Configuration @ImportAutoConfiguration(SenderAutoConfiguration.class)
+        static class ByClass { @Bean MailSender mine() { return new MailSender(); } }
+
+        static void show(Class<?> config) {
+            try (var context = new SpringApplicationBuilder(config).web(WebApplicationType.NONE)
+                    .bannerMode(Banner.Mode.OFF).properties("logging.level.root=off").run()) {
+                System.out.println(String.join(" ", context.getBeansOfType(Sender.class).keySet()));
+            }
+        }
+
+        public static void main(String[] args) {
+            show(ByInterface.class);
+            show(ByClass.class);
+        }
+    }
+  codeLang: java
+  short: >-
+    First mine and defaultSender, then only mine. The condition asks for a bean of the type MailSender. It only knows the return type of the method, and in the first application that is the interface Sender. What the method really returns isn't known yet, since no bean has been created.
+  answer: |
+    ```text
+    mine defaultSender
+    mine
+    ```
+
+    The condition is checked while the definitions are read. At this time, the method hasn't been called. Spring only sees the signature:
+
+    | Method | Known type | Is it a `MailSender`? |
+    |---|---|---|
+    | `Sender mine()` | `Sender` | not known, so no |
+    | `MailSender mine()` | `MailSender` | yes |
+
+    With two beans, a later `Sender` parameter fails with "required a single bean, but 2 were found". Or worse: somebody asks for `MailSender` and gets the default one, without your settings.
+
+    **For the application:** give `@Bean` methods the most **concrete** return type. That's the opposite of the usual advice for methods. The users still ask for the interface.
+
+    **For the library:** ask for the interface.
+
+    ```java
+    @Bean
+    @ConditionalOnMissingBean(Sender.class)
+    MailSender defaultSender() { return new MailSender(); }
+    ```
+
+    Now each `Sender` of the application counts, no matter how its method is written.
+
+    The same trap exists elsewhere. A `@Bean` method that returns an interface can hide annotations of the class, for example `@EventListener` methods or a further interface, until the bean exists.
+  followUps:
+    - What does Spring do with a lambda as a bean?
+    - How do you find two beans of the same type quickly?
+  mistakes:
+    - Repairing it with @Primary and leaving the second bean in the context.
+    - Giving the bean the same name in order to replace the default. Overriding is off.
+  docs: https://docs.spring.io/spring-boot/reference/features/developing-auto-configuration.html#features.developing-auto-configuration.condition-annotations.bean-conditions
+  tags: [conditions, bean-types, auto-configuration]
+
+- id: boot-component-scan-autoconfig
+  level: advanced
+  type: debug
+  question: The team moved its "auto-configuration" into the application. Now there are two Mailer beans, although it has @ConditionalOnMissingBean. On a colleague's branch, where a package has another name, it works. What's wrong?
+  code: |
+    package com.acme.shop.auto;
+
+    @Configuration
+    public class MailerAutoConfiguration {
+        @Bean @ConditionalOnMissingBean
+        public Mailer defaultMailer() { return new Mailer("default"); }
+    }
+
+    package com.acme.shop.mail;
+
+    @Configuration
+    public class MailConfig {
+        @Bean public Mailer myMailer() { return new Mailer("mine"); }
+    }
+    // Result: defaultMailer AND myMailer
+  codeLang: java
+  short: >-
+    The class lies in the scanned package and is a normal configuration there. The scan reads auto before mail, so the condition doesn't see myMailer yet. The condition only works reliably when the class is loaded as an auto-configuration, after all others.
+  answer: |
+    What happens, step by step:
+
+    1. The scan finds both classes. In this run, `com.acme.shop.auto` came first.
+    2. `defaultMailer`: is there a `Mailer`? Not yet. So it's registered.
+    3. `myMailer` has no condition. It's registered as well.
+
+    With a package that sorts **before** `auto`, there was only `myMailer`. The result depends on a name, and that's no basis for a program.
+
+    | Repair | When |
+    |---|---|
+    | Delete the default bean | there's only this one application. The simplest way |
+    | A setting with `@ConditionalOnProperty` | both variants are really needed |
+    | A library of its own | several applications use it |
+
+    For the third way, the class needs `@AutoConfiguration`, a line in `AutoConfiguration.imports`, and a package **outside** of the applications, for example `com.acme.mailer`.
+
+    `@SpringBootApplication` has a protection for the case that a real auto-configuration lies in the scanned package. Its scan uses the `AutoConfigurationExcludeFilter`, so the class is left to the auto-configuration. With `@AutoConfiguration` instead of `@Configuration`, the same program had only `myMailer`. But a `@ComponentScan` of your own doesn't have this filter. Then the class is found by the scan again, too early.
+
+    The deeper point: an application **knows** its beans. It doesn't need to ask itself whether it has defined something.
+  followUps:
+    - Why is this mistake often only noticed on the build server?
+    - What does @Order do for configurations?
+  mistakes:
+    - Renaming the package until it works.
+    - Adding your own @ComponentScan beside @SpringBootApplication.
+  docs: https://docs.spring.io/spring-boot/api/java/org/springframework/boot/autoconfigure/AutoConfigurationExcludeFilter.html
+  tags: [component-scan, conditions, order]
+
+- id: boot-launcher
+  level: advanced
+  type: internals
+  question: This code works in the IDE. In the executable jar, both lines fail. Explain it with the class loaders of the launcher, and repair it.
+  code: |
+    Class.forName("com.acme.shop.Plugin", false, ClassLoader.getSystemClassLoader());
+
+    new File(ShopApplication.class.getResource("/prices.csv").toURI());
+  codeLang: java
+  short: >-
+    In the jar, your classes are loaded by the LaunchedClassLoader. The system class loader only knows the outer jar and finds no class under BOOT-INF. And a file inside a jar isn't a file on the disk, so File doesn't accept its address. Use the context class loader and getResourceAsStream.
+  answer: |
+    What a small program prints about itself:
+
+    | | Executable jar | Extracted |
+    |---|---|---|
+    | Loader of your class | `LaunchedClassLoader` | `AppClassLoader` |
+    | System class loader | `AppClassLoader` | `AppClassLoader` |
+    | Your class through the system class loader | `ClassNotFoundException` | found |
+    | Place of `spring-boot.jar` | `jar:nested:my-app.jar/!BOOT-INF/lib/spring-boot-4.2.0.jar!/` | `lib/spring-boot-4.2.0.jar` |
+    | `new File(….toURI())` | `IllegalArgumentException: URI is not hierarchical` | the same exception |
+
+    So the two lines fail for different reasons:
+
+    1. **Class loader.** The system class loader sees only the start of the outer jar, with the launcher. The launcher then builds a loader of its own for `BOOT-INF/classes` and `BOOT-INF/lib`, and makes it the *context class loader* of the main thread.
+    2. **File.** That has nothing to do with Spring Boot. It happens with every jar. In the IDE it works, because the classes lie in a folder there.
+
+    Repaired:
+
+    ```java
+    Class.forName("com.acme.shop.Plugin", false, Thread.currentThread().getContextClassLoader());
+
+    try (InputStream in = ShopApplication.class.getResourceAsStream("/prices.csv")) { … }
+    ```
+
+    If a library really needs a file, copy the stream to a temporary one with `Files.copy`.
+
+    A related surprise: threads of the common `ForkJoinPool` may have the **system** class loader as their context class loader. A library that searches for classes in a parallel stream then finds nothing. It only happens in the jar, so test the jar and not just the IDE.
+  followUps:
+    - Why are the nested jars stored without compression?
+    - What does the PropertiesLauncher do?
+  mistakes:
+    - Unpacking the jar by hand on the server.
+    - Testing only with mvn spring-boot:run.
+  docs: https://docs.spring.io/spring-boot/specification/executable-jar/restrictions.html
+  tags: [executable-jar, class-loader, resources]
+
+- id: boot-startup-time
+  level: advanced
+  type: scenario
+  question: A service needs 25 seconds to start in production, but only 6 on your computer. In which order do you search, and which measures come last?
+  code: |
+    Started ShopApplication in 24.8 seconds (process running for 26.1)
+    # Container: limit 0.5 CPU, 512 MB
+  codeLang: text
+  short: >-
+    Measure first. Half a CPU is the most likely reason, because a start is mostly computing. Then look for slow beans with the startup steps, for example calls to other services. After that, extract the jar and use an AOT cache. Lazy initialization and a native image come last.
+  answer: |
+    **1. Is it the machine?** Start the same image on your computer with the same limit:
+
+    ```bash
+    docker run --cpus=0.5 --memory=512m shop
+    ```
+
+    If it's slow here too, the CPU is the problem. A start loads thousands of classes and compiles code. More CPU during the start often helps more than any change in the program.
+
+    **2. Which beans are slow?** `BufferingApplicationStartup` gives a list. Look for:
+
+    - connections to other systems, with their timeouts
+    - Flyway on a large table
+    - Hibernate with many entities
+    - loading data in a constructor
+
+    **3. Is something there that nobody needs?** Every unused starter brings classes and beans.
+
+    **4. Cheap technical measures:**
+
+    | Measure | Small web application, JDK 21 |
+    |---|---|
+    | executable jar | about 1.0 s |
+    | extracted | about 0.8 s |
+    | extracted, with CDS | about 0.6 s |
+
+    That's a saving of about 40 % without a change in the code. From Java 25 on, use the AOT cache instead of CDS.
+
+    **5. Only then** the measures with side effects:
+
+    - Lazy initialization hides errors. In the same small application, it brought nearly nothing.
+    - `spring.aot.enabled` and a native image fix the beans at build time.
+
+    Ask as well whether the start time matters at all. With a rolling update and a correct readiness check, no customer notices 25 seconds. It's different if the service has to scale quickly.
+  followUps:
+    - Why is the first request still slow after a fast start?
+    - How does the memory limit influence the start?
+  mistakes:
+    - Beginning with a native image.
+    - Comparing the times of different machines.
+  docs: https://docs.spring.io/spring-boot/reference/packaging/efficient.html
+  tags: [startup, performance, containers]
+
+- id: boot-aot-cache
+  level: advanced
+  type: code
+  question: You run on Java 25 or newer. Write the commands that create an AOT cache for the application and use it. What must be the same later, and what does the training run do?
+  code: |
+    # given: target/my-app.jar
+    # wanted: a start with less class loading
+  codeLang: bash
+  short: >-
+    Extract the jar, start it once with AOTCacheOutput and spring.context.exit=onRefresh, and later start it with AOTCache. The training run creates the beans and ends before the runners. The cache fits only the same jars and the same Java version.
+  answer: |
+    ```bash
+    java -Djarmode=tools -jar target/my-app.jar extract --destination application
+    cd application
+    java -XX:AOTCacheOutput=app.aot -Dspring.context.exit=onRefresh -jar my-app.jar
+    java -XX:AOTCache=app.aot -jar my-app.jar
+    ```
+
+    The third line is the **training run**. Java writes down which classes were loaded, and stores them in a prepared form. `spring.context.exit=onRefresh` ends the program after the refresh. The beans have been created then, but no runner was called.
+
+    Measured with a small web application on JDK 27:
+
+    | How | Start |
+    |---|---|
+    | executable jar | about 1.05 s |
+    | extracted | about 0.9 s |
+    | extracted, with the cache | about 0.6 s |
+
+    The cache file had 60 MB. It makes the image larger, so the download takes longer.
+
+    What must stay the same:
+
+    - the Java version
+    - the application and its libraries
+    - the extracted form. With the executable jar, the cache has no effect
+
+    So create the cache **in the image build**, as the last step, with the same Java as in production.
+
+    **The trap:** the training run creates the beans, also the ones that connect to a database. In a build, there's none. Give this run its own settings, so that nothing connects.
+
+    On Java 21, the predecessor is called CDS and works in nearly the same way: `-XX:ArchiveClassesAtExit=application.jsa` to create, `-XX:SharedArchiveFile=application.jsa` to use.
+
+    Don't confuse it with Spring's **own** AOT processing, `-Dspring.aot.enabled=true`. That one prepares the bean definitions at build time. You can combine the two.
+  followUps:
+    - What happens if the cache doesn't fit?
+    - How does a buildpack do this for you?
+  mistakes:
+    - Using the cache together with the executable jar.
+    - Creating the cache on a computer with another Java version.
+  docs: https://docs.spring.io/spring-boot/reference/packaging/aot-cache.html
+  tags: [aot-cache, cds, startup]
+
+- id: boot-native-limits
+  level: advanced
+  type: concept
+  question: In a native image, a bean with @ConditionalOnProperty doesn't react to an environment variable. Why not? What else is different, and when is a native image worth it?
+  code: |
+    @Bean
+    @ConditionalOnBooleanProperty("sms.enabled")
+    SmsSender smsSender() { … }
+
+    # container: SMS_ENABLED=true, but there's no SmsSender
+  codeLang: java
+  short: >-
+    For a native image, the conditions are checked at build time, and the beans are then fixed. If the setting was missing during the build, the bean doesn't exist. Values can still change, but not which beans there are. It's worth it for programs that start often and run briefly.
+  answer: |
+    A native image assumes a **closed world**: everything the program will ever need is known at build time. Spring therefore runs its preparation during the build:
+
+    1. It reads the configurations and checks the conditions.
+    2. It writes Java code that registers exactly these beans.
+    3. It writes hints for reflection, proxies and resources.
+
+    | At run time | JVM | Native image |
+    |---|---|---|
+    | Change a **value**, such as an address | yes | yes |
+    | Switch a **bean** on or off with a setting | yes | no |
+    | `@Profile` on beans | yes | restricted, decided at build time |
+    | Reflection on any class | yes | only with a hint |
+    | Start | seconds | fractions of a second |
+    | Build | fast | minutes, with a lot of memory |
+
+    **Solution for the example:** always create the bean, and let it decide itself:
+
+    ```java
+    @Bean
+    SmsSender smsSender(SmsSettings settings) {
+        return settings.enabled() ? new RealSender(settings) : new LogSender();
+    }
+    ```
+
+    **Worth it for:** command line tools, functions that are started for each event, services that scale from zero.
+
+    **Rather not for:** a service that runs for weeks. The JVM compiles with knowledge of the real load there, and reaches a high speed after warming up. An AOT cache brings a good part of the faster start without these limits.
+
+    Spring's own preparation can be used on the JVM too. The same restrictions count there: the beans are fixed at build time.
+
+    Test the native image itself. A missing hint only shows up at run time.
+  followUps:
+    - How do you register a hint for reflection?
+    - What does the tracing agent do?
+  mistakes:
+    - Thinking that settings can't be changed at all in a native image.
+    - Running the tests only on the JVM.
+  docs: https://docs.spring.io/spring-boot/reference/packaging/native-image/introducing-graalvm-native-images.html#packaging.native-image.introducing-graalvm-native-images.understanding-aot-processing
+  tags: [native-image, aot, conditions]
+
+- id: boot-management-port
+  level: advanced
+  type: scenario
+  question: Actuator moves to port 8081, so that it can't be reached from outside. After that, liveness is always UP, although the shop on 8080 doesn't answer any more. Why, and how do you solve it?
+  code: |
+    server.port=8080
+    management.server.port=8081
+    # both probes: port 8081, /actuator/health/liveness and /readiness
+  codeLang: properties
+  short: >-
+    The second port has its own web server with its own threads. It answers even when all threads on 8080 are busy. Set add-additional-paths, then the two groups are also available as livez and readyz on the main port. Point the probes there.
+  answer: |
+    ```properties
+    server.port=8080
+    management.server.port=8081
+    management.endpoint.health.probes.add-additional-paths=true
+    ```
+
+    What a test with two ports showed:
+
+    | Address | Port 8080 | Port 8081 |
+    |---|---|---|
+    | `/actuator/health` | 404 | 200 |
+    | `/actuator/health/liveness` | 404 | 200 |
+    | `/livez` and `/readyz` | 200 | |
+
+    Now the probes ask `/livez` and `/readyz` on **8080**. They go through the same server and the same threads as the customers. All other endpoints stay on the internal port.
+
+    What else is different with a second port:
+
+    - It's a **child context**. The filters of your application aren't used there. In the test, a header set by a filter was missing on 8081, but it was there on `/livez`.
+    - With `management.server.address=127.0.0.1`, the port listens only on the own machine. That needs a port of its own.
+    - The port is only protected if the network blocks it. Check it from outside.
+
+    Is it right to **restart** when all threads are busy? Under heavy load, probably not: the restart makes the load on the others even higher. Readiness should react first. So give liveness more patience, with a longer timeout and more failures in a row, than readiness.
+  followUps:
+    - How do you protect the second port with a login?
+    - Which paths does add-additional-paths use for your own groups?
+  mistakes:
+    - Moving everything back to 8080 and leaving it open.
+    - Believing that a second port protects anything without a firewall.
+  docs: https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.kubernetes-probes
+  tags: [actuator, management-port, probes]
+
+- id: boot-where-from
+  level: advanced
+  type: output
+  question: The program asks for the origin of two settings. What does it print, and how do you use the same information in a running application?
+  code: |
+    package shop;
+
+    import java.nio.file.*;
+    import org.springframework.boot.*;
+    import org.springframework.boot.builder.SpringApplicationBuilder;
+    import org.springframework.boot.context.properties.source.*;
+
+    public class WhereFrom {
+        public static void main(String[] args) throws Exception {
+            Path dir = Files.createTempDirectory("config");
+            Files.writeString(dir.resolve("application.yaml"), """
+                    shop:
+                      name: Corner
+                      open-hours: 8
+                    """);
+            System.setProperty("shop.openHours", "10");
+            var app = new SpringApplicationBuilder(WhereFrom.class).web(WebApplicationType.NONE)
+                    .bannerMode(Banner.Mode.OFF).properties("logging.level.root=off");
+            try (var context = app.run("--spring.config.location=file:" + dir + "/")) {
+                for (String key : new String[] {"shop.name", "shop.open-hours"}) {
+                    for (var source : ConfigurationPropertySources.get(context.getEnvironment())) {
+                        ConfigurationProperty p = source.getConfigurationProperty(ConfigurationPropertyName.of(key));
+                        if (p != null) System.out.println(key + "=" + p.getValue() + " | "
+                                + p.getOrigin().toString().replaceAll("\\[.*/", "["));
+                    }
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    shop.name comes from line 2 of the file. shop.open-hours has two sources. First the system property with 10, although it's written openHours there, then the file with 8 in line 3. Spring Boot remembers file, line and column for each value. Actuator shows it in env.
+  answer: |
+    ```text
+    shop.name=Corner | URL [application.yaml] - 2:9
+    shop.open-hours=10 | "shop.openHours" from property source "systemProperties"
+    shop.open-hours=8 | URL [application.yaml] - 3:15
+    ```
+
+    How to read `application.yaml] - 3:15`: line 3, column 15. That's where the value begins.
+
+    The program goes through all sources in their order. The **first** hit is the one that counts, so 10. The second one shows what is hidden behind it.
+
+    `ConfigurationPropertySources` compares the names in the relaxed way. That's why `shop.openHours` from the system properties matches `shop.open-hours`.
+
+    Where you meet these origins:
+
+    | Place | Example |
+    |---|---|
+    | Error at the start | `Origin: "shop.discount" from property source "commandLineArgs"` |
+    | `/actuator/env/shop.open-hours` | all sources with this setting, and the winner |
+    | `/actuator/configprops` | the settings of each bound class |
+
+    So the search for "why is this value 10?" goes like this:
+
+    1. Open `/actuator/env/shop.open-hours` on the internal port.
+    2. Look at which source wins.
+    3. Change it **there**. Changing the file wouldn't help here.
+
+    The values themselves are hidden as `******` by default. The name of the source and the origin are enough for this search in most cases.
+
+    Without Actuator, a small runner with the code from above does the same. Don't leave it in the program, since it could print a password.
+  followUps:
+    - Why does this work for files, but not for a normal Map?
+    - What does the source configurationProperties at the first place do?
+  mistakes:
+    - Changing the same setting in several files until something happens.
+    - Printing the whole environment to the log.
+  docs: https://docs.spring.io/spring-boot/api/java/org/springframework/boot/origin/OriginLookup.html
+  tags: [configuration, origin, troubleshooting]
+
+- id: boot-virtual-exit
+  level: advanced
+  type: debug
+  question: Since virtual threads were switched on, this program ends right after the start, without an error. Before, it ran for months. What happened?
+  code: |
+    @SpringBootApplication
+    @EnableScheduling
+    public class CleanupApplication {
+        @Scheduled(fixedDelay = 60_000)
+        void cleanUp() { … }
+
+        public static void main(String[] args) {
+            SpringApplication.run(CleanupApplication.class, args);
+        }
+    }
+
+    # new: spring.threads.virtual.enabled=true
+    # no web server
+  codeLang: java
+  short: >-
+    The JVM ends when only daemon threads are left, and virtual threads are always daemon threads. Before, the scheduler had a normal thread that kept the program alive. Now nothing does after main has finished. Set spring.main.keep-alive=true.
+  answer: |
+    ```properties
+    spring.threads.virtual.enabled=true
+    spring.main.keep-alive=true
+    ```
+
+    The same program in three variants, observed for five seconds:
+
+    | Settings | Result |
+    |---|---|
+    | without virtual threads | keeps running, `isDaemon()` is `false` |
+    | virtual threads | ends after less than one second, exit code 0 |
+    | virtual threads and `keep-alive` | keeps running, `isDaemon()` is `true` |
+
+    `keep-alive` starts one normal thread that does nothing but wait.
+
+    A web application isn't affected as a rule, since the server has a normal thread of its own. The danger is in programs that only have a scheduler or listen to a queue.
+
+    The nasty part is the exit code **0**. For the platform, it looks like a job that has done its work. In a test with `@SpringBootTest`, you don't notice it at all, because the test keeps the JVM alive.
+
+    What else changes with this setting:
+
+    - Settings for the size of thread pools have no effect any more. If only three tasks may run at the same time, you need another limit, such as a `Semaphore` or `spring.task.scheduling.simple.concurrency-limit`.
+    - On Java 21 to 23, a virtual thread can block its carrier inside `synchronized`. The documentation recommends Java 24 or later.
+  followUps:
+    - Why are virtual threads always daemon threads?
+    - What limits the number of database connections with virtual threads?
+  mistakes:
+    - Putting Thread.sleep(Long.MAX_VALUE) into main.
+    - Searching for an exception in the log. There is none.
+  docs: https://docs.spring.io/spring-boot/reference/features/spring-application.html#features.spring-application.virtual-threads
+  tags: [virtual-threads, scheduling, shutdown]
+
+- id: boot-startup-steps
+  level: advanced
+  type: code
+  question: Which beans make the start slow? Write a main method that measures the start and prints the three slowest beans.
+  code: |
+    public static void main(String[] args) {
+        SpringApplication.run(ShopApplication.class, args);
+    }
+  codeLang: java
+  short: >-
+    Give the application a BufferingApplicationStartup before run. It records each step with its duration. Afterwards, take the steps with the name spring.beans.instantiate, sort them by duration, and read the tag beanName. A bean's time includes the beans that were created for it.
+  answer: |
+    ```java
+    public static void main(String[] args) {
+        var startup = new BufferingApplicationStartup(4096);
+        var app = new SpringApplication(ShopApplication.class);
+        app.setApplicationStartup(startup);
+        app.run(args);
+
+        startup.getBufferedTimeline().getEvents().stream()
+            .filter(e -> e.getStartupStep().getName().equals("spring.beans.instantiate"))
+            .sorted(Comparator.comparing(TimelineEvent::getDuration).reversed())
+            .limit(3)
+            .forEach(e -> e.getStartupStep().getTags().forEach(tag -> {
+                if (tag.getKey().equals("beanName")) {
+                    System.out.println(e.getDuration().toMillis() + " ms " + tag.getValue());
+                }
+            }));
+    }
+    ```
+
+    `TimelineEvent` is a class inside `StartupTimeline`. With a bean `catalog` that sleeps for 300 milliseconds, one run printed:
+
+    ```text
+    306 ms catalog
+    12 ms bootstrapExecutor
+    7 ms org.springframework.context.annotation.internalConfigurationAnnotationProcessor
+    ```
+
+    How to read the numbers:
+
+    - The time of a bean **includes** the beans that had to be created for it. So a harmless controller can be at the top, although its repository is the slow one. `getParentId()` shows the connection.
+    - 4096 is the number of steps that are kept. If it's too small, the rest is missing.
+
+    Other ways to the same data:
+
+    | Way | For |
+    |---|---|
+    | `/actuator/startup` | a running application. It needs the `BufferingApplicationStartup` too |
+    | `FlightRecorderApplicationStartup` | together with class loading and GC in Java Flight Recorder |
+
+    Remove the output again afterwards, or put it behind a setting. Measure several times, since the first start after a build is always slower.
+  followUps:
+    - What do you do with a slow bean that is really needed?
+    - How do you measure your own steps?
+  mistakes:
+    - Adding up all durations. Nested beans are then counted twice.
+    - Setting the startup object after run.
+  docs: https://docs.spring.io/spring-boot/reference/features/spring-application.html#features.spring-application.startup-tracking
+  tags: [startup, performance, profiling]
+
+- id: boot-slow-health
+  level: advanced
+  type: scenario
+  question: Every few minutes, instances are taken out of the load balancer for a moment. The log shows the lines below. What is the cause, and how do you design the check better?
+  code: |
+    WARN HealthEndpointSupport : Health contributor com.acme.shop.BankHealthIndicator (bank) took 11240ms to respond
+
+    # Load balancer: GET /actuator/health, timeout 5 s, every 10 s
+    # BankHealthIndicator calls the API of the bank without a timeout
+  codeLang: text
+  short: >-
+    The check waits for a foreign system, and the load balancer waits only five seconds. When the bank is slow, healthy instances are removed. Let the load balancer ask readiness, take the bank out of it, and watch the bank with a metric. The call also needs a timeout.
+  answer: |
+    Two mistakes come together:
+
+    1. The load balancer asks for the **sum** of everything. One slow partner makes all instances look sick.
+    2. The indicator has **no timeout**. It holds the thread for as long as the bank likes.
+
+    The indicators are called one after the other. In a test with two of them, 1.2 seconds each, the answer took 2.4 seconds.
+
+    **Better:**
+
+    | Who asks | What | Contains |
+    |---|---|---|
+    | Load balancer | `/readyz` | only the own state |
+    | Platform, for a restart | `/livez` | only the own state |
+    | People, dashboards | `/actuator/health` | everything |
+    | Alarm | a metric, such as the error rate of the calls to the bank | |
+
+    (`/readyz` and `/livez` exist with `management.endpoint.health.probes.add-additional-paths=true`.)
+
+    **If the check of the bank stays**, make it cheap:
+
+    - A timeout of one or two seconds in the HTTP client.
+    - Don't call on each request. A `@Scheduled` method checks once a minute and stores the result, and the indicator only reads it.
+    - Or cache the whole endpoint:
+
+    ```properties
+    management.endpoint.health.cache.time-to-live=10s
+    ```
+
+    In a test, three calls in a row then asked the indicator only once. Readiness had its own copy in the cache.
+
+    Spring Boot warns by default when an indicator needs more than **10 seconds**. That's too late for a load balancer with 5 seconds. Set `management.endpoint.health.logging.slow-indicator-threshold=1s`.
+
+    And the shop itself? If the bank is away, customers can still look around and fill the cart. So the instance is **ready**. Only the step with the payment needs an honest message.
+  followUps:
+    - What is the danger if the status of a partner is cached for too long?
+    - How would a circuit breaker help here?
+  mistakes:
+    - Raising the timeout of the load balancer to 30 seconds.
+    - Calling the bank from liveness.
+  docs: https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.health.writing-custom-health-indicators
+  tags: [actuator, health, timeouts, load-balancer]

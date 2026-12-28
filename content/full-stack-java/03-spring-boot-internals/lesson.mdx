@@ -1,0 +1,209 @@
+## TL;DR
+
+- Spring Boot is **Spring plus defaults**. It adds beans that you would otherwise write yourself.
+- **Auto-configurations** are normal `@Configuration` classes with **conditions**. They're listed in a file inside the jars.
+- They come **after** your own beans. With `@ConditionalOnMissingBean`, your bean wins.
+- `--debug` prints which ones matched, which didn't, and why.
+- Settings have a **fixed order**: file < environment variable < system property < command line.
+- Bind settings to a **record** with `@ConfigurationProperties`, and validate it at the start.
+- The **executable jar** contains your classes, all libraries and a small launcher.
+- **Actuator** shows health and metrics. Only `health` is open over HTTP by default.
+
+## The idea
+
+```mermaid
+flowchart LR
+  J["Jars on the<br/>classpath"] --> C["Conditions<br/>decide"]
+  C --> B["Default beans<br/>+ your beans"]
+  S["Settings"] --> B
+```
+
+A **starter** brings jars. The jars bring auto-configurations. The conditions check what is there, and settings change the details. Nothing is generated, and it's no magic: every decision can be printed.
+
+`@SpringBootApplication` stands for three annotations:
+
+| Annotation | Effect |
+|---|---|
+| `@SpringBootConfiguration` | a `@Configuration` that tests can find |
+| `@EnableAutoConfiguration` | loads the auto-configurations |
+| `@ComponentScan` | finds your components in **this package and below** |
+
+## Under the hood
+
+### 1. What `run` does
+
+| Step | Event for listeners |
+|---|---|
+| Start, find listeners | `ApplicationStartingEvent` |
+| Collect the settings, choose the profiles | `ApplicationEnvironmentPreparedEvent` |
+| Create the context (servlet, reactive or none) | `ApplicationContextInitializedEvent` |
+| Load the bean definitions | `ApplicationPreparedEvent` |
+| Refresh: create the beans, start the web server | `ContextRefreshedEvent`, then `ApplicationStartedEvent` |
+| Call the runners | |
+| Ready for traffic | `ApplicationReadyEvent` |
+
+- The first events happen **before** there are beans. A listener for them can't be a `@Bean`.
+- Work at the start belongs into an `ApplicationRunner`. During it, the application already counts as **live**, but not as **ready**.
+- If something fails, a **failure analyzer** turns the exception into a description and an action.
+
+### 2. Auto-configuration
+
+Each jar can contain this file, with one class per line:
+
+```text
+META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports
+```
+
+A complete auto-configuration:
+
+```java
+@AutoConfiguration
+@ConditionalOnBooleanProperty(name = "acme.greeting.enabled", matchIfMissing = true)
+@EnableConfigurationProperties(GreetingProperties.class)
+public class GreetingAutoConfiguration {
+    @Bean
+    @ConditionalOnMissingBean
+    public Greeter greeter(GreetingProperties properties) {
+        return new Greeter(properties.text());
+    }
+}
+```
+
+| Condition | True if |
+|---|---|
+| `@ConditionalOnClass` | the class is on the classpath |
+| `@ConditionalOnMissingBean` | nobody has defined such a bean **so far** |
+| `@ConditionalOnBean` | such a bean is defined **so far** |
+| `@ConditionalOnProperty` | the setting exists and isn't `false` |
+| `@ConditionalOnWebApplication` | it's a web application |
+
+- "So far" is the important part. Both bean conditions depend on the **order** of the definitions. In your own configurations, this order isn't reliable, so use them only in auto-configurations.
+- `@AutoConfiguration(after = …)` and `before = …` order the auto-configurations among themselves.
+- Not wanted? `@SpringBootApplication(exclude = …)` or `spring.autoconfigure.exclude`.
+
+### 3. The report
+
+`java -jar app.jar --debug` prints it at the start:
+
+```text
+Negative matches:
+-----------------
+   GreetingAutoConfiguration#greeter:
+      Did not match:
+         - @ConditionalOnMissingBean (types: com.acme.greeting.Greeter; SearchStrategy: all)
+           found beans of type 'com.acme.greeting.Greeter' mine (OnBeanCondition)
+```
+
+That reads: there's no default `Greeter`, because the bean `mine` exists.
+
+### 4. Where a setting comes from
+
+The later ones win:
+
+| | Source |
+|---|---|
+| 1 | default properties from the code |
+| 2 | `application.properties` or `.yaml` in the jar |
+| 3 | `application-prod.properties` in the jar |
+| 4 | the same two outside the jar (`./`, `./config/`) |
+| 5 | environment variables |
+| 6 | system properties (`-Dname=value`) |
+| 7 | command line (`--name=value`) |
+
+- Environment variables: a dot becomes `_`, a dash disappears, everything in capitals. `spring.main.log-startup-info` is `SPRING_MAIN_LOGSTARTUPINFO`.
+- `spring.config.import` loads more files. Their values beat the file that imports them. For secrets that are mounted as files, there's `configtree:/run/secrets/`.
+- **Lists are replaced** as a whole, **maps are merged**.
+
+### 5. Settings as a type
+
+```java
+@Validated
+@ConfigurationProperties("shop")
+record Shop(@NotBlank String name,
+            @DefaultValue("5s") Duration timeout,
+            @Max(100) int discount) { }
+```
+
+Register it with `@EnableConfigurationProperties(Shop.class)` or `@ConfigurationPropertiesScan`. A wrong value then stops the start and doesn't wait for the first customer. `@Value("${shop.name}")` is fine for a single value.
+
+### 6. The executable jar
+
+```text
+META-INF/MANIFEST.MF            Main-Class: …JarLauncher, Start-Class: your class
+org/springframework/boot/loader the launcher
+BOOT-INF/classes                your code and application.properties
+BOOT-INF/lib                    all libraries as jars, not compressed
+```
+
+Java itself can't load jars inside a jar. The launcher does this with its own class loader. That costs time at the start, so extract the jar for production:
+
+```bash
+java -Djarmode=tools -jar my-app.jar extract
+java -jar my-app/my-app.jar
+```
+
+A small web application, measured on one computer with JDK 21:
+
+| How | Start |
+|---|---|
+| executable jar | about 1.0 s |
+| extracted | about 0.8 s |
+| extracted, with a CDS archive | about 0.6 s |
+
+From Java 25 on, the **AOT cache** takes the place of CDS.
+
+### 7. Server and shutdown
+
+- The web server is a library in your process. Tomcat handles up to **200** requests at once by default.
+- After `SIGTERM`, it takes no new requests and finishes the running ones. It waits up to **30 seconds** (`spring.lifecycle.timeout-per-shutdown-phase`).
+
+### 8. Actuator
+
+| Address | Question |
+|---|---|
+| `/actuator/health` | is everything all right? |
+| `/actuator/health/liveness` | must it be **restarted**? |
+| `/actuator/health/readiness` | may it get **traffic**? |
+
+- `DOWN` is answered with status **503**.
+- A database belongs at most into readiness, never into liveness. Otherwise, a problem in the database restarts all your servers.
+- Everything else needs two things: **access** (allowed for all but `shutdown` and `heapdump`) and **exposure** (`management.endpoints.web.exposure.include`).
+
+## Code
+
+A health check of your own. The name of the bean without `HealthIndicator` is the name in the answer:
+
+```java
+@Component
+class PrinterHealthIndicator implements HealthIndicator {
+    private final Printer printer;
+    PrinterHealthIndicator(Printer printer) { this.printer = printer; }
+
+    @Override
+    public Health health() {
+        int sheets = printer.sheets();
+        return sheets > 0 ? Health.up().build() : Health.down().withDetail("sheets", sheets).build();
+    }
+}
+```
+
+## Gotchas
+
+- **A component beside the package** of the main class isn't found, and there's no error for it.
+- **`@ConditionalOnBean` in your own configuration** depends on the order of loading.
+- **`Sender mine()`** hides the class. A condition for `MailSender` doesn't see it.
+- **`spring.profiles.active` in `application-prod.properties`** stops the start.
+- **`sms.enabled=off`** counts as "on" for `@ConditionalOnProperty`.
+- **Lazy initialization** moves errors from the start to the first request.
+- **`include=*`** opens much more than metrics. Think of a separate port or a login.
+- **`new File(getResource(…).toURI())`** fails in the jar. Use `getResourceAsStream`.
+- **Only the library, no starter:** since Boot 4, Flyway needs `spring-boot-starter-flyway`.
+- **Virtual threads** are daemon threads. A program with only `@Scheduled` methods ends at once, unless `spring.main.keep-alive=true`.
+
+## What changed
+
+- **2.7:** the file `AutoConfiguration.imports` and the annotation `@AutoConfiguration`. Boot 3 no longer reads auto-configurations from `spring.factories`.
+- **3.4:** graceful shutdown is on by default. Access to endpoints is set with `management.endpoint.<id>.access`.
+- **3.5:** `heapdump` is closed by default. New: `@ConditionalOnBooleanProperty`.
+- **4.0:** many small modules, one for each technology, each with its own starter. Liveness and readiness are on by default.
+- **4.2:** faster start from the executable jar, and placeholders in `@DefaultValue`.
