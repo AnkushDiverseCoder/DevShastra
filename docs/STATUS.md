@@ -17,7 +17,7 @@ Counted from `content/` on 14 Dec 2026. Rerun the counts before trusting this pa
 
 | Area | Complete | Partly done | Not started |
 |---|---|---|---|
-| Library sections (12) | — | Java Core: 29 of 29 planned topics | the other 11 sections |
+| Library sections (12) | Java Core: 31 of 31 pages | Full-Stack Java: 4 of 18 planned topics | the other 10 sections |
 | Portal tracks (16) | Cloud, Linux, English, Database (all 4 levels) | Aptitude, DSA, Backend | Foundations, OOP & LLD, Languages, Frontend, Tools & Ops, CS Fundamentals, System Design, Banking pack, Interview skills |
 | Mock tests | 2 mocks | — | — |
 | Library extras | — | 1 entry each in breakdowns, compare, errors, internals; 4 projects | — |
@@ -26,8 +26,8 @@ Counted from `content/` on 14 Dec 2026. Rerun the counts before trusting this pa
 
 | Section | Status | Topics |
 |---|---|---|
-| Java Core | **29 of 29 done** | each has lesson, cheat sheet and 50 questions (15 medium / 20 hard / 15 advanced) |
-| Full-Stack Java | not started (18 planned) | — |
+| Java Core | **31 of 31 done** | each has lesson, cheat sheet and 50 questions (15 medium / 20 hard / 15 advanced) |
+| Full-Stack Java | **4 of 18 done** | same format; programs run on Spring Boot 4.2 and Framework 7.1 |
 | OOP: The 4 Pillars | not started | — |
 | DSA in Java | not started | — |
 | System Design | not started | — |
@@ -40,7 +40,10 @@ Counted from `content/` on 14 Dec 2026. Rerun the counts before trusting this pa
 | First Job Guide | not started | — |
 
 Java Core topics done: 1 How Java runs · 2 JVM memory · 3 Garbage collection · 4 Data types · 5 Strings · 6 Operators, control flow and pattern matching · 7 Arrays · 8 Methods · 9 Classes and objects · 10 Packages, access modifiers and modules · 11 Nested, inner, local and anonymous classes · 12 Enums, records, sealed classes · 13 Interfaces and abstract classes · 14 The `Object` contract · 15 Exceptions · 16 Generics · 17 Collections internals · 18 Ordering and immutable collections · 19 Functional Java · 20 Streams and `Optional` · 21 I/O, NIO.2 and serialization · 22 Threads · 23 Java Memory Model · 24 `java.util.concurrent` · 25 Virtual threads and structured concurrency · 26 Reflection, annotations and proxies · 27 `java.time` · 28 JDBC and connection pools · 29 Build and test tools.
-Next: the two extra pages, 30 *What changed: Java 8 → 11 → 17 → 21 → 25* and 31 *Java Cookbook*.
+Then the two extra pages: 30 *What Changed: Java 8 → 25* · 31 *Java Cookbook*.
+
+Full-Stack Java topics done: 1 Spring Core · 2 Spring AOP · 3 Spring Boot internals · 4 REST APIs.
+Next: 5 *SQL and PostgreSQL*, 6 *Spring Data JPA and Hibernate*, 7 *Transactions*, 8 *Flyway migrations*, 9 *Spring Security*, 10 *Testing*.
 
 Library extras: breakdown *URL shortener*, compare *ArrayList vs LinkedList*, error *LazyInitializationException*, internals *HashMap under the hood*. Projects: Concurrent LRU Cache, and three starters (Next.js + Express, Next.js full-stack, Spring Boot + PostgreSQL + Next.js).
 

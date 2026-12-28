@@ -1,0 +1,3468 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Every output below was run on JDK 21 with Spring Framework 7.1.0, Jackson 3.1.8
+# and Hibernate Validator 9.1.6. Answers that name a server were run on Spring Boot 4.2.0
+# with its embedded Tomcat.
+# Web is the small helper from the lesson. It starts Spring MVC without a server.
+# show(…) sends one request and prints the status, the content type unless it is
+# application/json, and the body. send(…) only sends it. Both return the response.
+
+- id: rest-promises-of-the-methods
+  level: medium
+  type: concept
+  question: Which HTTP methods are safe, and which are idempotent? A connection breaks before the answer arrives. Which of these requests may the client simply send again?
+  code: |
+    GET /orders/7
+    POST /orders
+    PUT /orders/7
+    PATCH /orders/7
+    DELETE /orders/7
+  codeLang: http
+  short: >-
+    GET, HEAD and OPTIONS are safe, so they only read. PUT and DELETE change something but are idempotent, so sending them twice has the same intended effect as once. POST and PATCH promise neither. After a broken connection, a client may repeat GET, PUT and DELETE on its own, but not POST or PATCH.
+  answer: |
+    | Method | Safe | Idempotent | Typical use |
+    |---|---|---|---|
+    | `GET`, `HEAD` | yes | yes | read |
+    | `PUT` | no | yes | create or replace at a known address |
+    | `DELETE` | no | yes | remove |
+    | `POST` | no | no | add to a collection, start something |
+    | `PATCH` | no | no | change a part |
+
+    **Safe** means that the client doesn't ask for a change. A log entry is allowed. That's why search engines and browsers may load a `GET` whenever they like, and why `GET /orders/7/delete` is dangerous.
+
+    **Idempotent** is about the effect on the server, not about the answer. The second `DELETE` can return 404, while the first one returned 204. The order is gone in both cases, so it's still idempotent.
+
+    Why it matters: when the connection breaks, the client doesn't know whether the server has done the work. With `PUT`, it doesn't have to know. It sends the same request again. With `POST /orders`, there could be two orders afterwards.
+
+    These are promises that **you** have to keep. Spring doesn't check them:
+
+    ```java
+    @PutMapping("/orders/{id}/quantity")
+    void add(@PathVariable int id, @RequestParam int more) {     // PUT, but not idempotent
+        orders.add(id, more);
+    }
+    ```
+
+    Send the new total instead of the difference, and the promise holds.
+
+    `PATCH` can be made idempotent, for example if it only sets fields to new values. A caller just can't rely on it in general. For `POST`, there are idempotency keys.
+  followUps:
+    - Is a GET that increases a view counter still safe?
+    - How do you make a POST repeatable?
+  mistakes:
+    - Thinking that idempotent means the same answer each time.
+    - Deleting or paying with a GET link.
+  docs: https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2.2
+  tags: [http, methods, idempotency, basics]
+
+- id: rest-which-status-code
+  level: medium
+  type: concept
+  question: Choose a status code for each of these cases. Which of them tell the client that trying the same request again can help?
+  code: |
+    1. a new order was stored              6. the e-mail address is taken
+    2. deleted, nothing to return          7. the client sends XML, you read JSON
+    3. a report will be ready in minutes   8. the caller isn't logged in
+    4. the JSON is broken                  9. logged in, but not allowed
+    5. there is no order 7                10. too many requests, or a restart
+  codeLang: text
+  short: >-
+    201 with Location, 204, 202, 400, 404, 409, 415, 401, 403, and 429 or 503. A 4xx says that the client has to change something first. 429 and 503 can work later, best after the time in Retry-After. A 500 is a mistake of the server.
+  answer: |
+    | Case | Status |
+    |---|---|
+    | 1 stored | `201 Created` with a `Location` header |
+    | 2 deleted | `204 No Content` |
+    | 3 later | `202 Accepted` with a link to the state of the work |
+    | 4 broken JSON | `400 Bad Request` |
+    | 5 no order 7 | `404 Not Found` |
+    | 6 taken | `409 Conflict` |
+    | 7 XML | `415 Unsupported Media Type` |
+    | 8 not logged in | `401 Unauthorized`, with `WWW-Authenticate` |
+    | 9 not allowed | `403 Forbidden` |
+    | 10 too much, or a restart | `429 Too Many Requests` or `503 Service Unavailable`, with `Retry-After` |
+
+    The first digit is what programs look at: 2 worked, 3 look elsewhere, 4 the request is wrong, 5 the server failed. Proxies, caches, monitoring and client libraries all decide by it.
+
+    Some details that are often asked:
+
+    - **400 or 422** for a value that breaks a rule? 422 says that the format was fine but the content wasn't. Spring answers 400 for failed validation. Both are common. Choose one and stay with it.
+    - **403 or 404** for something that belongs to another customer? 404 doesn't reveal that it exists. RFC 9110 allows that explicitly.
+    - **401** has a misleading name. It's about *who you are*, 403 about *what you may do*.
+
+    The worst choice is `200` with `{"success": false}`. Every tool in between counts it as a success, and each client has to write its own check.
+
+    You don't need more than about fifteen codes. If two errors have the same status but the client must tell them apart, use the `type` of a problem document.
+  followUps:
+    - What does a client do with a code it doesn't know, such as 499?
+    - Why shouldn't you return 500 for wrong input?
+  mistakes:
+    - Returning 200 with an error text in the body.
+    - Mixing up 401 and 403.
+  docs: https://www.rfc-editor.org/rfc/rfc9110.html#section-15
+  tags: [http, status-codes, basics]
+
+- id: rest-verbs-in-the-address
+  level: medium
+  type: code
+  question: A colleague shows this list of endpoints. Design it again with resources and methods. How do you express cancel, which doesn't look like any of the methods?
+  code: |
+    GET  /getAllOrders
+    GET  /getOrder?orderId=7
+    POST /createOrder
+    POST /updateOrderAddress
+    GET  /deleteOrder?orderId=7
+    POST /cancelOrder
+    GET  /getOrdersOfCustomerSortedByDate?customer=3
+  codeLang: http
+  short: >-
+    The address names a thing, the method says what to do with it. /orders and /orders/{id} with GET, POST, PATCH and DELETE cover most of the list. Filters and sorting are query parameters. Cancelling becomes a change of the state, or a resource of its own such as POST /orders/7/cancellation.
+  answer: |
+    ```java
+    @RestController
+    @RequestMapping("/orders")
+    class OrderController {
+        @GetMapping
+        List<OrderView> find(@RequestParam(required = false) Integer customer,
+                             @RequestParam(defaultValue = "date") String sort) { return service.find(customer, sort); }
+
+        @GetMapping("/{id}")
+        OrderView one(@PathVariable int id) { return service.one(id); }
+
+        @PostMapping
+        @ResponseStatus(HttpStatus.CREATED)
+        OrderView create(@RequestBody NewOrder order) { return service.create(order); }
+
+        @PutMapping("/{id}/address")
+        OrderView move(@PathVariable int id, @RequestBody Address address) { return service.move(id, address); }
+
+        @PostMapping("/{id}/cancellation")
+        OrderView cancel(@PathVariable int id, @RequestBody Reason reason) { return service.cancel(id, reason); }
+
+        @DeleteMapping("/{id}")
+        @ResponseStatus(HttpStatus.NO_CONTENT)
+        void delete(@PathVariable int id) { service.delete(id); }
+    }
+    ```
+
+    Rules that keep an API predictable:
+
+    - Nouns in the plural: `/orders`, `/orders/7`. A client that knows one collection knows them all.
+    - The **path** identifies, the **query** selects: `/orders?customer=3&sort=date`.
+    - One level below is enough: `/orders/7/lines`. For a line that has its own number, `/lines/99` is better than `/customers/3/orders/7/lines/99`.
+    - Lower case and hyphens: `/price-lists`.
+
+    **Cancel** isn't a deletion, since the order stays. Three good ways: `POST /orders/7/cancellation` creates something with a reason and a date. `PATCH /orders/7` with `{"state": "CANCELLED"}` works if any state can be set like that. And a plain `POST /orders/7/cancel` is honest and easy to understand. No RFC forbids a verb in a path.
+
+    What really was wrong in the list is `GET /deleteOrder`: a program that follows links would delete orders.
+  followUps:
+    - How would you search with fifty filters?
+    - Where do you put the version of the API?
+  mistakes:
+    - Using GET for something that changes data.
+    - Putting the whole tree of objects into the path.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-requestmapping.html
+  tags: [api-design, resources, controllers]
+
+- id: rest-four-query-strings
+  level: medium
+  type: output
+  question: Some of these requests have a missing, an empty or a wrong parameter. What does this print?
+  code: |
+    import org.springframework.web.bind.annotation.*;
+
+    public class Search {
+        enum Sort { TITLE, PRICE }
+
+        @RestController
+        static class Books {
+            @GetMapping("/books")
+            String find(@RequestParam String q,
+                        @RequestParam(defaultValue = "10") int size,
+                        @RequestParam(required = false) Integer year,
+                        @RequestParam(defaultValue = "TITLE") Sort sort) {
+                return "q=" + q + " size=" + size + " year=" + year + " sort=" + sort;
+            }
+        }
+
+        public static void main(String[] args) throws Exception {
+            Web web = Web.start(Books.class);
+            web.show("GET /books?q=java");
+            web.show("GET /books?q=&size=&sort=PRICE");
+            web.show("GET /books?size=5");
+            web.show("GET /books?q=java&size=ten");
+            web.show("GET /books?q=java&sort=price");
+            web.show("GET /books?q=java&colour=red&year=2026");
+        }
+    }
+  codeLang: java
+  short: >-
+    The first two and the last work. An empty size counts as missing and gets the default, but an empty q is an empty text. A missing q, a size that is no number and an enum in lower case give 400. Unknown parameters are ignored.
+  answer: |
+    ```text
+    200 text/plain q=java size=10 year=null sort=TITLE
+    200 text/plain q= size=10 year=null sort=PRICE
+    400
+    400
+    400
+    200 text/plain q=java size=10 year=2026 sort=TITLE
+    ```
+
+    | Request | What happens |
+    |---|---|
+    | `q=java` | `size` and `sort` get their defaults, `year` is `null` |
+    | `q=&size=` | an empty text is a valid `String`. For `size`, it means *not there*, so 10 |
+    | no `q` | required, so 400 |
+    | `size=ten` | can't be converted to `int`, so 400 |
+    | `sort=price` | the names of an enum must match exactly, so 400 |
+    | `colour=red` | nobody asks for it, so it's ignored |
+
+    Three ways to make a parameter optional: `defaultValue`, `required = false` and `Optional<Integer>`. With a default, `required` is false by itself.
+
+    `@RequestParam` can even be left out for simple types. Then the parameter is **optional**, which surprises people. So write the annotation.
+
+    Where do the names come from? From the names of the Java parameters. That works only if the code is compiled with `-parameters`. The Maven and Gradle plugins of Spring Boot switch it on. Otherwise, write `@RequestParam("q")`.
+
+    For lower-case enum values, register a converter in `addFormatters`, or use `ApplicationConversionService` from Spring Boot, which is generous about case.
+
+    The ignored `colour` has a consequence: a typing error such as `?yaer=2026` returns **all** books and no error. If that's a risk, compare the names yourself.
+  followUps:
+    - How do you read tag=a&tag=b into a list?
+    - What changes for a path variable?
+  mistakes:
+    - Expecting null for an empty q.
+    - Writing size as int with required = false.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-methods/requestparam.html
+  tags: [requestparam, binding, defaults, enums]
+
+- id: rest-created-with-location
+  level: medium
+  type: code
+  question: Write the method that creates a book. It should return the status, the header and the body that a client expects. Why is a fixed host name in the address a mistake?
+  code: |
+    record NewBook(@NotBlank String title, @Positive int pages) { }
+    record Book(int id, String title, int pages) { }
+
+    // POST /books  ->  201 Created
+    //                  Location: https://api.example.com/books/7
+    //                  {"id":7,"title":"Java","pages":300}
+  codeLang: java
+  short: >-
+    Return ResponseEntity.created(location).body(book). Build the location from the current request with ServletUriComponentsBuilder.fromCurrentRequest, so host, port and path are right in every environment. Behind a proxy, the application must also evaluate the X-Forwarded headers.
+  answer: |
+    ```java
+    @PostMapping("/books")
+    ResponseEntity<Book> add(@Valid @RequestBody NewBook in) {
+        Book book = service.add(in);
+        URI location = ServletUriComponentsBuilder.fromCurrentRequest()
+                .path("/{id}").build(book.id());
+        return ResponseEntity.created(location).body(book);
+    }
+    ```
+
+    - `201` says that something new exists. `Location` says where. For `POST`, RFC 9110 recommends both.
+    - The body saves the client a second request. It also contains what the server added, such as the `id`.
+    - `NewBook` has no `id`. So nobody can send one, and nobody has to ask what it means.
+
+    `fromCurrentRequest()` takes the address of the request, here `http://localhost/books`, and `/{id}` is filled and encoded by `build`.
+
+    **Behind a proxy**, the application sees `http` and an internal host. The proxy passes the original values on, as `X-Forwarded-Proto` and `X-Forwarded-Host`. In Spring Boot, `server.forward-headers-strategy=framework` evaluates them. With it, the same method returned `https://api.example.com/books/2`. The proxy at the edge must remove such headers if they come from outside. Otherwise, a caller decides what your links look like.
+
+    A relative address such as `/books/7` is allowed in `Location` as well, and it avoids the whole topic.
+
+    For a `DELETE` or a `PUT` without a body: `ResponseEntity.noContent().build()`, or `@ResponseStatus(HttpStatus.NO_CONTENT)` on a `void` method.
+  followUps:
+    - What should happen if the same book is sent twice?
+    - Which status does a void method have without any annotation?
+  mistakes:
+    - Returning 200 and only the id.
+    - Joining the address from a constant with the host name.
+  docs: https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.3
+  tags: [responseentity, location, "201", post]
+
+- id: rest-nothing-found
+  level: medium
+  type: output
+  question: Three methods look for something that isn't there, and one book is deleted twice. What does this print?
+  code: |
+    import java.util.*;
+    import org.springframework.http.*;
+    import org.springframework.web.bind.annotation.*;
+
+    public class NothingFound {
+        record Book(int id, String title) { }
+
+        @RestController
+        static class Books {
+            final Map<Integer, Book> books = new HashMap<>(Map.of(1, new Book(1, "Java")));
+
+            @GetMapping("/a/{id}")
+            Book a(@PathVariable int id) { return books.get(id); }
+
+            @GetMapping("/b/{id}")
+            ResponseEntity<Book> b(@PathVariable int id) {
+                return ResponseEntity.of(Optional.ofNullable(books.get(id)));
+            }
+
+            @GetMapping("/c")
+            List<Book> c(@RequestParam String title) {
+                return books.values().stream().filter(b -> b.title().equals(title)).toList();
+            }
+
+            @DeleteMapping("/b/{id}")
+            @ResponseStatus(HttpStatus.NO_CONTENT)
+            void delete(@PathVariable int id) { books.remove(id); }
+        }
+
+        public static void main(String[] args) throws Exception {
+            Web web = Web.start(Books.class);
+            web.show("GET /a/1");
+            web.show("GET /a/2");
+            web.show("GET /b/2");
+            web.show("GET /c?title=Go");
+            web.show("DELETE /b/1");
+            web.show("DELETE /b/1");
+            web.show("GET /b/1");
+        }
+    }
+  codeLang: java
+  short: >-
+    A returned null gives 200 with an empty body and not 404. ResponseEntity.of turns an empty Optional into 404. An empty list is a normal result, so 200 with []. Both deletes return 204, and after them the book is gone.
+  answer: |
+    ```text
+    200 {"id":1,"title":"Java"}
+    200
+    404
+    200 []
+    204
+    204
+    404
+    ```
+
+    - **`/a/2`** is the trap. The method ran without an error, so the status is 200. There's just nothing to write. A client that parses the body as JSON fails there, far away from the cause.
+    - **`/b/2`** makes the decision visible. `ResponseEntity.of(Optional)` is 200 with the value or 404.
+    - **`/c`** asks a collection. No hits is a correct answer. Return `[]`, never `null` and never 404.
+    - **Deleting twice** is 204 twice here. Returning 404 for the second one is fine too. `DELETE` stays idempotent either way, as the state afterwards is the same.
+
+    In larger applications, throwing an exception is more common than `ResponseEntity.of`:
+
+    ```java
+    @GetMapping("/books/{id}")
+    Book one(@PathVariable int id) {
+        return books.findById(id).orElseThrow(() -> new BookNotFound(id));
+    }
+    ```
+
+    One `@ExceptionHandler` turns it into a 404 with a useful body. The method stays short, and its return type says what it returns.
+
+    Note that 404 has two meanings for a client: this address doesn't exist at all, or this book doesn't exist. A body with a `type` helps to tell a typing error in the path from a missing book.
+  followUps:
+    - What would a method return for a customer who exists but has no orders?
+    - Is 410 Gone better for deleted books?
+  mistakes:
+    - Assuming that null becomes 404.
+    - Returning 404 for an empty search result.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-methods/responseentity.html
+  tags: [responseentity, "404", "204", "null"]
+
+- id: rest-way-of-a-request
+  level: medium
+  type: internals
+  question: A POST with JSON reaches a Spring MVC application. Which parts does it pass before your method runs, and which afterwards? Who produces a 404, a 405, a 415 or a 400?
+  code: |
+    POST /books
+    Content-Type: application/json
+
+    {"title":"Java","pages":300}
+  codeLang: http
+  short: >-
+    Servlet filters first, then the DispatcherServlet. A HandlerMapping finds the method, interceptors run, the HandlerAdapter resolves the arguments, and a message converter reads the JSON. After your method, a converter writes the result. 404, 405, 415 and 406 come from the mapping, 400 from the arguments. Exceptions go to the HandlerExceptionResolvers.
+  answer: |
+    ```mermaid
+    flowchart LR
+      F["Filters"] --> D["DispatcherServlet<br/>finds the method"]
+      D --> A["HandlerAdapter<br/>reads arguments"]
+      A --> C["Your method"]
+    ```
+
+    1. **Filters** of the servlet container: security, encoding, logging.
+    2. **`DispatcherServlet`** asks each `HandlerMapping`. `RequestMappingHandlerMapping` compares path, method, `consumes`, `produces` and version with all `@RequestMapping` methods.
+    3. **`preHandle`** of the interceptors.
+    4. **`HandlerAdapter`** calls one `HandlerMethodArgumentResolver` for each parameter. For `@RequestBody`, that one asks the `HttpMessageConverter`s who can read `application/json` into a `NewBook`. Then `@Valid` is checked.
+    5. **Your method.**
+    6. A `HandlerMethodReturnValueHandler` takes the result. For `@RestController`, it finds a converter that fits the `Accept` header, and writes.
+    7. `postHandle`, `afterCompletion`, and back through the filters.
+
+    | Status | Decided in |
+    |---|---|
+    | 404 no such path, 405 wrong method | mapping |
+    | 415 `Content-Type`, 406 `Accept` | mapping, or converters |
+    | 400 wrong parameter, broken JSON, failed validation | arguments |
+
+    In all of these cases, **your method never runs**. So a breakpoint in it doesn't help.
+
+    If anything from step 2 to 6 throws, the `DispatcherServlet` asks its `HandlerExceptionResolver`s: first the one for `@ExceptionHandler` methods, then the one for `@ResponseStatus`, then the default one for Spring's own exceptions. If none of them helps, the exception goes on to the container, and Spring Boot answers with its `/error` page.
+
+    To watch it, set `logging.level.org.springframework.web=DEBUG`.
+  followUps:
+    - Where would you put a check of an API key?
+    - What does @ResponseBody change in step 6?
+  mistakes:
+    - Looking for the reason for a 415 in the controller.
+    - Thinking that filters belong to Spring MVC.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-servlet/sequence.html
+  tags: [dispatcherservlet, internals, handlermapping, converters]
+
+- id: rest-what-jackson-accepts
+  level: medium
+  type: output
+  question: The JSON has an extra field, a missing number, a null, and types that don't fit. Which bodies does Jackson 3 accept? What does this print?
+  code: |
+    import org.springframework.web.bind.annotation.*;
+
+    public class JsonIn {
+        record NewBook(String title, int pages, Integer year) { }
+
+        @RestController
+        static class Books {
+            @PostMapping("/books")
+            NewBook add(@RequestBody NewBook book) { return book; }
+        }
+
+        public static void main(String[] args) throws Exception {
+            Web web = Web.start(Books.class);
+            web.show("POST /books", "{\"title\":\"Java\",\"pages\":300,\"colour\":\"red\"}");
+            web.show("POST /books", "{\"title\":\"Java\"}");
+            web.show("POST /books", "{\"title\":\"Java\",\"pages\":null}");
+            web.show("POST /books", "{\"title\":7,\"pages\":\"300\"}");
+            web.show("POST /books", "{\"title\":\"Java\",\"pages\":\"many\"}");
+            web.show("POST /books", "{\"title\":\"Java\",\"pages\":300} {}");
+        }
+    }
+  codeLang: java
+  short: >-
+    The first and the fourth are accepted. Unknown fields are ignored, and a number in quotes is converted. A missing or null value for an int gives 400, as does a text that is no number or a second document after the first. A missing Integer becomes null.
+  answer: |
+    ```text
+    200 {"title":"Java","pages":300,"year":null}
+    400
+    400
+    200 {"title":"7","pages":300,"year":null}
+    400
+    400
+    ```
+
+    | Body | Rule |
+    |---|---|
+    | extra `colour` | ignored, `FAIL_ON_UNKNOWN_PROPERTIES` is off |
+    | no `pages` | an `int` can't be `null`, so it fails |
+    | `"pages": null` | the same |
+    | `7` as a title, `"300"` as a number | converted |
+    | `"many"` | not a number |
+    | `{…} {}` | something follows after the document |
+
+    The second line is new for many people. In **Jackson 2**, a missing `int` silently became `0`. Jackson 3 turned `FAIL_ON_NULL_FOR_PRIMITIVES` on, and a record component that's missing counts as `null`. `FAIL_ON_TRAILING_TOKENS` is on as well. Spring Boot 4 uses Jackson 3 by default.
+
+    `year` is an `Integer` and simply becomes `null`. So the type in the record already says whether a field is optional:
+
+    ```java
+    record NewBook(@NotBlank String title, @NotNull @Positive Integer pages, Integer year) { }
+    ```
+
+    With `Integer` and `@NotNull`, the client gets a message about the field `pages`. With `int`, it only gets *Failed to read request*, since reading fails before the validation starts.
+
+    Want to refuse unknown fields? Set `spring.jackson.deserialization.fail-on-unknown-properties=true`. That finds typing errors of the clients. But then a client can't send a new field before the server knows it.
+  followUps:
+    - How do you make a client learn which field was wrong?
+    - What does spring.jackson.use-jackson2-defaults do?
+  mistakes:
+    - Relying on 0 for a missing int.
+    - Expecting an error for a misspelled field name.
+  docs: https://docs.spring.io/spring-boot/reference/features/json.html#features.json.jackson
+  tags: [jackson, json, requestbody, spring-boot-4]
+
+- id: rest-entity-goes-out
+  level: medium
+  type: debug
+  question: This works in the first week. Name three things that go wrong later, and repair it.
+  code: |
+    @Entity
+    class Customer {
+        @Id Long id;
+        String name;
+        String passwordHash;
+        boolean admin;
+        @OneToMany(mappedBy = "customer") List<Order> orders;
+        // getters and setters
+    }
+
+    @RestController
+    class CustomerController {
+        @GetMapping("/customers/{id}")
+        Customer get(@PathVariable Long id) { return repository.findById(id).orElseThrow(); }
+
+        @PutMapping("/customers/{id}")
+        Customer save(@PathVariable Long id, @RequestBody Customer c) { return repository.save(c); }
+    }
+  codeLang: java
+  short: >-
+    The answer contains the hash of the password and loads all orders, possibly in an endless circle. A caller can send admin as true and becomes one. And each renamed column changes the API. Use one record for what comes in and one for what goes out, and copy the fields.
+  answer: |
+    1. **Too much goes out.** `passwordHash` and `admin` are in the JSON. Each new column is public at once, without anybody deciding it.
+    2. **Too much comes in.** `{"admin": true}` is a valid body. This attack is called *mass assignment*. The `id` in the body can also differ from the one in the path.
+    3. **The orders.** Writing the JSON calls `getOrders()`. That's an extra query, or an exception if the session is closed. Each order points back to its customer, and so on without an end.
+    4. **The API is the table.** Renaming a column breaks all clients.
+
+    ```java
+    record CustomerView(long id, String name) {
+        static CustomerView of(Customer c) { return new CustomerView(c.getId(), c.getName()); }
+    }
+    record CustomerChange(@NotBlank String name) { }
+
+    @GetMapping("/customers/{id}")
+    CustomerView get(@PathVariable long id) { return service.view(id); }
+
+    @PutMapping("/customers/{id}")
+    CustomerView save(@PathVariable long id, @Valid @RequestBody CustomerChange change) {
+        return service.rename(id, change.name());
+    }
+    ```
+
+    What isn't in the record can't be sent and can't be read. The list of fields is the contract, and a reviewer sees each change of it.
+
+    `@JsonIgnore` on `passwordHash` works too, but the default is wrong: whoever forgets it publishes the field. With a record, whoever forgets it gets a missing field, and that's noticed immediately.
+
+    Copying by hand is boring, but easy to read. For many classes, MapStruct writes the code at compile time.
+
+    Do small internal tools need this? For a table with three harmless columns, returning the entity is fine. As soon as somebody else uses the API, it isn't.
+  followUps:
+    - Where should the copying happen, in the controller or in the service?
+    - How does a projection in Spring Data avoid loading the entity at all?
+  mistakes:
+    - Hiding single fields with annotations and calling it safe.
+    - Using one record for creating, changing and reading.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-methods/requestbody.html
+  tags: [dto, records, security, jpa]
+
+- id: rest-415-or-406
+  level: medium
+  type: output
+  question: Content-Type and Accept decide what happens here. What does this print?
+  code: |
+    import org.springframework.web.bind.annotation.*;
+
+    public class MediaTypes {
+        record Book(String title) { }
+
+        @RestController
+        static class Books {
+            @PostMapping("/books")
+            Book add(@RequestBody Book book) { return book; }
+
+            @GetMapping("/books/1")
+            Book one() { return new Book("Java"); }
+
+            @GetMapping(path = "/books/1", produces = "text/csv")
+            String csv() { return "title\nJava"; }
+        }
+
+        public static void main(String[] args) throws Exception {
+            Web web = Web.start(Books.class);
+            var r = web.show("POST /books", "Content-Type: text/plain", "Java");
+            System.out.println("  Accept: " + r.getHeader("Accept"));
+            web.show("POST /books", "Accept: application/xml", "{\"title\":\"Java\"}");
+            web.show("GET /books/1", "Accept: application/xml");
+            web.show("GET /books/1", "Accept: application/json");
+            System.out.println(web.send("GET /books/1", "Accept: text/csv").getContentType());
+            System.out.println(web.show("PUT /books/1", "{\"title\":\"Go\"}").getHeader("Allow"));
+        }
+    }
+  codeLang: java
+  short: >-
+    415 for the plain text, since nothing can read it into a Book, and the Accept header of the answer lists what works. 406 twice for XML, since nothing can write it. Then the JSON, then text/csv from the other method, and 405 with the allowed methods for the PUT.
+  answer: |
+    ```text
+    415
+      Accept: application/json, application/*+json
+    406
+    406
+    200 {"title":"Java"}
+    text/csv;charset=ISO-8859-1
+    405
+    GET
+    ```
+
+    | Header | Says | Problem |
+    |---|---|---|
+    | `Content-Type` | what the client **sends** | 415 Unsupported Media Type |
+    | `Accept` | what the client **wants** | 406 Not Acceptable |
+
+    - No converter reads `text/plain` into a `Book`. The answer lists the types that would work, in its own `Accept` header.
+    - For XML, there would have to be a converter such as Jackson XML on the classpath. There isn't one. So Spring can't produce it.
+    - `produces = "text/csv"` belongs to the mapping. Two methods may have the same path if they differ in it. The `Accept` header chooses.
+    - `Allow` in a 405 lists what the path supports. The specification demands this header.
+
+    Be careful with the second line: the `POST` was refused because of `Accept`. When the types are found out only while writing, **your method has already run**, and the book would be stored, although the client sees an error. With `produces` on the mapping, the check comes first.
+
+    What if there's no `Accept` header? That means `*/*`, so anything. JSON is taken for objects.
+
+    The most common 415 in practice: a client sends JSON without `Content-Type`. With `curl -d`, the header is `application/x-www-form-urlencoded`. Add `-H 'Content-Type: application/json'`, or use `curl --json`.
+  followUps:
+    - What does q=0.8 in an Accept header mean?
+    - How would you offer CSV with ?format=csv?
+  mistakes:
+    - Mixing up the two headers.
+    - Searching for a mistake in the JSON when the header is missing.
+  docs: https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1
+  tags: [content-negotiation, "415", "406", headers]
+
+- id: rest-nested-and-not-checked
+  level: medium
+  type: output
+  question: Three methods get the same two bad orders. The first one has no customer and no lines, the second one has a line with a negative count. What does this print?
+  code: |
+    import java.util.List;
+    import jakarta.validation.Valid;
+    import jakarta.validation.constraints.*;
+    import org.springframework.web.bind.annotation.*;
+
+    public class Nested {
+        record Order(@NotBlank String customer, @NotEmpty List<Line> lines) { }
+        record Line(@NotBlank String item, @Positive int count) { }
+
+        record Checked(@NotBlank String customer, @NotEmpty List<@Valid Line> lines) { }
+
+        @RestController
+        static class Orders {
+            @PostMapping("/a") String a(@RequestBody Order order) { return "saved"; }
+            @PostMapping("/b") String b(@Valid @RequestBody Order order) { return "saved"; }
+            @PostMapping("/c") String c(@Valid @RequestBody Checked order) { return "saved"; }
+        }
+
+        public static void main(String[] args) throws Exception {
+            Web web = Web.start(Orders.class);
+            String noCustomer = "{\"customer\":\"\",\"lines\":[]}";
+            String badLine = "{\"customer\":\"Asha\",\"lines\":[{\"item\":\"pen\",\"count\":-3}]}";
+            for (String path : List.of("/a", "/b", "/c")) {
+                web.show("POST " + path, noCustomer);
+                web.show("POST " + path, badLine);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Without @Valid, both are saved. With @Valid on the parameter, the fields of the order are checked, but not the lines inside. Only List<@Valid Line> goes one level deeper, so both are refused there.
+  answer: |
+    ```text
+    200 text/plain saved
+    200 text/plain saved
+    400
+    200 text/plain saved
+    400
+    400
+    ```
+
+    | Path | Order itself | Lines |
+    |---|---|---|
+    | `/a` no `@Valid` | not checked | not checked |
+    | `/b` `@Valid` on the parameter | checked | **not checked** |
+    | `/c` plus `List<@Valid Line>` | checked | checked |
+
+    The annotations in the record only describe rules. Somebody has to start the check. Spring does it for a `@RequestBody` with `@Valid` or `@Validated`. The validator goes into an inner object only where it finds `@Valid` again.
+
+    Nothing warns you: no error, no log line. So a missing `@Valid` is a common hole. Write a test for each endpoint that sends a bad inner object.
+
+    For a single object, write it before the type:
+
+    ```java
+    record Shipment(@NotNull @Valid Address to, @NotEmpty List<@Valid Line> lines) { }
+    ```
+
+    `@Valid` ignores `null`. If the address must be there, `@NotNull` is needed as well.
+
+    A second hole: without a validator on the classpath, `@Valid` does nothing at all. In Spring Boot, `spring-boot-starter-validation` brings Hibernate Validator. It isn't part of the web starter.
+
+    | Annotation | `null` | `""` | `" "` |
+    |---|---|---|---|
+    | `@NotNull` | no | yes | yes |
+    | `@NotEmpty` | no | no | yes |
+    | `@NotBlank` | no | no | no |
+
+    Almost all others, such as `@Size`, `@Positive` and `@Email`, accept `null`.
+  followUps:
+    - Where else should the rule for the count be checked?
+    - Is a list with a million lines refused?
+  mistakes:
+    - Thinking that the annotations in the record are enough.
+    - Forgetting that @Size and @Email accept null.
+  docs: https://docs.spring.io/spring-framework/reference/core/validation/beanvalidation.html
+  tags: [validation, valid, nested, records]
+
+- id: rest-one-place-for-errors
+  level: medium
+  type: code
+  question: Each method of this controller catches exceptions and builds its own error. Move that to one place, and return the standard format for errors.
+  code: |
+    @GetMapping("/books/{id}")
+    ResponseEntity<?> get(@PathVariable int id) {
+        try {
+            return ResponseEntity.ok(service.get(id));
+        } catch (BookNotFound e) {
+            return ResponseEntity.status(404).body(Map.of("error", e.getMessage()));
+        } catch (Exception e) {
+            return ResponseEntity.status(500).body(Map.of("error", e.toString()));
+        }
+    }
+  codeLang: java
+  short: >-
+    A class with @RestControllerAdvice has one @ExceptionHandler method for each kind of error and returns a ProblemDetail. The controller only calls the service. For unexpected exceptions, log the details and send the client a neutral text.
+  answer: |
+    ```java
+    @RestControllerAdvice
+    class ApiErrors extends ResponseEntityExceptionHandler {
+        private static final Logger log = LoggerFactory.getLogger(ApiErrors.class);
+
+        @ExceptionHandler
+        ProblemDetail notFound(BookNotFound e) {
+            ProblemDetail p = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, e.getMessage());
+            p.setType(URI.create("https://api.example.com/problems/book-not-found"));
+            p.setTitle("Book not found");
+            return p;
+        }
+
+        @ExceptionHandler
+        ProblemDetail unexpected(Exception e) {
+            log.error("unexpected", e);
+            return ProblemDetail.forStatusAndDetail(HttpStatus.INTERNAL_SERVER_ERROR, "Something went wrong.");
+        }
+    }
+    ```
+
+    The controller is one line again:
+
+    ```java
+    @GetMapping("/books/{id}")
+    Book get(@PathVariable int id) { return service.get(id); }
+    ```
+
+    - `ProblemDetail` is the format of RFC 9457. It's sent as `application/problem+json`, and its `status` becomes the status of the answer.
+    - `ResponseEntityExceptionHandler` does the same for Spring's own exceptions: wrong parameters, broken JSON, 405 and so on. So all errors look alike.
+    - `e.toString()` for the client was a leak. It can contain SQL, paths or class names.
+
+    Watch out for one thing: a handler that returns a plain object or text has the status **200**, unless you say otherwise. Use `ProblemDetail`, a `ResponseEntity` or `@ResponseStatus`.
+
+    In Spring Boot, `spring.mvc.problemdetails.enabled=true` configures such a class for Spring's exceptions, with the order 0. Your own advice for your own exceptions can then be a plain class.
+
+    The handler for `Exception` is a matter of taste. Without it, Spring Boot logs the exception and sends a neutral 500 as well, only in another format.
+  followUps:
+    - Which handler wins if two of them match?
+    - Does this also catch exceptions from a filter?
+  mistakes:
+    - Sending the message of an unknown exception to the client.
+    - Forgetting the status in the handler.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-ann-rest-exceptions.html
+  tags: [exception-handling, problemdetail, restcontrolleradvice]
+
+- id: rest-fields-of-a-problem
+  level: medium
+  type: concept
+  question: What do the standard fields of this answer mean, which one should a program look at, and what are the last two?
+  code: |
+    HTTP/1.1 409 Conflict
+    Content-Type: application/problem+json
+
+    {
+      "type": "https://api.example.com/problems/out-of-stock",
+      "title": "Out of stock",
+      "status": 409,
+      "detail": "Only 2 left.",
+      "instance": "urn:uuid:8c1f…",
+      "item": "pen",
+      "left": 2
+    }
+  codeLang: http
+  short: >-
+    This is a problem document as in RFC 9457. The type is a URI that identifies the kind of problem, and programs decide by it. Title is a short text for the kind, detail for this case, status repeats the HTTP status, and instance identifies this one occurrence. Item and left are extensions.
+  answer: |
+    | Field | Meaning | For whom |
+    |---|---|---|
+    | `type` | the **kind** of problem, a URI. If it's missing, `about:blank` | programs |
+    | `title` | short text, the same for each problem of this type | people |
+    | `status` | copy of the HTTP status | logs |
+    | `detail` | what happened **this time**, and how to repair it | people |
+    | `instance` | identifies this one occurrence | support |
+
+    All of them are optional. **Extensions** are any other fields, on the same level.
+
+    A client written well:
+
+    ```java
+    String tell(HttpClientErrorException e) {
+        ProblemDetail p = e.getResponseBodyAs(ProblemDetail.class);
+        if (p != null && OUT_OF_STOCK.equals(p.getType())) {
+            return "left: " + p.getProperties().get("left");
+        }
+        return "failed: " + e.getStatusCode();
+    }
+    ```
+
+    It compares the `type` and reads the number from `left`. It never searches in `detail`. That text can change or be translated, and the RFC says explicitly that consumers shouldn't parse it.
+
+    The `type` looks like a link, and a page with an explanation there is a good idea. But it's mainly a name. Nobody has to load it.
+
+    Why a standard at all? Every client library, gateway and log tool can read the same fields, no matter who wrote the service.
+
+    In Spring, it's the class `ProblemDetail`. Extensions go in with `setProperty("left", 2)`. When `type` is `about:blank`, Spring leaves the field out.
+
+    RFC 9457 replaced RFC 7807 in 2023. The format is the same, so you'll find both numbers.
+  followUps:
+    - How would you report five wrong fields at once?
+    - Should the detail contain the id of the user?
+  mistakes:
+    - Letting clients compare the title or the detail.
+    - Inventing a new type for each single status code.
+  docs: https://www.rfc-editor.org/rfc/rfc9457.html#section-3.1
+  tags: [problemdetail, rfc9457, errors]
+
+- id: rest-put-or-patch
+  level: medium
+  type: concept
+  question: A profile has a name, a phone number and a language. The client wants to change only the phone number. What do PUT and PATCH do with each of these requests?
+  code: |
+    PUT   /me   {"phone":"555"}
+    PATCH /me   {"phone":"555"}
+    PATCH /me   {"phone":null}
+  codeLang: http
+  short: >-
+    PUT replaces the whole profile, so a missing name and language are gone or refused. PATCH changes only what is in the body. In a JSON merge patch, null removes the phone number, which is different from a missing field. PUT is idempotent, PATCH does not promise it.
+  answer: |
+    | Request | Result |
+    |---|---|
+    | `PUT {"phone":"555"}` | the new state is *only* a phone number. The name is empty, or the request is refused |
+    | `PATCH {"phone":"555"}` | the phone changes, the rest stays |
+    | `PATCH {"phone":null}` | the phone is removed, the rest stays |
+
+    `PUT` sends the **new state**, `PATCH` a **description of the change**. What the description means depends on its format, and the `Content-Type` names it:
+
+    - `application/merge-patch+json` (RFC 7396): looks like the object, but with only the changed fields. `null` means *remove*. Simple, and enough for most cases. It can't set a field to `null` and can't change a single element of a list.
+    - `application/json-patch+json` (RFC 6902): a list of operations such as `{"op":"replace","path":"/phone","value":"555"}`. More exact, but harder to write.
+
+    The hard part in Java: after reading into a record, a **missing** field and a field with **`null`** look the same.
+
+    ```java
+    record Change(String name, String phone, String language) { }
+    ```
+
+    For `{"phone":null}`, all three are `null`. What did the client want? The record can't tell. So read a `JsonNode`, merge it with the current state, and convert the result.
+
+    Often a third way is the clearest: small resources of their own. `PUT /me/phone` replaces exactly one thing, is idempotent, and has its own rules.
+
+    Whatever you choose, two clients can overwrite each other's changes. `PATCH` makes it less likely, since it touches fewer fields. An `ETag` with `If-Match` prevents it.
+  followUps:
+    - Can PUT create something that doesn't exist yet?
+    - Which status fits a patch that leads to an invalid state?
+  mistakes:
+    - Calling an update with some fields PUT and leaving the others unchanged.
+    - Ignoring the difference between missing and null.
+  docs: https://www.rfc-editor.org/rfc/rfc7396.html#section-1
+  tags: [put, patch, merge-patch, methods]
+
+- id: rest-only-the-browser-refuses
+  level: medium
+  type: debug
+  question: The request works with curl, and the log of the server shows status 200. Only the browser reports an error. What is going on, and where do you repair it?
+  code: |
+    // page: https://shop.example      API: https://api.example.com
+
+    Access to fetch at 'https://api.example.com/books' from origin
+    'https://shop.example' has been blocked by CORS policy: No
+    'Access-Control-Allow-Origin' header is present on the requested resource.
+  codeLang: text
+  short: >-
+    The page and the API have different origins. The browser lets JavaScript read the answer only if the server allows the origin in a header. The server has to name the allowed origins, with addCorsMappings or @CrossOrigin. With Spring Security, it must be switched on there too.
+  answer: |
+    An **origin** is scheme, host and port. If one of them differs, the browser protects the user: a script from `shop.example` can't read answers from another origin, unless that one agrees. curl isn't a browser and doesn't care.
+
+    ```java
+    @Configuration
+    class CorsConfig implements WebMvcConfigurer {
+        @Override
+        public void addCorsMappings(CorsRegistry registry) {
+            registry.addMapping("/**")
+                    .allowedOrigins("https://shop.example")
+                    .allowedMethods("GET", "POST", "PUT", "DELETE")
+                    .maxAge(600);
+        }
+    }
+    ```
+
+    What happened with this configuration for `/cors/**`:
+
+    | Request | Answer |
+    |---|---|
+    | `GET`, `Origin: https://shop.example` | 200 with `Access-Control-Allow-Origin: https://shop.example` |
+    | `GET`, another origin | 403, *Invalid CORS request* |
+    | `GET` without `Origin` | 200, no extra header |
+
+    For a `PUT`, a `DELETE` or a body with `application/json`, the browser first asks with an `OPTIONS` request, the **preflight**. Spring answers it itself. Your method isn't called. `maxAge` lets the browser remember the answer.
+
+    With **Spring Security**, the filters come before Spring MVC. The preflight has no login, so it would be refused with 401. Add `http.cors(…)` there.
+
+    Two things that CORS is **not**:
+
+    - No protection of the API. Any program without a browser can still call it.
+    - No setting for the page. You can't switch it off in JavaScript, only in the server that's called.
+
+    With cookies, `allowCredentials(true)` is needed, and then `*` isn't allowed as an origin. The easiest solution is often a proxy, so that page and API have the same origin.
+  followUps:
+    - Why does a GET with a wrong origin sometimes change data anyway?
+    - What does a preflight contain?
+  mistakes:
+    - Allowing every origin together with cookies.
+    - Repairing it in the frontend with mode no-cors.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc-cors.html#mvc-cors-processing
+  tags: [cors, browser, security, preflight]
+
+- id: rest-optional-number
+  level: hard
+  type: debug
+  question: Without the parameter page, this method answers with 500 instead of using the first page. Why? Show three ways to write it, and say which one you prefer.
+  code: |
+    @GetMapping("/books")
+    List<Book> list(@RequestParam(required = false) int page) {
+        return service.page(page);
+    }
+
+    // IllegalStateException: Optional int parameter 'page' is present but
+    // cannot be translated into a null value due to being declared as a primitive type.
+  codeLang: java
+  short: >-
+    An optional parameter without a default is null, and an int can't be null. Spring throws an IllegalStateException, which is a 500, since it is a mistake of the server. A defaultValue is the best solution here. Integer or Optional fit if missing has a meaning of its own.
+  answer: |
+    ```java
+    // 1. a sensible default: the best one here
+    @GetMapping("/a")
+    List<Book> a(@RequestParam(defaultValue = "0") @Min(0) int page) { return service.page(page); }
+
+    // 2. missing means something different from every number
+    @GetMapping("/b")
+    List<Book> b(@RequestParam(required = false) @Nullable Integer year) {
+        return year == null ? service.all() : service.ofYear(year);
+    }
+
+    // 3. the same, visible in the type
+    @GetMapping("/c")
+    List<Book> c(@RequestParam Optional<Integer> year) {
+        return year.map(service::ofYear).orElseGet(service::all);
+    }
+    ```
+
+    Why isn't this a 400? The client did nothing wrong. The parameter is optional, as promised. The method can't hold the result, and only the programmer can repair that. So 500 is right.
+
+    It's a mistake that a test with a complete address never finds. The compiler can't see it either, and neither can Spring at the start. It appears with the first request without `page`.
+
+    `defaultValue` is a `String` and goes through the same conversion as a value from outside. `defaultValue = "first"` for an `int` compiles, and fails with the first request that needs it. It's also used for `?page=`, so for an empty value.
+
+    With `@Min(0)`, a request for page −1 becomes a 400 before it reaches the database. A limit for the size of a page belongs there too, such as `@Max(100)`.
+
+    The same rule holds for `@RequestHeader` and `@CookieValue`. In a `@RequestBody`, use `Integer` for optional numbers as well.
+  followUps:
+    - Is Optional as a parameter good style in other code?
+    - What does @RequestParam Map<String, String> give you?
+  mistakes:
+    - Expecting 0 for a missing int.
+    - Answering with 400 for a bug in the server.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-methods/arguments.html
+  tags: [requestparam, primitives, optional, "500"]
+
+- id: rest-two-kinds-of-validation
+  level: hard
+  type: output
+  question: The same bad book goes to three methods, and two exceptions have a handler. Which one is thrown when, and how many errors does each parameter have? What does this print?
+  code: |
+    import java.util.*;
+    import jakarta.validation.Valid;
+    import jakarta.validation.constraints.*;
+    import org.springframework.web.bind.MethodArgumentNotValidException;
+    import org.springframework.web.bind.annotation.*;
+    import org.springframework.web.method.annotation.HandlerMethodValidationException;
+
+    public class TwoKinds {
+        record Book(@NotBlank String title, @Positive int pages) { }
+
+        @RestController
+        static class Books {
+            @PostMapping("/a")
+            String a(@Valid @RequestBody Book book) { return "saved"; }
+
+            @PostMapping("/b/{shelf}")
+            String b(@PathVariable @Min(1) int shelf, @Valid @RequestBody Book book) { return "saved"; }
+
+            @PostMapping("/c")
+            String c(@RequestBody List<@Valid Book> books) { return "saved"; }
+        }
+
+        @RestControllerAdvice
+        static class Errors {
+            @ExceptionHandler
+            String body(MethodArgumentNotValidException e) {
+                return "argument: " + new TreeSet<>(e.getFieldErrors().stream().map(f -> f.getField()).toList());
+            }
+
+            @ExceptionHandler
+            String method(HandlerMethodValidationException e) {
+                return "method: " + e.getParameterValidationResults().stream()
+                        .map(r -> r.getMethodParameter().getParameterName() + " " + r.getResolvableErrors().size()).toList();
+            }
+        }
+
+        public static void main(String[] args) throws Exception {
+            Web web = Web.start(Books.class, Errors.class);
+            String bad = "{\"title\":\"\",\"pages\":0}";
+            web.show("POST /a", bad);
+            web.show("POST /b/1", bad);
+            web.show("POST /b/0", bad);
+            web.show("POST /c", "[{\"title\":\"Java\",\"pages\":3}," + bad + "]");
+        }
+    }
+  codeLang: java
+  short: >-
+    Only /a throws MethodArgumentNotValidException. As soon as any parameter has a constraint of its own, or a list contains @Valid elements, Spring checks the whole method and throws HandlerMethodValidationException. That one covers all parameters, including the body. The status is 200, since the handlers don't set one.
+  answer: |
+    ```text
+    200 text/plain argument: [pages, title]
+    200 text/plain method: [book 2]
+    200 text/plain method: [shelf 1, book 2]
+    200 text/plain method: [books 2]
+    ```
+
+    | Method | Why | Exception |
+    |---|---|---|
+    | `/a` | only `@Valid` on one object | `MethodArgumentNotValidException` |
+    | `/b` | `@Min` stands directly on a parameter | `HandlerMethodValidationException` |
+    | `/c` | a `List` isn't an object with fields of its own | `HandlerMethodValidationException` |
+
+    `@Valid` isn't a constraint. It only means *look inside*. `@Min`, `@NotNull` or `@Size` on a parameter are constraints, and they switch on **method validation** for all parameters.
+
+    The consequence is easy to miss: somebody adds `@Min(1)` to the path variable, and the errors of the **body** suddenly come as a different exception. If your advice handles only the first one, the format of the answer changes for a request that has nothing to do with it.
+
+    So handle both:
+
+    ```java
+    @RestControllerAdvice
+    class ValidationErrors {
+        @ExceptionHandler
+        ProblemDetail body(MethodArgumentNotValidException e) { return problem(e.getAllErrors()); }
+
+        @ExceptionHandler
+        ProblemDetail method(HandlerMethodValidationException e) { return problem(e.getAllErrors()); }
+
+        private ProblemDetail problem(List<? extends MessageSourceResolvable> errors) {
+            ProblemDetail p = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, "The input is not valid.");
+            p.setProperty("errors", errors.stream().map(MessageSourceResolvable::getDefaultMessage).sorted().toList());
+            return p;
+        }
+    }
+    ```
+
+    And did you see the **200** at the beginning of each line? A handler that returns only a text answers with success. The example does it to stay short. A real one must not.
+
+    This built-in method validation exists since Spring Framework 6.1. Before, such checks needed `@Validated` on the class.
+  followUps:
+    - What happens if the class has @Validated as well?
+    - What changes with a BindingResult parameter after the body?
+  mistakes:
+    - Handling only MethodArgumentNotValidException.
+    - Forgetting the status in an exception handler.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-validation.html
+  tags: [validation, exceptions, method-validation]
+
+- id: rest-groups
+  level: hard
+  type: output
+  question: One record serves for creating and for updating, with validation groups. The second request has an empty title. What does this print?
+  code: |
+    import jakarta.validation.constraints.*;
+    import jakarta.validation.groups.Default;
+    import org.springframework.validation.annotation.Validated;
+    import org.springframework.web.bind.annotation.*;
+
+    public class Groups {
+        interface Create { }
+        interface Update extends Default { }
+
+        record Book(@Null(groups = Create.class) @NotNull(groups = Update.class) Integer id,
+                    @NotBlank String title) { }
+
+        @RestController
+        static class Books {
+            @PostMapping("/books")
+            String create(@Validated(Create.class) @RequestBody Book book) { return "created"; }
+
+            @PostMapping("/both")
+            String both(@Validated({Create.class, Default.class}) @RequestBody Book book) { return "created"; }
+
+            @PutMapping("/books")
+            String update(@Validated(Update.class) @RequestBody Book book) { return "updated"; }
+        }
+
+        public static void main(String[] args) throws Exception {
+            Web web = Web.start(Books.class);
+            web.show("POST /books", "{\"id\":7,\"title\":\"Java\"}");
+            web.show("POST /books", "{\"title\":\"\"}");
+            web.show("POST /both", "{\"title\":\"\"}");
+            web.show("PUT /books", "{\"title\":\"Java\"}");
+            web.show("PUT /books", "{\"id\":7,\"title\":\"\"}");
+            web.show("PUT /books", "{\"id\":7,\"title\":\"Java\"}");
+        }
+    }
+  codeLang: java
+  short: >-
+    The second request is accepted, although the title is empty. With only the group Create, constraints without a group are skipped, since they belong to Default. Both groups together check everything, and Update extends Default does the same in one step.
+  answer: |
+    ```text
+    400
+    200 text/plain created
+    400
+    400
+    400
+    200 text/plain updated
+    ```
+
+    Each constraint belongs to one or more groups. Without `groups`, it's the group `jakarta.validation.groups.Default`.
+
+    | Checked group | `@Null` id | `@NotNull` id | `@NotBlank` title |
+    |---|---|---|---|
+    | `Create` | yes | – | **no** |
+    | `Create`, `Default` | yes | – | yes |
+    | `Update extends Default` | – | yes | yes |
+
+    So `@Validated(Create.class)` means *only* this group. The empty title passed, and nothing showed it. That's the trap of groups: each new constraint without a group is silently off in some places.
+
+    `@Valid` can't name groups. For that, there's Spring's `@Validated`.
+
+    Better in most cases are **two records**:
+
+    ```java
+    record NewBook(@NotBlank String title) { }
+    record BookChange(@NotNull Integer id, @NotBlank String title) { }
+    ```
+
+    - Each record says what the client may send. There's no `id` that must be `null`.
+    - The OpenAPI description is right. With groups, both requests look the same there.
+    - Nobody has to know the rules of inheritance between groups.
+
+    Two lines more, and one kind of mistake less. The `id` of an update belongs into the path anyway.
+
+    Groups are useful when a large object really passes through several steps, such as an application form with a draft, a check and a final version. Then let each group extend `Default`, unless you want the opposite. With `@GroupSequence`, cheap checks can run before expensive ones.
+  followUps:
+    - What does a group sequence do after the first failed group?
+    - How would you check that the end date is after the start date?
+  mistakes:
+    - Forgetting Default next to an own group.
+    - Using groups to save one small record.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-validation.html
+  tags: [validation, groups, validated, dto]
+
+- id: rest-constraint-of-your-own
+  level: hard
+  type: code
+  question: Write a constraint @Isbn that checks the 13 digits and the check digit of a book number. What should it say about null, and what doesn't belong into a validator?
+  code: |
+    record NewBook(@NotBlank String title, @Isbn String isbn) { }
+
+    // 978-0-13-468599-1   valid
+    // 978-0-13-468599-2   wrong check digit
+    // Rule: digits 1, 3, 5 … count once, digits 2, 4, 6 … three times,
+    //       and the sum must be divisible by 10
+  codeLang: java
+  short: >-
+    An annotation with message, groups and payload names the validator class with @Constraint. The ConstraintValidator returns true for null, so that @NotNull stays responsible for that. A validator should only look at the value. Questions to the database, such as whether the number exists already, belong into the service and a unique index.
+  answer: |
+    ```java
+    @Target({ElementType.FIELD, ElementType.PARAMETER, ElementType.TYPE_USE})
+    @Retention(RetentionPolicy.RUNTIME)
+    @Constraint(validatedBy = IsbnValidator.class)
+    @interface Isbn {
+        String message() default "must be a valid ISBN-13";
+        Class<?>[] groups() default {};
+        Class<? extends Payload>[] payload() default {};
+    }
+
+    class IsbnValidator implements ConstraintValidator<Isbn, String> {
+        @Override
+        public boolean isValid(String value, ConstraintValidatorContext context) {
+            if (value == null) return true;
+            String digits = value.replace("-", "");
+            if (!digits.matches("[0-9]{13}")) return false;
+            int sum = 0;
+            for (int i = 0; i < 13; i++) {
+                sum += (digits.charAt(i) - '0') * (i % 2 == 0 ? 1 : 3);
+            }
+            return sum % 10 == 0;
+        }
+    }
+    ```
+
+    The first number passes, the second one gives 400. A book without a number passes too, since `null` is allowed. All standard constraints except `@NotNull`, `@NotEmpty`, `@NotBlank` and the like behave this way, so that you can combine them.
+
+    Details:
+
+    - `message`, `groups` and `payload` are required by the specification. Without one of them, you get an exception at the first check.
+    - `[0-9]` instead of `Character.isDigit`: the latter accepts digits from other scripts, and then `- '0'` is wrong.
+    - One instance is used by many threads. So no state in fields, except what `initialize` sets.
+    - `TYPE_USE` allows `List<@Isbn String>`.
+
+    **Several fields** together, such as *start before end*, need a constraint on the whole record. In a record, a check in the compact constructor also works, but then the client only gets the general message that the body can't be read.
+
+    **What doesn't belong here:** a query to the database. Between the check and the insert, another request can store the same number. Only a `UNIQUE` constraint in the table decides that, and the service turns the error into a 409.
+  followUps:
+    - How can the message contain the wrong value, and is that a good idea?
+    - How do you test the validator without Spring?
+  mistakes:
+    - Returning false for null.
+    - Checking for uniqueness in a validator.
+  docs: https://docs.spring.io/spring-framework/reference/core/validation/beanvalidation.html#validation-beanvalidation-spring-constraints
+  tags: [validation, custom-constraint, annotations]
+
+- id: rest-list-all-wrong-fields
+  level: hard
+  type: code
+  question: With ResponseEntityExceptionHandler, a failed validation says only Invalid request content. The frontend wants to mark each wrong field. Extend the answer without changing the format of the other errors.
+  code: |
+    {"detail":"Invalid request content.","status":400,"title":"Bad Request"}
+
+    // wanted, in addition:
+    // "errors":[{"field":"pages","message":"must be greater than 0"},
+    //           {"field":"title","message":"must not be blank"}]
+  codeLang: json
+  short: >-
+    Override handleMethodArgumentNotValid in your advice. The exception carries a ProblemDetail as its body. Add the list of fields with setProperty and pass everything on to handleExceptionInternal. Do not send the rejected value back.
+  answer: |
+    ```java
+    @RestControllerAdvice
+    class ApiErrors extends ResponseEntityExceptionHandler {
+        record FieldProblem(String field, String message) { }
+
+        @Override
+        protected ResponseEntity<Object> handleMethodArgumentNotValid(MethodArgumentNotValidException e,
+                HttpHeaders headers, HttpStatusCode status, WebRequest request) {
+            List<FieldProblem> errors = e.getFieldErrors().stream()
+                    .map(f -> new FieldProblem(f.getField(), f.getDefaultMessage()))
+                    .sorted(Comparator.comparing(FieldProblem::field))
+                    .toList();
+            e.getBody().setProperty("errors", errors);
+            return handleExceptionInternal(e, null, headers, status, request);
+        }
+    }
+    ```
+
+    ```text
+    400 application/problem+json {"detail":"Invalid request content.","status":400,"title":"Bad Request",
+      "errors":[{"field":"pages","message":"must be greater than 0"},{"field":"title","message":"must not be blank"}]}
+    ```
+
+    With `null` as the body, `handleExceptionInternal` takes the `ProblemDetail` of the exception. A property that isn't in the standard is written on the top level.
+
+    Why this way?
+
+    - An own `@ExceptionHandler(MethodArgumentNotValidException.class)` in the same class fails: the base class already handles this exception, so the mapping is ambiguous. Overriding the method is the intended way.
+    - **All** errors at once. A form that shows one error for each click is annoying.
+    - For nested objects, `getField()` returns a path such as `lines[0].count`.
+    - Errors of the whole object, for example *start before end*, aren't in `getFieldErrors()` but in `getGlobalErrors()`.
+    - The order of the errors isn't defined. Sorting makes answers and tests stable.
+
+    `getRejectedValue()` is tempting. But the wrong value can be a password with one character too few, and then it stands in logs and in the browser.
+
+    Do the same for `handleHandlerMethodValidationException`. It's thrown when a parameter has a constraint of its own.
+
+    The messages come from the validator in the language of the `Accept-Language` header. If the frontend translates itself, `f.getCode()`, such as `NotBlank`, is more stable than a text.
+  followUps:
+    - What happens to JSON that can't be read, as opposed to values that break a rule?
+    - How do you change the texts for all endpoints?
+  mistakes:
+    - Declaring a second handler for the same exception.
+    - Sending rejected values back.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-ann-rest-exceptions.html#mvc-ann-rest-exceptions-non-standard
+  tags: [validation, problemdetail, responseentityexceptionhandler]
+
+- id: rest-which-handler
+  level: hard
+  type: output
+  question: Two advice classes and the controller itself have exception handlers. Which method answers in each case? What does this print?
+  code: |
+    import java.io.*;
+    import org.springframework.core.annotation.Order;
+    import org.springframework.web.bind.annotation.*;
+
+    public class Handlers {
+        @RestController
+        static class Files {
+            @GetMapping("/direct") String a() throws IOException { throw new FileNotFoundException("a.txt"); }
+            @GetMapping("/wrapped") String b() { throw new IllegalStateException(new FileNotFoundException("b.txt")); }
+            @GetMapping("/local") String c() { throw new ArithmeticException("c"); }
+            @GetMapping("/other") String d() { throw new NumberFormatException("d"); }
+
+            @ExceptionHandler String here(ArithmeticException e) { return "controller"; }
+        }
+
+        @RestControllerAdvice
+        @Order(1)
+        static class First {
+            @ExceptionHandler String io(IOException e) { return "first, IOException"; }
+        }
+
+        @RestControllerAdvice
+        @Order(2)
+        static class Second {
+            @ExceptionHandler String file(FileNotFoundException e) { return "second, FileNotFoundException"; }
+            @ExceptionHandler String state(IllegalStateException e) { return "second, IllegalStateException"; }
+            @ExceptionHandler String arg(IllegalArgumentException e) { return "second, IllegalArgumentException"; }
+            @ExceptionHandler String all(Exception e) { return "second, Exception"; }
+        }
+
+        public static void main(String[] args) throws Exception {
+            Web web = Web.start(Files.class, First.class, Second.class);
+            for (String path : new String[] {"/direct", "/wrapped", "/local", "/other", "/missing"}) {
+                web.show("GET " + path);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    First has order 1 and takes the IOException in both cases, even when it is only the cause and Second has a better match. The controller's own handler comes before every advice. NumberFormatException goes to its superclass IllegalArgumentException, and the unknown path to the handler for Exception.
+  answer: |
+    ```text
+    200 text/plain first, IOException
+    200 text/plain first, IOException
+    200 text/plain controller
+    200 text/plain second, IllegalArgumentException
+    200 text/plain second, Exception
+    ```
+
+    The search goes in this order:
+
+    1. Handlers in the **controller** itself.
+    2. Each advice in the order of `@Order`. The first one with **any** match wins.
+    3. Only **within** one class, the closest type is chosen.
+
+    So `/direct` never reaches `Second`, although `FileNotFoundException` would fit exactly there. The better match loses against the earlier class.
+
+    `/wrapped` is even more surprising. An `IllegalStateException` was thrown, and `Second` has a handler for exactly that. But `First` also looks at the **causes**, and there's a `FileNotFoundException`, which is an `IOException`. Within one class, the outer exception would win over its cause.
+
+    `/missing` shows that `@ExceptionHandler(Exception.class)` also catches Spring's own exceptions. The unknown address was a 404. With such a handler, it becomes whatever the handler returns, and wrong input easily turns into a 500.
+
+    What follows from this:
+
+    - **One** advice with all handlers is the easiest to understand.
+    - If there are several, a handler for `Exception` belongs in the last one: `@Order(Ordered.LOWEST_PRECEDENCE)`.
+    - An advice without `@Order` comes last. Two of them without an order have none you can rely on.
+    - In Spring Boot, the advice from `spring.mvc.problemdetails.enabled` has order 0. To change the handling of a built-in exception, your own class needs a smaller number.
+
+    With `basePackages` or `assignableTypes`, an advice applies only to some controllers.
+  followUps:
+    - What happens if a handler itself throws an exception?
+    - How can you see the original exception in a handler for the cause?
+  mistakes:
+    - Expecting the closest type across all classes.
+    - Catching Exception in an advice with a high priority.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-exceptionhandler.html#mvc-ann-exceptionhandler-exc
+  tags: [exception-handling, order, controlleradvice]
+
+- id: rest-three-ways-to-404
+  level: hard
+  type: output
+  question: A 404 is made in four ways, first without and then with an advice that extends ResponseEntityExceptionHandler. What does this print?
+  code: |
+    import org.springframework.http.*;
+    import org.springframework.web.ErrorResponseException;
+    import org.springframework.web.bind.annotation.*;
+    import org.springframework.web.server.ResponseStatusException;
+    import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
+
+    public class Ways404 {
+        @ResponseStatus(HttpStatus.NOT_FOUND)
+        static class NoBook extends RuntimeException {
+            NoBook(int id) { super("no book " + id); }
+        }
+
+        @RestController
+        static class Books {
+            @GetMapping("/a") String a() { throw new NoBook(7); }
+            @GetMapping("/b") String b() { throw new ResponseStatusException(HttpStatus.NOT_FOUND, "no book 7"); }
+            @GetMapping("/c") String c() {
+                throw new ErrorResponseException(HttpStatus.NOT_FOUND,
+                        ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, "no book 7"), null);
+            }
+            @GetMapping("/d") ProblemDetail d() {
+                return ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, "no book 7");
+            }
+        }
+
+        @RestControllerAdvice
+        static class Problems extends ResponseEntityExceptionHandler { }
+
+        public static void main(String[] args) throws Exception {
+            for (Web web : new Web[] {Web.start(Books.class), Web.start(Books.class, Problems.class)}) {
+                for (String path : new String[] {"/a", "/b", "/c", "/d"}) web.show("GET " + path);
+                System.out.println("--");
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Without the advice, only the returned ProblemDetail has a body. The three exceptions give a bare 404. With the advice, the two exceptions of the type ErrorResponse get a problem body, but the one with @ResponseStatus still has none, since it is not an ErrorResponse.
+  answer: |
+    ```text
+    404
+    404
+    404
+    404 application/problem+json {"detail":"no book 7","status":404,"title":"Not Found"}
+    --
+    404
+    404 application/problem+json {"detail":"no book 7","status":404,"title":"Not Found"}
+    404 application/problem+json {"detail":"no book 7","status":404,"title":"Not Found"}
+    404 application/problem+json {"detail":"no book 7","status":404,"title":"Not Found"}
+    --
+    ```
+
+    Three resolvers take turns:
+
+    | Resolver | Responsible for | Body |
+    |---|---|---|
+    | `ExceptionHandlerExceptionResolver` | your `@ExceptionHandler` methods | what you return |
+    | `ResponseStatusExceptionResolver` | `@ResponseStatus`, `ResponseStatusException` | none |
+    | `DefaultHandlerExceptionResolver` | Spring's own exceptions | none |
+
+    The last two only call `sendError(404)`. In a real server, the container then forwards to its error page. In Spring Boot, that's `/error`, and the client gets this:
+
+    ```json
+    {"timestamp":"2026-12-28T01:24:31.495Z","status":404,"error":"Not Found","path":"/b/9"}
+    ```
+
+    The text *no book 7* isn't in it. `spring.web.error.include-message` is `never` by default, as messages can reveal internals. MockMvc has no container, so its body stays empty. A test with MockMvc therefore can't check the error page.
+
+    `ResponseEntityExceptionHandler` has one handler for `ErrorResponse`. All of Spring's web exceptions implement this interface, and so do `ResponseStatusException` and `ErrorResponseException`. An own exception with `@ResponseStatus` doesn't. That's why `/a` stays empty.
+
+    Which way is the best one?
+
+    - **Own exceptions plus a handler** for everything in the business logic. The service doesn't have to know anything about HTTP.
+    - `ResponseStatusException` for something small in a controller.
+    - `ErrorResponseException` as a superclass, if the exception should bring its own `type` and extra fields.
+    - `@ResponseStatus` on exceptions is the oldest way, and its result doesn't fit the others.
+  followUps:
+    - How would you let the first way return a problem as well?
+    - Why does the same test pass with MockMvc and fail with a real server?
+  mistakes:
+    - Expecting the reason of a ResponseStatusException in the body.
+    - Throwing HTTP exceptions from the service.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-servlet/exceptionhandlers.html
+  tags: [exceptions, problemdetail, resolvers, "404"]
+
+- id: rest-missing-or-null
+  level: hard
+  type: code
+  question: PATCH with a record sets every field that the client left out to null. Write a merge patch that tells a missing field from an explicit null.
+  code: |
+    record Profile(String name, String phone, Integer age) { }
+
+    @PatchMapping("/me")
+    Profile patch(@RequestBody Profile change) {
+        profile = change;              // {"age":31} deletes name and phone
+        return profile;
+    }
+  codeLang: java
+  short: >-
+    Read the body as a JsonNode, since only there a missing field and null look different. Turn the current object into JSON, merge the patch into it as RFC 7396 describes, convert the result back, and validate it before saving.
+  answer: |
+    ```java
+    @PatchMapping(path = "/me", consumes = "application/merge-patch+json")
+    Profile patch(@RequestBody JsonNode patch) {
+        JsonNode merged = merge(mapper.valueToTree(profile), patch);
+        Profile changed = mapper.treeToValue(merged, Profile.class);
+        validate(changed);
+        return profile = changed;
+    }
+
+    static JsonNode merge(JsonNode target, JsonNode patch) {
+        if (!(patch instanceof ObjectNode changes)) return patch;
+        ObjectNode result = target instanceof ObjectNode old ? old.deepCopy() : JsonMapper.shared().createObjectNode();
+        for (var change : changes.properties()) {
+            if (change.getValue().isNull()) {
+                result.remove(change.getKey());
+            } else {
+                result.set(change.getKey(), merge(result.path(change.getKey()), change.getValue()));
+            }
+        }
+        return result;
+    }
+    ```
+
+    | Body, one after the other | Profile |
+    |---|---|
+    | at the start | `Asha`, `123`, `30` |
+    | `{"phone":null}` | `Asha`, `null`, `30` |
+    | `{"age":31}` | `Asha`, `null`, `31` |
+
+    `merge` is the algorithm from the RFC: `null` removes, objects are merged field by field, everything else replaces. Lists are replaced as a whole.
+
+    Things to think of:
+
+    - **Validate the result.** `@Valid` on a `JsonNode` checks nothing. Inject a `Validator` and check the merged object. Only then you know whether the name is still there.
+    - **Which fields may change?** `Profile` must not contain `admin` or `balance`. Use a record with only the fields that the client may edit.
+    - **Two at the same time:** reading, merging and writing is a *lost update* waiting to happen. Check a version or an `ETag`.
+    - `consumes` refuses plain `application/json` with 415, and the answer names the right type in `Accept-Patch`.
+
+    `JsonMapper` is the class of Jackson 3 in the package `tools.jackson.databind.json`. Its exceptions are unchecked, so no `throws` is needed.
+
+    For two or three fields, small `PUT` endpoints such as `/me/phone` are less code than all of this.
+  followUps:
+    - How would you append an element to a list?
+    - Can JsonNullable or Optional in the record solve it?
+  mistakes:
+    - Treating null in the record as not sent.
+    - Saving the merged object without validation.
+  docs: https://www.rfc-editor.org/rfc/rfc7396.html#section-2
+  tags: [patch, merge-patch, jackson, jsonnode]
+
+- id: rest-paid-twice
+  level: hard
+  type: scenario
+  question: A phone sends POST /payments, loses the connection in a tunnel, and sends it again. The customer has paid twice. Design the endpoint so that this can't happen.
+  code: |
+    POST /payments
+    Content-Type: application/json
+
+    {"order": 7, "cents": 4900}
+  codeLang: http
+  short: >-
+    The client makes up a key once for each payment and sends it with every try, usually in the header Idempotency-Key. The server stores the key with a unique index in the same transaction as the payment, together with the answer. For a known key, it returns the stored answer and does not pay again.
+  answer: |
+    The server can't tell a repetition from a second payment that happens to look the same. Only the client knows. So the client has to say it:
+
+    ```java
+    @PostMapping("/payments")
+    ResponseEntity<Payment> pay(@RequestHeader("Idempotency-Key") String key, @Valid @RequestBody NewPayment in) {
+        return ResponseEntity.status(HttpStatus.CREATED).body(payments.payOnce(key, in));
+    }
+    ```
+
+    ```sql
+    CREATE TABLE payment_request (
+        customer_id  bigint NOT NULL,
+        key          text   NOT NULL,
+        body_hash    text   NOT NULL,
+        response     jsonb,
+        created_at   timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (customer_id, key)
+    );
+    ```
+
+    What happens in one transaction:
+
+    1. `INSERT … ON CONFLICT DO NOTHING`. One row means that the key is new.
+    2. Do the work and store the answer in the same row.
+    3. No row means that the key is known. Then return the stored answer.
+
+    | Case | Answer |
+    |---|---|
+    | same key, work finished | the stored one |
+    | same key, still running | 409, or wait |
+    | same key, **different body** | 422, since that's a bug in the client |
+    | no key | 400 |
+
+    These codes are the ones from the IETF draft for this header. It's still a draft, but many payment services work the same way.
+
+    Rules for the client: create the key when the user presses the button, not when the request is sent. A UUID is good. Keep it for all tries.
+
+    **The hard part** is another service in between. If you call a bank, your transaction can't roll that back. Pass the same key on to the bank, or store the intention first and let a job do the call.
+
+    Keep the keys for a day or two and delete them afterwards.
+
+    Alternative without a header: let the client choose the id and use `PUT /payments/{uuid}`. `PUT` is idempotent, and the primary key does the rest.
+  followUps:
+    - Why does the key belong to a customer and not stand alone?
+    - Should a failed payment be stored too?
+  mistakes:
+    - Recognising repetitions by the same amount within a minute.
+    - Checking for the key first and inserting later without a unique index.
+  docs: https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/
+  tags: [idempotency, post, payments, retries]
+
+- id: rest-page-ten-thousand
+  level: hard
+  type: scenario
+  question: GET /events?page=0&size=50 answers in 5 ms, page 10000 takes seconds, and users report entries that appear twice. Explain both, and choose a better kind of paging.
+  code: |
+    SELECT id, created_at, text
+    FROM event
+    ORDER BY created_at DESC
+    OFFSET 500000 LIMIT 50;
+  codeLang: sql
+  short: >-
+    The database has to produce and throw away all rows before the offset, so late pages are slow. New rows move everything back, so the last entries of one page appear again on the next one. Keyset paging remembers the last entry and asks for what comes after it, with an index on the same columns.
+  answer: |
+    **Slow:** the PostgreSQL manual says that skipped rows still have to be computed. For page 10000, that's 500,000 rows for nothing.
+
+    **Twice:** while the user reads page 1, three new events arrive. Everything moves down by three, and the first three of page 2 are the last three of page 1. If rows are deleted, entries are **missing** instead.
+
+    There's a third mistake in the query: `created_at` isn't unique. Entries with the same time may come in any order, and a different one in each query.
+
+    Keyset paging:
+
+    ```sql
+    CREATE INDEX ON event (created_at DESC, id DESC);
+
+    SELECT id, created_at, text
+    FROM event
+    WHERE (created_at, id) < (:lastTime, :lastId)
+    ORDER BY created_at DESC, id DESC
+    LIMIT 51;
+    ```
+
+    The database jumps to the place in the index and reads 51 rows, no matter how deep. Row 51 only tells whether there's more.
+
+    In the API, the position is an opaque text:
+
+    ```json
+    {"items": [], "next": "MjAyNi0xMi0yOFQxMDowMDowMFp8NDcxMQ"}
+    ```
+
+    The client sends it back as `?after=…`. Don't document what's in it. Then you can change it later. Decode it carefully, as it comes from outside.
+
+    | | Offset | Keyset |
+    |---|---|---|
+    | jump to page 37 | yes | no |
+    | total number of pages | with an extra `count(*)` | no |
+    | speed of late pages | bad | constant |
+    | new rows while reading | entries twice | stable |
+    | sorting | anything | needs a fitting index |
+
+    For a table in an admin tool with 2000 rows, offset is fine. For feeds, exports and machines that read everything, take keyset.
+
+    Always limit `size` on the server. `?size=1000000` is otherwise an easy way to stop it.
+  followUps:
+    - How do you go back one page?
+    - What happens if the last seen entry is deleted in the meantime?
+  mistakes:
+    - Sorting by a column that isn't unique.
+    - Counting all rows for each page.
+  docs: https://www.postgresql.org/docs/17/queries-limit.html
+  tags: [pagination, keyset, offset, postgresql, performance]
+
+- id: rest-offset-or-key
+  level: hard
+  type: output
+  question: Seven news items, newest first, three on each page. After the first page, a new one arrives. What does this print?
+  code: |
+    import java.util.*;
+    import java.util.stream.Stream;
+    import org.springframework.web.bind.annotation.*;
+
+    public class Pages {
+        @RestController
+        static class News {
+            final NavigableSet<Integer> ids = new TreeSet<>(Comparator.reverseOrder());
+            News() { for (int i = 1; i <= 7; i++) ids.add(i); }
+
+            @GetMapping("/offset")
+            List<Integer> offset(@RequestParam(defaultValue = "0") int page) {
+                return ids.stream().skip(page * 3L).limit(3).toList();
+            }
+
+            record Page(List<Integer> items, Integer next) { }
+
+            @GetMapping("/keyset")
+            Page keyset(@RequestParam(required = false) Integer before) {
+                Stream<Integer> rest = before == null ? ids.stream() : ids.tailSet(before, false).stream();
+                List<Integer> four = rest.limit(4).toList();
+                boolean more = four.size() > 3;
+                List<Integer> items = more ? four.subList(0, 3) : four;
+                return new Page(items, more ? items.getLast() : null);
+            }
+
+            @PostMapping("/news/{id}")
+            void add(@PathVariable int id) { ids.add(id); }
+        }
+
+        public static void main(String[] args) throws Exception {
+            Web web = Web.start(News.class);
+            web.show("GET /offset");
+            web.show("GET /keyset");
+            web.send("POST /news/8");
+            web.show("GET /offset?page=1");
+            web.show("GET /keyset?before=5");
+            web.show("GET /keyset?before=2");
+            web.show("GET /offset?page=9");
+        }
+    }
+  codeLang: java
+  short: >-
+    Both start with 7, 6, 5. After item 8 has arrived, the second page with offset begins with 5 again, while the one with the key goes on with 4, 3, 2. The last page has the item 1 and no next. An offset behind the end is an empty list.
+  answer: |
+    ```text
+    200 [7,6,5]
+    200 {"items":[7,6,5],"next":5}
+    200 [5,4,3]
+    200 {"items":[4,3,2],"next":2}
+    200 {"items":[1],"next":null}
+    200 []
+    ```
+
+    | | first page | item 8 arrives | second page |
+    |---|---|---|---|
+    | offset | 7, 6, 5 | 8, 7, 6 are now the first three | skips three: **5**, 4, 3 |
+    | keyset | 7, 6, 5, next = 5 | doesn't matter | smaller than 5: 4, 3, 2 |
+
+    The offset counts positions, and positions move. The key names an item, and that one stays.
+
+    How does the method know whether there's another page? It asks for **one more** than it shows. Four results mean that there's more. The fourth isn't shown. Without this trick, a client that got exactly three items would have to ask once more to see that nothing is left.
+
+    `next` is the last item that was **shown**. With the fourth one, `before=4` would skip item 4, since the comparison is *smaller than*.
+
+    The new item 8 doesn't appear at all on the way back in time. That's right for reading further. For new entries, the client starts again at the top.
+
+    In the database, the same logic is `WHERE id < :before ORDER BY id DESC LIMIT 4`. Spring Data knows both: `Page` counts all rows, `Slice` only asks for one more, and `Window` with a `ScrollPosition` works with keys.
+
+    An empty page with 200 is the right answer behind the end. The client asked a valid question. A 404 would force each client to handle a special case.
+  followUps:
+    - What if the items are sorted by a title that occurs twice?
+    - Why does the answer have an object around the list?
+  mistakes:
+    - Using the first item that isn't shown as the key.
+    - Returning a bare list, so there's no place for next.
+  docs: https://docs.spring.io/spring-data/commons/reference/repositories/scrolling.html
+  tags: [pagination, keyset, cursor]
+
+- id: rest-sorted-by-anything
+  level: hard
+  type: debug
+  question: Clients may sort by any column. A tester sends the second address. What can happen, why doesn't a query parameter help, and how do you repair it?
+  code: |
+    @GetMapping("/books")
+    List<Book> list(@RequestParam(defaultValue = "title") String sort) {
+        return jdbc.sql("SELECT id, title FROM book ORDER BY " + sort).query(Book.class).list();
+    }
+
+    // GET /books?sort=title
+    // GET /books?sort=(CASE WHEN (SELECT admin FROM users WHERE id=1) THEN title ELSE id::text END)
+  codeLang: java
+  short: >-
+    That is SQL injection. The order of the result reveals the answer to any question, bit by bit. A placeholder stands for a value and cannot name a column. So map the allowed names to fixed pieces of SQL, for example with an enum, and refuse everything else with 400.
+  answer: |
+    The text becomes a part of the command. The answer still contains only books, but their **order** depends on the subquery. With many requests, somebody can read a password hash that way, letter by letter. Slower expressions stop the database.
+
+    `ORDER BY ?` doesn't help: the value `'title'` would be a constant text, the same for each row. So nothing would be sorted.
+
+    ```java
+    enum BookSort {
+        TITLE("title, id"), NEWEST("published DESC, id DESC"), PRICE("price, id");
+
+        final String sql;
+        BookSort(String sql) { this.sql = sql; }
+    }
+
+    @GetMapping("/books")
+    List<Book> list(@RequestParam(defaultValue = "TITLE") BookSort sort) {
+        return jdbc.sql("SELECT id, title FROM book ORDER BY " + sort.sql).query(Book.class).list();
+    }
+    ```
+
+    Now only text from your own code reaches the SQL. Everything else is a 400 before the method starts.
+
+    The enum brings more than safety:
+
+    - Each order ends with `id`, so it's unique, and paging works.
+    - You offer only orders for which there's an **index**. Sorting a million rows by a column without one is a small attack as well.
+    - Renaming a column doesn't change the API.
+
+    The same goes for **filters**. A parameter `?filter=price>10` that you paste into the query is the same hole. Give each filter a name and a type: `?minPrice=10`. A `Specification` or a query builder joins the conditions, and values stay parameters.
+
+    With Spring Data, `Sort` from the request is checked against the properties of the entity, so no injection. But a client can still sort by `customer.passwordHash` and learn something from the order. A list of allowed names is useful there too.
+  followUps:
+    - How would you allow several columns with a direction each?
+    - What does the log show during such an attack?
+  mistakes:
+    - Removing spaces or semicolons from the text instead of using a fixed list.
+    - Assuming that ORDER BY is harmless.
+  docs: https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html
+  tags: [sql-injection, sorting, filtering, security]
+
+- id: rest-etag-and-304
+  level: hard
+  type: output
+  question: A client keeps the ETag and asks again, then the book changes. How often does the controller run, and what is sent? What does this print?
+  code: |
+    import org.springframework.http.*;
+    import org.springframework.web.bind.annotation.*;
+
+    public class Etags {
+        record Book(String title) { }
+
+        @RestController
+        static class Books {
+            int version = 1;
+            Book book = new Book("Java");
+
+            @GetMapping("/book")
+            ResponseEntity<Book> get() {
+                System.out.print("[controller] ");
+                return ResponseEntity.ok().eTag("v" + version).body(book);
+            }
+
+            @PutMapping("/book")
+            ResponseEntity<Void> put(@RequestBody Book changed) {
+                book = changed;
+                version++;
+                return ResponseEntity.noContent().eTag("v" + version).build();
+            }
+        }
+
+        public static void main(String[] args) throws Exception {
+            Web web = Web.start(Books.class);
+            String tag = web.show("GET /book").getHeader("ETag");
+            System.out.println(tag);
+            web.show("GET /book", "If-None-Match: " + tag);
+            web.show("GET /book", "If-None-Match: W/" + tag);
+            System.out.println(web.show("PUT /book", "{\"title\":\"Go\"}").getHeader("ETag"));
+            web.show("GET /book", "If-None-Match: " + tag);
+        }
+    }
+  codeLang: java
+  short: >-
+    The controller runs for each of the four GET requests. Spring compares the ETag of the ResponseEntity with If-None-Match afterwards and sends 304 without a body if they match, also for a weak tag. After the PUT, the tag is different, and the new book comes with 200.
+  answer: |
+    ```text
+    [controller] 200 {"title":"Java"}
+    "v1"
+    [controller] 304
+    [controller] 304
+    204
+    "v2"
+    [controller] 200 {"title":"Go"}
+    ```
+
+    - The tag has quotation marks, they belong to it. `eTag("v1")` adds them.
+    - `304 Not Modified` has **no body**. The client uses its stored copy.
+    - `W/"v1"` is a *weak* tag. For `If-None-Match`, the weak comparison is used, so it counts as equal. For `If-Match`, it wouldn't.
+
+    So `ResponseEntity.eTag(…)` saves the transfer, but not the work: `[controller]` stands in front of each 304. If loading the book is expensive, check first:
+
+    ```java
+    @GetMapping("/books/{id}")
+    ResponseEntity<Book> get(@PathVariable int id, WebRequest request) {
+        String tag = "v" + service.version(id);              // one small query
+        if (request.checkNotModified(tag)) return null;       // the 304 is already set
+        return ResponseEntity.ok().eTag(tag).body(service.load(id));
+    }
+    ```
+
+    What's a good tag? A version number from the table, such as the `@Version` column in JPA. It changes exactly when the row changes. If the answer contains more than this row, such as the name of the author, the tag must change for that as well.
+
+    How does the browser know that it has to ask? By `Cache-Control`:
+
+    | Header | Meaning |
+    |---|---|
+    | `max-age=60` | use the copy for 60 seconds without asking |
+    | `no-cache` | store it, but ask each time |
+    | `no-store` | don't keep it at all |
+    | `private` | only the browser, not a shared cache |
+
+    `no-cache` with an `ETag` is a good start for data that must be current. For personal data, add `private`.
+
+    A `POST` or a `PUT` never gets a 304. There, `If-Match` protects against overwriting.
+  followUps:
+    - When is Last-Modified enough?
+    - What happens with an ETag if two servers compute it differently?
+  mistakes:
+    - Thinking that a 304 costs the server nothing.
+    - Reading no-cache as do not store.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-caching.html#mvc-caching-etag-lastmodified
+  tags: [etag, caching, "304", conditional-requests]
+
+- id: rest-last-one-wins
+  level: hard
+  type: code
+  question: Two editors open the same book. Both change it and save, and the first change is lost. Prevent that with the means of HTTP. What happens without the header?
+  code: |
+    @PutMapping("/books/{id}")
+    ResponseEntity<Void> save(@PathVariable int id, @Valid @RequestBody BookChange change) {
+        service.save(id, change);
+        return ResponseEntity.noContent().build();
+    }
+  codeLang: java
+  short: >-
+    GET returns an ETag with the version. PUT must send it back as If-Match. If the version has changed since then, the server answers 412 Precondition Failed and saves nothing. If the header is missing, 428 Precondition Required. The check and the update must be one step in the database.
+  answer: |
+    ```java
+    @PutMapping("/books/{id}")
+    ResponseEntity<Void> save(@PathVariable int id, @Valid @RequestBody BookChange change,
+                              @RequestHeader(value = "If-Match", required = false) @Nullable String ifMatch,
+                              WebRequest request) {
+        if (ifMatch == null) return ResponseEntity.status(HttpStatus.PRECONDITION_REQUIRED).build();
+
+        int version = service.version(id);
+        if (request.checkNotModified("v" + version)) return null;         // 412 is already set
+
+        int newVersion = service.save(id, version, change);
+        return ResponseEntity.noContent().eTag("v" + newVersion).build();
+    }
+    ```
+
+    | Request | Answer |
+    |---|---|
+    | without `If-Match` | 428 |
+    | `If-Match: "v1"`, version is 1 | 204, now version 2 |
+    | `If-Match: "v1"` again | **412**, nothing saved |
+    | `If-Match: *` | 204, *any version, as long as it exists* |
+
+    The name of the method is confusing: for a `PUT`, `checkNotModified` checks `If-Match` and sets 412.
+
+    That isn't enough yet. Between `version(id)` and `save`, another request can slip in. So the database has to check the version **while** writing:
+
+    ```sql
+    UPDATE book SET title = :title, version = version + 1
+    WHERE id = :id AND version = :version;
+    ```
+
+    0 changed rows mean that somebody was faster. Then answer 412 as well. In JPA, `@Version` does exactly this and throws an `OptimisticLockException`.
+
+    What should the user see? Not just *error 412*. Load the current version, show both, and let the person decide.
+
+    A version field in the JSON body works too, and is easier for some clients. The header has the advantage that it's the same for all resources, and `DELETE` can use it, which has no body.
+
+    A lock while the form is open would be the other solution. But people go for lunch with an open form.
+  followUps:
+    - Why is 409 also a common answer here?
+    - What would you do for a counter that many clients increase?
+  mistakes:
+    - Checking the version and writing in two separate steps.
+    - Accepting a PUT without the header silently.
+  docs: https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.1
+  tags: [etag, if-match, optimistic-locking, "412"]
+
+- id: rest-version-in-a-header
+  level: hard
+  type: output
+  question: Spring Framework 7 can choose methods by an API version. Two versions of a user exist here, and one method without a version. What does this print?
+  code: |
+    import org.springframework.web.bind.annotation.*;
+    import org.springframework.web.servlet.config.annotation.*;
+
+    public class Versions {
+        record V1(String name) { }
+        record V2(String first, String last) { }
+
+        @RestController
+        static class Users {
+            @GetMapping(path = "/users/1", version = "1")
+            V1 one() { return new V1("Asha Rao"); }
+
+            @GetMapping(path = "/users/1", version = "2")
+            V2 two() { return new V2("Asha", "Rao"); }
+
+            @GetMapping("/health")
+            String health() { return "up"; }
+        }
+
+        static class Config implements WebMvcConfigurer {
+            @Override
+            public void configureApiVersioning(ApiVersionConfigurer versions) {
+                versions.useRequestHeader("API-Version");
+            }
+        }
+
+        public static void main(String[] args) throws Exception {
+            Web web = Web.start(Users.class, Config.class);
+            web.show("GET /users/1", "API-Version: 1");
+            web.show("GET /users/1", "API-Version: 2.0");
+            web.show("GET /users/1", "API-Version: 3");
+            web.show("GET /users/1", "API-Version: latest");
+            web.show("GET /users/1");
+            web.show("GET /health");
+            web.show("GET /health", "API-Version: 1");
+        }
+    }
+  codeLang: java
+  short: >-
+    Versions 1 and 2 work, and 2.0 is the same as 2. An unknown version 3, a text that is no version and a missing header give 400. That is also true for /health, although it has no version. With a valid version, it works.
+  answer: |
+    ```text
+    200 {"name":"Asha Rao"}
+    200 {"first":"Asha","last":"Rao"}
+    400
+    400
+    400
+    400
+    200 text/plain up
+    ```
+
+    - `2` and `2.0` are equal. The parser splits into *major.minor.patch* and fills up with zeros.
+    - `3` isn't **supported**. By default, the supported versions are those that appear in the mappings, here 1 and 2.
+    - `latest` can't be parsed.
+    - Without the header: as soon as versioning is configured, a version is **required**.
+
+    The last two lines are the surprise. The rule holds for *all* mappings, also for `/health`, which has no version at all. A monitoring tool that doesn't know your header now gets 400. Repair it with one of these:
+
+    ```java
+    versions.useRequestHeader("API-Version").setVersionRequired(false);   // no version: the newest one
+    versions.useRequestHeader("API-Version").setDefaultVersion("1");      // no version: version 1
+    ```
+
+    For existing clients, a **fixed default** is safer. Otherwise, each new version changes the answer for everybody who sends nothing.
+
+    In Spring Boot, properties are enough:
+
+    ```properties
+    spring.mvc.apiversion.use.header=API-Version
+    spring.mvc.apiversion.default=1
+    ```
+
+    | Where | Configuration | Looks like |
+    |---|---|---|
+    | header | `useRequestHeader("API-Version")` | `API-Version: 2` |
+    | path | `usePathSegment(1)` | `/api/v2/users/1` |
+    | parameter | `useQueryParam("version")` | `?version=2` |
+    | media type | `useMediaTypeParameter(…, "v")` | `Accept: application/json;v=2` |
+
+    The path is the most visible one and easy to try in a browser. The header keeps the addresses stable. Spring supports all of them equally. Before version 7, you had to build this yourself, with paths or with `headers = "API-Version=2"`.
+  followUps:
+    - What does version = "1.2+" mean?
+    - How does a RestClient send the version?
+  mistakes:
+    - Forgetting monitoring and old clients when switching it on.
+    - Making a new version for each additional field.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc-versioning.html#mvc-versioning-validation
+  tags: [api-versioning, spring-framework-7, headers]
+
+- id: rest-who-comes-first
+  level: hard
+  type: output
+  question: A filter, an interceptor and a ResponseBodyAdvice report when they run. What does this print for a normal request, an exception, and a request that the interceptor stops?
+  code: |
+    import java.io.IOException;
+    import jakarta.servlet.*;
+    import jakarta.servlet.http.*;
+    import org.springframework.core.MethodParameter;
+    import org.springframework.http.MediaType;
+    import org.springframework.http.converter.HttpMessageConverter;
+    import org.springframework.http.server.*;
+    import org.springframework.web.bind.annotation.*;
+    import org.springframework.web.filter.OncePerRequestFilter;
+    import org.springframework.web.servlet.*;
+    import org.springframework.web.servlet.config.annotation.*;
+    import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyAdvice;
+
+    public class Order {
+        static void log(String s) { System.out.print(s + " "); }
+
+        static class Outer extends OncePerRequestFilter {
+            @Override
+            protected void doFilterInternal(HttpServletRequest q, HttpServletResponse r, FilterChain chain)
+                    throws ServletException, IOException {
+                log("filter>");
+                chain.doFilter(q, r);
+                log("<filter");
+            }
+        }
+
+        static class Middle implements HandlerInterceptor, WebMvcConfigurer {
+            @Override public void addInterceptors(InterceptorRegistry registry) { registry.addInterceptor(this); }
+            @Override public boolean preHandle(HttpServletRequest q, HttpServletResponse r, Object handler) {
+                log("pre");
+                return q.getParameter("stop") == null;
+            }
+            @Override public void postHandle(HttpServletRequest q, HttpServletResponse r, Object handler, ModelAndView m) { log("post"); }
+            @Override public void afterCompletion(HttpServletRequest q, HttpServletResponse r, Object handler, Exception e) { log("after:" + e); }
+        }
+
+        @RestControllerAdvice
+        static class Advice implements ResponseBodyAdvice<Object> {
+            @Override public boolean supports(MethodParameter p, Class<? extends HttpMessageConverter<?>> c) { return true; }
+            @Override public Object beforeBodyWrite(Object body, MethodParameter p, MediaType t,
+                    Class<? extends HttpMessageConverter<?>> c, ServerHttpRequest q, ServerHttpResponse r) {
+                log("body");
+                return body;
+            }
+            @ExceptionHandler String handle(IllegalStateException e) { log("handler"); return "error"; }
+        }
+
+        @RestController
+        static class Books {
+            @GetMapping("/ok") String ok() { log("controller"); return "ok"; }
+            @GetMapping("/bad") String bad() { log("controller"); throw new IllegalStateException(); }
+        }
+
+        public static void main(String[] args) throws Exception {
+            Web web = Web.start(Books.class, Outer.class, Middle.class, Advice.class);
+            for (String path : new String[] {"/ok", "/bad", "/ok?stop=1"}) {
+                web.show("GET " + path);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Normally filter, pre, controller, body, post, after, filter. With an exception, postHandle is skipped, but afterCompletion runs, with null, since the handler has already dealt with the exception. If preHandle returns false, only the filter sees the end, and the answer is an empty 200.
+  answer: |
+    ```text
+    filter> pre controller body post after:null <filter 200 text/plain ok
+    filter> pre controller handler body after:null <filter 200 text/plain error
+    filter> pre <filter 200
+    ```
+
+    ```mermaid
+    flowchart LR
+      F["Filter<br/>every request"] --> I["Interceptor<br/>knows the method"]
+      I --> C["Controller"]
+      C --> B["ResponseBodyAdvice<br/>before writing"]
+    ```
+
+    | | Knows | Good for |
+    |---|---|---|
+    | **Filter** | request and response, before Spring MVC | security, request id, compression, limits |
+    | **Interceptor** | also the method that will run | checks by annotation, timing for each endpoint |
+    | **`ResponseBodyAdvice`** | the object, before it becomes JSON | an additional header, small changes of the body |
+    | **`@ExceptionHandler`** | the exception | errors |
+
+    Look at the details:
+
+    - `body` comes **before** `post`. In `postHandle`, the JSON has already been written. It was made for pages with a template and is of little use in a REST API.
+    - In the second line, `after` has `null` instead of the exception. Handled exceptions don't appear there. So you can't count errors in `afterCompletion` that way. Look at the status.
+    - In the third line, there's no `after`. It's called only for interceptors whose `preHandle` returned `true`.
+    - Whoever returns `false` must write the answer. Here, nobody did. The client sees **200 with nothing**, which looks like a success. Throwing an exception in `preHandle` is easier, as the handlers then produce a normal error.
+
+    Don't build a login check with an interceptor. The reference advises against it, since the path patterns of the interceptor and of the controllers can differ. Spring Security works as a filter.
+  followUps:
+    - How do you exclude a path from an interceptor?
+    - Where would an aspect with AOP come in this order?
+  mistakes:
+    - Returning false in preHandle without setting a status.
+    - Changing headers in postHandle.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-servlet/handlermapping-interceptor.html
+  tags: [filter, interceptor, responsebodyadvice, order]
+
+- id: rest-header-that-disappears
+  level: hard
+  type: debug
+  question: This interceptor adds the duration as a header. In tests, the header is there. In production, it's missing for long lists, but not for short ones. Explain it.
+  code: |
+    class Timing implements HandlerInterceptor {
+        @Override
+        public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
+            request.setAttribute("start", System.nanoTime());
+            return true;
+        }
+
+        @Override
+        public void postHandle(HttpServletRequest request, HttpServletResponse response, Object handler,
+                               @Nullable ModelAndView view) {
+            long nanos = System.nanoTime() - (long) request.getAttribute("start");
+            response.setHeader("X-Duration", nanos / 1_000_000 + " ms");
+        }
+    }
+  codeLang: java
+  short: >-
+    With @ResponseBody, the JSON is written before postHandle runs. Headers go out before the body. As long as everything fits into the buffer of the server, the header can still be added. If the answer is larger, it is already on its way, and setHeader is silently ignored. Set headers earlier, in a ResponseBodyAdvice, or measure on the server.
+  answer: |
+    Measured with Spring Boot 4.2 and Tomcat, whose buffer has 8 KB by default:
+
+    | Answer | `isCommitted()` in `postHandle` | Header |
+    |---|---|---|
+    | list with 1000 numbers, 6 KB | `false` | there |
+    | list with 1400 numbers, 8.4 KB | `true` | **missing** |
+    | a `String` with 5 characters | `true` | **missing** |
+
+    In HTTP/1.1, the headers stand in front of the body. When the buffer is full, the server sends both. After that, the response is *committed*. `setHeader` doesn't throw an exception then. It does nothing.
+
+    The third line shows that size isn't the only reason: the converter for texts sends everything off at once. So don't rely on small answers either. The reference simply says that it's too late in `postHandle`.
+
+    And the test? The response of MockMvc accepts a header even after it was committed. So it can't find this mistake.
+
+    What works:
+
+    ```java
+    @RestControllerAdvice
+    class DurationHeader implements ResponseBodyAdvice<Object> {
+        @Override
+        public boolean supports(MethodParameter type, Class<? extends HttpMessageConverter<?>> converter) { return true; }
+
+        @Override
+        public Object beforeBodyWrite(Object body, MethodParameter type, MediaType mediaType,
+                Class<? extends HttpMessageConverter<?>> converter, ServerHttpRequest request, ServerHttpResponse response) {
+            response.getHeaders().set("X-Duration", millisSinceStart(request) + " ms");
+            return body;
+        }
+    }
+    ```
+
+    That header was there for all sizes. It contains the time of the method, but not the time for writing the JSON. No header can contain that, since it's sent before.
+
+    For measuring, Spring Boot with Actuator already has `http.server.requests` with the time, the status and the path pattern of each request. Nobody has to write an interceptor for it.
+
+    A header that's the same for each answer belongs in a filter, **before** `chain.doFilter`.
+  followUps:
+    - Why does the same problem occur with cookies?
+    - What would a ContentCachingResponseWrapper change, and what does it cost?
+  mistakes:
+    - Trusting a MockMvc test for headers that are set late.
+    - Making the buffer larger instead of moving the code.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-servlet/handlermapping-interceptor.html
+  tags: [interceptor, headers, tomcat, mockmvc]
+
+- id: rest-client-and-status
+  level: hard
+  type: output
+  question: A small server and a RestClient run in the same program. The server reports each request that arrives. What does this print?
+  code: |
+    import java.net.InetSocketAddress;
+    import java.nio.charset.StandardCharsets;
+    import com.sun.net.httpserver.HttpServer;
+    import org.springframework.http.*;
+    import org.springframework.web.client.*;
+
+    public class Client {
+        record Book(int id, String title) { }
+
+        public static void main(String[] args) throws Exception {
+            HttpServer server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
+            server.createContext("/", exchange -> {
+                System.out.print("[" + exchange.getRequestMethod() + " " + exchange.getRequestURI() + "] ");
+                boolean found = exchange.getRequestURI().getPath().equals("/books/1");
+                byte[] body = (found ? "{\"id\":1,\"title\":\"Java\"}" : "{\"status\":404,\"detail\":\"no such book\"}")
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", found ? "application/json" : "application/problem+json");
+                exchange.sendResponseHeaders(found ? 200 : 404, body.length);
+                exchange.getResponseBody().write(body);
+                exchange.close();
+            });
+            server.start();
+            RestClient client = RestClient.create("http://localhost:" + server.getAddress().getPort());
+
+            System.out.println(client.get().uri("/books/{id}", 1).retrieve().body(Book.class));
+            client.delete().uri("/books/1").retrieve();
+            System.out.println("deleted?");
+            try {
+                client.get().uri("/books/{id}", "a/b?c").retrieve().body(Book.class);
+            } catch (HttpClientErrorException.NotFound e) {
+                System.out.println(e.getStatusCode().value() + " " + e.getResponseBodyAs(ProblemDetail.class).getDetail());
+            }
+            Book none = client.get().uri("/books/2").exchange((request, response) ->
+                    response.getStatusCode().is2xxSuccessful() ? response.bodyTo(Book.class) : null);
+            System.out.println(none);
+            server.stop(0);
+        }
+    }
+  codeLang: java
+  short: >-
+    The first call gives a Book. The DELETE never reaches the server, since retrieve alone sends nothing. For the third one, the slash and the question mark in the variable are encoded, and the 404 becomes an exception with the problem inside. With exchange, there is no exception, and the program decides itself.
+  answer: |
+    ```text
+    [GET /books/1] Book[id=1, title=Java]
+    deleted?
+    [GET /books/a%2Fb%3Fc] 404 no such book
+    [GET /books/2] null
+    ```
+
+    - **`retrieve()` alone does nothing.** It only prepares. The request is sent by `body(…)`, `toEntity(…)` or `toBodilessEntity()`. Right would be `client.delete().uri(…).retrieve().toBodilessEntity()`. There's no warning, and the method looks finished.
+    - **`{id}`** is filled and encoded. `a/b?c` stays one piece of the path. With `"/books/" + id`, somebody could change the address: `../admin`.
+    - **4xx and 5xx throw** by default: `HttpClientErrorException` and `HttpServerErrorException`, with a subclass for each common status. `getResponseBodyAs(ProblemDetail.class)` reads the details.
+    - **`exchange`** gives you the whole response. The status handlers don't run, so you have to look at the status yourself.
+
+    For one status that isn't an error for you, `onStatus` is shorter:
+
+    ```java
+    static Book add(RestClient client, NewBook book) {
+        return client.post().uri("/books").body(book).retrieve()
+                .onStatus(status -> status.value() == 409, (request, response) -> { throw new DuplicateBook(); })
+                .body(Book.class);
+    }
+    ```
+
+    | Client | State |
+    |---|---|
+    | `RestClient` | the one for normal, blocking code, since 6.1 |
+    | HTTP interface | an interface with `@GetExchange`, with `RestClient` below |
+    | `WebClient` | reactive and streaming |
+    | `RestTemplate` | deprecated. The reference recommends to move to `RestClient` |
+
+    Create the `RestClient` once and use it from all threads. In Spring Boot, take the injected `RestClient.Builder`. It brings the configured timeouts, metrics and the JSON settings.
+
+    **Timeouts** aren't set in this example. A partner that never answers would hold the thread forever.
+  followUps:
+    - Which exception comes if the server can't be reached at all?
+    - How do you test this without a server?
+  mistakes:
+    - Ending the chain with retrieve().
+    - Building addresses by joining texts.
+  docs: https://docs.spring.io/spring-framework/reference/integration/rest-clients.html#_error_handling
+  tags: [restclient, http-client, errors]
+
+- id: rest-what-leaves-as-json
+  level: hard
+  type: output
+  question: Dates, money, a large id, an Optional, and an is method that nobody thought of. Which JSON leaves the application? What does this print?
+  code: |
+    import java.math.BigDecimal;
+    import java.time.*;
+    import java.util.*;
+    import com.fasterxml.jackson.annotation.*;
+    import org.springframework.web.bind.annotation.*;
+
+    public class JsonOut {
+        enum State { IN_STOCK }
+
+        record Book(long id, BigDecimal price, Instant added, LocalDate published, Duration audio,
+                    Optional<String> subtitle, State state, @JsonProperty("page_count") int pages,
+                    @JsonIgnore String secret, @JsonInclude(JsonInclude.Include.NON_NULL) String note) {
+            public boolean isLong() { return pages > 500; }
+            public String label() { return "book"; }
+        }
+
+        @RestController
+        static class Books {
+            @GetMapping("/book")
+            Book get() {
+                return new Book(9_007_199_254_740_993L, new BigDecimal("10.50"), Instant.EPOCH, LocalDate.of(2026, 1, 2),
+                        Duration.ofMinutes(90), Optional.empty(), State.IN_STOCK, 300, "x", null);
+            }
+        }
+
+        public static void main(String[] args) throws Exception {
+            String json = Web.start(Books.class).send("GET /book").getContentAsString();
+            System.out.println(json.replace(",\"", ",\n \""));
+        }
+    }
+  codeLang: java
+  short: >-
+    Dates and the duration are ISO texts, money keeps its zero, the empty Optional is null, and the note is missing. The method isLong adds a field named long, while label adds none. The secret is not there. The id is right here, but JavaScript would round it.
+  answer: |
+    ```text
+    {"id":9007199254740993,
+     "price":10.50,
+     "added":"1970-01-01T00:00:00Z",
+     "published":"2026-01-02",
+     "audio":"PT1H30M",
+     "subtitle":null,
+     "state":"IN_STOCK",
+     "page_count":300,
+     "long":false}
+    ```
+
+    | Field | Rule |
+    |---|---|
+    | `price` | a `BigDecimal` stays exact, also the `0` at the end |
+    | `added`, `published`, `audio` | ISO 8601. In Jackson 3, that's the default |
+    | `subtitle` | empty `Optional` is `null` |
+    | `page_count` | the name from `@JsonProperty` |
+    | `secret` | left out by `@JsonIgnore` |
+    | `note` | `null`, and `NON_NULL` leaves it out |
+    | **`long`** | from `isLong()` |
+
+    The last one is a real leak. Jackson looks at `get…` and `is…` methods, also in records. A helper method becomes a part of your API. `label()` isn't found, as it's neither a component nor a getter. Put helpers elsewhere, or mark them with `@JsonIgnore`.
+
+    **The id:** 9007199254740993 is 2⁵³ + 1. JSON has no limit, but JavaScript's `JSON.parse` reads numbers as `double` and gives …992. The client then asks for the wrong book. For large ids, such as those from a distributed generator, send a **text**:
+
+    ```java
+    record BookView(@JsonFormat(shape = JsonFormat.Shape.STRING) long id, String title) { }
+    ```
+
+    **Money:** as a number, some clients calculate with `double`. A text, or whole cents with a currency, is safer.
+
+    **null or left out?** Decide once for the whole API: `spring.jackson.default-property-inclusion=non_null`. A client in TypeScript has to know whether a field can be missing.
+
+    Up to Spring Boot 3, Jackson 2 was used. Its packages are `com.fasterxml.jackson`, those of Jackson 3 `tools.jackson`. Only the annotations stayed in the old package, as you see in the imports.
+
+    A test with the complete JSON of each view shows such changes in a review.
+  followUps:
+    - How would you write all names in snake case?
+    - What happens when an enum constant is renamed?
+  mistakes:
+    - Adding is or get methods to a view without looking at the JSON.
+    - Sending 64-bit numbers to JavaScript.
+  docs: https://docs.spring.io/spring-boot/reference/features/json.html#features.json.jackson
+  tags: [jackson, json, dates, records]
+
+- id: rest-describe-the-api
+  level: hard
+  type: concept
+  question: Another team asks for a description of your API, so that they can generate a client. What is OpenAPI, how do you get it from a Spring Boot application, and where does the generated one lie?
+  code: |
+    openapi: 3.1.0
+    info: { title: Books, version: "1" }
+    paths:
+      /books/{id}:
+        get:
+          operationId: getBook
+          parameters:
+            - { name: id, in: path, required: true, schema: { type: integer } }
+          responses:
+            "200":
+              description: The book
+              content:
+                application/json:
+                  schema: { $ref: "#/components/schemas/Book" }
+  codeLang: yaml
+  short: >-
+    OpenAPI is a standard format, in YAML or JSON, that describes paths, parameters, bodies and answers. The library springdoc-openapi reads the controllers at run time and serves the description and a Swagger UI. It can't know everything, such as errors, examples and the meaning. So check the file in and compare it in the build.
+  answer: |
+    From one description, tools make clients in many languages, mock servers, tests and a page to try things out.
+
+    Spring itself doesn't generate it. The common library is **springdoc-openapi**:
+
+    ```xml
+    <dependency>
+      <groupId>org.springdoc</groupId>
+      <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
+      <version>3.3.1</version>
+    </dependency>
+    ```
+
+    According to its documentation, line 3 is for Spring Boot 4, and these addresses exist without further configuration: `/v3/api-docs` for JSON, `/v3/api-docs.yaml` for YAML, and `/swagger-ui.html` for the page. This part comes from the documentation and wasn't run for this page.
+
+    **What it finds:** paths, methods, parameters, the fields of your records, and constraints such as `@NotBlank`.
+
+    **What it can't know:**
+
+    - Which errors your service throws. Exceptions don't stand in the signature. Its documentation asks for `@ResponseStatus` on the handlers.
+    - The type behind `ResponseEntity<?>` or `Map<String, Object>`.
+    - What a field *means*, and in which unit.
+
+    You add that with `@Operation`, `@ApiResponse` and `@Schema`.
+
+    | Way | Advantage | Danger |
+    |---|---|---|
+    | code first | always fits the code | the API changes by accident |
+    | description first | both teams agree before the code exists | code and file drift apart |
+
+    A good middle way: generate from the code, **check the file in**, and let the build fail if it changes. Then each change of the contract is visible in the review. Tools such as openapi-diff tell whether it breaks clients.
+
+    In production, think about who may see it. `springdoc.api-docs.enabled=false` switches it off. Hiding it isn't a protection, though.
+  followUps:
+    - How do you describe two versions of an API?
+    - Why is a good operationId important?
+  mistakes:
+    - Believing that a generated description is a complete documentation.
+    - Leaving the errors out of the contract.
+  docs: https://springdoc.org/#getting-started
+  tags: [openapi, swagger, documentation, contract]
+
+- id: rest-exception-in-a-filter
+  level: advanced
+  type: debug
+  question: The advice handles ApiKeyMissing for all controllers. Thrown in this filter, it leads to a 500 in another format. Why, and what are two ways to answer with the usual problem document?
+  code: |
+    @Component
+    class ApiKeyFilter extends OncePerRequestFilter {
+        @Override
+        protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
+                                        FilterChain chain) throws ServletException, IOException {
+            if (request.getHeader("X-Api-Key") == null) throw new ApiKeyMissing();
+            chain.doFilter(request, response);
+        }
+    }
+
+    @RestControllerAdvice
+    class ApiErrors {
+        @ExceptionHandler
+        ProblemDetail noKey(ApiKeyMissing e) {
+            return ProblemDetail.forStatusAndDetail(HttpStatus.UNAUTHORIZED, "The API key is missing.");
+        }
+    }
+  codeLang: java
+  short: >-
+    Exception handlers are called by the DispatcherServlet, and a filter runs before it. The exception goes to the container, which forwards to /error. The filter can pass the exception to the bean handlerExceptionResolver itself, or it writes the answer directly. For real authentication, use Spring Security with its AuthenticationEntryPoint.
+  answer: |
+    The `DispatcherServlet` has a `try` around the controller and the interceptors. A filter is **outside** of it. Nobody there knows `@ExceptionHandler`. Tomcat catches the exception and forwards to `/error`, where Spring Boot answers with status 500 and its own format.
+
+    **Way 1:** ask the resolvers yourself.
+
+    ```java
+    @Component
+    class ApiKeyFilter extends OncePerRequestFilter {
+        private final HandlerExceptionResolver resolver;
+
+        ApiKeyFilter(@Qualifier("handlerExceptionResolver") HandlerExceptionResolver resolver) {
+            this.resolver = resolver;
+        }
+
+        @Override
+        protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
+                                        FilterChain chain) throws ServletException, IOException {
+            if (request.getHeader("X-Api-Key") == null) {
+                resolver.resolveException(request, response, null, new ApiKeyMissing());
+                return;
+            }
+            chain.doFilter(request, response);
+        }
+    }
+    ```
+
+    The handler is `null`, since no method was chosen yet. The advice runs as usual, and the answer has the same format as all others. The `@Qualifier` is needed, because there's more than one bean of this type in Spring Boot.
+
+    Don't put a `try` around `chain.doFilter` for that. It would also catch exceptions of the controllers, whose answer may already be half written.
+
+    **Way 2:** write the answer in the filter: `setStatus(401)`, the content type, and the JSON with an injected `JsonMapper`. No dependency on Spring MVC, but a second place that knows the format.
+
+    **Better for a login:** Spring Security. It calls an `AuthenticationEntryPoint` for *not logged in* and an `AccessDeniedHandler` for *not allowed*. Both can use the resolver in the same way. That's the most common reason for this problem: 401 and 403 look different from all other errors.
+
+    An interceptor would be inside, so exceptions from `preHandle` do reach the advice. But security belongs as early as possible.
+  followUps:
+    - Why does returning without chain.doFilter end the request?
+    - What does /error do if the client asks for HTML?
+  mistakes:
+    - Adding a handler for Exception and hoping that it catches the filter.
+    - Calling chain.doFilter after the error was written.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-servlet/exceptionhandlers.html
+  tags: [filter, exception-handling, handlerexceptionresolver, security]
+
+- id: rest-text-that-is-not-json
+  level: advanced
+  type: output
+  question: Methods return a String, a map, a list and a number. Some clients ask for JSON explicitly. What does this print, and which line is broken JSON?
+  code: |
+    import java.util.*;
+    import org.springframework.web.bind.annotation.*;
+
+    public class Strings {
+        @RestController
+        static class Names {
+            @GetMapping("/text") String text() { return "Asha"; }
+            @GetMapping("/map") Map<String, String> map() { return Map.of("name", "Asha"); }
+            @GetMapping("/list") List<String> list() { return List.of("Asha"); }
+            @GetMapping("/number") int number() { return 42; }
+            @PostMapping("/echo") String echo(@RequestBody String body) { return body; }
+        }
+
+        static void print(org.springframework.mock.web.MockHttpServletResponse r) throws Exception {
+            System.out.println(r.getStatus() + " " + r.getContentType().replaceAll(";.*", "") + " " + r.getContentAsString());
+        }
+
+        public static void main(String[] args) throws Exception {
+            Web web = Web.start(Names.class);
+            print(web.send("GET /text"));
+            print(web.send("GET /text", "Accept: application/json"));
+            print(web.send("GET /map", "Accept: application/json"));
+            print(web.send("GET /list"));
+            print(web.send("GET /number"));
+            print(web.send("POST /echo", "Accept: application/json", "\"Asha\""));
+        }
+    }
+  codeLang: java
+  short: >-
+    Without Accept, a String goes out as text/plain. With Accept application/json, it gets the label JSON but is still written without quotation marks, so the second line is not valid JSON. Map, list and number are written by Jackson. The echo shows that a String body is raw, with its quotation marks.
+  answer: |
+    ```text
+    200 text/plain Asha
+    200 application/json Asha
+    200 application/json {"name":"Asha"}
+    200 application/json ["Asha"]
+    200 application/json 42
+    200 application/json "Asha"
+    ```
+
+    The second line is broken: `Asha` without quotation marks isn't JSON. `response.json()` in the browser fails.
+
+    The reason is the order of the **message converters**. The one for `String` stands before the one for JSON, and it accepts every media type. It writes the characters as they are. `Accept` only decides about the label.
+
+    For `@RequestBody String`, it's the same in the other direction: you get the raw text of the body, including quotation marks.
+
+    This also explains a well-known `ClassCastException`. An advice wants to pack each result into an envelope:
+
+    ```java
+    @Override
+    public Object beforeBodyWrite(Object body, MethodParameter type, MediaType mediaType,
+            Class<? extends HttpMessageConverter<?>> converter, ServerHttpRequest request, ServerHttpResponse response) {
+        return new Envelope(body);        // fine for objects, fails for a String
+    }
+    ```
+
+    For a method that returns `String`, the converter has already been chosen when the advice runs. It gets an `Envelope` and fails: *class Envelope cannot be cast to class java.lang.String*. All other methods work, so it's noticed late.
+
+    Repairs:
+
+    - Return an object: `record Name(String name) { }`. It can also get more fields later.
+    - In the advice: `supports` returns `false` for the `StringHttpMessageConverter`.
+    - Ask whether the envelope is needed at all. The status, the headers and problem documents already say everything that `{"success":true,"data":…}` says.
+
+    A single number such as `42` is valid JSON. But it can never get a second field without breaking clients. So let the top level be an object, for lists too: `{"items": […]}`.
+  followUps:
+    - How would you put the JSON converter first, and what would break?
+    - What does produces = "application/json" change for the first method?
+  mistakes:
+    - Trusting the Content-Type instead of looking at the body.
+    - Building JSON by joining texts, just because String works.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc/message-converters.html
+  tags: [message-converters, json, strings, responsebodyadvice]
+
+- id: rest-parameter-of-your-own
+  level: advanced
+  type: code
+  question: Almost every method needs the tenant from the header X-Tenant. Let the controllers simply declare a parameter of the type Tenant. What happens if the header is missing?
+  code: |
+    record Tenant(String id) { }
+
+    @GetMapping("/invoices")
+    List<Invoice> list(@RequestHeader("X-Tenant") String header) {
+        Tenant tenant = new Tenant(header.trim().toLowerCase());   // in 40 methods
+        return service.of(tenant);
+    }
+  codeLang: java
+  short: >-
+    Write a HandlerMethodArgumentResolver. supportsParameter says that it is responsible for Tenant, resolveArgument reads the header and creates it. Register it with addArgumentResolvers. For a missing header, throw MissingRequestHeaderException, which becomes a 400 like everywhere else.
+  answer: |
+    ```java
+    @Component
+    class TenantResolver implements HandlerMethodArgumentResolver {
+        @Override
+        public boolean supportsParameter(MethodParameter parameter) {
+            return parameter.getParameterType() == Tenant.class;
+        }
+
+        @Override
+        public Tenant resolveArgument(MethodParameter parameter, @Nullable ModelAndViewContainer model,
+                NativeWebRequest request, @Nullable WebDataBinderFactory binders) throws Exception {
+            String header = request.getHeader("X-Tenant");
+            if (header == null) throw new MissingRequestHeaderException("X-Tenant", parameter);
+            return new Tenant(header.trim().toLowerCase(Locale.ROOT));
+        }
+    }
+
+    @Configuration
+    class WebConfig implements WebMvcConfigurer {
+        private final TenantResolver tenants;
+        WebConfig(TenantResolver tenants) { this.tenants = tenants; }
+
+        @Override
+        public void addArgumentResolvers(List<HandlerMethodArgumentResolver> resolvers) { resolvers.add(tenants); }
+    }
+    ```
+
+    ```java
+    @GetMapping("/invoices")
+    List<Invoice> list(Tenant tenant) { return service.of(tenant); }
+    ```
+
+    With the header, the method gets the tenant. Without it, the answer is a 400, and the method doesn't run.
+
+    Without the resolver, Spring would treat `Tenant` as a `@ModelAttribute` and fill it from the **query**: `?id=acme`. So a forgotten registration doesn't fail. It lets the caller choose the tenant with a parameter. An own annotation such as `@CurrentTenant` makes the intention visible, but the danger stays the same. A test for it is worth it.
+
+    Own resolvers come after those for the annotations and before the general ones. So you can't replace what `@RequestParam` does with them.
+
+    **Is it secure?** A header can be set by anybody. The tenant must come from the login, for example from a claim in the token, or it must be compared with it. Spring Security has `@AuthenticationPrincipal`, which works through exactly this mechanism.
+
+    Other uses: the page and size of a list as one checked object, the client's time zone, or the entity for an id. Be careful with the last one: a query to the database, hidden in a parameter, is hard to find.
+  followUps:
+    - How would a Converter<String, Tenant> solve the same task?
+    - How do you test a controller with this parameter in standalone MockMvc?
+  mistakes:
+    - Trusting the header without comparing it to the login.
+    - Forgetting the registration and getting a silent model attribute.
+  docs: https://docs.spring.io/spring-framework/docs/current/javadoc-api/org/springframework/web/method/support/HandlerMethodArgumentResolver.html
+  tags: [argument-resolver, multi-tenancy, extension]
+
+- id: rest-validated-on-the-class
+  level: advanced
+  type: internals
+  question: Two controllers check the same parameter, but one of them has @Validated on the class. The first answers with 500, the second with 400. What is the difference inside?
+  code: |
+    @RestController
+    @Validated
+    class A {
+        @GetMapping("/a")
+        int get(@RequestParam @Min(1) int n) { return n; }      // n=0 -> 500
+    }
+
+    @RestController
+    class B {
+        @GetMapping("/b")
+        int get(@RequestParam @Min(1) int n) { return n; }      // n=0 -> 400
+    }
+  codeLang: java
+  short: >-
+    @Validated on the class creates an AOP proxy, which checks the call of the method like any other bean and throws a ConstraintViolationException. Spring MVC knows no status for it, so it is a 500. Without it, Spring MVC checks the parameters itself since version 6.1 and throws HandlerMethodValidationException, which is a 400. Remove the annotation from controllers.
+  answer: |
+    | | `@Validated` on the class | without |
+    |---|---|---|
+    | Who checks | AOP proxy around the bean | Spring MVC, before the call |
+    | Since | long ago | Spring Framework 6.1 |
+    | Exception | `ConstraintViolationException` (Jakarta) | `HandlerMethodValidationException` (Spring) |
+    | Status without a handler | **500** | **400** |
+    | Knows the parameter as | `get.n`, a path as text | the parameter with its annotation |
+
+    Why 500 for the first one? `ConstraintViolationException` isn't an exception from the web layer. It can come from anywhere, for example from a service or from JPA while saving. There, it's a bug and not a wrong input. So Spring MVC doesn't translate it.
+
+    When the class has `@Validated`, Spring MVC leaves the check to the proxy, so that it isn't done twice. That's why adding this one annotation changes the status.
+
+    **For controllers:** remove `@Validated` from the class. The annotation on a *parameter*, for groups, is something else and stays fine.
+
+    **For services**, the annotation on the class is right. It's the only way there:
+
+    ```java
+    @Service
+    @Validated
+    class Transfers {
+        void transfer(@NotNull Long from, @NotNull Long to, @Positive long cents) { ledger.move(from, to, cents); }
+    }
+    ```
+
+    As with every proxy, a call from within the same class isn't checked.
+
+    Many old projects have a handler that turns each `ConstraintViolationException` into a 400. Look at it closely after an upgrade. It also hides real bugs: if a service gets `null` from your own code, the client reads that **it** made a mistake, and nobody looks into the log.
+  followUps:
+    - What happens with a return value that breaks a constraint?
+    - How do you find all controllers that still have the annotation?
+  mistakes:
+    - Adding @Validated to the class because an old article says so.
+    - Mapping ConstraintViolationException to 400 everywhere.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-validation.html
+  tags: [validation, aop, proxy, internals]
+
+- id: rest-baseline-version
+  level: advanced
+  type: output
+  question: Four methods share one path, with a fixed version, a baseline with a plus, and none. Some versions are only declared as supported. Which method answers? What does this print?
+  code: |
+    import org.springframework.web.bind.annotation.*;
+    import org.springframework.web.servlet.config.annotation.*;
+
+    public class Baseline {
+        @RestController
+        static class Accounts {
+            @GetMapping("/account") String any() { return "any"; }
+            @GetMapping(path = "/account", version = "1.1") String fixed11() { return "1.1"; }
+            @GetMapping(path = "/account", version = "1.2+") String from12() { return "1.2+"; }
+            @GetMapping(path = "/account", version = "1.5") String fixed15() { return "1.5"; }
+        }
+
+        static class Config implements WebMvcConfigurer {
+            @Override
+            public void configureApiVersioning(ApiVersionConfigurer versions) {
+                versions.useQueryParam("v").addSupportedVersions("1.0", "1.3", "1.6").setVersionRequired(false);
+            }
+        }
+
+        public static void main(String[] args) throws Exception {
+            Web web = Web.start(Accounts.class, Config.class);
+            for (String v : new String[] {"1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6"}) {
+                System.out.print(v + " -> ");
+                web.show("GET /account?v=" + v);
+            }
+            System.out.print("none -> ");
+            web.show("GET /account");
+        }
+    }
+  codeLang: java
+  short: >-
+    1.0 finds only the method without a version. 1.2 and 1.3 go to 1.2+, and 1.5 to its own method. 1.4 is not supported at all. 1.6 is supported, but the closest method is the fixed 1.5, which does not fit, so it is also a 400. Without a version, the method without one answers.
+  answer: |
+    ```text
+    1.0 -> 200 text/plain any
+    1.1 -> 200 text/plain 1.1
+    1.2 -> 200 text/plain 1.2+
+    1.3 -> 200 text/plain 1.2+
+    1.4 -> 400
+    1.5 -> 200 text/plain 1.5
+    1.6 -> 400
+    none -> 200 text/plain any
+    ```
+
+    The rules:
+
+    1. The version must be **supported**: it appears in a mapping or in `addSupportedVersions`. `1.4` is neither.
+    2. Of all methods whose version is **less than or equal**, only the highest counts.
+    3. That one must fit: a fixed `1.5` only for 1.5, a baseline `1.2+` also for everything above.
+    4. A method without a version fits always, but has the lowest priority.
+
+    `1.6` is the trap. `1.2+` seems to cover it. But `1.5` is closer, and it's fixed. So nothing fits. Spring prefers an error to an old behaviour that somebody has replaced on purpose. The repair is `1.5+`.
+
+    What follows for daily work: **write baselines.**
+
+    ```java
+    @GetMapping(path = "/account", version = "1.0+") AccountV1 v1() { return service.v1(); }
+    @GetMapping(path = "/account", version = "2.0+") AccountV2 v2() { return service.v2(); }
+    ```
+
+    If version 3 changes only `/orders`, clients with version 3 still reach `/account` in its latest form. You don't have to touch it. With fixed versions, each new version would need a change in every controller.
+
+    Why aren't unknown versions simply accepted? A client that sends `9` relies on something that you don't know yet. An immediate 400 is better than a wrong answer. But then you have to declare a new version as soon as it exists, even if no mapping names it yet.
+
+    A last thought: the **whole API** has one version here, and each method says from when on it's valid. That's easier for clients than a version for each resource.
+  followUps:
+    - How do you test all supported versions of an endpoint?
+    - When can you delete a method such as the fixed 1.1?
+  mistakes:
+    - Using a fixed version for the newest method.
+    - Reading 1.2+ as every version above, no matter what else exists.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-requestmapping.html#mvc-ann-requestmapping-version
+  tags: [api-versioning, baseline, mapping]
+
+- id: rest-say-goodbye-to-version-one
+  level: advanced
+  type: code
+  question: Version 1 of your API should be switched off in a year. Tell the clients in each answer, in a form that programs can read. What else belongs to the plan?
+  code: |
+    @Configuration
+    class ApiConfig implements WebMvcConfigurer {
+        @Override
+        public void configureApiVersioning(ApiVersionConfigurer versions) {
+            versions.useRequestHeader("API-Version");
+        }
+    }
+  codeLang: java
+  short: >-
+    Set a StandardApiVersionDeprecationHandler. It adds the headers Deprecation, Sunset and Link to the answers of the old version. In addition, measure who still uses it, talk to these teams, and return 410 at the end. Headers alone are read by nobody.
+  answer: |
+    ```java
+    @Configuration
+    class ApiConfig implements WebMvcConfigurer {
+        @Override
+        public void configureApiVersioning(ApiVersionConfigurer versions) {
+            var deprecation = new StandardApiVersionDeprecationHandler();
+            deprecation.configureVersion("1")
+                    .setDeprecationDate(ZonedDateTime.parse("2026-06-01T00:00:00Z"))
+                    .setSunsetDate(ZonedDateTime.parse("2027-06-01T00:00:00Z"))
+                    .setDeprecationLink(URI.create("https://api.example.com/v2-guide"));
+            versions.useRequestHeader("API-Version").setDeprecationHandler(deprecation);
+        }
+    }
+    ```
+
+    An answer for version 1 then has these headers, one for version 2 has none of them:
+
+    ```http
+    Deprecation: @1780272000
+    Sunset: Tue, 01 Jun 2027 00:00:00 GMT
+    Link: <https://api.example.com/v2-guide>; rel="deprecation"; type="text/html"
+    ```
+
+    | Header | Standard | Meaning |
+    |---|---|---|
+    | `Deprecation` | RFC 9745 | since when it's outdated. A date as seconds since 1970, with `@` |
+    | `Sunset` | RFC 8594 | from when on it may no longer answer |
+    | `Link` | RFC 8288 | where the guide for moving is |
+
+    Two dates with two different formats, since the standards are from different times. *Deprecated* means that it still works.
+
+    The rest of the plan:
+
+    1. **Measure** calls for each version and client. Without a name for the caller, such as an API key, you don't know whom to ask.
+    2. **Write** to the owners of these clients. Most programs ignore unknown headers.
+    3. **Brownout:** switch version 1 off for an hour, announced, some weeks before. Whoever has overlooked everything notices it now, and can still react.
+    4. **After the end**, answer with `410 Gone` and the link. That's better than a 404, which looks like a typing error.
+    5. Delete the code. That was the purpose.
+
+    A client can look for the header too: a `ClientHttpRequestInterceptor` for the `RestClient` that logs a warning when `Deprecation` appears.
+  followUps:
+    - How long should an old version live for a mobile app?
+    - How do you deprecate only one field?
+  mistakes:
+    - Setting the headers and waiting.
+    - Switching off without knowing who still calls.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc-versioning.html#mvc-versioning-deprecation-handler
+  tags: [api-versioning, deprecation, sunset, rfc9745]
+
+- id: rest-does-this-break-clients
+  level: advanced
+  type: scenario
+  question: Which of these changes can you make without a new version? For the others, find a way that doesn't break anybody.
+  code: |
+    1. add a field "currency" to an answer
+    2. add an optional field to a request
+    3. rename "price" to "amount"
+    4. a new value "RETURNED" in the field "state"
+    5. lower the largest page size from 500 to 100
+    6. change 200 with an empty list to 404
+    7. make "phone" required
+  codeLang: text
+  short: >-
+    Additions that nobody has to use are safe, so 1 and 2. Everything that removes, renames, narrows or changes a meaning breaks clients, so 3, 5, 6 and 7. A new enum value is in between and breaks clients that know only the old ones. Usually add the new form, support both for a time, and remove the old one later.
+  answer: |
+    | Change | Breaks? | Way out |
+    |---|---|---|
+    | 1 new field in the answer | no, if clients ignore unknown fields | write that rule into the documentation |
+    | 2 optional field in the request | no | – |
+    | 3 rename | **yes** | send both names, remove the old one later |
+    | 4 new enum value | **often** | announce it, and tell clients from the beginning how to treat unknown values |
+    | 5 smaller limit | **yes**, silently | answer with 100 and `next`. A client that follows `next` notices nothing |
+    | 6 another status | **yes** | leave it |
+    | 7 new duty | **yes** | keep it optional, or a new version |
+
+    The rule in one sentence: **be stricter in what you promise, and more generous in what you accept, never the other way round.**
+
+    Number 4 hits Java clients in particular: Jackson throws for an unknown enum constant. In a client:
+
+    ```java
+    enum State { NEW, PAID, SENT, @JsonEnumDefaultValue UNKNOWN }
+    // with EnumFeature.READ_UNKNOWN_ENUM_VALUES_USING_DEFAULT_VALUE enabled
+    ```
+
+    **Expand and contract** solves most cases without a version:
+
+    1. *Expand:* the new form is added, and the old one still works.
+    2. All clients move, each in its own time. You measure it.
+    3. *Contract:* the old form disappears.
+
+    For requests, `@JsonAlias("price")` on `amount` accepts both names. For answers, send both.
+
+    **When is a new version right?** When many changes belong together, or when the meaning is a different one. It has a price: each version must be tested, repaired and kept secure for years. Two living versions are a lot, five are a catastrophe.
+
+    Even a change that's allowed can break someone. With enough users, somebody depends on everything, such as the order of the fields or the text of an error. Contract tests, in which the clients describe what they need, find that before the release.
+  followUps:
+    - Is a faster answer a breaking change?
+    - How does openapi-diff help in the build?
+  mistakes:
+    - Making a new version for an additional field.
+    - Changing a status code and calling it a bug fix.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc-versioning.html
+  tags: [compatibility, api-versioning, evolution, enums]
+
+- id: rest-two-with-the-same-key
+  level: advanced
+  type: debug
+  question: Idempotency keys are stored, and tests with one request after the other pass. Under load, some orders still appear twice. Find the gap, and close it for one server and for several.
+  code: |
+    @PostMapping("/orders")
+    ResponseEntity<Order> create(@RequestHeader("Idempotency-Key") String key, @RequestBody NewOrder in) {
+        Order known = answers.get(key);                  // a map, or a table
+        if (known != null) return ResponseEntity.status(201).body(known);
+        Order order = service.create(in);                // takes 100 ms
+        answers.put(key, order);
+        return ResponseEntity.status(201).body(order);
+    }
+  codeLang: java
+  short: >-
+    Between get and put, a second request with the same key sees nothing and creates another order. Retries come exactly then, when the first one is slow. The key must be claimed atomically before the work starts. In one process, putIfAbsent with a future does it, for several servers a unique index in the same transaction as the order.
+  answer: |
+    *Check, then act* in two steps is never safe. Here, the gap is 100 ms wide. And a client repeats a request typically because the first one takes long. So both arrive at the same time.
+
+    **One server:** claim the key first. The others wait for the result.
+
+    ```java
+    private final ConcurrentMap<String, FutureTask<Order>> answers = new ConcurrentHashMap<>();
+
+    Order createOnce(String key, NewOrder in) throws Exception {
+        var mine = new FutureTask<>(() -> service.create(in));
+        var first = answers.putIfAbsent(key, mine);
+        if (first == null) {
+            mine.run();
+            first = mine;
+        }
+        return first.get();
+    }
+    ```
+
+    With five requests at the same time and the same key, all five got `order 1`. The map needs a limit and an expiry time, and a failed task has to be removed. Otherwise, the error is stored forever.
+
+    **Several servers:** a map in memory isn't enough. The database decides:
+
+    ```java
+    @Transactional
+    Order createOnce(long customer, String key, NewOrder in) {
+        int claimed = jdbc.sql("""
+                INSERT INTO order_request (customer_id, key) VALUES (:c, :k)
+                ON CONFLICT DO NOTHING""").param("c", customer).param("k", key).update();
+        if (claimed == 0) return storedAnswer(customer, key);
+        Order order = service.create(in);
+        storeAnswer(customer, key, order);
+        return order;
+    }
+    ```
+
+    How does the second one behave while the first is still working? In PostgreSQL, its `INSERT` **waits** for the end of the first transaction. If that one commits, 0 rows are inserted, and it reads the stored answer. If it's rolled back, the second insert succeeds and does the work. That's exactly right.
+
+    Key, order and answer are in **one** transaction. If the server dies in between, all three are gone, and the next try starts from the beginning.
+
+    With a lock in Redis, there are two systems that can disagree: the lock expires while the work is still going on. For something that must not happen twice, prefer the unique index.
+
+    To test it, start many threads with one `CountDownLatch` and count the orders.
+  followUps:
+    - What if service.create calls another service over HTTP?
+    - Why must the hash of the body be stored too?
+  mistakes:
+    - Making the method synchronized and running three servers.
+    - Storing the key in a separate transaction.
+  docs: https://www.postgresql.org/docs/17/sql-insert.html#SQL-ON-CONFLICT
+  tags: [idempotency, race-condition, concurrency, unique-index]
+
+- id: rest-interface-as-a-client
+  level: advanced
+  type: code
+  question: Write a client for a book service without writing calls by hand. It needs timeouts, and a missing book should be null and not an exception. How do you do that by hand and in Spring Boot?
+  code: |
+    // GET  /books/{id}  -> 200 {"id":1,"title":"Java"} or 404
+    // POST /books       -> 201
+    record Book(int id, String title) { }
+    record NewBook(String title) { }
+  codeLang: java
+  short: >-
+    Declare an interface with @HttpExchange, @GetExchange and @PostExchange. HttpServiceProxyFactory creates the object behind it, with a RestClient that has timeouts. The NotFoundRestClientAdapterDecorator turns a 404 into null. In Spring Boot, @ImportHttpServices registers it as a bean, and properties set address and timeouts.
+  answer: |
+    ```java
+    @HttpExchange("/books")
+    interface BookApi {
+        @GetExchange("/{id}")
+        @Nullable Book get(@PathVariable int id);
+
+        @GetExchange("/{id}")
+        ResponseEntity<Book> find(@PathVariable int id);
+
+        @PostExchange
+        Book add(@RequestBody NewBook book);
+    }
+
+    static BookApi create(String baseUrl) {
+        var http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).build();
+        var requests = new JdkClientHttpRequestFactory(http);
+        requests.setReadTimeout(Duration.ofSeconds(2));
+
+        RestClient client = RestClient.builder().baseUrl(baseUrl).requestFactory(requests).build();
+        return HttpServiceProxyFactory.builderFor(RestClientAdapter.create(client))
+                .exchangeAdapterDecorator(NotFoundRestClientAdapterDecorator::new)
+                .build().createClient(BookApi.class);
+    }
+    ```
+
+    | Call for a missing book | Result |
+    |---|---|
+    | without the decorator | `HttpClientErrorException.NotFound` |
+    | `get(9)` with it | `null` |
+    | `find(9)` with it | a `ResponseEntity` with 404 |
+
+    The interface looks like a controller, and a controller can even implement it. Then server and client can't drift apart. But both teams share a library, and each change needs both. Use that only within one team.
+
+    In **Spring Boot 4**:
+
+    ```java
+    @Configuration
+    @ImportHttpServices(group = "books", types = BookApi.class)
+    class Clients { }
+    ```
+
+    ```properties
+    spring.http.serviceclient.books.base-url=https://books.example.com
+    spring.http.serviceclient.books.connect-timeout=1s
+    spring.http.serviceclient.books.read-timeout=2s
+    ```
+
+    After that, `BookApi` can be injected. Address and times are configuration, and differ in each environment.
+
+    What the interface doesn't solve: errors, retries and a circuit breaker still have to be thought about. And a call of `api.get(1)` looks like a cheap method, but goes over the network. In a loop, that's a thousand requests.
+
+    For tests, a small implementation of the interface by hand is enough. For the real client with its JSON, use `MockRestServiceServer`.
+  followUps:
+    - How do you add a token to each request?
+    - What is the advantage of a generated client from OpenAPI?
+  mistakes:
+    - Leaving out the timeouts, since it's only an interface.
+    - Treating a 404 for a wrong address as a missing book.
+  docs: https://docs.spring.io/spring-framework/reference/integration/rest-clients.html#rest-http-service-client
+  tags: [http-interface, restclient, timeouts, httpexchange]
+
+- id: rest-switch-on-virtual-threads
+  level: advanced
+  type: scenario
+  question: The service calls two partners and waits about 400 ms for each request. With 200 threads in Tomcat, it reaches its limit. Somebody proposes virtual threads. What gets better, what doesn't, and what breaks?
+  code: |
+    spring.threads.virtual.enabled=true
+
+    # today:
+    # 200 threads / 0.4 s  = at most 500 requests per second
+    # connections to the database: 10
+  codeLang: properties
+  short: >-
+    Each request gets its own virtual thread, so waiting requests no longer use up a pool, and the limit of 200 disappears. Single requests do not get faster, and work for the processor does not either. The next limits are now unprotected, such as the 10 database connections, the partners and the memory. So set limits there on purpose.
+  answer: |
+    **Better:** while a virtual thread waits for the network, it doesn't occupy a real one. A thousand waiting requests are no problem. In a Spring Boot application with this property, `Thread.currentThread().isVirtual()` was `true` in the controller.
+
+    **Not better:**
+
+    - One request still takes 400 ms. If the two partners don't depend on each other, ask them **at the same time**. Then it's 200 ms.
+    - Calculations, large JSON documents and encryption need cores. More threads don't create any.
+
+    **The hidden change:** the 200 threads were also a *limit*. Nobody planned it as such, but it protected everything behind it. Now 5000 requests can be inside at the same time:
+
+    | Resource | What happens |
+    |---|---|
+    | database pool with 10 | thousands wait for a connection, then timeouts |
+    | partner | gets ten times the load and answers with 429 |
+    | memory | each request holds its data while it waits |
+
+    So put the limits where they belong:
+
+    ```java
+    private final Semaphore partner = new Semaphore(100);
+
+    Price price(int id) throws InterruptedException {
+        if (!partner.tryAcquire(200, TimeUnit.MILLISECONDS)) throw new PartnerBusy();
+        try {
+            return client.get().uri("/prices/{id}", id).retrieve().body(Price.class);
+        } finally {
+            partner.release();
+        }
+    }
+    ```
+
+    Details to check before:
+
+    - The settings for thread pools no longer have an effect. `server.tomcat.threads.max` doesn't limit anything any more.
+    - On Java 21, a `synchronized` block with a network call inside *pins* the real thread. The documentation of Spring Boot recommends Java 24 or later.
+    - Large objects in a `ThreadLocal` exist once for each request now.
+    - A connection that's held during the call to a partner is still the biggest problem. No kind of thread helps there. Call first, open the transaction afterwards.
+
+    Then measure with a realistic load, including slow partners. Compare with the simple alternative: 400 normal threads need some memory, and are often enough.
+
+    Compared with WebFlux, the code stays normal, blocking Java that's easy to read and debug.
+  followUps:
+    - How do you call both partners at the same time?
+    - Which metric shows that the database pool is the limit now?
+  mistakes:
+    - Expecting shorter response times.
+    - Raising the database pool to 1000 because there are that many threads.
+  docs: https://docs.spring.io/spring-boot/reference/features/spring-application.html#features.spring-application.virtual-threads
+  tags: [virtual-threads, throughput, limits, tomcat]
+
+- id: rest-slow-partner
+  level: advanced
+  type: scenario
+  question: A partner for exchange rates usually answers in 50 ms. Today it takes 60 seconds, and your whole API stands still, even endpoints that don't need rates. Explain the chain, and make the call robust.
+  code: |
+    Rate rate(String currency) {
+        return RestClient.create("https://rates.example.com")
+                .get().uri("/rates/{c}", currency)
+                .retrieve().body(Rate.class);
+    }
+  codeLang: java
+  short: >-
+    Each request that needs a rate holds a thread for a minute. Soon all threads wait, and nothing is left for the others. Set short timeouts, repeat only what is safe and only once or twice with a pause, stop calling after many failures, and have an answer without the partner, such as the last known rate.
+  answer: |
+    The chain: 200 threads, 20 requests for rates per second, 60 seconds each. After ten seconds, all threads are waiting. The health check doesn't get one either, so the platform restarts the server, and it starts again.
+
+    **1. Timeouts.** Without them, everything else is useless.
+
+    ```java
+    static RestClient ratesClient() {
+        var http = HttpClient.newBuilder().connectTimeout(Duration.ofMillis(500)).build();
+        var requests = new JdkClientHttpRequestFactory(http);
+        requests.setReadTimeout(Duration.ofMillis(800));
+        return RestClient.builder().baseUrl("https://rates.example.com").requestFactory(requests).build();
+    }
+    ```
+
+    A partner that needs too long now leads to a `ResourceAccessException` with an `HttpTimeoutException` as its cause. Choose the time by the slowest 1% on a normal day, not by the average. In Spring Boot, `spring.http.clients.read-timeout` sets it for all clients.
+
+    One client for the whole application, by the way. The code above creates a new one for each call, and with it new connections.
+
+    **2. Repeat carefully.** Only for `GET` and other idempotent requests, only for timeouts, 502, 503 and 504, at most twice, and with a growing pause plus some chance. Without chance, all servers repeat at the same moment. Note the sum: three tries with 800 ms are 2.4 seconds.
+
+    **3. Circuit breaker.** After many failures, don't ask for a while and fail immediately. That protects your threads and lets the partner recover. Resilience4j brings it.
+
+    **4. Bulkhead.** At most 20 calls to this partner at the same time, for example with a `Semaphore`. Then the other endpoints always have threads.
+
+    **5. An answer without the partner.** For rates, that's the last known one, with its time:
+
+    ```json
+    {"currency": "USD", "rate": 1.09, "asOf": "2026-12-28T09:00:00Z", "stale": true}
+    ```
+
+    Whether that's allowed is a question for the business, not for the program. For showing a price, yes. For a payment, perhaps not. Then answer honestly with `503` and `Retry-After`.
+
+    Even better is to fetch the rates every minute in the background. Then no user request ever waits for the partner.
+  followUps:
+    - Which status would you return if the partner fails, 500, 502 or 503?
+    - How do you test a slow partner?
+  mistakes:
+    - Repeating three times on each of four levels, which makes 81 calls.
+    - Giving the client a shorter timeout than your own call needs.
+  docs: https://docs.spring.io/spring-boot/reference/io/rest-client.html#io.rest-client.clienthttprequestfactory.configuration
+  tags: [timeouts, retries, circuit-breaker, resilience, restclient]
+
+- id: rest-shallow-etag
+  level: advanced
+  type: internals
+  question: One bean adds an ETag to every answer without changing a controller. How does it work, what does it save, and when is it a bad idea?
+  code: |
+    @Bean
+    ShallowEtagHeaderFilter etags() {
+        return new ShallowEtagHeaderFilter();
+    }
+  codeLang: java
+  short: >-
+    The filter keeps the whole answer in memory, computes an MD5 hash and sets it as the ETag. If If-None-Match has the same value, it sends 304 instead of the body. That saves bandwidth, but the controller and the database do all the work each time. For large or streamed answers it costs memory and delays the first byte.
+  answer: |
+    What happens for the second request:
+
+    ```text
+    GET /big   If-None-Match: "0f561aaf…"
+    1. the filter wraps the response, so that nothing is sent yet
+    2. controller, database and JSON run as always
+    3. the filter computes the MD5 of the complete body
+    4. same value: 304 without a body.  Otherwise: 200 with the body
+    ```
+
+    In a test, the controller ran for both requests, although the second answer was a 304.
+
+    | | Shallow | From the controller |
+    |---|---|---|
+    | Bandwidth | saved | saved |
+    | Database and JSON | **not saved** | saved, if the version is checked first |
+    | Memory | whole answer in a buffer | nothing |
+    | Work to build | one bean | a version for each resource |
+    | `If-Match` for `PUT` | not supported | possible |
+
+    When is it good? For mobile clients that ask for the same list every minute. 304 costs a few bytes instead of 200 KB. If the server isn't the problem, that's a cheap win.
+
+    When is it bad?
+
+    - **Large downloads and streams.** Everything is collected first, and the first byte comes late. Limit the filter to the paths where it helps, with a `FilterRegistrationBean`.
+    - **Answers that always differ**, such as those with the current time in them. Then you pay for the hash and never get a 304.
+    - **Expensive queries.** They're the reason why somebody wants a cache, and exactly they aren't saved.
+
+    MD5 is no longer safe against attacks, but that doesn't matter here. It only has to notice a change.
+
+    What about compression? If a proxy compresses the answer, it's a different representation. It has to change the tag or turn it into a weak one, `W/"…"`. A weak tag still works for `If-None-Match`.
+
+    The next step is a version from the database, such as `max(updated_at)` with the number of rows for a list. One small query then replaces the large one.
+  followUps:
+    - Why isn't the tag from max(updated_at) alone enough for a list?
+    - In which order should this filter and a compression filter run?
+  mistakes:
+    - Expecting less load on the database.
+    - Applying it to file downloads.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc/filters.html#filters-shallow-etag
+  tags: [etag, filter, caching, performance]
+
+- id: rest-instance-and-trace
+  level: advanced
+  type: output
+  question: One problem is made by hand, two come from Spring. Which of them have the field instance? What does this print with Spring Framework 7.1?
+  code: |
+    import java.net.URI;
+    import java.util.UUID;
+    import org.springframework.http.*;
+    import org.springframework.web.bind.annotation.*;
+    import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
+
+    public class Trace {
+        static class OutOfStock extends RuntimeException {
+            final String item; final int left;
+            OutOfStock(String item, int left) { this.item = item; this.left = left; }
+        }
+
+        @RestController
+        static class Orders {
+            @PostMapping("/orders") String order() { throw new OutOfStock("pen", 2); }
+            @GetMapping("/orders/{id}") String get(@PathVariable int id) { return "order " + id; }
+        }
+
+        @RestControllerAdvice
+        static class Problems extends ResponseEntityExceptionHandler {
+            @ExceptionHandler
+            ProblemDetail stock(OutOfStock e) {
+                ProblemDetail p = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, "Only " + e.left + " left.");
+                p.setType(URI.create("https://api.example.com/problems/out-of-stock"));
+                p.setTitle("Out of stock");
+                p.setInstance(URI.create("urn:uuid:" + new UUID(0, 7)));
+                p.setProperty("item", e.item);
+                p.setProperty("left", e.left);
+                return p;
+            }
+        }
+
+        public static void main(String[] args) throws Exception {
+            Web web = Web.start(Orders.class, Problems.class);
+            for (String line : new String[] {"POST /orders", "GET /orders/x", "DELETE /orders/1"}) {
+                System.out.println(web.show(line).getContentAsString().contains("\"instance\""));
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Only the problem made by hand has an instance. Up to version 7.0, Spring filled it with the path of the request, since 7.1 it does not. The fields item and left stand on the top level. In the other two, there is no type either, since about:blank is the default and is left out.
+  answer: |
+    ```text
+    409 application/problem+json {"detail":"Only 2 left.","instance":"urn:uuid:00000000-0000-0000-0000-000000000007","status":409,"title":"Out of stock","type":"https://api.example.com/problems/out-of-stock","item":"pen","left":2}
+    true
+    400 application/problem+json {"detail":"Failed to convert 'id' with value: 'x'","status":400,"title":"Bad Request"}
+    false
+    405 application/problem+json {"detail":"Method 'DELETE' is not supported.","status":405,"title":"Method Not Allowed"}
+    false
+    ```
+
+    `instance` should identify **this one occurrence**. The path of the request doesn't do that: a thousand failures of `/orders/7` would all have the same one. So Spring stopped setting it in version 7.1. If a client or a test of yours reads the path from there, an upgrade breaks it.
+
+    What should be in it? Something that the support can search for. A URN is allowed, as nobody has to be able to open it:
+
+    ```java
+    @ControllerAdvice
+    class ProblemInstance implements ErrorResponse.Interceptor, WebMvcConfigurer {
+        @Override
+        public void handleError(ProblemDetail detail, @Nullable ErrorResponse response) {
+            detail.setInstance(URI.create("urn:uuid:" + UUID.randomUUID()));
+            log.warn("{} {}", detail.getInstance(), detail.getDetail());
+        }
+
+        @Override
+        public void addErrorResponseInterceptors(List<ErrorResponse.Interceptor> interceptors) { interceptors.add(this); }
+    }
+    ```
+
+    Such an interceptor sees each problem document that's returned, no matter from where. With tracing, the trace id is even better than a random number, as it leads directly to all log lines of the request.
+
+    More details from the output:
+
+    - `setProperty` writes on the **top level** and not into an object `properties`.
+    - The second one says *Failed to convert 'id' with value: 'x'*. The value of the client is repeated there. In JSON, that's harmless. Whoever puts the text into an HTML page must escape it.
+    - Order of the fields: don't rely on it. JSON objects have none.
+
+    `title` and `detail` of Spring's own problems can be replaced, without code, in `messages.properties`. The key is `problemDetail.` followed by the full name of the exception class. So names of your internals don't get out, and translations are possible.
+  followUps:
+    - How would you put the trace id into every error?
+    - Why should a test not compare the complete error as text?
+  mistakes:
+    - Reading the path of the request from instance.
+    - Putting the stack trace into a property.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-ann-rest-exceptions.html#mvc-ann-rest-exceptions-render
+  tags: [problemdetail, rfc9457, spring-framework-7, tracing]
+
+- id: rest-report-in-ten-minutes
+  level: advanced
+  type: scenario
+  question: A report takes up to ten minutes. The proxy ends requests after 60 seconds, and users click again. Design the endpoints. Which status codes and headers do you need?
+  code: |
+    @PostMapping("/reports")
+    Report create(@RequestBody ReportRequest in) {
+        return service.build(in);        // up to 10 minutes
+    }
+  codeLang: java
+  short: >-
+    Accept the order quickly with 202 and a Location for a job resource. The client asks for the state of the job, with a pause given by Retry-After, and finds a link to the finished report. Store the job in the database before answering, let a worker build the report, and use an idempotency key against double clicks.
+  answer: |
+    ```http
+    POST /report-jobs          202 Accepted
+    Idempotency-Key: 5f2c…     Location: /report-jobs/17
+                               Retry-After: 5
+
+    GET /report-jobs/17        200 {"state":"RUNNING","percent":40}
+    GET /report-jobs/17        200 {"state":"DONE","report":"/reports/17"}
+    GET /reports/17            200, the report
+    DELETE /report-jobs/17     204, cancelled
+    ```
+
+    ```java
+    @PostMapping("/report-jobs")
+    ResponseEntity<Job> start(@RequestHeader("Idempotency-Key") String key, @Valid @RequestBody ReportRequest in) {
+        Job job = jobs.enqueue(key, in);
+        URI location = URI.create("/report-jobs/" + job.id());
+        return ResponseEntity.accepted().location(location).header("Retry-After", "5").body(job);
+    }
+    ```
+
+    `202` promises nothing: the work was accepted, but it can still fail. RFC 9110 suggests that the answer points to a place where the state can be seen. That's the job.
+
+    **A failed job** is `200` with `{"state":"FAILED","problem":{…}}`. The question *how is job 17?* was answered successfully. A 500 there would say that the state can't be read.
+
+    Behind it:
+
+    1. `enqueue` writes a row and returns. The row must be **committed** before the client gets its answer. Otherwise, the first question for the state is a 404.
+    2. A worker takes the next row: `SELECT … FOR UPDATE SKIP LOCKED`. So several servers can work without taking the same job.
+    3. If the server dies, the row stays on `RUNNING`. A time stamp that the worker renews shows that nobody works on it any more. Then another one takes over.
+
+    `@Async` alone isn't enough: the work exists only in memory, and a restart loses it.
+
+    Instead of asking again and again:
+
+    | Way | Fits |
+    |---|---|
+    | polling | everything, simple |
+    | server-sent events | a page that's open and shows progress |
+    | webhook | another server. Signed, and repeated on failure |
+    | e-mail with a link | a person who has long gone on |
+
+    The report itself is best put into an object store, and `/reports/17` redirects to a link that's valid for a few minutes. And delete old ones.
+
+    Don't forget the boring question: *why* does it take ten minutes? With an index, it's sometimes ten seconds.
+  followUps:
+    - Who may see job 17?
+    - When would a longer timeout in the proxy be the better answer?
+  mistakes:
+    - Answering 200 although nothing is finished.
+    - Starting the work in a thread and keeping its state in a map.
+  docs: https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.3
+  tags: [async, "202", polling, jobs, api-design]
+
+- id: rest-best-path-wins
+  level: advanced
+  type: output
+  question: Four patterns match overlapping addresses. A second controller has two methods with the same pattern, but different names for the variable. What does this print?
+  code: |
+    import org.springframework.web.bind.annotation.*;
+
+    public class Paths {
+        @RestController
+        static class Books {
+            @GetMapping("/books/{id}") String one(@PathVariable String id) { return "one " + id; }
+            @GetMapping("/books/new") String fresh() { return "new"; }
+            @GetMapping("/books/{id}/{part}") String part(@PathVariable String id, @PathVariable String part) { return "part " + part; }
+            @GetMapping("/books/{*rest}") String rest(@PathVariable String rest) { return "rest " + rest; }
+        }
+
+        @RestController
+        static class Twice {
+            @GetMapping("/a/{x}") String x(@PathVariable String x) { return x; }
+            @GetMapping("/a/{y}") String y(@PathVariable String y) { return y; }
+        }
+
+        public static void main(String[] args) throws Exception {
+            Web web = Web.start(Books.class);
+            for (String path : new String[] {"new", "7", "java", "7/cover", "7/cover/big", "New", "7/"}) {
+                web.show("GET /books/" + path);
+            }
+            web.show("GET /books");
+            try {
+                Web.start(Twice.class).show("GET /a/1");
+            } catch (Exception e) {
+                System.out.println(e.getCause().getMessage().split(":")[0]);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The fixed text wins over a variable, and a variable over the pattern that takes the rest. Paths are case-sensitive, so New is an id. A slash at the end is an address of its own and goes to the rest pattern, as does /books itself. The two equal patterns start without an error and fail only with the first request.
+  answer: |
+    ```text
+    200 text/plain new
+    200 text/plain one 7
+    200 text/plain one java
+    200 text/plain part cover
+    200 text/plain rest /7/cover/big
+    200 text/plain one New
+    200 text/plain rest /7/
+    200 text/plain rest
+    Ambiguous handler methods mapped for '/a/1'
+    ```
+
+    The most specific pattern wins, no matter in which order the methods stand:
+
+    1. fixed text: `/books/new`
+    2. one variable: `/books/{id}`
+    3. the rest of the path: `/books/{*rest}`, always last
+
+    - **`New`** isn't `new`. Paths are case-sensitive.
+    - **`7/`** isn't `7`. Up to Spring 5, a slash at the end was ignored. In version 6 that was switched off, and version 7 has removed the setting. Here, the rest pattern catches it. Without that one, it's a 404. If old links have the slash, `UrlHandlerFilter` can redirect them.
+    - **`{*rest}`** contains the slash at the beginning: `/7/cover/big`. It also matches `/books` with an empty rest.
+
+    **The two equal ones:** `/a/{x}` and `/a/{y}` match exactly the same addresses. The start doesn't complain, since the patterns are different as texts. The first request gets an `IllegalStateException`, so a 500. Had both the same name for the variable, the application wouldn't even start: *Ambiguous mapping*.
+
+    A regular expression doesn't help in the comparison. `/books/{id:[0-9]+}` and `/books/{id}` count as equally specific. For `/books/7`, both match, and this is ambiguous as well. So give **both** patterns an expression that excludes the other one, or better, choose different paths.
+
+    What follows for the design: `/books/new` next to `/books/{id}` works. But what if a book has the id `new`? With numbers as ids, that can't happen. With names chosen by users, it can. For user names, the reserved words must be blocked: `admin`, `settings`, `login`.
+
+    `GET /actuator/mappings` shows all mappings of a running Spring Boot application, if you open that endpoint.
+  followUps:
+    - What does /files/{*path} have to do with a security hole?
+    - How are produces and params used in the comparison?
+  mistakes:
+    - Relying on the order of the methods.
+    - Making two patterns different only by the names of their variables.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-requestmapping.html#mvc-ann-requestmapping-pattern-comparison
+  tags: [mapping, pathpattern, ambiguity, trailing-slash]

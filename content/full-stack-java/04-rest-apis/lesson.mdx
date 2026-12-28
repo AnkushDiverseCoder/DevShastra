@@ -1,0 +1,260 @@
+## TL;DR
+
+- The **path** names a thing, the **method** says what to do with it, the **status** says how it went.
+- `GET` only reads. `PUT` and `DELETE` may be repeated. `POST` and `PATCH` may not, unless you make it safe.
+- `DispatcherServlet` finds the method, reads the arguments, calls it, and writes the result as JSON.
+- Take records in and give records out. Never the entity.
+- `@Valid` starts the validation. For inner objects, it's needed again.
+- One `@RestControllerAdvice` turns exceptions into `ProblemDetail`, the standard format for errors.
+- Page long lists by the **last key seen**, not by an offset.
+- Every call to another service needs a **timeout**.
+
+## The idea
+
+```mermaid
+flowchart LR
+  C["Client<br/>HTTP + JSON"] --> F["Filters"]
+  F --> D["DispatcherServlet"]
+  D --> K["Your controller"]
+```
+
+| Request | Meaning | Usual answer |
+|---|---|---|
+| `GET /books?author=3` | find | 200 with a list, also an empty one |
+| `GET /books/7` | read one | 200, or 404 |
+| `POST /books` | create | 201 and `Location: /books/7` |
+| `PUT /books/7` | replace | 200 or 204 |
+| `PATCH /books/7` | change a part | 200 |
+| `DELETE /books/7` | remove | 204 |
+
+**Safe** means that the client asks for no change: `GET`, `HEAD`, `OPTIONS`. **Idempotent** means that sending it twice has the same intended effect as once: the safe ones plus `PUT` and `DELETE`. That decides whether a client may simply try again.
+
+## Under the hood
+
+### 1. The way of a request
+
+1. **Filters** of the servlet container, for example security.
+2. A **`HandlerMapping`** compares path, method, types and version. This is where 404, 405, 406 and 415 come from.
+3. **`preHandle`** of the interceptors.
+4. An **argument resolver** for each parameter. For `@RequestBody`, a **message converter** reads the JSON. Then comes the validation. Errors here are a 400.
+5. **Your method.**
+6. A message converter writes the result.
+7. If something throws, the **exception resolvers** look for an `@ExceptionHandler`.
+
+### 2. Parameters
+
+```java
+@RestController
+@RequestMapping("/books")
+class BookController {
+    @GetMapping("/{id}")
+    Book one(@PathVariable int id) { return service.one(id); }
+
+    @GetMapping
+    List<Book> find(@RequestParam(defaultValue = "") String q,
+                    @RequestParam(defaultValue = "20") @Max(100) int size,
+                    @RequestHeader(value = "X-Tenant", required = false) @Nullable String tenant) {
+        return service.find(q, size, tenant);
+    }
+
+    @PostMapping
+    ResponseEntity<Book> add(@Valid @RequestBody NewBook in) {
+        Book book = service.add(in);
+        return ResponseEntity.created(URI.create("/books/" + book.id())).body(book);
+    }
+}
+```
+
+- Missing but required, or not convertible: 400, and the method doesn't run.
+- An optional `int` without a default is a bug. Take a default or `Integer`.
+- `ResponseEntity` sets status and headers. A plain object means 200, and so does `null`.
+
+### 3. JSON
+
+Spring Boot 4 uses **Jackson 3**. Its packages are `tools.jackson`, only the annotations stayed in `com.fasterxml.jackson.annotation`.
+
+| JSON | Result |
+|---|---|
+| unknown field | ignored |
+| missing `Integer` | `null` |
+| missing `int` | 400 (Jackson 2 took 0) |
+| `Instant`, `LocalDate` | ISO text |
+| `isLong()` in a record | becomes a field `long` |
+
+`Content-Type` says what is sent. If nobody can read it, 415. `Accept` says what is wanted. If nobody can write it, 406.
+
+### 4. Validation
+
+```java
+record NewOrder(@NotNull @Valid Customer customer, @NotEmpty List<@Valid Line> lines) { }
+record Customer(@NotBlank String name, @Email String email) { }
+record Line(@NotBlank String item, @Positive int count) { }
+```
+
+Two exceptions, both with status 400:
+
+- `MethodArgumentNotValidException`: only a body with `@Valid`.
+- `HandlerMethodValidationException`: as soon as a parameter has a constraint of its own, such as `@Max(100) int size`.
+
+Almost all constraints accept `null`. Add `@NotNull` if the value must be there.
+
+### 5. Errors
+
+```java
+@RestControllerAdvice
+class ApiErrors extends ResponseEntityExceptionHandler {
+    @ExceptionHandler
+    ProblemDetail notFound(BookNotFound e) {
+        ProblemDetail p = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, e.getMessage());
+        p.setType(URI.create("https://api.example.com/problems/book-not-found"));
+        p.setTitle("Book not found");
+        return p;
+    }
+}
+```
+
+`ProblemDetail` is the format of RFC 9457, `application/problem+json`. Clients decide by `type`, people read `title` and `detail`. The base class does the same for Spring's own exceptions.
+
+- A handler in the controller comes first, then the advice classes by `@Order`.
+- A handler that returns a plain object answers with **200**.
+- Exceptions in a filter don't get here.
+
+### 6. Many entries
+
+| | Offset | Keyset |
+|---|---|---|
+| Query | `OFFSET 5000 LIMIT 50` | `WHERE id < :last ORDER BY id DESC LIMIT 51` |
+| Late pages | slow | as fast as the first |
+| New rows meanwhile | entries twice | no effect |
+| Jump to page 37 | yes | no |
+
+Limit the size on the server. Allow sorting only by names from a fixed list, never by pasted text.
+
+### 7. Not twice, not over each other
+
+- **`Idempotency-Key`:** the client sends the same key with each try of a `POST`. The server stores it with a unique index and returns the first answer again.
+- **`ETag` and `If-None-Match`:** if nothing has changed, 304 without a body.
+- **`ETag` and `If-Match`:** if somebody else has changed it, 412, and nothing is overwritten.
+
+### 8. Versions
+
+Built in since Spring Framework 7:
+
+```java
+@Configuration
+class ApiConfig implements WebMvcConfigurer {
+    @Override
+    public void configureApiVersioning(ApiVersionConfigurer versions) {
+        versions.useRequestHeader("API-Version").setDefaultVersion("1");
+    }
+}
+```
+
+```java
+@GetMapping(path = "/users/{id}", version = "1")    UserV1 old(@PathVariable int id) { return service.v1(id); }
+@GetMapping(path = "/users/{id}", version = "2+")   UserV2 now(@PathVariable int id) { return service.v2(id); }
+```
+
+The version can also be in the path, a parameter or the media type. Without a default, a missing version is a 400. New optional fields don't need a new version.
+
+### 9. Filter, interceptor, advice
+
+| | Sees | Good for |
+|---|---|---|
+| Filter | every request, before Spring MVC | security, request id |
+| Interceptor | also the chosen method | checks by annotation |
+| `ResponseBodyAdvice` | the object before writing | an extra header |
+
+In `postHandle`, the JSON is already written. A header set there can get lost.
+
+### 10. Calling others
+
+```java
+static RestClient client(String baseUrl) {
+    var http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).build();
+    var requests = new JdkClientHttpRequestFactory(http);
+    requests.setReadTimeout(Duration.ofSeconds(2));
+    return RestClient.builder().baseUrl(baseUrl).requestFactory(requests).build();
+}
+
+static Book load(RestClient client, int id) {
+    return client.get().uri("/books/{id}", id).retrieve().body(Book.class);
+}
+```
+
+- 4xx and 5xx become exceptions.
+- `retrieve()` alone sends nothing. End with `body(…)` or `toBodilessEntity()`.
+- An interface with `@GetExchange` methods saves writing the calls. `@ImportHttpServices` makes it a bean.
+
+**CORS** is a rule of the browser: a page from another origin may read an answer only if the server allows it. Name the origins in `addCorsMappings`. It's no protection for the API.
+
+**Virtual threads** (`spring.threads.virtual.enabled=true`) let thousands of requests wait at the same time. They don't make one faster, and the database pool stays as small as before.
+
+**OpenAPI** describes the API for other programs. The library springdoc-openapi generates it from the controllers. This was taken from its documentation and not run here.
+
+## Code
+
+The programs in the questions use this helper. It starts Spring MVC without a server. It needs `spring-webmvc`, `spring-test`, Jackson 3 and a validator.
+
+```java
+final class Web {
+    @EnableWebMvc static class Config { }
+    private final MockMvc mvc;
+    private Web(MockMvc mvc) { this.mvc = mvc; }
+
+    static Web start(Class<?>... beans) {
+        var context = new AnnotationConfigWebApplicationContext();
+        context.setServletContext(new MockServletContext());
+        context.register(Config.class);
+        context.register(beans);
+        context.refresh();
+        DefaultMockMvcBuilder builder = MockMvcBuilders.webAppContextSetup(context);
+        context.getBeanProvider(Filter.class).orderedStream().forEach(f -> builder.addFilters(f));
+        return new Web(builder.build());
+    }
+
+    MockHttpServletResponse send(String line, String... headersAndBody) throws Exception {
+        String[] parts = line.split(" ", 2);
+        var request = MockMvcRequestBuilders.request(HttpMethod.valueOf(parts[0]), URI.create(parts[1]));
+        String type = "application/json";
+        for (String s : headersAndBody) {
+            String[] header = s.split(": ", 2);
+            if (!s.matches("(?s)[A-Za-z-]+: .*")) request.content(s.getBytes(StandardCharsets.UTF_8));
+            else if (header[0].equals("Content-Type")) type = header[1];
+            else request.header(header[0], header[1]);
+        }
+        if (headersAndBody.length > 0) request.contentType(type);
+        return mvc.perform(request).andReturn().getResponse();
+    }
+
+    MockHttpServletResponse show(String line, String... headersAndBody) throws Exception {
+        MockHttpServletResponse r = send(line, headersAndBody);
+        String type = Objects.toString(r.getContentType(), "").replaceAll(";.*|application/json", "");
+        String body = r.getContentAsString(StandardCharsets.UTF_8);
+        System.out.println((r.getStatus() + " " + type + " " + body).strip().replaceAll("  +", " "));
+        return r;
+    }
+}
+```
+
+## Gotchas
+
+- **`return null`** is a 200 with an empty body, not a 404.
+- **The entity as a body** shows the hash of the password, and lets callers set `admin`.
+- **`@Valid` forgotten**, at the parameter or inside the list: nothing is checked, and nothing warns you.
+- **`@Validated(Create.class)`** skips all constraints without a group.
+- **`@Validated` on a controller class** turns a 400 into a 500.
+- **`ORDER BY " + sort`** is SQL injection.
+- **A `String` as a result** isn't JSON, even if the header says so.
+- **`GET /books/`** isn't `GET /books`. Since version 7, there's no switch for it.
+- **Large ids as numbers** are rounded by JavaScript above 2⁵³.
+- **`RestClient` without a timeout:** one slow partner stops your whole service.
+
+## What changed
+
+- **Spring Framework 6.0:** `ProblemDetail`, HTTP interfaces, no more matching of a slash at the end by default.
+- **6.1:** `RestClient`, and built-in validation of single parameters.
+- **7.0:** API versions, Jackson 3, groups of HTTP interfaces.
+- **7.1:** `instance` of a problem is no longer filled with the path, and `RestTemplate` is marked as deprecated.
+- **Spring Boot 3.2:** `spring.threads.virtual.enabled`.
+- **Spring Boot 4.0:** Jackson 3 by default, and versions through `spring.mvc.apiversion.*`.
