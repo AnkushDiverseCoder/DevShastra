@@ -1,0 +1,3595 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Every output and message below was run on JDK 21 with Spring Framework 7.1.0,
+# compiled with -parameters and with logging turned off.
+# Some long messages are shortened with … and package names are left out.
+
+- id: sc-who-creates-the-objects
+  level: medium
+  type: concept
+  question: What do inversion of control, dependency injection, container and bean mean? Which of the two versions uses them, and what do you gain?
+  code: |
+    class ReportA {
+        private final Store store = new PostgresStore("jdbc:postgresql://db/shop");
+    }
+
+    @Component
+    class ReportB {
+        private final Store store;
+        ReportB(Store store) { this.store = store; }
+    }
+  codeLang: java
+  short: >-
+    In ReportB, somebody else creates the Store and hands it in. That is dependency injection, one form of inversion of control. The container is the program that does it, and a bean is an object that it creates and manages. The gain is that the class can be tested with another Store and doesn't know how one is built.
+  answer: |
+    | Word | Meaning |
+    |---|---|
+    | **Inversion of control** | the class no longer decides which objects it gets |
+    | **Dependency injection** | they're handed in, mostly through the constructor |
+    | **Container** | creates and connects the objects, in Spring the `ApplicationContext` |
+    | **Bean** | an object that the container manages |
+
+    `ReportA` has three decisions built in: the class, the address, and that nobody else shares this store.
+
+    `ReportB` knows only the interface. So you can use it in three ways without changing a line:
+
+    ```java
+    static void examples() {
+        ReportB inTest = new ReportB(new InMemoryStore());
+        ReportB byHand = new ReportB(new PostgresStore("jdbc:postgresql://localhost/shop"));
+        // in the application, Spring calls the same constructor
+    }
+    ```
+
+    Dependency injection doesn't need Spring. The second line does it by hand. The container is worth it when there are a hundred classes: it finds the right order, creates each object once, and closes them at the end.
+
+    Not everything has to be a bean. An `Order`, a `Money` or a DTO is **data**. You create those with `new` as always. Beans are the parts that do the work: services, repositories, clients.
+  followUps:
+    - Is a class with a static factory method an example of inversion of control?
+    - Why isn't an entity a bean?
+  mistakes:
+    - Saying that dependency injection is a feature of Spring only.
+    - Turning data objects into beans.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/introduction.html
+  tags: [ioc, dependency-injection, basics]
+
+- id: sc-first-container
+  level: medium
+  type: output
+  question: The configuration has three methods, and two of them return the same type. When are they called, and how often? What does this print?
+  code: |
+    import org.springframework.context.annotation.*;
+
+    public class FirstBeans {
+        static class Clock { String now() { return "09:30"; } }
+
+        static class Greeter {
+            private final Clock clock;
+            Greeter(Clock clock) { this.clock = clock; }
+            String greet(String name) { return "Hello " + name + ", it is " + clock.now(); }
+        }
+
+        @Configuration
+        static class Config {
+            @Bean Clock clock() { System.out.println("clock()"); return new Clock(); }
+            @Bean Greeter morning(Clock clock) { System.out.println("morning()"); return new Greeter(clock); }
+            @Bean Greeter evening(Clock clock) { System.out.println("evening()"); return new Greeter(clock); }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Config.class)) {
+                System.out.println("ready");
+                Greeter a = ctx.getBean("morning", Greeter.class);
+                System.out.println(a.greet("Asha"));
+                System.out.println(a == ctx.getBean("morning"));
+                System.out.println(a == ctx.getBean("evening"));
+                System.out.println(a.clock == ctx.getBean("evening", Greeter.class).clock);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    First the three methods, then ready, because singletons are created at the start. Then the greeting, true, false, true. Each method gives one bean, which is always the same. Two methods with the same return type give two beans, and both share the one clock.
+  answer: |
+    ```text
+    clock()
+    morning()
+    evening()
+    ready
+    Hello Asha, it is 09:30
+    true
+    false
+    true
+    ```
+
+    - All singletons are created **while the container starts**. After that, `getBean` only looks into a map. So an error in the configuration shows up at once and not hours later.
+    - "Singleton" in Spring means one object **per bean**, not per class. `morning` and `evening` are two beans of the class `Greeter`, so there are two objects.
+    - The parameter `Clock clock` is injected. Both get the same clock.
+
+    That's the difference to the pattern from the book, where a class makes sure that it exists only once in the whole program. A Spring singleton is one per container and name.
+
+    `getBean(Greeter.class)` without a name would fail here, as there are two.
+
+    In a real application, you almost never call `getBean`. The container is asked once, at the very top, and everything below gets its parts through constructors. Here it's only used to look inside.
+
+    `try (…)` closes the container at the end. In Spring Boot, `SpringApplication.run` takes care of that.
+  followUps:
+    - What happens if you swap the order of the three methods?
+    - How do you get both greeters into one class?
+  mistakes:
+    - Thinking that the methods run at the first getBean.
+    - Expecting only one Greeter because the scope is singleton.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/factory-scopes.html#beans-factory-scopes-singleton
+  tags: [applicationcontext, singleton, bean-method]
+
+- id: sc-three-ways-to-inject
+  level: medium
+  type: concept
+  question: Compare the three ways to inject something. Which one do you take for a repository, and which one for a tracer that may be missing?
+  code: |
+    @Component class A {
+        @Autowired private Repo repo;
+    }
+    @Component class B {
+        private Repo repo;
+        @Autowired void setRepo(Repo repo) { this.repo = repo; }
+    }
+    @Component class C {
+        private final Repo repo;
+        C(Repo repo) { this.repo = repo; }
+    }
+  codeLang: java
+  short: >-
+    A repository is necessary, so the constructor. The field can be final, the object is never half ready, and new works in a test. For something optional with a default, a setter is fine. Field injection is short but hides the dependencies, and only a container or reflection can set the field.
+  answer: |
+    | | Field | Setter | Constructor |
+    |---|---|---|---|
+    | `final` possible | no | no | **yes** |
+    | Works with `new` | no | only if you remember the setter | **yes** |
+    | Missing bean is noticed | at the start | at the start | at the start |
+    | Too many dependencies stand out | no | hardly | **yes** |
+    | Circle of two beans | hidden | hidden | **error** |
+
+    The Spring documentation recommends constructors for everything mandatory, and setters mainly for optional things with a sensible default.
+
+    For the tracer:
+
+    ```java
+    @Component
+    class Importer {
+        private Tracer tracer = text -> { };              // does nothing
+
+        @Autowired(required = false)
+        void setTracer(Tracer tracer) { this.tracer = tracer; }
+    }
+    ```
+
+    If there's no `Tracer`, the method isn't called at all, and the default stays.
+
+    Two details:
+
+    - With **one** constructor, `@Autowired` isn't necessary. With several, mark the one that Spring should use.
+    - A constructor with nine parameters looks bad. That's a good sign: the class does too much. With fields, nobody would notice.
+
+    Lombok's `@RequiredArgsConstructor` writes the constructor for you and is constructor injection as well.
+  followUps:
+    - What happens with two constructors and no annotation?
+    - Why is field injection still common in test classes?
+  mistakes:
+    - Choosing field injection because it is shorter.
+    - Thinking that private fields are injected through a setter.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/dependencies/factory-collaborators.html#beans-constructor-injection
+  tags: [constructor-injection, field-injection, autowired]
+
+- id: sc-null-in-the-unit-test
+  level: medium
+  type: debug
+  question: The class works in the application, but this test fails with a NullPointerException. Why, and what do you change?
+  code: |
+    @Service
+    class PriceService {
+        @Autowired private TaxRates rates;
+
+        int gross(int net) { return net + net * rates.percent() / 100; }
+    }
+
+    class PriceServiceTest {
+        @Test void addsTax() {
+            PriceService service = new PriceService();
+            assertEquals(119, service.gross(100));
+        }
+    }
+  codeLang: java
+  short: >-
+    With new, Spring isn't involved, so nobody fills the field, and rates is null. Use constructor injection. Then the compiler asks for the TaxRates, and the test passes a simple one. Starting a whole Spring context for this test would work too, but it is slow and unnecessary.
+  answer: |
+    ```java
+    @Service
+    class PriceService {
+        private final TaxRates rates;
+        PriceService(TaxRates rates) { this.rates = rates; }
+
+        int gross(int net) { return net + net * rates.percent() / 100; }
+    }
+    ```
+
+    ```java
+    class PriceServiceTest {
+        @Test void addsTax() {
+            assertEquals(119, new PriceService(() -> 19).gross(100));
+        }
+    }
+    ```
+
+    `TaxRates` has one method, so a lambda is enough. No Spring and no mock library.
+
+    `@Autowired` is only a mark. It's read by a `BeanPostProcessor` in the container. Without a container, it does nothing, like a comment.
+
+    The same mistake exists in the application itself:
+
+    ```java
+    class Broken {
+        int total() { return new PriceService2().gross(100); }   // an object that Spring doesn't know
+    }
+    ```
+
+    Such an object has no injected fields, no `@Transactional` and no `@PostConstruct`. If you see a `NullPointerException` at an `@Autowired` field, look for the `new`.
+
+    If the class must stay as it is, Mockito can set the field with `@InjectMocks`. That works by reflection. It hides the problem and doesn't solve it.
+  followUps:
+    - When do you want a test with a real context?
+    - Can Spring inject into an object that it didn't create?
+  mistakes:
+    - Adding a null check to the service.
+    - Loading the full application for a test of one formula.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/dependencies/factory-collaborators.html#beans-constructor-injection
+  tags: [testing, field-injection, nullpointerexception, debugging]
+
+- id: sc-component-or-bean
+  level: medium
+  type: concept
+  question: Which of these would you mark with @Component, and for which do you write a @Bean method? What are @Service and @Repository for?
+  code: |
+    1. your own class InvoiceService
+    2. java.net.http.HttpClient with a timeout of 3 seconds
+    3. your own class S3Storage or DiskStorage, depending on a setting
+    4. your own class that reads the invoices from the database
+  codeLang: text
+  short: >-
+    1 and 4 get an annotation at the class, @Service and @Repository. 2 needs a @Bean method, since you can't write an annotation into a class of the JDK. For 3, a @Bean method can decide with an if. @Service and @Repository are special forms of @Component, and @Repository also translates exceptions of the database.
+  answer: |
+    | | `@Component` | `@Bean` |
+    |---|---|---|
+    | Stands at | the class | a method in a `@Configuration` class |
+    | Found by | scanning the packages | reading the configuration class |
+    | Who calls the constructor | Spring | your code |
+    | Name of the bean | `invoiceService` | name of the method |
+    | Several of one class | no | one method each |
+
+    ```java
+    @Configuration
+    class ClientConfig {
+        @Bean
+        HttpClient httpClient() {
+            return HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
+        }
+
+        @Bean
+        Storage storage(@Value("${storage.dir:}") String dir) {
+            return dir.isEmpty() ? new S3Storage() : new DiskStorage(dir);
+        }
+    }
+    ```
+
+    The special forms:
+
+    - `@Service`: no extra effect. It says that here is the business logic.
+    - `@Repository`: with a matching post-processor, exceptions of the persistence layer become Spring's `DataAccessException`.
+    - `@Controller`: found by Spring MVC as a place for request methods.
+    - `@Configuration`: is a component too, so it's found by scanning.
+
+    Don't do both for one class. `@Component` at the class **and** a `@Bean` method for it give two beans, or one replaces the other if the names are the same.
+  followUps:
+    - From which package does Spring Boot start to scan?
+    - What does @Component do on an interface?
+  mistakes:
+    - Thinking that @Service makes methods transactional.
+    - Writing a @Bean method for each own class.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/classpath-scanning.html#beans-stereotype-annotations
+  tags: [component-scan, bean-method, stereotypes]
+
+- id: sc-names-of-beans
+  level: medium
+  type: output
+  question: Every bean has a name, even if you don't give it one. Which names do these beans have? What does this print?
+  code: |
+    import org.springframework.context.annotation.*;
+    import org.springframework.stereotype.*;
+
+    @Component class PriceList { }
+    @Component class CSVReader { }
+    @Service("mailer") class SmtpMailSender { }
+
+    public class Names {
+        @Configuration
+        static class Config {
+            @Bean StringBuilder buffer() { return new StringBuilder("x"); }
+            @Bean({"stopWatch", "timer"}) Object watch() { return new Object(); }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(
+                    PriceList.class, CSVReader.class, SmtpMailSender.class, Config.class)) {
+                System.out.println(ctx.containsBean("priceList") + " " + ctx.containsBean("PriceList"));
+                System.out.println(ctx.containsBean("csvReader") + " " + ctx.containsBean("CSVReader"));
+                System.out.println(ctx.containsBean("smtpMailSender") + " " + ctx.containsBean("mailer"));
+                System.out.println(ctx.containsBean("buffer") + " " + ctx.containsBean("stringBuilder"));
+                System.out.println(ctx.containsBean("watch") + " " + (ctx.getBean("timer") == ctx.getBean("stopWatch")));
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    true false, false true, false true, true false, false true. A component is called like its class with a small first letter. If the first two letters are capitals, the name stays as it is. A name in the annotation replaces the default. A @Bean method gives its own name, and with several names, the others are aliases.
+  answer: |
+    ```text
+    true false
+    false true
+    false true
+    true false
+    false true
+    ```
+
+    | Definition | Name |
+    |---|---|
+    | `@Component class PriceList` | `priceList` |
+    | `@Component class CSVReader` | `CSVReader`, unchanged |
+    | `@Service("mailer") class …` | `mailer` |
+    | `@Bean StringBuilder buffer()` | `buffer`, not `stringBuilder` |
+    | `@Bean({"stopWatch", "timer"}) … watch()` | `stopWatch`, alias `timer`. `watch` isn't a name |
+
+    The rule for `CSVReader` comes from the JavaBeans standard: with two capitals at the beginning, nothing is changed.
+
+    When does the name matter?
+
+    - for `@Qualifier("mailer")`, `@DependsOn("…")` and the keys of an injected `Map`
+    - when there are two candidates and the name of the parameter decides
+    - when two beans get the **same** name. Then one replaces the other, or the start fails
+
+    Two classes `UserService` in different packages collide for this reason. With scanning, you get a `ConflictingBeanDefinitionException`. Give one of them a name, or use fully qualified names for all.
+
+    Don't build your program on names, though. A renamed class changes the name without any error of the compiler. The type is the better key.
+  followUps:
+    - What name does a nested static class get?
+    - How do you find out all names in a running application?
+  mistakes:
+    - Expecting cSVReader.
+    - Thinking that a @Bean is named after its return type.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/classpath-scanning.html#beans-scanning-name-generator
+  tags: [bean-names, component-scan, alias]
+
+- id: sc-one-or-many
+  level: medium
+  type: output
+  question: One class is a singleton, the other one a prototype. Which objects exist after the start, and what does the second container do? What does this print?
+  code: |
+    import java.util.concurrent.atomic.AtomicInteger;
+    import org.springframework.context.annotation.*;
+    import org.springframework.stereotype.Component;
+
+    public class OneOrMany {
+        static final AtomicInteger made = new AtomicInteger();
+
+        @Component
+        static class Shared { final int no = made.incrementAndGet(); }
+
+        @Component @Scope("prototype")
+        static class Fresh { final int no = made.incrementAndGet(); }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Shared.class, Fresh.class)) {
+                System.out.println("after start: " + made);
+                System.out.println(ctx.getBean(Shared.class).no + " " + ctx.getBean(Shared.class).no);
+                System.out.println(ctx.getBean(Fresh.class).no + " " + ctx.getBean(Fresh.class).no);
+            }
+            try (var second = new AnnotationConfigApplicationContext(Shared.class)) {
+                System.out.println("second container: " + second.getBean(Shared.class).no);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    after start 1, then 1 1, then 2 3, and in the second container 4. The singleton is created at the start and is always the same. The prototype is created only when somebody asks, and anew each time. A second container has its own singleton.
+  answer: |
+    ```text
+    after start: 1
+    1 1
+    2 3
+    second container: 4
+    ```
+
+    | | `singleton` | `prototype` |
+    |---|---|---|
+    | Created | at the start | when asked for |
+    | How many | one per container | one for each request |
+    | `@PostConstruct` | yes | yes |
+    | `@PreDestroy` | yes | **no** |
+    | For | services without state | objects with their own state |
+
+    "Asked for" means `getBean` as well as an injection. Three classes that each have a prototype in the constructor get three objects.
+
+    The last line shows that a singleton is one **per container**. That matters in tests. Spring keeps a context for several test classes, but with a different configuration, it builds a second one. Then there are two of everything, including two connection pools.
+
+    You need prototypes rarely. If an object has state, you often create it with `new`, and it isn't a bean at all. A prototype makes sense if it has its own state **and** needs other beans.
+  followUps:
+    - What happens to a prototype that is injected into a singleton?
+    - Is a singleton safe with several threads?
+  mistakes:
+    - Thinking that Fresh is created at the start too.
+    - Expecting one singleton for the whole JVM.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/factory-scopes.html#beans-factory-scopes-prototype
+  tags: [scopes, singleton, prototype]
+
+- id: sc-who-closes-the-door
+  level: medium
+  type: output
+  question: Four doors are beans. Nobody has written an annotation for closing. Which ones are closed at the end, and in which order? What does this print?
+  code: |
+    import org.springframework.context.annotation.*;
+
+    public class WhoIsClosed {
+        static class Door implements AutoCloseable {
+            private final String name;
+            Door(String name) { this.name = name; System.out.println("open " + name); }
+            public void close() { System.out.println("close " + name); }
+        }
+
+        @Configuration
+        static class Config {
+            @Bean Door front() { return new Door("front"); }
+            @Bean Door back() { return new Door("back"); }
+            @Bean(destroyMethod = "") Door foreign() { return new Door("foreign"); }
+            @Bean @Scope("prototype") Door visitor() { return new Door("visitor"); }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Config.class)) {
+                ctx.getBean("visitor");
+                System.out.println("work");
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Three doors open at the start, visitor only at getBean. At the end, back is closed and then front, so in the reverse order. Spring finds a public close or shutdown method of a @Bean by itself. With an empty destroyMethod it does not, and prototypes are never closed.
+  answer: |
+    ```text
+    open front
+    open back
+    open foreign
+    open visitor
+    work
+    close back
+    close front
+    ```
+
+    For a `@Bean` method, Spring looks for a public method `close()` or `shutdown()` without parameters and calls it when the container is closed. That's why a connection pool or an `ExecutorService` as a bean is cleaned up without any work.
+
+    | Door | Closed? | Why |
+    |---|---|---|
+    | `front`, `back` | yes, in reverse order | found automatically |
+    | `foreign` | no | `destroyMethod = ""` turns it off |
+    | `visitor` | no | Spring forgets a prototype after handing it out |
+
+    The reverse order is important: what was created later may need what was there before.
+
+    Turn it off if somebody else owns the object, for example a `DataSource` of the application server.
+
+    For a **prototype**, you have to close it yourself:
+
+    ```java
+    static void use(ObjectProvider<Door> doors) {
+        try (Door door = doors.getObject()) {
+            // work with it
+        }
+    }
+    ```
+
+    None of this happens if the program is killed with `kill -9`. With a normal end, someone must close the container: `try (…)`, `registerShutdownHook()`, or Spring Boot, which registers the hook for you.
+  followUps:
+    - What happens if close throws an exception?
+    - How does a @Component class react to its end?
+  mistakes:
+    - Relying on @PreDestroy in a prototype.
+    - Closing an injected bean yourself although others still use it.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/java/bean-annotation.html#beans-java-lifecycle-callbacks
+  tags: [destroy-method, prototype, resources, lifecycle]
+
+- id: sc-two-candidates
+  level: medium
+  type: debug
+  question: Since somebody added the class UpiGateway, the application doesn't start. What does the message say, and which three repairs are possible?
+  code: |
+    interface PaymentGateway { }
+    @Component class CardGateway implements PaymentGateway { }
+    @Component class UpiGateway implements PaymentGateway { }
+
+    @Component
+    class Checkout {
+        Checkout(PaymentGateway gateway) { }
+    }
+
+    // UnsatisfiedDependencyException: Error creating bean with name 'checkout':
+    //   Unsatisfied dependency expressed through constructor parameter 0:
+    //   No qualifying bean of type 'PaymentGateway' available:
+    //   expected single matching bean but found 2: cardGateway,upiGateway
+  codeLang: java
+  short: >-
+    Checkout wants one PaymentGateway, and there are two. Spring doesn't guess. Mark the usual one with @Primary, name the wanted one with @Qualifier at the parameter, or take all of them as a List or a Map and choose while running.
+  answer: |
+    Read the message from the end: *expected single matching bean but found 2*, followed by the names. Before that, it says **who** wanted it: `checkout`, constructor parameter 0. The cause is a `NoUniqueBeanDefinitionException`.
+
+    **1. There's a normal case:**
+
+    ```java
+    @Component @Primary
+    class CardGateway implements PaymentGateway { }
+    ```
+
+    **2. This class needs a certain one:**
+
+    ```java
+    @Component
+    class Refunds {
+        private final PaymentGateway gateway;
+        Refunds(@Qualifier("upiGateway") PaymentGateway gateway) { this.gateway = gateway; }
+    }
+    ```
+
+    **3. The customer chooses, so all are needed:**
+
+    ```java
+    @Component
+    class Payments {
+        private final Map<String, PaymentGateway> gateways;
+        Payments(Map<String, PaymentGateway> gateways) { this.gateways = gateways; }
+
+        PaymentGateway of(String method) {
+            PaymentGateway gateway = gateways.get(method + "Gateway");
+            if (gateway == null) throw new IllegalArgumentException("unknown method " + method);
+            return gateway;
+        }
+    }
+    ```
+
+    There's a fourth way: `Checkout(PaymentGateway cardGateway)`. If nothing else decides, the name of the parameter counts. It works, but then a renamed parameter changes the behaviour. That surprises the next person.
+
+    Which one is right depends on the question behind it: does this class want *the usual one*, *this one*, or *any of them*?
+  followUps:
+    - What if both classes have @Primary?
+    - How does the qualifier survive a renamed class?
+  mistakes:
+    - Injecting the concrete class CardGateway and losing the interface.
+    - Removing @Component from the new class, so that nobody can use it.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/annotation-config/autowired-primary.html
+  tags: [primary, qualifier, error-messages, debugging]
+
+- id: sc-birth-and-death
+  level: medium
+  type: output
+  question: A bean can be told in several ways that it is ready or that the end has come. In which order do they run, and when is the store there? What does this print?
+  code: |
+    import jakarta.annotation.*;
+    import org.springframework.beans.factory.*;
+    import org.springframework.beans.factory.annotation.Autowired;
+    import org.springframework.context.annotation.*;
+
+    public class BirthAndDeath {
+        static class Store { }
+
+        static class Cache implements InitializingBean, DisposableBean {
+            private Store store;
+            Cache() { System.out.println("constructor, store " + (store != null)); }
+            @Autowired void setStore(Store s) { store = s; System.out.println("setter"); }
+            @PostConstruct void fill() { System.out.println("@PostConstruct, store " + (store != null)); }
+            @Override public void afterPropertiesSet() { System.out.println("afterPropertiesSet"); }
+            void open() { System.out.println("initMethod"); }
+            @PreDestroy void flush() { System.out.println("@PreDestroy"); }
+            @Override public void destroy() { System.out.println("destroy"); }
+            void shut() { System.out.println("destroyMethod"); }
+        }
+
+        @Configuration
+        static class Config {
+            @Bean Store store() { return new Store(); }
+            @Bean(initMethod = "open", destroyMethod = "shut") Cache cache() { return new Cache(); }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Config.class)) {
+                System.out.println("--- in use");
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Constructor without a store, setter, @PostConstruct with the store, afterPropertiesSet, initMethod, then in use. At the end @PreDestroy, destroy, destroyMethod. In the constructor, setters and fields haven't been filled yet, so work that needs them belongs into @PostConstruct.
+  answer: |
+    ```text
+    constructor, store false
+    setter
+    @PostConstruct, store true
+    afterPropertiesSet
+    initMethod
+    --- in use
+    @PreDestroy
+    destroy
+    destroyMethod
+    ```
+
+    | Way | Start | End | Use it for |
+    |---|---|---|---|
+    | Annotation | `@PostConstruct` | `@PreDestroy` | your own classes |
+    | Interface | `InitializingBean` | `DisposableBean` | code of frameworks |
+    | Name | `initMethod` | `destroyMethod` | classes of others |
+
+    You normally need only **one** of them. The documentation prefers the annotations, as the class then doesn't depend on Spring. They're in the package `jakarta.annotation`.
+
+    With constructor injection, everything is there in the constructor already. Then you often need no `@PostConstruct` at all. It's still useful for work that can fail or takes time, so that the constructor stays simple.
+
+    What shouldn't be in `@PostConstruct`?
+
+    - Calls to **other** beans that may not be complete, for example "load all plugins". Use `SmartInitializingSingleton` or the `ContextRefreshedEvent`.
+    - Work of several minutes. The whole start waits for it.
+    - Calls of your own `@Transactional` methods. The proxy doesn't exist yet.
+
+    If two ways name the same method, it runs only once.
+  followUps:
+    - What happens if @PostConstruct throws an exception?
+    - Where in this order is a BeanPostProcessor called?
+  mistakes:
+    - Using a setter-injected field in the constructor.
+    - Importing the annotation from javax.annotation.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/factory-nature.html#beans-factory-lifecycle-combined-effects
+  tags: [lifecycle, postconstruct, predestroy]
+
+- id: sc-settings-with-defaults
+  level: medium
+  type: output
+  question: The values come from a map here, in real life from a file. How are placeholders, defaults and types handled? What does this print?
+  code: |
+    import java.time.Duration;
+    import java.util.*;
+    import org.springframework.beans.factory.annotation.Value;
+    import org.springframework.context.annotation.*;
+    import org.springframework.core.env.MapPropertySource;
+    import org.springframework.stereotype.Component;
+
+    public class Settings {
+        @Component
+        static class Mail {
+            Mail(@Value("${mail.host}") String host,
+                 @Value("${mail.port:25}") int port,
+                 @Value("${mail.to}") String[] to,
+                 @Value("${mail.from:}") String from,
+                 @Value("#{${mail.retries} * 2}") int tries) {
+                System.out.println(host + " " + port + " " + to.length + " [" + from + "] " + tries);
+            }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext()) {
+                ctx.getEnvironment().getPropertySources().addFirst(new MapPropertySource("demo", Map.of(
+                    "mail.host", "smtp.${region}.example.org", "region", "eu",
+                    "mail.to", "a@example.org,b@example.org", "mail.retries", "3")));
+                ctx.register(Mail.class);
+                ctx.refresh();
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    smtp.eu.example.org 25 2 [] 6. A placeholder may stand inside a value. After the colon comes the default, which can be empty. Spring converts the text to int, and a text with commas to an array. The hash sign with braces is an expression that is calculated.
+  answer: |
+    ```text
+    smtp.eu.example.org 25 2 [] 6
+    ```
+
+    | Text | Result |
+    |---|---|
+    | `${mail.host}` | value, and `${region}` in it is replaced too |
+    | `${mail.port:25}` | `25`, since the setting is missing |
+    | `${mail.to}` as `String[]` | split at the commas |
+    | `${mail.from:}` | empty text, not `null` |
+    | `#{${mail.retries} * 2}` | first the placeholder, then the calculation: `3 * 2` |
+
+    `${…}` asks for a **setting**. `#{…}` is an expression in SpEL, the language of Spring. Use the second one rarely: code in a text isn't checked by the compiler.
+
+    If the text can't be converted, such as `mail.port=abc`, the start fails with a `TypeMismatchException`. That's good, because you notice it at once.
+
+    For more than two or three settings, a class of their own is better. In Spring Boot, that's `@ConfigurationProperties`:
+
+    ```java
+    @ConfigurationProperties("mail")
+    record MailProperties(String host, int port, List<String> to) { }
+    ```
+
+    The names are then in one place, are checked together, and the editor can complete them.
+
+    Passwords belong into environment variables or a secret store, not into a file in Git.
+  followUps:
+    - What happens if mail.host is missing?
+    - Can you use @Value for a static field?
+  mistakes:
+    - Mixing up the dollar and the hash sign.
+    - Reading a @Value field in the constructor, where it is still empty.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/annotation-config/value-annotations.html
+  tags: [value, placeholders, configuration, spel]
+
+- id: sc-which-profile
+  level: medium
+  type: output
+  question: Some beans exist only in a certain profile. Which ones are there in each of the five cases? What does this print?
+  code: |
+    import org.springframework.context.annotation.*;
+
+    public class Stages {
+        @Configuration
+        static class Config {
+            @Bean @Profile("prod") String realMail() { return "smtp"; }
+            @Bean @Profile("!prod") String fakeMail() { return "console"; }
+            @Bean @Profile("default") String hint() { return "no profile"; }
+            @Bean @Profile("prod & (eu | us)") String region() { return "region"; }
+        }
+
+        static void start(String... profiles) {
+            try (var ctx = new AnnotationConfigApplicationContext()) {
+                ctx.getEnvironment().setActiveProfiles(profiles);
+                ctx.register(Config.class);
+                ctx.refresh();
+                System.out.println(String.join("+", profiles) + ": " + ctx.getBeansOfType(String.class).values());
+            }
+        }
+
+        public static void main(String[] args) {
+            start();
+            start("dev");
+            start("prod");
+            start("prod", "eu");
+            start("eu");
+        }
+    }
+  codeLang: java
+  short: >-
+    Without a profile console and no profile, for dev only console, for prod smtp, for prod and eu smtp and region, for eu only console. The profile named default counts only if no other one is active. The exclamation mark means not, and with the ampersand both must be active.
+  answer: |
+    ```text
+    : [console, no profile]
+    dev: [console]
+    prod: [smtp]
+    prod+eu: [smtp, region]
+    eu: [console]
+    ```
+
+    | Expression | Bean exists if |
+    |---|---|
+    | `"prod"` | `prod` is active |
+    | `"!prod"` | `prod` isn't active, so also without any profile |
+    | `"default"` | no profile was activated |
+    | `"prod & (eu \| us)"` | `prod` and one of the two |
+
+    The two signs can only be mixed with brackets.
+
+    Outside of tests, you activate profiles with the setting `spring.profiles.active`, for example as an environment variable:
+
+    ```bash
+    SPRING_PROFILES_ACTIVE=prod,eu java -jar shop.jar
+    ```
+
+    `@Profile` can stand at a `@Bean` method, at a `@Component` or at a whole `@Configuration` class.
+
+    A practical rule: use profiles for a **few** large differences, such as real mail or mail to the console. Addresses, sizes and switches are settings. With ten profiles, nobody knows which combinations have ever been tested.
+
+    And think about what happens if somebody forgets the profile. Here, no mail goes out. The other way round, a developer would send real mail to customers.
+  followUps:
+    - How do you activate a profile in a test?
+    - What is the difference to @ConditionalOnProperty in Spring Boot?
+  mistakes:
+    - Thinking that the default beans are always there in addition.
+    - Changing the active profiles after the start.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/environment.html#beans-definition-profiles-java
+  tags: [profiles, environment, configuration]
+
+- id: sc-order-placed
+  level: medium
+  type: output
+  question: An order is published as an event. Which listeners run, in which order, and when does main continue? What does this print?
+  code: |
+    import org.springframework.context.*;
+    import org.springframework.context.annotation.*;
+    import org.springframework.context.event.EventListener;
+    import org.springframework.core.annotation.Order;
+    import org.springframework.stereotype.Component;
+
+    public class OrderPlaced {
+        record Placed(int id, int cents) { }
+        record Reserved(int id) { }
+
+        @Component
+        static class Listeners {
+            @EventListener @Order(2) void mail(Placed e) { System.out.println("mail " + e.id()); }
+            @EventListener @Order(1) Reserved stock(Placed e) { System.out.println("stock " + e.id()); return new Reserved(e.id()); }
+            @EventListener void log(Reserved e) { System.out.println("reserved " + e.id()); }
+            @EventListener(condition = "#e.cents() > 10000") @Order(3) void big(Placed e) { System.out.println("big " + e.id()); }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Listeners.class)) {
+                ApplicationEventPublisher publisher = ctx;
+                publisher.publishEvent(new Placed(1, 500));
+                System.out.println("back in main");
+                publisher.publishEvent(new Placed(2, 90000));
+                publisher.publishEvent("nobody listens");
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    stock 1, reserved 1, mail 1, back in main, stock 2, reserved 2, mail 2, big 2. The order numbers decide, small ones first. A returned object is published as a new event at once. Listeners run in the thread of the publisher, so main waits. The condition skips big for the small order.
+  answer: |
+    ```text
+    stock 1
+    reserved 1
+    mail 1
+    back in main
+    stock 2
+    reserved 2
+    mail 2
+    big 2
+    ```
+
+    - The **type** of the parameter decides which events a method gets. Any object can be an event, a record is ideal.
+    - `@Order` sorts the listeners **for the same event**.
+    - A return value is published as another event, before the next listener runs. So `reserved` comes before `mail`.
+    - `condition` is an expression with the event as a variable.
+    - An event without a listener is simply lost. There's no error.
+
+    `publishEvent` returns only after all listeners have finished. It's a method call with an unknown receiver, not a message queue.
+
+    What is it good for? The order service doesn't have to know who's interested. Points, mail and statistics can be added without changing it.
+
+    What isn't it good for?
+
+    - Between two servers. The events stay in this program.
+    - If you need an answer. Then call a method.
+    - As a chain of ten events. Nobody can follow that in the code.
+
+    With transactions, look at `@TransactionalEventListener`: it waits until the data is really saved.
+  followUps:
+    - What happens if the stock listener throws an exception?
+    - How do you make a listener run in another thread?
+  mistakes:
+    - Expecting that listeners run in the background.
+    - Giving a listener the @Lazy annotation, so that it is never registered.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/context-introduction.html#context-functionality-events-annotation
+  tags: [events, eventlistener, order]
+
+- id: sc-factory-or-context
+  level: medium
+  type: concept
+  question: There is a BeanFactory and an ApplicationContext. How do they relate, and what would be missing if you used only the first one?
+  code: |
+    DefaultListableBeanFactory factory = new DefaultListableBeanFactory();
+    // or
+    AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext(AppConfig.class);
+  codeLang: java
+  short: >-
+    The BeanFactory is the core that keeps the definitions and creates beans. The ApplicationContext contains one and adds the rest, such as finding post-processors, events, messages, resources and creating singletons at the start. With the plain factory, not even @Autowired works. So always take the context.
+  answer: |
+    | | `BeanFactory` | `ApplicationContext` |
+    |---|---|---|
+    | Creates and connects beans | yes | yes |
+    | Finds post-processors itself | no | **yes** |
+    | `@Autowired`, `@PostConstruct` | only after adding their post-processors | **yes** |
+    | Creates all singletons at the start | no | **yes** |
+    | Events, messages, files | no | **yes** |
+
+    Annotations aren't built into the core. `@Autowired`, `@PostConstruct` and `@Configuration` are each handled by a post-processor. The context finds and registers them. The plain factory doesn't know any special beans.
+
+    You meet the `BeanFactory` in three places: in the interface `BeanFactoryAware`, as the parameter of a `BeanFactoryPostProcessor`, and in the names of many exceptions.
+
+    Some contexts:
+
+    | Class | For |
+    |---|---|
+    | `AnnotationConfigApplicationContext` | Java configuration, as in these examples |
+    | `ClassPathXmlApplicationContext` | old projects with XML |
+    | the one that `SpringApplication.run` returns | Spring Boot, with or without a web server |
+
+    A context can be started **once**. After `close()`, you need a new one.
+
+    And don't inject the context just to call `getBean`. Then a class hides what it needs, and you're back where you were without injection.
+  followUps:
+    - Can a context have a parent?
+    - Which context does Spring Boot use for a web application?
+  mistakes:
+    - Saying that the BeanFactory is the modern one.
+    - Creating a new context for each request.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/beanfactory.html#context-introduction-ctx-vs-beanfactory
+  tags: [applicationcontext, beanfactory, container]
+
+- id: sc-nothing-found
+  level: medium
+  type: debug
+  question: The class exists, and the application still doesn't start. Read the message. What are the usual reasons?
+  code: |
+    UnsatisfiedDependencyException: Error creating bean with name 'checkout':
+      Unsatisfied dependency expressed through constructor parameter 0:
+      No qualifying bean of type 'com.shop.pay.PaymentGateway' available:
+      expected at least 1 bean which qualifies as autowire candidate.
+    Caused by: NoSuchBeanDefinitionException: No qualifying bean of type
+      'com.shop.pay.PaymentGateway' available: …
+  codeLang: text
+  short: >-
+    The bean checkout needs a PaymentGateway, and the container has no definition for it. Usually the annotation at the class is missing, the package isn't scanned, or the bean belongs to a profile or a condition that isn't active. Check these three before anything else.
+  answer: |
+    First, take the message apart:
+
+    | Part | Meaning |
+    |---|---|
+    | `Error creating bean with name 'checkout'` | who is asking |
+    | `constructor parameter 0` | the first parameter, counted from 0 |
+    | `No qualifying bean of type …` | what is missing |
+    | `expected at least 1` | none was found. With two, it says *single matching bean but found 2* |
+
+    Then go through the reasons:
+
+    1. **No annotation.** The class has no `@Component`, or it stands at the interface. An interface can't be created.
+    2. **Not scanned.** Spring Boot scans the package of the main class and everything below it. `com.shop.app.Main` doesn't find `com.shop.pay`.
+    3. **Not active.** `@Profile("prod")` or a condition switches it off.
+    4. **The configuration isn't loaded.** The `@Bean` method is there, but nobody imports its class.
+    5. **Wrong type.** The `@Bean` method returns `Object` or another interface.
+    6. **In a test:** a slice such as `@WebMvcTest` loads only a part of the beans.
+
+    For the second one, move the main class to the top package. That's simpler than a list of packages.
+
+    A look inside helps too:
+
+    ```java
+    static void list(ApplicationContext context) {
+        for (String name : context.getBeanDefinitionNames())
+            System.out.println(name + " " + context.getType(name));
+    }
+    ```
+
+    In Spring Boot, the option `--debug` prints which conditions matched and which didn't.
+  followUps:
+    - How do you say that a dependency may be missing?
+    - Why does the message appear at the start and not at the first payment?
+  mistakes:
+    - Adding required = false, so that the error comes later as a NullPointerException.
+    - Reading only the first line of the message.
+  docs: https://docs.spring.io/spring-framework/docs/7.1.0/javadoc-api/org/springframework/beans/factory/NoSuchBeanDefinitionException.html
+  tags: [error-messages, component-scan, debugging]
+
+- id: sc-method-called-twice
+  level: hard
+  type: output
+  question: Both configurations contain the same code, and pool() is called twice in it. How many pools are there in each case? What does this print?
+  code: |
+    import org.springframework.context.annotation.*;
+
+    public class CalledTwice {
+        static int made;
+        static class Pool { final int no = ++made; }
+        record Repo(Pool pool) { }
+
+        @Configuration
+        static class Full {
+            @Bean Pool pool() { return new Pool(); }
+            @Bean Repo users() { return new Repo(pool()); }
+            @Bean Repo orders() { return new Repo(pool()); }
+        }
+
+        @Configuration(proxyBeanMethods = false)
+        static class Lite {
+            @Bean Pool pool() { return new Pool(); }
+            @Bean Repo users() { return new Repo(pool()); }
+            @Bean Repo orders() { return new Repo(pool()); }
+        }
+
+        static void show(Class<?> config) {
+            made = 0;
+            try (var ctx = new AnnotationConfigApplicationContext(config)) {
+                Pool bean = ctx.getBean(Pool.class);
+                Pool a = ctx.getBean("users", Repo.class).pool(), b = ctx.getBean("orders", Repo.class).pool();
+                System.out.println(made + " pools, same: " + (a == b) + ", the bean: " + (a == bean));
+                System.out.println(ctx.getBean(config).getClass() == config);
+            }
+        }
+
+        public static void main(String[] args) {
+            show(Full.class);
+            show(Lite.class);
+        }
+    }
+  codeLang: java
+  short: >-
+    With the full configuration 1 pool, and all share it. With proxyBeanMethods = false 3 pools, one for the bean and one for each call, and none is shared. In the first case, Spring replaces the class with a generated subclass that asks the container first. So its class isn't Full itself.
+  answer: |
+    ```text
+    1 pools, same: true, the bean: true
+    false
+    3 pools, same: false, the bean: false
+    true
+    ```
+
+    In plain Java, `pool()` creates a new object at each call. For `Full`, Spring creates a subclass at run time that overrides the `@Bean` methods:
+
+    ```text
+    pool() called → is the bean there already? → yes: return it
+                                               → no:  call the real method and keep the result
+    ```
+
+    That's why the class can't be `final`, and neither can its `@Bean` methods.
+
+    `Lite` is a normal object. A call is a call. Here, two connection pools too many would be open, and nobody closes them, as they aren't beans.
+
+    The safe way works in both modes:
+
+    ```java
+    @Configuration(proxyBeanMethods = false)
+    class SafeConfig {
+        @Bean Pool pool() { return new Pool(); }
+        @Bean Repo users(Pool pool) { return new Repo(pool); }
+        @Bean Repo orders(Pool pool) { return new Repo(pool); }
+    }
+    ```
+
+    So **use parameters**, and the difference disappears.
+
+    Why does the light mode exist? No subclass has to be generated, which saves a little time and memory at the start. Spring Boot uses it for its own configurations. `@Bean` methods in a `@Component` are always light, and static ones too.
+  followUps:
+    - What does a private @Bean method do?
+    - How can you see in the debugger that the class was replaced?
+  mistakes:
+    - Setting proxyBeanMethods = false everywhere without looking for calls between methods.
+    - Thinking that a @Bean method in a @Component shares its object.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/java/configuration-annotation.html#beans-java-further-information-java-config
+  tags: [configuration, proxybeanmethods, cglib]
+
+- id: sc-the-same-cart-for-all
+  level: hard
+  type: output
+  question: Each customer should get an own cart, so the cart is a prototype. Does that work with the field, and with the provider? What does this print?
+  code: |
+    import org.springframework.beans.factory.ObjectProvider;
+    import org.springframework.context.annotation.*;
+    import org.springframework.stereotype.Component;
+
+    public class OneCart {
+        static int made;
+
+        @Component @Scope("prototype")
+        static class Cart { final int no = ++made; }
+
+        @Component
+        static class Shop {
+            private final Cart cart;
+            private final ObjectProvider<Cart> carts;
+            Shop(Cart cart, ObjectProvider<Cart> carts) { this.cart = cart; this.carts = carts; }
+            int field() { return cart.no; }
+            int asked() { return carts.getObject().no; }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Cart.class, Shop.class)) {
+                Shop shop = ctx.getBean(Shop.class);
+                System.out.println(shop.field() + " " + shop.field());
+                System.out.println(shop.asked() + " " + shop.asked());
+                System.out.println(ctx.getBean(Shop.class).field() + ", made " + made);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    1 1, then 2 3, then 1, made 3. The shop is created once, and so its cart is injected once. Every customer would share it. ObjectProvider asks the container at each call and gets a new cart each time.
+  answer: |
+    ```text
+    1 1
+    2 3
+    1, made 3
+    ```
+
+    The scope of a bean says what happens when somebody **asks** the container. The singleton asks only once, when it's created. After that, it has an ordinary field.
+
+    Ways to get a new one each time:
+
+    | Way | Remark |
+    |---|---|
+    | `ObjectProvider<Cart>` | simple and visible. The usual choice |
+    | `Provider<Cart>` from `jakarta.inject` | the same without a Spring type |
+    | `@Lookup` method | Spring overrides a method of your class |
+    | scoped proxy | for `prototype` it's a trap: a new object at **every method call** |
+    | `new Cart()` | if the cart needs no other beans |
+
+    The last one is often the best. A cart is data. It belongs to a customer, not to the container.
+
+    If each HTTP session should have its cart, the scope is `session` and not `prototype`. Then Spring injects a proxy, and the field works.
+
+    You can recognize the trap by the symptom: it works with one tester, and with two, each sees the products of the other.
+  followUps:
+    - Who calls close for the carts?
+    - What does the provider return for a singleton bean?
+  mistakes:
+    - Making the shop a prototype too.
+    - Calling getBean on an injected ApplicationContext everywhere.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/factory-scopes.html#beans-factory-scopes-sing-prot-interaction
+  tags: [prototype, singleton, objectprovider, scopes]
+
+- id: sc-circle-of-constructors
+  level: hard
+  type: debug
+  question: The application doesn't start any more after a small change. What does the message say, why can't Spring solve this, and what is the best repair?
+  code: |
+    @Service class OrderService {
+        OrderService(InvoiceService invoices) { }
+    }
+    @Service class InvoiceService {
+        InvoiceService(OrderService orders) { }
+    }
+
+    // UnsatisfiedDependencyException: Error creating bean with name 'orderService': …
+    //   Error creating bean with name 'invoiceService': …
+    //   Error creating bean with name 'orderService': Requested bean is currently in creation:
+    //   Is there an unresolvable circular reference or an asynchronous initialization dependency?
+  codeLang: java
+  short: >-
+    OrderService needs a finished InvoiceService, and that one needs a finished OrderService. Neither can be first, not even without Spring. The cause is a BeanCurrentlyInCreationException. Best is to move the shared part into a third class or to send an event. @Lazy or setters only hide the circle.
+  answer: |
+    The names in the message, read one after the other, are the circle: `orderService` → `invoiceService` → `orderService`.
+
+    Try it with `new`, and you see that it isn't a problem of Spring:
+
+    ```text
+    new OrderService(new InvoiceService(new OrderService(new InvoiceService(…
+    ```
+
+    **Repair 1: a third class.** Usually, both need only a part of the other one.
+
+    ```java
+    @Service class OrderReader { }
+    @Service class OrderService2 { OrderService2(InvoiceService2 invoices, OrderReader reader) { } }
+    @Service class InvoiceService2 { InvoiceService2(OrderReader reader) { } }
+    ```
+
+    **Repair 2: an event.** `OrderService` publishes `OrderPlaced`, and `InvoiceService` listens. Then the first one doesn't know the second one any more.
+
+    **Repair 3: pass the value.** Often it's enough to hand over the order as a parameter instead of fetching it again.
+
+    The ways that only hide it:
+
+    | Way | Consequence |
+    |---|---|
+    | `@Lazy` at one parameter | a proxy is injected. The circle remains |
+    | setters or fields | works in plain Spring, but one bean gets a half-ready other one |
+    | `spring.main.allow-circular-references=true` | the same for the whole application |
+
+    Since version 2.6, Spring Boot forbids circles by default, even with setters. The setting is meant for old projects.
+  followUps:
+    - How does Spring solve a circle with setters?
+    - How do you prevent circles between packages with a test?
+  mistakes:
+    - Changing to field injection until the error is gone.
+    - Setting allow-circular-references and forgetting it.
+  docs: https://docs.spring.io/spring-framework/docs/7.1.0/javadoc-api/org/springframework/beans/factory/BeanCurrentlyInCreationException.html
+  tags: [circular-dependency, constructor-injection, design, debugging]
+
+- id: sc-half-ready-book
+  level: hard
+  type: output
+  question: This circle uses fields. The first container allows it, the second one doesn't. Is everything complete in @PostConstruct? What does this print?
+  code: |
+    import jakarta.annotation.PostConstruct;
+    import org.springframework.beans.factory.annotation.Autowired;
+    import org.springframework.context.annotation.*;
+    import org.springframework.stereotype.Component;
+
+    public class HalfReady {
+        @Component
+        static class Author {
+            @Autowired Book book;
+            boolean ready;
+            @PostConstruct void init() { ready = true; System.out.println("author ready, book ready: " + book.ready); }
+        }
+
+        @Component
+        static class Book {
+            @Autowired Author author;
+            boolean ready;
+            @PostConstruct void init() { ready = true; System.out.println("book ready, author ready: " + author.ready); }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Author.class, Book.class)) {
+                System.out.println(ctx.getBean(Book.class).author == ctx.getBean(Author.class));
+            }
+            try (var strict = new AnnotationConfigApplicationContext()) {
+                strict.setAllowCircularReferences(false);
+                strict.register(Author.class, Book.class);
+                strict.refresh();
+            } catch (Exception e) {
+                Throwable t = e;
+                while (t.getCause() != null) t = t.getCause();
+                System.out.println(t.getClass().getSimpleName());
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The book is ready first and sees an author that isn't, then the author sees a finished book. The references are right in the end, so true. With circles forbidden, a BeanCurrentlyInCreationException. Spring gives the book a reference to the author before the author has been initialized.
+  answer: |
+    ```text
+    book ready, author ready: false
+    author ready, book ready: true
+    true
+    BeanCurrentlyInCreationException
+    ```
+
+    What happens step by step:
+
+    1. The author is created. The constructor has run, the fields are empty.
+    2. Its field needs the book. So the book is created.
+    3. The field of the book needs the author. The container hands out the **unfinished** one.
+    4. The book is finished: `@PostConstruct`. The author isn't ready here.
+    5. Back to the author: it gets the book and runs its own `@PostConstruct`.
+
+    So one of the two always sees a half-ready partner. Which one it is depends on which is created first. A different order of scanning can change it, for example after a class was renamed.
+
+    With constructors, step 1 is impossible, since there's no object yet that could be handed out. That's why this circle fails at once, and that's an advantage.
+
+    It becomes really dangerous with proxies. If a post-processor wants to replace the author **after** the book has got the raw one, there would be two versions. Spring notices that and fails with a long message: *has been injected into other beans … in its raw version as part of a circular reference, but has eventually been wrapped*.
+
+    `setAllowCircularReferences(false)` is what Spring Boot does by default.
+  followUps:
+    - Why does @Async in a circle fail, but @Transactional often doesn't?
+    - What would the output be if Book were registered first?
+  mistakes:
+    - Thinking that a circle is harmless because the program starts.
+    - Using the partner in @PostConstruct.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/dependencies/factory-collaborators.html#beans-dependency-resolution
+  tags: [circular-dependency, postconstruct, field-injection]
+
+- id: sc-lazy-in-the-circle
+  level: hard
+  type: code
+  question: Two old classes need each other, and you can't split them today. Break the circle in one place with constructor injection. What exactly is injected, and which risks remain?
+  code: |
+    @Component class Accounts {
+        Accounts(Transfers transfers) { … }
+    }
+    @Component class Transfers {
+        Transfers(Accounts accounts) { … }
+    }
+  codeLang: java
+  short: >-
+    Put @Lazy at one of the two parameters. Spring then injects a proxy that fetches the real bean at the first call. Both constructors can run. The proxy must not be used in the constructor or in @PostConstruct, a missing bean is only noticed at the call, and the design still has a circle.
+  answer: |
+    ```java
+    @Component
+    class Accounts {
+        private final Transfers transfers;
+        Accounts(@Lazy Transfers transfers) { this.transfers = transfers; }
+
+        int balance() { return 100; }
+        int limit() { return transfers.limit(); }
+    }
+
+    @Component
+    class Transfers {
+        private final Accounts accounts;
+        Transfers(Accounts accounts) { this.accounts = accounts; }
+
+        int limit() { return accounts.balance() / 2; }
+    }
+    ```
+
+    `accounts.limit()` gives 50. But `accounts.transfers.getClass() == Transfers.class` is `false`, and so is a comparison with `==` to the bean itself: it's a proxy.
+
+    With `ObjectProvider`, the same is visible in the code:
+
+    ```java
+    @Component
+    class Accounts2 {
+        private final ObjectProvider<Transfers> transfers;
+        Accounts2(ObjectProvider<Transfers> transfers) { this.transfers = transfers; }
+        int limit() { return transfers.getObject().limit(); }
+    }
+    ```
+
+    Which side gets the `@Lazy`? The one that uses the other less often.
+
+    What remains:
+
+    - A call in the constructor would need the unfinished bean and fail.
+    - If the bean doesn't exist at all, the start succeeds and the **first call** fails.
+    - The proxy is a generated subclass. So the class can't be `final`, unless you inject an interface.
+    - Two classes that need each other are really one class in two files.
+
+    Write down why it's there, and plan the real repair. The next circle grows more easily where one is already accepted.
+  followUps:
+    - What does @Lazy at the class do instead?
+    - Does this work with a record?
+  mistakes:
+    - Putting @Lazy at both parameters.
+    - Thinking that @Lazy at the class Transfers has the same effect.
+  docs: https://docs.spring.io/spring-framework/docs/7.1.0/javadoc-api/org/springframework/context/annotation/Lazy.html
+  tags: [lazy, circular-dependency, proxy]
+
+- id: sc-which-sender
+  level: hard
+  type: output
+  question: Three senders are beans, one is primary and one a fallback. Which one does each method get? Does the name of the parameter matter? What does this print?
+  code: |
+    import org.springframework.beans.factory.annotation.Qualifier;
+    import org.springframework.context.annotation.*;
+
+    public class WhichOne {
+        record Sender(String kind) { }
+
+        @Configuration
+        static class Config {
+            @Bean Sender mail() { return new Sender("mail"); }
+            @Bean @Primary Sender sms() { return new Sender("sms"); }
+            @Bean @Fallback Sender console() { return new Sender("console"); }
+
+            @Bean String a(Sender sender) { return "a=" + sender.kind(); }
+            @Bean String b(Sender mail) { return "b=" + mail.kind(); }
+            @Bean String c(@Qualifier("mail") Sender sender) { return "c=" + sender.kind(); }
+            @Bean String d(@Qualifier("console") Sender sender) { return "d=" + sender.kind(); }
+        }
+
+        @Configuration
+        static class NoPrimary {
+            @Bean Sender mail() { return new Sender("mail"); }
+            @Bean @Fallback Sender console() { return new Sender("console"); }
+            @Bean String e(Sender sender) { return "e=" + sender.kind(); }
+        }
+
+        public static void main(String[] args) {
+            for (Class<?> config : new Class<?>[] {Config.class, NoPrimary.class})
+                try (var ctx = new AnnotationConfigApplicationContext(config)) {
+                    System.out.println(ctx.getBeansOfType(String.class).values());
+                }
+        }
+    }
+  codeLang: java
+  short: >-
+    a is sms and b is sms, since @Primary beats the name of the parameter. c is mail and d is console, since a qualifier chooses first. In the second configuration, e is mail. The fallback steps back, only one normal bean is left, and no @Primary is needed.
+  answer: |
+    ```text
+    [a=sms, b=sms, c=mail, d=console]
+    [e=mail]
+    ```
+
+    The order of the decision:
+
+    1. All beans of the **type** are candidates.
+    2. `@Qualifier` at the parameter removes those that don't fit. The name of the bean counts as its qualifier.
+    3. If there's exactly one with `@Primary`, it wins. If only one is left that isn't `@Fallback`, that one wins.
+    4. Otherwise, the **name of the parameter** is compared with the names of the beans.
+    5. If it's still not clear: `NoUniqueBeanDefinitionException`.
+
+    `b` is the surprise. The parameter is called `mail`, but `@Primary` decides before the name does.
+
+    What's the use of `@Fallback`? A library offers a simple default, and an application adds its own bean. Before 6.2, the application had to write `@Primary`. Now the library says "only if nobody else is there".
+
+    For qualifiers, an own annotation is safer than a text, because the compiler checks it:
+
+    ```java
+    @Qualifier
+    @Retention(RetentionPolicy.RUNTIME)
+    @interface Urgent { }
+
+    @Configuration
+    class Senders {
+        @Bean @Urgent Sender sms() { return new Sender("sms"); }
+        @Bean Sender mail() { return new Sender("mail"); }
+        @Bean Alarm alarm(@Urgent Sender sender) { return new Alarm(sender); }
+    }
+    ```
+
+    And think of the meaning: `@Urgent` still fits when the text message becomes a push message. `@Qualifier("sms")` doesn't.
+  followUps:
+    - What happens with two @Primary beans?
+    - Do these rules apply to a List as well?
+  mistakes:
+    - Relying on the name of the parameter although a primary bean exists.
+    - Thinking that a fallback bean can never be injected.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/annotation-config/autowired-qualifiers.html
+  tags: [primary, fallback, qualifier, autowiring]
+
+- id: sc-all-the-checks
+  level: hard
+  type: output
+  question: The checkout wants every check that exists. In which order do they come, what are the keys of the map, and what if there is none at all? What does this print?
+  code: |
+    import java.util.*;
+    import org.springframework.context.annotation.*;
+    import org.springframework.core.annotation.Order;
+    import org.springframework.stereotype.Component;
+
+    public class AllOfThem {
+        interface Check { }
+        @Component("stock") @Order(2) static class Stock implements Check { }
+        @Component("fraud") static class Fraud implements Check { }
+        @Component("price") @Order(1) static class Price implements Check { }
+
+        @Component
+        static class Checkout {
+            Checkout(List<Check> list, Map<String, Check> map) {
+                System.out.println(list.stream().map(c -> c.getClass().getSimpleName()).toList());
+                System.out.println(map.keySet());
+            }
+        }
+
+        public static void main(String[] args) {
+            new AnnotationConfigApplicationContext(Stock.class, Fraud.class, Price.class, Checkout.class).close();
+            new AnnotationConfigApplicationContext(Checkout.class).close();
+        }
+    }
+  codeLang: java
+  short: >-
+    The list is Price, Stock, Fraud, sorted by @Order, and without a number comes last. The map keeps the order of registration, stock, fraud, price. Without any check, both are empty, but only because the class has a single constructor. An @Autowired field would fail.
+  answer: |
+    ```text
+    [Price, Stock, Fraud]
+    [stock, fraud, price]
+    []
+    []
+    ```
+
+    This is one of the most useful features of the container. A new check is a new class, and `Checkout` stays as it is.
+
+    | Injected | Contains | Order |
+    |---|---|---|
+    | `List<Check>` | all beans | by `@Order`, small first |
+    | `Set<Check>`, `Check[]` | all beans | |
+    | `Map<String, Check>` | name and bean | as registered |
+    | `ObjectProvider<Check>` | all through `orderedStream()` | by `@Order` |
+
+    `@Order` in the list has nothing to do with **when** the beans are created. That follows from their dependencies.
+
+    Now the empty case. The rule in the documentation is subtle:
+
+    - A **single constructor**: list and map are empty if nothing is found.
+    - A field or a setter with `@Autowired`: at least one bean is expected. Otherwise, the start fails with a `NoSuchBeanDefinitionException`.
+
+    An empty list can be dangerous. If somebody forgets a `@Component`, a checkout without any fraud check works perfectly. If at least one is necessary, say so:
+
+    ```java
+    @Component
+    class SafeCheckout {
+        private final List<Check> checks;
+        SafeCheckout(List<Check> checks) {
+            if (checks.isEmpty()) throw new IllegalStateException("no checks configured");
+            this.checks = checks;
+        }
+    }
+    ```
+
+    A bean that is itself a `List<Check>` is also possible. If there are single `Check` beans as well, those win. So better wrap such a list in a class of its own.
+  followUps:
+    - How do you leave out one bean from the list?
+    - What does @Order do with the same number twice?
+  mistakes:
+    - Using @Order at the injected list instead of at the beans.
+    - Thinking that the map is sorted by @Order.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/annotation-config/autowired.html
+  tags: [collections, order, plugins, autowiring]
+
+- id: sc-maybe-a-tracer
+  level: hard
+  type: code
+  question: A Tracer bean may exist, or not, or there may even be two. Write a class that works in all three cases. Which four ways does Spring offer for something optional?
+  code: |
+    interface Tracer { void trace(String text); }
+
+    @Component
+    class Importer {
+        // uses the tracer if there is one
+        void run() { … }
+    }
+  codeLang: java
+  short: >-
+    ObjectProvider is the most flexible. ifAvailable runs code only if there is a bean, getIfAvailable takes a default, and stream gives all. The others are Optional, @Nullable and @Autowired(required = false). They handle a missing bean, but with two candidates, all of them fail, and so does getIfAvailable.
+  answer: |
+    ```java
+    @Component
+    class Importer {
+        private final List<Tracer> tracers;
+
+        Importer(ObjectProvider<Tracer> tracers) { this.tracers = tracers.orderedStream().toList(); }
+
+        void run() { tracers.forEach(t -> t.trace("import started")); }
+    }
+    ```
+
+    With `orderedStream()`, zero, one and two are the same case.
+
+    | Way | None | Two |
+    |---|---|---|
+    | `Optional<Tracer>` | empty | error at the start |
+    | `@Nullable Tracer` | `null` | error at the start |
+    | `@Autowired(required = false)` at a setter | isn't called | error at the start |
+    | `provider.getIfAvailable()` | `null` | `NoUniqueBeanDefinitionException` |
+    | `provider.getIfUnique()` | `null` | `null` |
+    | `provider.stream()` | empty | both |
+
+    If exactly one should be used, with a default:
+
+    ```java
+    static Tracer tracerOrDefault(ObjectProvider<Tracer> provider) {
+        return provider.getIfAvailable(() -> text -> { });
+    }
+    ```
+
+    Two more things about `ObjectProvider`:
+
+    - It looks **when you call it**, not when it's injected. So in the constructor, it may create the other bean right now.
+    - In a unit test, you need an object of it. That's why taking the value out in the constructor, as above, is nice: the rest of the class only knows a list.
+
+    Often there's a simpler design: always have a bean, and let one implementation do nothing. Then nobody has to ask.
+  followUps:
+    - When does getIfAvailable create the bean?
+    - How would you do the default with a condition in Spring Boot?
+  mistakes:
+    - Calling getObject, which throws an exception if there is none.
+    - Using Optional as a type for the field and checking it everywhere.
+  docs: https://docs.spring.io/spring-framework/docs/7.1.0/javadoc-api/org/springframework/beans/factory/ObjectProvider.html
+  tags: [objectprovider, optional, autowiring]
+
+- id: sc-works-in-the-ide
+  level: hard
+  type: debug
+  question: In the editor the application starts, but the JAR from the new build fails. There are two gateways, cardGateway and upiGateway. What makes the difference?
+  code: |
+    @Component
+    class Checkout {
+        Checkout(PaymentGateway cardGateway) { }
+    }
+
+    // from the build script:
+    // javac -d out @sources.txt
+    //
+    // NoUniqueBeanDefinitionException: No qualifying bean of type 'PaymentGateway' available:
+    //   expected single matching bean but found 2: cardGateway,upiGateway
+  codeLang: java
+  short: >-
+    The choice depends on the name of the parameter. javac writes the names of parameters into the class file only with the option -parameters. The build doesn't set it, so Spring sees two candidates and no name. Add the option, and better make the choice explicit with @Qualifier.
+  answer: |
+    Without `-parameters`, the name of the parameter isn't in the class file. By reflection, it's called `arg0`.
+
+    Up to Spring 6.0, there was a second way: the debug information of `javac -g`, which contains the names of local variables. That was removed in **6.1**. Many projects noticed only then that the option was missing.
+
+    ```bash
+    javac -parameters -d out @sources.txt
+    ```
+
+    - **Maven:** the parent of Spring Boot sets it. In your own POM, it's `<parameters>true</parameters>` at the compiler plugin.
+    - **Gradle:** the plugin of Spring Boot sets it for the Java tasks.
+    - **Editors** have a setting of their own. That's why it can work there and nowhere else.
+
+    What else breaks without it?
+
+    | Place | Symptom |
+    |---|---|
+    | `@RequestParam String name` without a text | error that the name isn't available |
+    | `@Value` on a record or constructor | still works, the name is in the annotation |
+    | `#id` in `@Cacheable` and similar | the expression finds `null` |
+
+    The clean solution here doesn't depend on compiler options:
+
+    ```java
+    @Component
+    class Checkout2 {
+        Checkout2(@Qualifier("cardGateway") PaymentGateway gateway) { }
+    }
+    ```
+
+    A choice of this importance should stand in the code and not in the name of a variable.
+  followUps:
+    - How do you check whether a class file contains the names?
+    - Why do records not have this problem?
+  mistakes:
+    - Blaming the packaging of the JAR.
+    - Adding @Primary without asking which gateway was meant.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/annotation-config/autowired-qualifiers.html
+  tags: [parameters-flag, compiler, autowiring, debugging]
+
+- id: sc-somebody-elses-name
+  level: hard
+  type: debug
+  question: Under load, customers sometimes see the invoice of somebody else. In tests, it never happens. What is wrong, and which repairs are there?
+  code: |
+    @Service
+    class InvoiceService {
+        private final InvoiceRepository repository;
+        private Customer customer;
+
+        InvoiceService(InvoiceRepository repository) { this.repository = repository; }
+
+        byte[] pdf(Customer customer) {
+            this.customer = customer;
+            List<Invoice> invoices = repository.of(customer.id());
+            return render(invoices);
+        }
+
+        private byte[] render(List<Invoice> invoices) {
+            return ("Invoices of " + customer.name() + ": " + invoices).getBytes(UTF_8);
+        }
+    }
+  codeLang: java
+  short: >-
+    The service is a singleton, so all requests share the one field customer. A second thread overwrites it while the first one waits for the database. Keep the data in local variables and parameters. Then no lock is needed. Making the bean a prototype or synchronizing the method are bad repairs.
+  answer: |
+    What happens:
+
+    | Thread A | Thread B |
+    |---|---|
+    | `customer = Asha` | |
+    | waits for the database | `customer = Ben` |
+    | `render` reads **Ben** | waits for the database |
+
+    Spring makes no bean thread-safe. It only guarantees that all threads see the bean **completely initialized**. What you change later is your responsibility.
+
+    ```java
+    @Service
+    class InvoiceService {
+        private final InvoiceRepository repository;
+        InvoiceService(InvoiceRepository repository) { this.repository = repository; }
+
+        byte[] pdf(Customer customer) {
+            return render(customer, repository.of(customer.id()));
+        }
+
+        private static byte[] render(Customer customer, List<Invoice> invoices) {
+            return ("Invoices of " + customer.name() + ": " + invoices).getBytes(UTF_8);
+        }
+    }
+    ```
+
+    Parameters and local variables belong to one thread each. A simple rule for all services: **every field is `final`**, and it points to something that's thread-safe itself.
+
+    Watch out for hidden state in `final` fields: `HashMap`, `ArrayList`, `SimpleDateFormat`, `StringBuilder`. A cache needs a `ConcurrentHashMap` or, better, a real cache.
+
+    Why not…
+
+    - `synchronized`? Then all customers wait in one queue.
+    - `prototype`? The controller is a singleton and keeps its one instance.
+    - `@RequestScope`? That works, but it's more machinery than a parameter.
+
+    This isn't just a display error but a data leak. Look in the logs since when it could have happened.
+  followUps:
+    - How would you write a test that finds this?
+    - Is a counter with AtomicInteger in a service allowed?
+  mistakes:
+    - Declaring the field volatile.
+    - Thinking that each request gets its own service.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/factory-nature.html#beans-factory-thread-safety
+  tags: [thread-safety, singleton, race-condition, debugging]
+
+- id: sc-one-object-per-thread
+  level: hard
+  type: output
+  question: The scope thread stands in for the scope request here. One singleton keeps the user in a field, and two threads use it. Who sees which name? What does this print?
+  code: |
+    import java.util.concurrent.atomic.AtomicInteger;
+    import org.springframework.context.annotation.*;
+    import org.springframework.context.support.SimpleThreadScope;
+    import org.springframework.stereotype.Component;
+
+    public class PerThread {
+        static final AtomicInteger made = new AtomicInteger();
+
+        @Component @Scope(scopeName = "thread", proxyMode = ScopedProxyMode.TARGET_CLASS)
+        static class UserInfo {
+            private String name = "nobody";
+            UserInfo() { }
+            void setName(String name) { made.incrementAndGet(); this.name = name; }
+            String getName() { return name; }
+        }
+
+        @Component
+        record Service(UserInfo user) { }
+
+        public static void main(String[] args) throws Exception {
+            try (var ctx = new AnnotationConfigApplicationContext()) {
+                ctx.getBeanFactory().registerScope("thread", new SimpleThreadScope());
+                ctx.register(UserInfo.class, Service.class);
+                ctx.refresh();
+                Service service = ctx.getBean(Service.class);
+                service.user().setName("Asha");
+                Thread t = new Thread(() -> {
+                    System.out.println("other thread: " + service.user().getName());
+                    service.user().setName("Ben");
+                });
+                t.start();
+                t.join();
+                System.out.println("main: " + service.user().getName());
+                System.out.println(service.user().getClass() == UserInfo.class);
+                System.out.println("field of the proxy: " + service.user().name);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The other thread sees nobody, and main still sees Asha. The field contains a proxy, and each call goes to the object of the current thread. So its class isn't UserInfo itself. If you read the field name directly, you get null from the proxy, because only methods are redirected.
+  answer: |
+    ```text
+    other thread: nobody
+    main: Asha
+    false
+    field of the proxy: null
+    ```
+
+    `Service` is created once and has one field. In it is a **scoped proxy**: a generated subclass of `UserInfo`. For every method call, it asks the scope for the right object and passes the call on.
+
+    ```text
+    service.user().getName()
+        → proxy → scope "thread" → the UserInfo of this thread → getName()
+    ```
+
+    With `@RequestScope` and `@SessionScope`, it's the same. Both annotations have the proxy built in. The scope then looks into the current request instead of the thread.
+
+    The last line shows the limit. The proxy is an object of its own with its own, never filled field. The methods are redirected, but fields aren't. For the same reason:
+
+    - `private` methods don't reach the real object.
+    - `final` methods and `final` classes don't work.
+    - `equals` with `getClass()` finds a different class.
+
+    So keep fields private and always go through methods.
+
+    Outside of a request, for example in a `@Scheduled` job, a call on a request-scoped bean fails, as there's no request. An `@Async` method has the same problem: it runs in another thread.
+
+    `SimpleThreadScope` is included in Spring but not registered. It never cleans up its objects. In a thread pool, the next task would see the old user. For real use, take the request scope or pass the user as a parameter.
+  followUps:
+    - What would be injected without proxyMode?
+    - When are the objects of a session destroyed?
+  mistakes:
+    - Thinking that the service is created for each request.
+    - Accessing a public field through the proxy.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/factory-scopes.html#beans-factory-scopes-other-injection
+  tags: [scoped-proxy, request-scope, threads, cglib]
+
+- id: sc-no-transaction-at-the-start
+  level: hard
+  type: debug
+  question: At the start, the countries are written into the database. Although the method is transactional, half of them stay after an error. Why, and where does this code belong?
+  code: |
+    @Service
+    class Countries {
+        private final JdbcClient jdbc;
+        Countries(JdbcClient jdbc) { this.jdbc = jdbc; }
+
+        @PostConstruct
+        @Transactional
+        void load() {
+            jdbc.sql("DELETE FROM country").update();
+            for (String code : List.of("DE", "FR", "IN"))
+                jdbc.sql("INSERT INTO country(code) VALUES (?)").param(code).update();
+        }
+    }
+  codeLang: java
+  short: >-
+    A transaction is started by a proxy around the bean. @PostConstruct runs on the raw object before the proxy exists, so there is no transaction and each statement is saved alone. Run the code after the start, from another bean or a listener for the ContextRefreshedEvent, or use TransactionTemplate directly.
+  answer: |
+    The order tells everything:
+
+    1. constructor
+    2. `@PostConstruct` ← here, on the raw object
+    3. `postProcessAfterInitialization` ← here, the proxy is created
+
+    The same is true for `@Async`, `@Cacheable`, `@Retryable` and for your own aspects.
+
+    **Repair 1:** wait until everything is ready. The listener is called on the finished bean, so through the proxy.
+
+    ```java
+    @Service
+    class Countries {
+        private final JdbcClient jdbc;
+        Countries(JdbcClient jdbc) { this.jdbc = jdbc; }
+
+        @EventListener(ContextRefreshedEvent.class)
+        @Transactional
+        public void load() {
+            jdbc.sql("DELETE FROM country").update();
+            for (String code : List.of("DE", "FR", "IN"))
+                jdbc.sql("INSERT INTO country(code) VALUES (?)").param(code).update();
+        }
+    }
+    ```
+
+    In Spring Boot, the `ApplicationReadyEvent` or an `ApplicationRunner` is the usual place.
+
+    **Repair 2:** no annotation, but code that you can see:
+
+    ```java
+    static void load(TransactionTemplate tx, JdbcClient jdbc) {
+        tx.executeWithoutResult(status -> {
+            jdbc.sql("DELETE FROM country").update();
+            jdbc.sql("INSERT INTO country(code) VALUES ('DE')").update();
+        });
+    }
+    ```
+
+    With `TransactionTemplate`, even `@PostConstruct` would work, but long work at this point holds up the start.
+
+    **Repair 3:** fixed data belongs into a Flyway migration. Then it's loaded once and not at each start of each server.
+  followUps:
+    - What happens if two servers start at the same time?
+    - Why does the documentation warn about long work in @PostConstruct?
+  mistakes:
+    - Making the method public and expecting that this solves it.
+    - Calling load() from another method of the same class.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/factory-nature.html#beans-factory-lifecycle-default-init-destroy-methods
+  tags: [postconstruct, transactions, proxy, debugging]
+
+- id: sc-a-listener-fails
+  level: hard
+  type: output
+  question: The payment is saved, and then an event is published. The second of three listeners throws an exception. What do the others do, and what does the publisher notice? What does this print?
+  code: |
+    import org.springframework.context.annotation.*;
+    import org.springframework.context.event.EventListener;
+    import org.springframework.core.annotation.Order;
+    import org.springframework.stereotype.Component;
+
+    public class ListenerFails {
+        record Paid(int id) { }
+
+        @Component
+        static class Listeners {
+            @EventListener @Order(1) void book(Paid e) { System.out.println("booked on " + Thread.currentThread().getName()); }
+            @EventListener @Order(2) void mail(Paid e) { throw new IllegalStateException("mail server is down"); }
+            @EventListener @Order(3) void points(Paid e) { System.out.println("points added"); }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Listeners.class)) {
+                try {
+                    ctx.publishEvent(new Paid(7));
+                    System.out.println("published");
+                } catch (IllegalStateException e) {
+                    System.out.println("publisher got: " + e.getMessage());
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    booked on main, then the publisher got the exception. points is never called and published is not printed. By default, a listener is just a method call in the same thread, so its exception goes to the publisher, and in a transaction it would roll back the payment.
+  answer: |
+    ```text
+    booked on main
+    publisher got: mail server is down
+    ```
+
+    So a broken mail server can prevent payments. That's a hard coupling, although the code looks loose.
+
+    Decide for each listener:
+
+    | The listener is… | Do |
+    |---|---|
+    | part of the operation, such as the booking | leave it as it is. Its error **should** stop everything |
+    | additional, such as mail and points | let it run after the commit and catch errors |
+    | must not be lost | save a task in the same transaction and process it later (outbox) |
+
+    ```java
+    @Component
+    class PaidMail {
+        private static final Logger log = LoggerFactory.getLogger(PaidMail.class);
+        private final Mailer mailer;
+        PaidMail(Mailer mailer) { this.mailer = mailer; }
+
+        @TransactionalEventListener                      // after the commit
+        void send(Paid event) {
+            try {
+                mailer.send("paid " + event.id());
+            } catch (RuntimeException e) {
+                log.warn("no mail for payment {}", event.id(), e);
+            }
+        }
+    }
+    ```
+
+    With `@Async` in addition, it runs in another thread. Then an exception never reaches the publisher, and you have to log it yourself or with an `AsyncUncaughtExceptionHandler`.
+
+    A handler for all listeners can be set at the `ApplicationEventMulticaster`. Then the exceptions of important listeners are swallowed too, so better not.
+  followUps:
+    - What happens to the mail if the program crashes after the commit?
+    - Which exception arrives if the listener throws a checked one?
+  mistakes:
+    - Thinking that events separate the errors of the listeners.
+    - Adding @Async to a listener that belongs to the transaction.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/context-introduction.html#context-functionality-events
+  tags: [events, exceptions, transactions]
+
+- id: sc-the-error-comes-later
+  level: hard
+  type: output
+  question: The gateway can't be created because the key is missing. It is lazy, and the checkout wants it lazily too. When is the error noticed, and does Spring try again? What does this print?
+  code: |
+    import org.springframework.context.annotation.*;
+    import org.springframework.stereotype.Component;
+
+    public class LateError {
+        @Component @Lazy
+        static class Gateway { Gateway() { throw new IllegalStateException("no API key"); } }
+
+        @Component
+        static class Checkout {
+            private final Gateway gateway;
+            Checkout(@Lazy Gateway gateway) { this.gateway = gateway; }
+            void pay() { System.out.println("paying"); gateway.toString(); }
+        }
+
+        @Component
+        static class Eager { Eager(Gateway gateway) { } }
+
+        static String root(Throwable t) { while (t.getCause() != null) t = t.getCause(); return t.getMessage(); }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Gateway.class, Checkout.class)) {
+                System.out.println("started");
+                for (int i = 0; i < 2; i++)
+                    try { ctx.getBean(Checkout.class).pay(); } catch (Exception e) { System.out.println(root(e)); }
+            }
+            try { new AnnotationConfigApplicationContext(Gateway.class, Eager.class); }
+            catch (Exception e) { System.out.println("not started: " + root(e)); }
+        }
+    }
+  codeLang: java
+  short: >-
+    started, then paying and no API key, both twice, then not started. With @Lazy at the parameter, a proxy is injected, and the bean is created at the first use. If that fails, the next call tries again. If another bean needs it directly, @Lazy at the class doesn't help, and the start fails.
+  answer: |
+    ```text
+    started
+    paying
+    no API key
+    paying
+    no API key
+    not started: no API key
+    ```
+
+    `@Lazy` has two places with different meanings:
+
+    | Place | Meaning |
+    |---|---|
+    | at the class or `@Bean` | don't create it at the start, **unless somebody needs it** |
+    | at the parameter or field | inject a proxy, and look for the bean at the first call |
+
+    `Eager` needs the gateway in its constructor. So it's created at the start, and its own `@Lazy` has no effect.
+
+    A bean whose creation failed isn't kept. Each call tries again. That can be useful if the other server was only away for a moment. It can also mean that each request waits for ten seconds.
+
+    Should you make everything lazy? Spring Boot has the setting `spring.main.lazy-initialization=true`. Then the start is faster, but:
+
+    - errors in the configuration appear at the first **customer** and not at the deployment
+    - the first request is slow
+    - you don't see at the start how much memory is needed
+
+    So it's off by default. It's good on your own computer, where you start often and use only a part.
+
+    For production, the opposite is right: fail early. If the key is missing, the new version should not even start, so that the old one keeps running.
+  followUps:
+    - Which beans are created at the start even with global lazy initialization?
+    - How would you check the API key at the start without calling the other server?
+  mistakes:
+    - Thinking that @Lazy at the class always delays the creation.
+    - Using @Lazy to get rid of an error at the start.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/dependencies/factory-lazy-init.html
+  tags: [lazy, startup, fail-fast, proxy]
+
+- id: sc-a-bean-that-makes-beans
+  level: hard
+  type: output
+  question: TokenFactory implements FactoryBean. What do you get by the name token, how do you get the factory itself, and who closes the token? What does this print?
+  code: |
+    import org.springframework.beans.factory.*;
+    import org.springframework.context.annotation.*;
+
+    public class Machine {
+        static class Token {
+            final String text;
+            Token(String text) { this.text = text; }
+            public void close() { System.out.println("token closed"); }
+        }
+
+        static class TokenFactory implements FactoryBean<Token>, DisposableBean {
+            TokenFactory() { System.out.println("factory made"); }
+            @Override public Token getObject() { System.out.println("getObject"); return new Token("t-1"); }
+            @Override public Class<?> getObjectType() { return Token.class; }
+            @Override public void destroy() { System.out.println("factory destroyed"); }
+        }
+
+        @Configuration
+        static class Config {
+            @Bean TokenFactory token() { return new TokenFactory(); }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Config.class)) {
+                System.out.println("ready");
+                Object bean = ctx.getBean("token");
+                System.out.println(bean.getClass().getSimpleName() + " " + (bean == ctx.getBean(Token.class)));
+                System.out.println(ctx.getBean("&token").getClass().getSimpleName());
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The factory is made at the start, but getObject only runs when somebody asks for the token. The name token gives the product, which is kept, so true. With an ampersand you get the factory. At the end, only the factory is destroyed. The close method of the token isn't called.
+  answer: |
+    ```text
+    factory made
+    ready
+    getObject
+    Token true
+    TokenFactory
+    factory destroyed
+    ```
+
+    A `FactoryBean` is a bean that produces another one. The container shows its **product** under the name:
+
+    | Call | Result |
+    |---|---|
+    | `getBean("token")` | the `Token` |
+    | `getBean("&token")` | the `TokenFactory` |
+    | injection of `Token` | the `Token` |
+    | injection of `TokenFactory` | the factory |
+
+    By default, `isSingleton()` is `true`. Then `getObject()` is called once and the result is kept.
+
+    The container manages the life of the **factory**, not that of the product. A `close()` of the product isn't found automatically, unlike with a `@Bean` method. So the factory should implement `DisposableBean` and close the product itself. In this example it doesn't, and the token stays open.
+
+    Why does this exist next to `@Bean`? It's from the time of XML, when a bean couldn't be built with code. Today, you meet it when Spring integrates something: the `EntityManagerFactory`, Spring Data repositories, HTTP interfaces, `ProxyFactoryBean`.
+
+    For your own code, a `@Bean` method is simpler:
+
+    ```java
+    @Configuration
+    class TokenConfig {
+        @Bean Token token() { return new Token("t-1"); }        // close() is called too
+    }
+    ```
+
+    You need to know it for reading error messages. If a type is "not found" although a factory exists, `getObjectType()` often returns `null` or an interface.
+  followUps:
+    - Why shouldn't a FactoryBean use @Autowired?
+    - What is the difference between BeanFactory and FactoryBean?
+  mistakes:
+    - Mixing up FactoryBean and BeanFactory.
+    - Expecting that the product is closed by the container.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/factory-extension.html#beans-factory-extension-factorybean
+  tags: [factorybean, lifecycle, extension-points]
+
+- id: sc-the-table-is-not-there-yet
+  level: hard
+  type: debug
+  question: The reader checks a table that the schema bean creates. It fails, but not on every computer. Why doesn't @Order help, and what does?
+  code: |
+    @Configuration
+    class DbConfig {
+        @Bean @Order(2) PriceReader reader(DataSource ds) { return new PriceReader(ds); }  // reads the table
+        @Bean @Order(1) SchemaCreator schema(DataSource ds) { return new SchemaCreator(ds); }  // creates it
+    }
+  codeLang: java
+  short: >-
+    @Order sorts beans within a list and says nothing about when they are created. Here, the reader comes first, because it is declared first and doesn't depend on the schema. Say so with @DependsOn, or better make it a real dependency through a parameter.
+  answer: |
+    Spring creates singletons in the order in which they were registered. If one needs another, that one comes first. `PriceReader` needs only the `DataSource`, so nothing tells Spring about the table.
+
+    With scanning, the order of registration depends on the order in which the files are found. That's why it can differ between computers.
+
+    **Repair 1:** name the dependency.
+
+    ```java
+    @Configuration
+    class DbConfig {
+        @Bean @DependsOn("schema")
+        PriceReader reader(DataSource ds) { return new PriceReader(ds); }
+
+        @Bean SchemaCreator schema(DataSource ds) { return new SchemaCreator(ds); }
+    }
+    ```
+
+    **Repair 2:** make it visible in the types. Then nobody can forget it, and a renamed bean is noticed by the compiler.
+
+    ```java
+    @Configuration
+    class DbConfig2 {
+        @Bean PriceReader reader(DataSource ds, SchemaCreator schema) { return new PriceReader(ds); }
+        @Bean SchemaCreator schema(DataSource ds) { return new SchemaCreator(ds); }
+    }
+    ```
+
+    **Repair 3:** the reader checks the table not in its constructor but after the start.
+
+    `@DependsOn` counts for the end as well: the reader is destroyed before the schema.
+
+    | Annotation | Decides |
+    |---|---|
+    | `@Order` | the order in an injected list and of listeners |
+    | `@DependsOn` | what's created earlier |
+    | `getPhase()` of a `SmartLifecycle` | the order of `start()` and `stop()` |
+
+    For the schema itself, take Flyway. Spring Boot makes sure that JPA and `JdbcTemplate` wait for it.
+  followUps:
+    - What happens if two beans depend on each other through @DependsOn?
+    - Does @Order at a @Configuration class do anything?
+  mistakes:
+    - Moving the methods in the file until it works.
+    - Giving @Order(0) in the hope that it comes earlier.
+  docs: https://docs.spring.io/spring-framework/docs/7.1.0/javadoc-api/org/springframework/context/annotation/DependsOn.html
+  tags: [dependson, order, startup, debugging]
+
+- id: sc-two-with-the-same-name
+  level: hard
+  type: debug
+  question: In a plain Spring application, the limit is suddenly 500 and not 50. Nobody touched OrderConfig. After moving to Spring Boot, the start even fails. What happens here?
+  code: |
+    @Configuration class OrderConfig {
+        @Bean Limit limit() { return new Limit(50); }
+    }
+    @Configuration class ExportConfig {          // new since yesterday
+        @Bean Limit limit() { return new Limit(500); }
+    }
+
+    // Spring Boot:
+    // BeanDefinitionOverrideException: Invalid bean definition with name 'limit' defined in ExportConfig:
+    //   Cannot register bean definition […] for bean 'limit' since there is already […] bound.
+  codeLang: java
+  short: >-
+    Both methods define a bean with the same name. In plain Spring, the last definition replaces the first one, so there is only one Limit. Spring Boot forbids that by default since 2.1. Give the beans different names and choose with @Qualifier, or better give them different types.
+  answer: |
+    A name can stand for one bean only. Plain Spring allows overriding, and the class that's read last wins. Which one that is depends on the order of loading. The documentation promises a line in the log at INFO level since 6.2. In a run with these two classes on 7.1, it only appeared at DEBUG, so don't rely on it.
+
+    `getBeansOfType(Limit.class)` returns **one** entry. So there's no message about two candidates.
+
+    **Repair 1:** different names.
+
+    ```java
+    @Configuration class OrderConfig {
+        @Bean Limit orderLimit() { return new Limit(50); }
+    }
+    @Configuration class ExportConfig {
+        @Bean Limit exportLimit() { return new Limit(500); }
+    }
+    ```
+
+    Now the choice must be made where it's needed, with `@Qualifier("orderLimit")`.
+
+    **Repair 2:** different types. `OrderLimit` and `ExportLimit` can't be mixed up at all. For values that mean something, that's the best.
+
+    In plain Spring, you can turn on the strict behaviour too:
+
+    ```java
+    static ApplicationContext strict(Class<?>... config) {
+        var context = new AnnotationConfigApplicationContext();
+        context.setAllowBeanDefinitionOverriding(false);
+        context.register(config);
+        context.refresh();
+        return context;
+    }
+    ```
+
+    Spring Boot has the setting `spring.main.allow-bean-definition-overriding=true` to allow it again. In production, that's dangerous for the reason you see here.
+
+    Sometimes the override is wanted: in a test, a bean should be replaced. For this, there's `@TestBean` and `@MockitoBean` in Spring's test support.
+  followUps:
+    - How does a library offer a bean that the application may replace?
+    - What happens with a @Component and a @Bean method of the same name?
+  mistakes:
+    - Allowing overriding to make the message go away.
+    - Expecting that both beans exist.
+  docs: https://docs.spring.io/spring-framework/docs/7.1.0/javadoc-api/org/springframework/beans/factory/support/BeanDefinitionOverrideException.html
+  tags: [bean-names, overriding, spring-boot, debugging]
+
+- id: sc-dollar-sign-in-the-url
+  level: hard
+  type: output
+  question: The setting shop.api.url exists nowhere. The first container is a plain one, the second one has an additional bean. What do you notice in each case? What does this print?
+  code: |
+    import org.springframework.beans.factory.annotation.Value;
+    import org.springframework.context.annotation.*;
+    import org.springframework.context.support.PropertySourcesPlaceholderConfigurer;
+    import org.springframework.stereotype.Component;
+
+    public class LeftOver {
+        @Component
+        static class Client {
+            Client(@Value("${shop.api.url}") String url) { System.out.println("url = " + url); }
+        }
+
+        @Configuration
+        static class Strict {
+            @Bean static PropertySourcesPlaceholderConfigurer placeholders() { return new PropertySourcesPlaceholderConfigurer(); }
+        }
+
+        public static void main(String[] args) {
+            new AnnotationConfigApplicationContext(Client.class).close();
+            try {
+                new AnnotationConfigApplicationContext(Client.class, Strict.class);
+            } catch (Exception e) {
+                Throwable t = e;
+                while (t.getCause() != null) t = t.getCause();
+                System.out.println(t.getMessage());
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The first one starts, and the url is the text of the placeholder itself. The second one doesn't start and names the missing setting. Plain Spring is lenient by default. A PropertySourcesPlaceholderConfigurer makes it strict, and Spring Boot always has one.
+  answer: |
+    ```text
+    url = ${shop.api.url}
+    Could not resolve placeholder 'shop.api.url' in value "${shop.api.url}"
+    ```
+
+    In the first case, the program runs until somebody uses the address. Then you see strange errors such as `Illegal character in path` or an unknown host with a `$` in its name.
+
+    | | Missing setting without a default |
+    |---|---|
+    | plain Spring | the text `${…}` stays |
+    | with a `PropertySourcesPlaceholderConfigurer` | the start fails |
+    | Spring Boot | the start fails, as it registers one |
+
+    You notice the lenient behaviour mostly in tests with a small, hand-made context.
+
+    Why is the method `static`? The configurer is a `BeanFactoryPostProcessor`. It has to exist before the normal beans. With a static method, Spring doesn't have to create the configuration class for it.
+
+    If a missing value is allowed, write a default: `${shop.api.url:http://localhost:8081}`. But think about it: a default for the development computer that slips into production is worse than an error. For addresses and passwords, no default is better.
+
+    To show a real `${…}` as text, escape it since 6.2 with a backslash. In Java, that's `"\\${name}"`.
+
+    The names in the environment look different: `SHOP_API_URL` is found for `shop.api.url`, because Spring tries the form with capitals and underscores as well.
+  followUps:
+    - What does Environment.getRequiredProperty do?
+    - How do you list all missing settings at once?
+  mistakes:
+    - Giving every setting an empty default.
+    - Forgetting static, so that @Value in the same class stays empty.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/annotation-config/value-annotations.html
+  tags: [value, placeholders, configuration, fail-fast]
+
+- id: sc-who-wins-the-setting
+  level: hard
+  type: output
+  question: The same setting stands in several places. Which value counts, and what changes when a source is added at the front? What does this print?
+  code: |
+    import java.util.Map;
+    import org.springframework.context.annotation.*;
+    import org.springframework.core.env.*;
+
+    public class WhoWins {
+        public static void main(String[] args) {
+            System.setProperty("shop.size", "20");
+            try (var ctx = new AnnotationConfigApplicationContext()) {
+                ConfigurableEnvironment env = ctx.getEnvironment();
+                MutablePropertySources sources = env.getPropertySources();
+                sources.forEach(s -> System.out.println(s.getName()));
+
+                sources.addLast(new MapPropertySource("defaults", Map.of("shop.size", "10", "shop.name", "corner")));
+                System.out.println(env.getProperty("shop.size", Integer.class) + 1);
+                System.out.println(env.getProperty("shop.name"));
+
+                sources.addFirst(new MapPropertySource("test", Map.of("shop.size", "30")));
+                System.out.println(env.getProperty("shop.size") + " " + env.getProperty("shop.colour", "none"));
+                try {
+                    env.getRequiredProperty("shop.colour");
+                } catch (IllegalStateException e) {
+                    System.out.println(e.getMessage());
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    First the two sources of a plain environment, systemProperties and systemEnvironment. Then 21, because the system property comes before the defaults, and corner from the defaults. After a source at the front, 30, and none for the missing one. getRequiredProperty throws an exception.
+  answer: |
+    ```text
+    systemProperties
+    systemEnvironment
+    21
+    corner
+    30 none
+    Required key 'shop.colour' not found
+    ```
+
+    The `Environment` has a list of sources. It asks from the front, and the **first** answer wins. Values aren't merged.
+
+    So for a plain application:
+
+    1. system properties: `java -Dshop.size=20 …`
+    2. environment variables: `SHOP_SIZE=20`
+    3. files from `@PropertySource`, which are added at the end
+
+    That's a sensible order. The file contains the normal values, and whoever starts the program can override them without changing the file.
+
+    Spring Boot adds many more sources, among them the arguments of the command line, which come before all of these, and `application.properties` per profile. See [Spring Boot internals](/full-stack-java/spring-boot-internals).
+
+    Typical confusion: you change a value in the file, and nothing happens. Then somebody has set an environment variable, perhaps in the settings of the server. This helps:
+
+    ```java
+    static void whereFrom(ConfigurableEnvironment env, String key) {
+        for (PropertySource<?> source : env.getPropertySources())
+            if (source.containsProperty(key)) System.out.println(source.getName());
+    }
+    ```
+
+    The first name is the one that counts. Print the **name** of the source and not the value, as it may be a password.
+
+    A source at the front is also how tests set their own values, for example with `@TestPropertySource`.
+  followUps:
+    - Why does a value set with addFirst after the start not change the beans?
+    - How could you read settings from a database?
+  mistakes:
+    - Thinking that a file overrides an environment variable.
+    - Expecting lists from two sources to be joined.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/environment.html#beans-property-source-abstraction
+  tags: [environment, property-sources, configuration]
+
+- id: sc-stop-in-the-right-order
+  level: hard
+  type: output
+  question: The server receives requests and puts work into the queue. So the queue must start first and stop last. How does this program achieve it? What does it print?
+  code: |
+    import org.springframework.context.SmartLifecycle;
+    import org.springframework.context.annotation.*;
+
+    public class Phases {
+        static class Part implements SmartLifecycle {
+            private final String name;
+            private final int phase;
+            private volatile boolean running;
+            Part(String name, int phase) { this.name = name; this.phase = phase; System.out.println("new " + name); }
+            @Override public void start() { running = true; System.out.println("start " + name); }
+            @Override public void stop() { running = false; System.out.println("stop " + name); }
+            @Override public boolean isRunning() { return running; }
+            @Override public int getPhase() { return phase; }
+            public void close() { System.out.println("close " + name); }
+        }
+
+        @Configuration
+        static class Config {
+            @Bean Part server() { return new Part("server", 100); }
+            @Bean Part queue() { return new Part("queue", 10); }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Config.class)) {
+                System.out.println("--- in use");
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Both are created in the order of the methods, then queue starts with phase 10 and server with 100. At the end, server stops first, then queue. Only after all have stopped does the destruction begin, in the reverse order of creation. Small phases start early and stop late.
+  answer: |
+    ```text
+    new server
+    new queue
+    start queue
+    start server
+    --- in use
+    stop server
+    stop queue
+    close queue
+    close server
+    ```
+
+    There are two rounds, at the start as well as at the end:
+
+    | Round | Order |
+    |---|---|
+    | create | registration and dependencies |
+    | `start()` | lowest phase first |
+    | `stop()` | highest phase first |
+    | `@PreDestroy`, `close()` | reverse of creation |
+
+    `start()` is called when **all** beans are complete. `stop()` is called while all beans still **work**. That's the reason for this interface: accept nothing new, finish what's running, and only then close connections.
+
+    `@PreDestroy` alone isn't enough here. When it's called for the server, everything it needs is still there. But a third bean that sends requests may not have been told yet.
+
+    Spring has two versions:
+
+    - `Lifecycle`: is **not** started automatically, only by `context.start()`.
+    - `SmartLifecycle`: is started by `refresh()`, has phases, and can stop asynchronously. The default phase is `Integer.MAX_VALUE`, so it starts last and stops first.
+
+    For asynchronous stopping, there's `stop(Runnable callback)`. You **must** call the callback, or Spring waits for the whole time limit of this phase.
+
+    The web server of Spring Boot uses this mechanism for the graceful shutdown: first no new requests, then a wait for the running ones.
+
+    Does the server depend on the queue through its constructor? Then this order is kept in any case. The phases are for parts that don't know each other.
+  followUps:
+    - Why is the field running volatile?
+    - What happens if stop takes longer than the time limit?
+  mistakes:
+    - Implementing Lifecycle and wondering why start isn't called.
+    - Expecting the highest phase to start first.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/factory-nature.html#beans-factory-lifecycle-processor
+  tags: [smartlifecycle, shutdown, phases, lifecycle]
+
+- id: sc-what-refresh-does
+  level: advanced
+  type: internals
+  question: Describe what happens between new AnnotationConfigApplicationContext(AppConfig.class) and the moment when it returns. Why do these steps have to be in this order?
+  code: |
+    try (var context = new AnnotationConfigApplicationContext(AppConfig.class)) {
+        // everything is ready here
+    }
+  codeLang: java
+  short: >-
+    The class is registered as a definition, then refresh runs. BeanFactoryPostProcessors complete the definitions, among them the one that reads @Configuration and scans. Then the BeanPostProcessors are created, then events and messages, then all non-lazy singletons, and at last lifecycle beans are started and ContextRefreshedEvent is published. First recipes, then tools, then beans.
+  answer: |
+    The methods in `AbstractApplicationContext.refresh()`:
+
+    | Step | Method | What happens |
+    |---|---|---|
+    | 1 | `prepareRefresh` | check the environment, note the start |
+    | 2 | `obtainFreshBeanFactory`, `prepareBeanFactory` | a factory with a few basic beans |
+    | 3 | `invokeBeanFactoryPostProcessors` | **complete the definitions** |
+    | 4 | `registerBeanPostProcessors` | create the tools for later beans |
+    | 5 | `initMessageSource`, `initApplicationEventMulticaster` | texts and events |
+    | 6 | `onRefresh` | empty here. Spring Boot creates the web server |
+    | 7 | `registerListeners` | connect the listeners |
+    | 8 | `finishBeanFactoryInitialization` | **create all singletons** |
+    | 9 | `finishRefresh` | start `SmartLifecycle`, publish `ContextRefreshedEvent` |
+
+    Step 3 contains the magic. At the beginning, the factory knows only `appConfig` and a few helpers. One of them is the `ConfigurationClassPostProcessor`. It reads `@ComponentScan`, `@Import` and the `@Bean` methods, and adds a definition for each bean found. It repeats that until nothing new appears.
+
+    Why this order?
+
+    - Definitions **before** objects: a condition or a profile can still remove a bean without anything having been created.
+    - Post-processors **before** normal beans: `@Autowired` is itself done by one. A bean that's created earlier misses some of them.
+    - Listeners **before** the singletons: they may publish events in their constructors.
+    - `start()` **at the end**: only now is everything complete.
+
+    If a step throws an exception, the beans created so far are destroyed, the context becomes unusable, and the exception goes on to you. So there's no half-started application.
+
+    With this table, you can place most errors at the start. `BeanDefinition…` in the name of the exception means step 3, `BeanCreation…` mostly step 8.
+  followUps:
+    - Where in this list are @Conditional annotations evaluated?
+    - What is the difference between refresh and start?
+  mistakes:
+    - Thinking that beans are created while scanning.
+    - Forgetting that post-processors are beans themselves.
+  docs: https://docs.spring.io/spring-framework/docs/7.1.0/javadoc-api/org/springframework/context/support/AbstractApplicationContext.html#refresh()
+  tags: [refresh, container-internals, startup]
+
+- id: sc-the-bean-is-replaced
+  level: advanced
+  type: output
+  question: A post-processor puts a proxy around the shop. The shop calls sell itself at the start, and main calls it later. When is the call seen by the proxy? What does this print?
+  code: |
+    import jakarta.annotation.PostConstruct;
+    import java.lang.reflect.Proxy;
+    import org.springframework.beans.factory.config.BeanPostProcessor;
+    import org.springframework.context.annotation.*;
+
+    public class Wrapped {
+        interface Shop { void sell(); }
+
+        static class RealShop implements Shop {
+            @PostConstruct void init() { System.out.println("init"); sell(); }
+            @Override public void sell() { System.out.println("sold"); }
+        }
+
+        static class Timer implements BeanPostProcessor {
+            @Override public Object postProcessBeforeInitialization(Object bean, String name) {
+                if (bean instanceof Shop) System.out.println("before " + name);
+                return bean;
+            }
+            @Override public Object postProcessAfterInitialization(Object bean, String name) {
+                if (!(bean instanceof Shop)) return bean;
+                System.out.println("after " + name);
+                return Proxy.newProxyInstance(Shop.class.getClassLoader(), new Class<?>[] {Shop.class}, (p, m, a) -> {
+                    System.out.println("> " + m.getName());
+                    return m.invoke(bean, a);
+                });
+            }
+        }
+
+        @Configuration
+        static class Config {
+            @Bean static Timer timer() { return new Timer(); }
+            @Bean Shop shop() { return new RealShop(); }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Config.class)) {
+                Shop shop = ctx.getBean(Shop.class);
+                shop.sell();
+                System.out.println(shop instanceof RealShop);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    before, init, sold without an arrow, after, then the arrow with sell, sold, and false. While initializing, only the raw object exists. After that, the returned proxy takes its place, and everybody else gets the proxy. It implements the interface but is no RealShop.
+  answer: |
+    ```text
+    before shop
+    init
+    sold
+    after shop
+    > sell
+    sold
+    false
+    ```
+
+    What a post-processor **returns** is the bean from now on. The raw object is only known to the proxy.
+
+    1. `before shop`: the raw object, with everything injected.
+    2. `init` and `sold`: `@PostConstruct` calls `sell()` on `this`. No proxy is involved.
+    3. `after shop`: the proxy is created and returned.
+    4. `> sell`, `sold`: `main` gets the proxy from the container.
+    5. `false`: a JDK proxy implements `Shop`, but it's a different class.
+
+    That's how `@Transactional`, `@Async` and your own aspects work. Three well-known traps follow from it:
+
+    | Trap | Reason |
+    |---|---|
+    | the annotation has no effect in `@PostConstruct` | step 2 comes before step 3 |
+    | no effect when calling your own method | `this` is the raw object |
+    | `getBean(RealShop.class)` finds nothing | step 5 |
+
+    `m.invoke(bean, a)` has a flaw: an exception from `sell()` arrives wrapped in an `InvocationTargetException`. A real program unwraps it. Spring's `ProxyFactory` does that for you:
+
+    ```java
+    static Object timed(Object bean) {
+        ProxyFactory factory = new ProxyFactory(bean);
+        factory.addAdvice((MethodInterceptor) call -> {
+            long start = System.nanoTime();
+            try { return call.proceed(); }
+            finally { System.out.println(call.getMethod().getName() + " " + (System.nanoTime() - start) + " ns"); }
+        });
+        return factory.getProxy();
+    }
+    ```
+
+    And `timer()` is `static`, so that it can be created before its configuration class. More on proxies in [Spring AOP](/full-stack-java/spring-aop).
+  followUps:
+    - What happens if the method returns null?
+    - In which order do several post-processors run?
+  mistakes:
+    - Creating the proxy in the before method, where @PostConstruct would no longer be found on it.
+    - Expecting the call in init to be measured.
+  docs: https://docs.spring.io/spring-framework/docs/7.1.0/javadoc-api/org/springframework/beans/factory/config/BeanPostProcessor.html
+  tags: [beanpostprocessor, proxy, postconstruct, extension-points]
+
+- id: sc-change-the-recipe
+  level: advanced
+  type: output
+  question: This post-processor changes something before the bean exists. What exactly does it work on, and what is the result? What does this print?
+  code: |
+    import org.springframework.beans.factory.config.*;
+    import org.springframework.context.annotation.*;
+
+    public class Recipe {
+        static class Report { Report() { System.out.println("new Report"); } }
+
+        static class AllLazy implements BeanFactoryPostProcessor {
+            @Override public void postProcessBeanFactory(ConfigurableListableBeanFactory factory) {
+                BeanDefinition d = factory.getBeanDefinition("report");
+                System.out.println("definition: lazy " + d.isLazyInit() + ", instance exists " + factory.containsSingleton("report"));
+                d.setLazyInit(true);
+            }
+        }
+
+        @Configuration
+        static class Config {
+            @Bean static AllLazy allLazy() { return new AllLazy(); }
+            @Bean Report report() { return new Report(); }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Config.class)) {
+                System.out.println("ready");
+                ctx.getBean(Report.class);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The definition isn't lazy and there is no instance yet. After the change, the start prints only ready, and new Report comes at getBean. A BeanFactoryPostProcessor changes the recipe, a BeanPostProcessor the finished object. If you called getBean in it, beans would be created much too early.
+  answer: |
+    ```text
+    definition: lazy false, instance exists false
+    ready
+    new Report
+    ```
+
+    A `BeanDefinition` is the recipe: class or factory method, scope, lazy or not, values, names of the init methods. For each `@Bean` and each `@Component`, there's one, long before the object.
+
+    | | `BeanFactoryPostProcessor` | `BeanPostProcessor` |
+    |---|---|---|
+    | Works on | definitions | objects |
+    | Is called | once per container | twice per bean |
+    | Can | make a bean lazy, change a value, the scope | replace, wrap, fill |
+    | Examples | placeholders `${…}`, `@Configuration` | `@Autowired`, `@PostConstruct`, AOP |
+
+    There's a stronger form, `BeanDefinitionRegistryPostProcessor`. It can also **add** definitions. The reader of `@Configuration` classes is one of these.
+
+    The lazy initialization of Spring Boot works just like this program: a post-processor goes over all definitions and sets `lazyInit`.
+
+    Two rules:
+
+    1. **No `getBean()` here.** The bean would be created before the `BeanPostProcessors` exist. No `@Autowired` in it, no transaction. The documentation calls this premature instantiation.
+    2. **The method is `static`.** Otherwise, the configuration class has to be created first, and its own `@Autowired`, `@Value` and `@PostConstruct` have no effect. Spring writes a line about it into the log.
+
+    In an application, you rarely write one yourself. If you want to register beans in a loop, take a `BeanRegistrar`. If beans should exist only sometimes, take `@Conditional`.
+  followUps:
+    - How would you find all beans with a certain annotation here?
+    - Why does the placeholder configurer have to be of this kind?
+  mistakes:
+    - Mixing up the two interfaces.
+    - Changing a definition after its singleton was created.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/factory-extension.html#beans-factory-extension-factory-postprocessors
+  tags: [beanfactorypostprocessor, bean-definition, lazy, extension-points]
+
+- id: sc-the-table-is-not-audited
+  level: advanced
+  type: debug
+  question: The audit should see every bean of the application. It prints only the report, and the rate table is missing. In the log, there is a warning. Explain it, and why is this dangerous in a real project?
+  code: |
+    import org.springframework.beans.factory.config.BeanPostProcessor;
+    import org.springframework.context.annotation.*;
+
+    public class Rates {
+        static class RateTable { }
+
+        static class Audit implements BeanPostProcessor {
+            private final RateTable table;
+            Audit(RateTable table) { this.table = table; }
+            @Override public Object postProcessAfterInitialization(Object bean, String name) {
+                if (!name.contains(".")) System.out.println("audited: " + name);
+                return bean;
+            }
+        }
+
+        @Configuration
+        static class Config {
+            @Bean static Audit audit(RateTable table) { return new Audit(table); }
+            @Bean RateTable table() { return new RateTable(); }
+            @Bean StringBuilder report() { return new StringBuilder(); }
+        }
+
+        public static void main(String[] args) {
+            new AnnotationConfigApplicationContext(Config.class).close();
+        }
+    }
+
+    // prints:
+    // audited: report
+    //
+    // WARN Bean 'table' of type [Rates$RateTable] is not eligible for getting processed
+    //   by all BeanPostProcessors (for example: not eligible for auto-proxying). …
+  codeLang: java
+  short: >-
+    The audit needs the table in its constructor, so the table is created before the audit is registered. A bean misses every post-processor that comes after it. The same can happen to the one that makes proxies, and then @Transactional silently has no effect. A post-processor should have no dependencies, or only get them through an ObjectProvider.
+  answer: |
+    Order of events:
+
+    1. Spring creates all `BeanPostProcessors`.
+    2. `audit` needs `table`, so `table` is created **now**.
+    3. `audit` is finished and registered.
+    4. Normal beans are created. `report` is audited.
+
+    `table` was finished at step 2. Nobody goes back to it.
+
+    In real projects, it's rarely a harmless table. A typical chain: a post-processor wants a service, the service needs a repository, the repository the `DataSource`. All of them are created before the proxies for transactions are ready. The application starts, all methods work, but nothing is rolled back.
+
+    **Repair:** ask late.
+
+    ```java
+    static class LateAudit implements BeanPostProcessor {
+        private final ObjectProvider<RateTable> table;
+        LateAudit(ObjectProvider<RateTable> table) { this.table = table; }
+
+        @Override public Object postProcessAfterInitialization(Object bean, String name) {
+            if (bean instanceof Priced priced) priced.use(table.getObject());
+            return bean;
+        }
+    }
+    ```
+
+    The table is then created when the first `Priced` bean arrives, and the audit is registered by that time.
+
+    Other causes of the same warning:
+
+    - The `@Bean` method for the post-processor isn't `static`. Then its configuration class is created early, with everything that it injects.
+    - An aspect injects half of the application. Aspects are needed early too.
+    - A `FactoryBean` that must be created to find out its type.
+
+    Take the warning seriously. It names the first bean, and the one in brackets, if there is one, is the post-processor that caused it.
+  followUps:
+    - How can you check whether a bean is a proxy?
+    - Why isn't AutowiredAnnotationBeanPostProcessor affected?
+  mistakes:
+    - Turning off the warning in the log settings.
+    - Adding @Lazy to the table, which doesn't help here.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/factory-extension.html#beans-factory-extension-bpp
+  tags: [beanpostprocessor, startup-order, proxy, debugging]
+
+- id: sc-three-maps
+  level: advanced
+  type: internals
+  question: How does the container manage to solve a circle of setters, but not a circle of constructors? Why are there three maps and not two?
+  code: |
+    // DefaultSingletonBeanRegistry
+    Map<String, Object> singletonObjects            // finished
+    Map<String, Object> earlySingletonObjects       // handed out before they were finished
+    Map<String, ObjectFactory<?>> singletonFactories // can create an early reference
+  codeLang: java
+  short: >-
+    After the constructor, the container puts a small factory for the unfinished object into the third map. If somebody asks during the injection, the factory gives a reference, which moves to the second map. The factory is needed because a proxy might have to be handed out instead of the raw object. With constructors, there is no object yet that could be offered.
+  answer: |
+    `author` and `book` have fields that point to each other:
+
+    | Step | What happens | Where is `author`? |
+    |---|---|---|
+    | 1 | constructor of `author` | factory in map 3 |
+    | 2 | `author` needs `book`: constructor of `book` | map 3 |
+    | 3 | `book` needs `author`: the factory is called | moves to map 2 |
+    | 4 | `book` is finished, map 1 | map 2 |
+    | 5 | `author` gets `book`, is initialized | map 1 |
+
+    With constructors, step 1 never ends. To call it, `book` must exist first. The container notes the names of beans **in creation**. If `author` is requested a second time while its name is in that set, it throws a `BeanCurrentlyInCreationException`. Otherwise, it would go round for ever.
+
+    Now the third map. Normally, a proxy is created at the **end**, in `postProcessAfterInitialization`. But in step 3, `book` needs the reference now, and it has to be the same object that everybody gets later. So the factory asks the AOP post-processor: *would you replace this bean?* If so, the proxy is created early.
+
+    With only two maps, Spring would have to decide that for each bean directly after the constructor, even though circles are rare. The factory delays the question until somebody really asks.
+
+    Not every post-processor supports early creation. The one for `@Async` doesn't. Then step 5 notices that `book` has the raw object while the finished bean is a proxy, and the start fails.
+
+    What's in it for you?
+
+    - A half-ready object can be seen by others. That's the price of the solution.
+    - Spring Boot turns it off by default.
+    - The number of maps is a detail of the implementation. The reason for it is what's worth knowing.
+  followUps:
+    - Why do prototypes in a circle always fail?
+    - What does setAllowCircularReferences(false) change in this picture?
+  mistakes:
+    - Saying that the maps are there for speed.
+    - Claiming that Spring solves every circle.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/dependencies/factory-collaborators.html#beans-dependency-resolution
+  tags: [circular-dependency, container-internals, proxy]
+
+- id: sc-only-the-return-type
+  level: advanced
+  type: debug
+  question: Two configurations contain the same two methods in a different order. One starts, and the other one doesn't. Why does the order matter here, and what is the lasting repair?
+  code: |
+    import org.springframework.context.annotation.*;
+
+    public class ReturnType {
+        interface Store { }
+        static class DiskStore implements Store { }
+        record Backup(DiskStore disk) { }
+
+        @Configuration static class StoreFirst {
+            @Bean Store store() { return new DiskStore(); }
+            @Bean Backup backup(DiskStore disk) { return new Backup(disk); }
+        }
+        @Configuration static class BackupFirst {
+            @Bean Backup backup(DiskStore disk) { return new Backup(disk); }
+            @Bean Store store() { return new DiskStore(); }
+        }
+
+        public static void main(String[] args) {
+            for (Class<?> config : new Class<?>[] {StoreFirst.class, BackupFirst.class})
+                try (var ctx = new AnnotationConfigApplicationContext()) {
+                    ctx.register(config);
+                    ctx.refresh();
+                    System.out.println(config.getSimpleName() + ": started");
+                } catch (Exception e) {
+                    System.out.println(config.getSimpleName() + ": " + e.getCause().getClass().getSimpleName());
+                }
+        }
+    }
+
+    // prints:
+    // StoreFirst: started
+    // BackupFirst: NoSuchBeanDefinitionException
+  codeLang: java
+  short: >-
+    Before a bean is created, Spring knows only the return type of its method, here Store. Backup wants a DiskStore. If the store exists already, Spring sees its real class and finds it. If not, there is no candidate. Declare the most specific type that somebody needs, so DiskStore as the return type.
+  answer: |
+    To find a candidate, Spring asks each definition for its type. For a `@Bean` method, that's the **declared** return type, unless the object is there already. Then the object itself is asked.
+
+    | Order | When `backup` is created | Result |
+    |---|---|---|
+    | `store`, `backup` | a `DiskStore` object exists | found |
+    | `backup`, `store` | only the declaration `Store` is known | not found |
+
+    Spring can't look into the method. It would have to run it, and that might open connections.
+
+    So the first configuration works **by chance**. Someone sorts the methods by name, and the start fails.
+
+    ```java
+    @Configuration
+    static class Repaired {
+        @Bean Backup backup(DiskStore disk) { return new Backup(disk); }
+        @Bean DiskStore store() { return new DiskStore(); }
+    }
+    ```
+
+    Doesn't that contradict the rule "program to an interface"? No. The rule is for those who **use** something. A `@Bean` method is the place where the decision is made, and it may name it. Everybody else can still ask for `Store`.
+
+    The better question is whether `Backup` really needs a `DiskStore`. If `Store` is enough, change that, and the order doesn't matter either.
+
+    The return type also decides about other things:
+
+    - A post-processor returned as `Object` isn't recognized in time.
+    - Conditions of Spring Boot such as `@ConditionalOnMissingBean` compare with the declared type.
+    - Generics: `Store<Order>` can be told from `Store<User>` only if it's declared.
+  followUps:
+    - Does the same happen with a @Component class?
+    - What does Spring know about the type that a FactoryBean produces?
+  mistakes:
+    - Adding @DependsOn instead of repairing the type.
+    - Returning Object to keep the method flexible.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/java/bean-annotation.html#beans-java-declaring-a-bean
+  tags: [bean-method, type-matching, autowiring, debugging]
+
+- id: sc-stores-with-type-parameters
+  level: advanced
+  type: output
+  question: At run time, Store with Order and Store with User are the same class because of type erasure. Can Spring still tell them apart? What does this print?
+  code: |
+    import java.util.*;
+    import org.springframework.context.annotation.*;
+
+    public class ByGenerics {
+        interface Store<T> { String name(); }
+        record Order() { }
+        record User() { }
+        static class OrderStore implements Store<Order> { public String name() { return "orders"; } }
+        static class UserStore implements Store<User> { public String name() { return "users"; } }
+
+        @Configuration
+        static class Config {
+            @Bean Store<Order> first() { return new OrderStore(); }
+            @Bean UserStore second() { return new UserStore(); }
+            @Bean Integer a(Store<User> store) { System.out.println("a " + store.name()); return 1; }
+            @Bean Integer b(Store<Order> store) { System.out.println("b " + store.name()); return 2; }
+            @Bean Integer c(List<Store<?>> all) { System.out.println("c " + all.size()); return 3; }
+            @Bean Integer d(List<Store<User>> some) { System.out.println("d " + some.size()); return 4; }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Config.class)) {
+                System.out.println(ctx.getBeanNamesForType(Store.class).length);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    a users, b orders, c 2, d 1, and 2 in the end. Type parameters work like a qualifier. Erasure removes them from objects, but not from the declarations of classes and methods, and Spring reads those. So UserStore is known as a Store of User, because its class says so.
+  answer: |
+    ```text
+    a users
+    b orders
+    c 2
+    d 1
+    2
+    ```
+
+    | Parameter | Candidates |
+    |---|---|
+    | `Store<User>` | `second`, since `UserStore implements Store<User>` |
+    | `Store<Order>` | `first`, by the return type of the method |
+    | `List<Store<?>>` | both |
+    | `List<Store<User>>` | one |
+
+    An object doesn't know with which type parameter it was created. But the **class file** contains the declarations: `implements Store<User>`, return types, parameters, fields. `Method.getGenericReturnType()` gives them back. Spring packs that into the class `ResolvableType`.
+
+    From this follows where it **doesn't** work:
+
+    ```java
+    @Configuration
+    static class Lost {
+        @Bean Store<?> any() { return new OrderStore(); }        // which one? The declaration doesn't say
+    }
+    ```
+
+    When Spring creates `any` and looks at the object, it may find out more. Before that, it can't. So declare exactly what comes.
+
+    Where is that useful? For handlers with one class per type:
+
+    ```java
+    interface Handler<C> { void handle(C command); }
+
+    @Component
+    class PlaceOrderHandler implements Handler<PlaceOrder> {
+        @Override public void handle(PlaceOrder command) { }
+    }
+    ```
+
+    And in the framework itself: Spring Data finds the entity of `JpaRepository<Order, Long>` in this way, and listeners for `Created<Order>` too. For generic **events**, there's the limit again: `new Created<>(order)` has lost its type. The event then has to implement `ResolvableTypeProvider`.
+
+    Since 6.2, Spring is stricter with generics that don't match. If an injection fails after an update, compare the declarations.
+  followUps:
+    - What does ResolvableType.forClass do?
+    - Why does List of Store with a question mark get both?
+  mistakes:
+    - Saying that generics don't exist at run time at all.
+    - Declaring a raw return type.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/annotation-config/generics-as-qualifiers.html
+  tags: [generics, type-erasure, autowiring]
+
+- id: sc-beans-in-a-loop
+  level: advanced
+  type: code
+  question: The settings contain a list of partners, and each one needs a client bean of its own. The number is known only at the start. How do you register them in Spring Framework 7, and how was it done before?
+  code: |
+    clients=pay,stock
+    clients.pay.url=https://pay.example.org
+    clients.stock.url=https://stock.example.org
+    # wanted: the beans payClient and stockClient
+  codeLang: properties
+  short: >-
+    With a BeanRegistrar, new in 7.0. It gets the registry and the environment, and registers beans in a normal loop. It is activated with @Import at a configuration class. Before, one needed an ImportBeanDefinitionRegistrar or a BeanDefinitionRegistryPostProcessor, both with much more code.
+  answer: |
+    ```java
+    import java.util.*;
+    import org.springframework.beans.factory.*;
+    import org.springframework.context.annotation.*;
+    import org.springframework.core.env.*;
+
+    public class Registrar {
+        record Client(String name, String url) { }
+
+        static class Clients implements BeanRegistrar {
+            @Override public void register(BeanRegistry registry, Environment env) {
+                for (String name : env.getRequiredProperty("clients", String[].class))
+                    registry.registerBean(name + "Client", Client.class, spec -> spec
+                        .supplier(context -> new Client(name, env.getRequiredProperty("clients." + name + ".url"))));
+            }
+        }
+
+        @Configuration @Import(Clients.class)
+        static class Config { }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext()) {
+                ctx.getEnvironment().getPropertySources().addFirst(new MapPropertySource("demo", Map.of(
+                    "clients", "pay,stock", "clients.pay.url", "https://pay.example.org", "clients.stock.url", "https://stock.example.org")));
+                ctx.register(Config.class);
+                ctx.refresh();
+                ctx.getBeansOfType(Client.class).forEach((k, v) -> System.out.println(k + " " + v));
+            }
+        }
+    }
+    ```
+
+    Output:
+
+    ```text
+    payClient Client[name=pay, url=https://pay.example.org]
+    stockClient Client[name=stock, url=https://stock.example.org]
+    ```
+
+    - `registerBean(name, class, spec)` creates a definition. In `spec`, you set the scope, lazy, primary and more.
+    - The **supplier** creates the object later, when it's time for it. Through `context.bean(HttpClient.class)`, it can fetch other beans.
+    - The registrar itself **isn't** a bean. It needs a constructor without parameters and gets no injection. `@Component` at it has no effect.
+    - Since 7.1, it can ask with `containsBean` whether something is registered already.
+
+    Why not one `@Bean` method that returns a `Map<String, Client>`? That's often fully sufficient, and simpler. But then there's one bean. Spring doesn't close the single clients, doesn't wrap them in proxies, and you can't inject one of them with `@Qualifier("payClient")`.
+
+    How do the ways compare?
+
+    | Way | Since | For |
+    |---|---|---|
+    | `BeanRegistrar` | 7.0 | loops and conditions, also with native images |
+    | `context.registerBean(…)` | 5.0 | start by hand and tests |
+    | `ImportBeanDefinitionRegistrar` | 3.1 | annotations such as `@EnableXyz` |
+    | `BeanDefinitionRegistryPostProcessor` | 3.0.1 | when existing definitions matter |
+
+    Never call `registerSingleton` from a `@PostConstruct` method. It works sometimes, depending on who was created first.
+  followUps:
+    - How does somebody inject all clients at once?
+    - What happens if a url is missing in the settings?
+  mistakes:
+    - Creating several objects in one @Bean method and registering them by hand.
+    - Reading the list with @Value in the registrar.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/java/programmatic-bean-registration.html
+  tags: [beanregistrar, bean-definition, configuration]
+
+- id: sc-a-scope-for-a-job
+  level: advanced
+  type: code
+  question: During an import job, several services should share one Stats object. The next job gets a new one, and at the end of a job, @PreDestroy is called. Write the scope for it. Each job runs in one thread.
+  code: |
+    @Component @Scope(scopeName = "job", proxyMode = ScopedProxyMode.TARGET_CLASS)
+    class Stats {
+        void add() { … }
+        @PreDestroy void report() { … }
+    }
+  codeLang: java
+  short: >-
+    Implement the interface Scope with get, remove and registerDestructionCallback. The objects of a job lie in a map that hangs on the thread. get returns the existing object or creates one with the factory. At the end, the callbacks run and the map is removed. Register the scope before the refresh.
+  answer: |
+    ```java
+    import java.util.*;
+    import org.springframework.beans.factory.ObjectFactory;
+    import org.springframework.context.annotation.*;
+    import org.springframework.stereotype.Component;
+
+    public class JobScope implements org.springframework.beans.factory.config.Scope {
+        private static final class Job {
+            final Map<String, Object> beans = new HashMap<>();
+            final Map<String, Runnable> callbacks = new LinkedHashMap<>();
+        }
+        private final ThreadLocal<Job> current = new ThreadLocal<>();
+
+        void run(Runnable work) {
+            if (current.get() != null) throw new IllegalStateException("a job is already running");
+            Job job = new Job();
+            current.set(job);
+            try {
+                work.run();
+            } finally {
+                current.remove();
+                job.callbacks.values().forEach(Runnable::run);
+            }
+        }
+
+        private Job job() {
+            Job job = current.get();
+            if (job == null) throw new IllegalStateException("no job is running");
+            return job;
+        }
+
+        @Override public Object get(String name, ObjectFactory<?> factory) {
+            Job job = job();
+            Object bean = job.beans.get(name);
+            if (bean == null) job.beans.put(name, bean = factory.getObject());
+            return bean;
+        }
+        @Override public Object remove(String name) {
+            job().callbacks.remove(name);
+            return job().beans.remove(name);
+        }
+        @Override public void registerDestructionCallback(String name, Runnable callback) { job().callbacks.put(name, callback); }
+
+        @Component @Scope(scopeName = "job", proxyMode = ScopedProxyMode.TARGET_CLASS)
+        static class Stats {
+            private int rows;
+            void add() { rows++; }
+            @jakarta.annotation.PreDestroy void report() { System.out.println("rows: " + rows); }
+        }
+
+        @Component
+        record Importer(Stats stats) {
+            void load(int n) { for (int i = 0; i < n; i++) stats.add(); }
+        }
+
+        public static void main(String[] args) {
+            JobScope scope = new JobScope();
+            try (var ctx = new AnnotationConfigApplicationContext()) {
+                ctx.getBeanFactory().registerScope("job", scope);
+                ctx.register(Stats.class, Importer.class);
+                ctx.refresh();
+                Importer importer = ctx.getBean(Importer.class);
+                scope.run(() -> { importer.load(2); importer.load(3); });
+                scope.run(() -> importer.load(1));
+                try { importer.load(1); } catch (Exception e) { System.out.println(e.getCause().getMessage()); }
+            }
+        }
+    }
+    ```
+
+    Output:
+
+    ```text
+    rows: 5
+    rows: 1
+    no job is running
+    ```
+
+    - `get` has the central task: existing object, or create and keep it. `putIfAbsent` isn't necessary, as each job has one thread.
+    - `registerDestructionCallback` is called by Spring when a bean has something to clean up. The scope must keep the callback and run it. If it doesn't, `@PreDestroy` never happens.
+    - `finally` is important. Without `remove()`, the next job in the same thread of a pool would find the old numbers.
+    - The proxy makes it possible for the singleton `Importer` to have the `Stats` in a field.
+
+    What's missing for real use?
+
+    - If one callback fails, the others should run all the same.
+    - Jobs with several threads need another way to pass the current job on.
+    - The interface has further methods with defaults, such as `getConversationId()`.
+
+    Registration is possible at the factory, as here, or with a `static @Bean` method that returns a `CustomScopeConfigurer`. In both cases, the scope must be known before the first bean uses it.
+
+    First ask whether you need it. `new Stats()` in the job, passed as a parameter, is three lines. A scope is worth it if the object is needed deep inside many services. Spring Batch has a job scope and a step scope ready-made.
+  followUps:
+    - How would you change the scope so that a job may use virtual threads?
+    - What does a ScopedValue offer compared to a ThreadLocal?
+  mistakes:
+    - Using a static map without removing the entries.
+    - Forgetting proxyMode, so that the start fails with no job is running.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/factory-scopes.html#beans-factory-scopes-custom
+  tags: [custom-scope, threadlocal, scoped-proxy, lifecycle]
+
+- id: sc-parent-and-child
+  level: advanced
+  type: output
+  question: A context can have a parent. Which beans does the child see, who gets an event, and what happens if both register the same class? What does this print?
+  code: |
+    import org.springframework.context.annotation.*;
+    import org.springframework.context.event.EventListener;
+    import org.springframework.stereotype.Component;
+
+    public class Family {
+        static int made;
+        record Ping(String text) { }
+
+        @Component("counter")
+        static class Counter {
+            final int no = ++made;
+            @EventListener void on(Ping p) { System.out.println("counter " + no + " got " + p.text()); }
+        }
+
+        public static void main(String[] args) {
+            try (var parent = new AnnotationConfigApplicationContext(Counter.class);
+                 var child = new AnnotationConfigApplicationContext()) {
+                child.setParent(parent);
+                child.refresh();
+                System.out.println(child.containsBean("counter") + " " + child.containsLocalBean("counter"));
+                System.out.println(child.getBean(Counter.class) == parent.getBean(Counter.class));
+
+                try (var second = new AnnotationConfigApplicationContext()) {
+                    second.setParent(parent);
+                    second.register(Counter.class);
+                    second.refresh();
+                    System.out.println(second.getBean(Counter.class).no);
+                    second.publishEvent(new Ping("a"));
+                    parent.publishEvent(new Ping("b"));
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    true false, true, 2, then for a counter 2 and counter 1, for b only counter 1. A child finds the beans of its parent, but not the other way round. A class registered in both gives two singletons. Events go from the child up to the parent, never down.
+  answer: |
+    ```text
+    true false
+    true
+    2
+    counter 2 got a
+    counter 1 got a
+    counter 1 got b
+    ```
+
+    | Question | Answer |
+    |---|---|
+    | Does the child see beans of the parent? | yes. `containsLocalBean` asks only the child |
+    | Does the parent see beans of the child? | no |
+    | The same class in both? | two objects. The child finds its own |
+    | Event in the child | listeners in the child, then in the parent |
+    | Event in the parent | only the parent |
+    | Post-processors | only for the beans of their own context |
+
+    The last row is the expensive one. Older web applications have two contexts, one for the services and one for the controllers. If the second one scans **all** packages, every service exists twice, and transactions are configured only in the first context. The controllers then get the services from their own context, without transactions. The symptoms:
+
+    - Nothing is rolled back.
+    - A `@Scheduled` method runs twice.
+    - The cache seems to forget values, because there are two.
+
+    A listener for `ContextRefreshedEvent` in the parent also gets the event of the child. So it runs twice. Compare the source:
+
+    ```java
+    @Component
+    class OnlyOwn implements ApplicationContextAware {
+        private ApplicationContext own;
+        @Override public void setApplicationContext(ApplicationContext context) { own = context; }
+
+        @EventListener
+        void started(ContextRefreshedEvent event) {
+            if (event.getApplicationContext() == own) System.out.println("once");
+        }
+    }
+    ```
+
+    A normal Spring Boot application has **one** context. You meet hierarchies in old applications, with Spring Cloud, and with a separate port for the management endpoints.
+  followUps:
+    - How do you find out how many contexts are running?
+    - What does @Transactional on a controller tell you in such an application?
+  mistakes:
+    - Scanning the same packages in both contexts.
+    - Expecting an event of the parent to reach the child.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/factory-extension.html#beans-factory-extension-bpp
+  tags: [context-hierarchy, events, singleton, component-scan]
+
+- id: sc-asked-too-early
+  level: advanced
+  type: output
+  question: Plugins register themselves with the registry when they are created. Where can the registry see all of them? What does this print, and which other places would be right?
+  code: |
+    import jakarta.annotation.PostConstruct;
+    import java.util.ArrayList;
+    import java.util.List;
+    import org.springframework.context.annotation.*;
+    import org.springframework.context.event.ContextRefreshedEvent;
+    import org.springframework.context.event.EventListener;
+    import org.springframework.stereotype.Component;
+
+    public class AskedTooEarly {
+        @Component
+        static class Plugins {
+            final List<String> names = new ArrayList<>();
+            @PostConstruct void init() { System.out.println("in @PostConstruct: " + names); }
+            @EventListener void ready(ContextRefreshedEvent e) { System.out.println("after start: " + names); }
+        }
+
+        @Component
+        static class PdfPlugin {
+            PdfPlugin(Plugins plugins) { plugins.names.add("pdf"); }
+        }
+
+        public static void main(String[] args) {
+            new AnnotationConfigApplicationContext(Plugins.class, PdfPlugin.class).close();
+        }
+    }
+  codeLang: java
+  short: >-
+    An empty list in @PostConstruct, and pdf after the start. The plugin needs the registry, so the registry is finished first and can't know the plugins yet. After all singletons exist, the list is complete. SmartInitializingSingleton is another right place. Best of all is to inject the list instead of registering.
+  answer: |
+    ```text
+    in @PostConstruct: []
+    after start: [pdf]
+    ```
+
+    `@PostConstruct` means: **this** bean has its dependencies. It says nothing about all the others.
+
+    | Place | What is ready |
+    |---|---|
+    | constructor | the parameters of the constructor |
+    | `@PostConstruct` | this bean |
+    | `SmartInitializingSingleton` | all singletons that aren't lazy |
+    | `SmartLifecycle.start()` | the same, in phases, with a `stop()` |
+    | `ContextRefreshedEvent` | everything, including started parts |
+
+    ```java
+    @Component
+    class Registry implements SmartInitializingSingleton {
+        final List<String> names = new CopyOnWriteArrayList<>();
+
+        @Override public void afterSingletonsInstantiated() {
+            System.out.println(names.size() + " plugins");
+        }
+    }
+    ```
+
+    Some try to help themselves with `context.getBeansOfType(Plugin.class)` in `@PostConstruct`. That creates all plugins right now. Those that need the registry get a half-ready one, or there's a circle.
+
+    Turn the direction round, and the problem is gone:
+
+    ```java
+    interface Plugin { String name(); }
+
+    @Component
+    class Plugins2 {
+        private final List<Plugin> plugins;
+        Plugins2(List<Plugin> plugins) { this.plugins = plugins; }
+    }
+    ```
+
+    Now the registry depends on the plugins. Spring creates them first, and the list is complete in the constructor.
+
+    There's a second reason to keep `@PostConstruct` short: it runs while the container holds the lock for creating singletons. If it starts a thread that asks for another bean and waits for it, both can wait for each other.
+  followUps:
+    - What does a lazy plugin do in these variants?
+    - Why is the ContextRefreshedEvent sometimes received twice?
+  mistakes:
+    - Adding @DependsOn with the names of all plugins.
+    - Waiting with Thread.sleep in @PostConstruct.
+  docs: https://docs.spring.io/spring-framework/docs/7.1.0/javadoc-api/org/springframework/beans/factory/SmartInitializingSingleton.html
+  tags: [startup-order, postconstruct, events, plugins]
+
+- id: sc-forgotten-confirmations
+  level: advanced
+  type: scenario
+  question: After an order, a confirmation is sent. Today, about one in a thousand customers gets none, and some get one although the order failed. Explain both cases, and design a solution that survives a crash.
+  code: |
+    @Transactional
+    public void place(Order order) {
+        orders.save(order);
+        events.publishEvent(new OrderPlaced(order.id()));
+        payments.reserve(order);          // may throw an exception
+    }
+
+    @Async @EventListener
+    void confirm(OrderPlaced event) { mailer.send(event.orderId()); }
+  codeLang: java
+  short: >-
+    The mail starts at once in another thread. If the payment then fails, the order is rolled back, but the mail is out. If the server stops or the mail server fails, the task existed only in memory and is gone. Save the task in the same transaction as the order, and let a separate job send it with retries.
+  answer: |
+    | Case | What happened |
+    |---|---|
+    | mail without an order | `confirm` ran before the commit, and then there was a rollback |
+    | order without a mail | crash, new deployment, or an exception in the other thread that nobody saw |
+
+    **Step 1:** wait for the commit. That solves the first case only.
+
+    ```java
+    @Component
+    class AfterCommit {
+        @Async
+        @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+        void confirm(OrderPlaced event) { }
+    }
+    ```
+
+    Between the commit and the mail, there's still a moment in which the program can stop.
+
+    **Step 2:** write the task down. The listener runs synchronously **within** the transaction and inserts a row:
+
+    ```java
+    @Component
+    class ConfirmationOutbox {
+        private final JdbcClient jdbc;
+        ConfirmationOutbox(JdbcClient jdbc) { this.jdbc = jdbc; }
+
+        @EventListener
+        void remember(OrderPlaced event) {
+            jdbc.sql("INSERT INTO outbox(kind, order_id) VALUES ('confirmation', ?)")
+                .param(event.orderId()).update();
+        }
+    }
+    ```
+
+    Either both are saved, the order and the task, or neither.
+
+    **Step 3:** a job reads open rows, sends, and marks them as done. In PostgreSQL, `FOR UPDATE SKIP LOCKED` prevents two servers from taking the same row.
+
+    What remains? If the program stops between sending and marking, the mail goes out **twice**. "Exactly once" doesn't exist across two systems. Give the mail service a unique key per order, if it supports that.
+
+    And look after the job: how many rows are open, and how old is the oldest one? Set an alarm on it.
+
+    You don't have to build it yourself. Spring Modulith has a registry that stores published events until each listener is finished.
+  followUps:
+    - When would you use Kafka instead of the table?
+    - What if the listener is called without a transaction?
+  mistakes:
+    - Thinking that @Async makes something reliable.
+    - Sending the mail within the transaction and holding the connection.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/context-introduction.html#context-functionality-events-async
+  tags: [events, transactions, outbox, reliability]
+
+- id: sc-ninety-seconds
+  level: advanced
+  type: scenario
+  question: The application needs 90 seconds to start. A colleague wants to make all beans lazy. How do you find the real cause, and which measures would you take in which order?
+  code: |
+    12:00:00  Starting ShopApplication
+    12:01:30  Started ShopApplication in 90.2 seconds
+  codeLang: text
+  short: >-
+    Measure first. Record the start with ApplicationStartup or a profiler and look for the few beans that take long, mostly because they wait for something, such as remote calls or loading data in a constructor. Move that work, or create such beans in the background. Lazy for all only shifts the time and the errors to the first customers.
+  answer: |
+    **1. Measure.** Spring records steps if you give it a collector:
+
+    ```java
+    public static void main(String[] args) {
+        SpringApplication app = new SpringApplication(ShopApplication.class);
+        app.setApplicationStartup(new BufferingApplicationStartup(10_000));
+        app.run(args);
+    }
+    ```
+
+    With the Actuator, `/actuator/startup` shows the result, and Java Flight Recorder works too, with `FlightRecorderApplicationStartup`. Even simpler: take three thread dumps during the start. If `main` is in the same constructor each time, you've found it.
+
+    **2. Typical finds:**
+
+    | Find | Measure |
+    |---|---|
+    | a call to another server in `@PostConstruct` | do it after the start, with a timeout |
+    | loading a large table into a cache | in the background, or at the first use |
+    | Hibernate checks the schema | leave that to Flyway and the tests |
+    | scanning `com` instead of `com.shop` | a smaller package |
+    | waiting for a name that can't be resolved | repair the network settings |
+    | too little CPU in the container | allow more during the start |
+
+    **3. One bean is really slow and can't be avoided?** Since 6.2, it can be created in another thread:
+
+    ```java
+    @Configuration
+    class SearchConfig {
+        @Bean(bootstrap = Bean.Bootstrap.BACKGROUND)
+        SearchIndex index() { return SearchIndex.load(); }
+
+        @Bean Executor bootstrapExecutor() { return Executors.newFixedThreadPool(2); }
+    }
+    ```
+
+    Without a bean called `bootstrapExecutor`, the option has no effect. Whoever needs the index waits for it. At the end of the start, all of them must be finished.
+
+    **4. Lazy for all** is good on the developer's computer. In production, errors show up late, and the first requests are slow.
+
+    **5.** Only then think about the JVM: a CDS or AOT cache, or a native image. That helps when the time is spent on loading classes, and not when it's spent on waiting.
+
+    Write the time of the start into your monitoring. It grows by a second a month, and nobody notices.
+  followUps:
+    - Which health check tells the load balancer that the application is ready?
+    - Why does a slow start make a rollback dangerous?
+  mistakes:
+    - Optimizing without a measurement.
+    - Starting threads of your own in constructors.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/java/composing-configuration-classes.html#beans-java-startup-background
+  tags: [startup, performance, lazy, background-initialization]
+
+- id: sc-seen-by-all-threads
+  level: advanced
+  type: internals
+  question: The field rate isn't final and isn't volatile. It is set by a setter at the start and is read by 200 threads later. Is that correct, and what about the method change?
+  code: |
+    @Component
+    class Converter {
+        private BigDecimal rate;
+
+        @Autowired void setRate(RateSettings settings) { this.rate = settings.initial(); }
+
+        BigDecimal convert(BigDecimal amount) { return amount.multiply(rate); }
+
+        void change(BigDecimal rate) { this.rate = rate; }       // called by an admin page
+    }
+  codeLang: java
+  short: >-
+    What is set during the initialization is visible to all threads, because Spring publishes finished singletons safely through a lock. So the setter is fine. A change afterwards has no such guarantee. Other threads may keep seeing the old value. For that, the field must be volatile, or an AtomicReference.
+  answer: |
+    The documentation gives a clear guarantee: fields that are changed **only during initialization** don't have to be `volatile`. The container guards the creation with a lock and publishes the finished singleton. In the words of the memory model, everything before the publication *happens-before* the access by another thread.
+
+    | When is the field written? | What is necessary? |
+    |---|---|
+    | constructor, setter, `@PostConstruct` | nothing |
+    | later, one value replaces the other | `volatile` |
+    | later, depending on the old value | `AtomicReference`, `AtomicLong` or a lock |
+    | later, several fields together | one immutable object behind a `volatile` field |
+
+    ```java
+    @Component
+    class Converter {
+        record Rates(BigDecimal buy, BigDecimal sell) { }
+        private volatile Rates rates;
+
+        Converter(RateSettings settings) { rates = new Rates(settings.initial(), settings.initial()); }
+
+        BigDecimal margin(BigDecimal amount) {
+            Rates now = rates;                                 // read once
+            return amount.multiply(now.sell().subtract(now.buy()));
+        }
+
+        void change(Rates rates) { this.rates = rates; }
+    }
+    ```
+
+    Reading it once into a local variable matters. Otherwise, `sell` could come from the new rates and `buy` from the old ones.
+
+    Two exceptions:
+
+    - If the constructor or `@PostConstruct` starts a **thread** itself, or registers `this` somewhere, others see the object before the end of the initialization. Then the guarantee doesn't help.
+    - The `running` field of a `SmartLifecycle` changes later, so it needs `volatile`.
+
+    With constructor injection and `final` fields, you never have to think about the first row. The JLS guarantees it even without Spring.
+
+    And with several servers, `volatile` isn't enough at all: the admin page changes the rate on one of them. A value that can change belongs into the database.
+  followUps:
+    - Is this guarantee valid for a prototype that is passed to another thread?
+    - How would you test such an error?
+  mistakes:
+    - Making every field volatile to be on the safe side.
+    - Saying that beans are thread-safe because they are singletons.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/factory-nature.html#beans-factory-thread-safety
+  tags: [thread-safety, java-memory-model, volatile, singleton]
+
+- id: sc-build-a-small-container
+  level: advanced
+  type: code
+  question: Write a container of your own in about 40 lines, without Spring. It gets classes, injects through the constructor, creates each class once, finds an implementation for an interface, and reports a circle and a missing class.
+  code: |
+    var container = new MiniContainer(Service.class, Repo.class, SystemClock.class);
+    Service service = container.get(Service.class);
+  codeLang: java
+  short: >-
+    Keep a set of known classes and a map of finished objects. To create a class, take its constructor, get an object for each parameter by the same way, and call it. A set of the classes in creation finds circles. For an interface, look for the known classes that implement it, and there must be exactly one.
+  answer: |
+    ```java
+    import java.lang.reflect.*;
+    import java.util.*;
+
+    public class MiniContainer {
+        private final Set<Class<?>> known = new LinkedHashSet<>();
+        private final Map<Class<?>, Object> singletons = new LinkedHashMap<>();
+        private final Set<Class<?>> inCreation = new LinkedHashSet<>();
+
+        MiniContainer(Class<?>... types) { known.addAll(List.of(types)); known.forEach(this::create); }
+
+        <T> T get(Class<T> type) {
+            List<Class<?>> fits = known.stream().filter(type::isAssignableFrom).toList();
+            if (fits.size() != 1) throw new IllegalStateException(fits.size() + " beans of type " + type.getSimpleName());
+            return type.cast(create(fits.get(0)));
+        }
+
+        private Object create(Class<?> type) {
+            Object done = singletons.get(type);
+            if (done != null) return done;
+            if (!inCreation.add(type)) throw new IllegalStateException("circle: " + inCreation.stream().map(Class::getSimpleName).toList());
+            try {
+                Constructor<?> c = type.getDeclaredConstructors()[0];
+                Object[] args = Arrays.stream(c.getParameterTypes()).map(this::get).toArray();
+                c.setAccessible(true);
+                Object bean = c.newInstance(args);
+                singletons.put(type, bean);
+                return bean;
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException("cannot create " + type.getSimpleName(), e);
+            } finally {
+                inCreation.remove(type);
+            }
+        }
+
+        interface Clock { }
+        record SystemClock() implements Clock { }
+        record Repo(Clock clock) { }
+        record Service(Repo repo, Clock clock) { }
+        record Hen(Egg egg) { }
+        record Egg(Hen hen) { }
+
+        public static void main(String[] args) {
+            var c = new MiniContainer(Service.class, Repo.class, SystemClock.class);
+            System.out.println(c.get(Service.class).clock() == c.get(Repo.class).clock());
+            for (Class<?>[] bad : new Class<?>[][] {{Repo.class}, {Hen.class, Egg.class}})
+                try { new MiniContainer(bad); } catch (IllegalStateException e) { System.out.println(e.getMessage()); }
+        }
+    }
+    ```
+
+    Output:
+
+    ```text
+    true
+    0 beans of type Clock
+    circle: [Hen, Egg]
+    ```
+
+    The heart is the recursion between `get` and `create`. The order of the classes doesn't matter: `Service` is first in the list, but the clock is created first, as everybody needs it.
+
+    `inCreation` is a `LinkedHashSet`, so the message shows the circle in the right order. Without this set, a circle would end in a `StackOverflowError`.
+
+    Compare it with the real one:
+
+    | Here | Spring |
+    |---|---|
+    | `known` | bean definitions |
+    | `singletons` | `singletonObjects` |
+    | `inCreation` | `singletonsCurrentlyInCreation` |
+    | `fits.size() != 1` | `NoSuchBeanDefinitionException`, `NoUniqueBeanDefinitionException` |
+    | first constructor | rules for `@Autowired` and several constructors |
+
+    What's missing: names, scopes, setters and fields, `@PostConstruct`, closing, post-processors, conditions, and safety with several threads. The post-processors make the biggest difference, because everything else in Spring is built with them.
+
+    `setAccessible(true)` is needed as the records here are nested and not public. In a module, it would need `opens`.
+
+    In an interview, start with this: a map, a recursion, and a set against circles. Then say what you leave out.
+  followUps:
+    - How would you add prototypes?
+    - In which order would you close the objects?
+  mistakes:
+    - Sorting the classes by hand instead of using recursion.
+    - Forgetting to remove a class from inCreation after an error.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/dependencies/factory-collaborators.html#beans-dependency-resolution
+  tags: [container-internals, reflection, recursion, dependency-injection]

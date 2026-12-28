@@ -1,0 +1,224 @@
+## TL;DR
+
+- The **container** (`ApplicationContext`) creates your objects and connects them. Those objects are called **beans**.
+- A class says what it needs in its **constructor**. It never looks for it itself.
+- `@Component` marks your own classes. `@Bean` is a method for objects that you build yourself.
+- The default scope is **singleton**: one object per container, shared by all threads. So keep no request data in fields.
+- With several candidates: `@Primary` for the normal case, `@Qualifier` for a special one, `List<T>` for all.
+- Order of birth: constructor → injection → `@PostConstruct` → proxy. In `@PostConstruct`, there's no proxy yet.
+- A **circle** of constructors can't be solved. Change the design, not the settings.
+- Errors at the start are long. The **last** cause tells you what's wrong.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["Classes<br/>@Component, @Bean"] --> B["Bean definitions<br/>the recipes"]
+  B --> C["Beans<br/>created, connected"]
+  C --> D["Running<br/>application"]
+```
+
+Without a container, each class builds what it needs:
+
+```java
+class Checkout {
+    private final Mailer mailer = new SmtpMailer("smtp.example.org");   // fixed for ever
+}
+```
+
+With **dependency injection**, it only says what it needs:
+
+```java
+@Component
+class Checkout {
+    private final Mailer mailer;
+    Checkout(Mailer mailer) { this.mailer = mailer; }
+}
+```
+
+Now a test can pass another `Mailer`, and the address stands in one place. That somebody else decides which object comes is called **inversion of control**.
+
+## Under the hood
+
+### 1. Three ways to inject
+
+| Way | Good for |
+|---|---|
+| **Constructor** | everything that's necessary. The field can be `final`, and `new` works in a test |
+| **Setter** with `@Autowired` | something optional with a sensible default |
+| **Field** with `@Autowired` | tests at most. It hides what the class needs |
+
+The Spring team recommends constructors. If there's only one, `@Autowired` isn't necessary.
+
+### 2. `@Component` or `@Bean`
+
+```java
+@Configuration
+class AppConfig {
+    @Bean
+    HttpClient httpClient() {
+        return HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
+    }
+
+    @Bean
+    RateClient rateClient(HttpClient client) {       // parameters are injected too
+        return new RateClient(client);
+    }
+}
+```
+
+- `@Component`, `@Service`, `@Repository` and `@Controller`: found by scanning the package. For your own classes.
+- `@Bean`: for classes of others, or when the creation needs code. The name of the bean is the name of the method.
+- A `@Configuration` class is replaced by a generated subclass. So calling `httpClient()` twice in it gives the **same** bean. With `proxyBeanMethods = false`, you get a new object each time. With parameters as above, both work.
+
+### 3. Several candidates
+
+| You want | You write |
+|---|---|
+| the usual one | `@Primary` at one bean |
+| one that steps back if there's another | `@Fallback` (since 6.2) |
+| a certain one | `@Qualifier("sms")` at the parameter |
+| all of them | `List<Sender>`, sorted by `@Order` |
+| all with their names | `Map<String, Sender>` |
+| maybe none | `ObjectProvider<Sender>` or `Optional<Sender>` |
+
+Without any of this, Spring compares the **name of the parameter** with the names of the beans. That needs the compiler option `-parameters`.
+
+### 4. The life of a bean
+
+| Step | What happens |
+|---|---|
+| 1 | constructor |
+| 2 | injection into setters and fields |
+| 3 | `setBeanName`, `setApplicationContext` and other *Aware* methods |
+| 4 | `postProcessBeforeInitialization` of each `BeanPostProcessor` |
+| 5 | `@PostConstruct`, then `afterPropertiesSet()`, then `initMethod` |
+| 6 | `postProcessAfterInitialization`: here a **proxy** can replace the bean |
+| … | in use |
+| end | `@PreDestroy`, then `destroy()`, then `destroyMethod` |
+
+`@PostConstruct` is itself called by a post-processor, as the last part of step 4. For a `@Bean`, a public `close()` or `shutdown()` is found automatically as the destroy method.
+
+### 5. Scopes
+
+| Scope | One object for each |
+|---|---|
+| `singleton` | container (default) |
+| `prototype` | injection or `getBean` call. Never destroyed by Spring |
+| `request`, `session` | HTTP request, HTTP session |
+| `application`, `websocket` | `ServletContext`, WebSocket session |
+
+A singleton gets its dependencies **once**. So a prototype inside it is always the same object. Ask an `ObjectProvider` each time instead:
+
+```java
+@Component
+class Shop {
+    private final ObjectProvider<Cart> carts;
+    Shop(ObjectProvider<Cart> carts) { this.carts = carts; }
+    Cart newCart() { return carts.getObject(); }
+}
+```
+
+For `@RequestScope` and `@SessionScope`, Spring injects a **scoped proxy**. It looks for the right object at every call.
+
+### 6. Settings and profiles
+
+```java
+@Component
+class MailSettings {
+    MailSettings(@Value("${mail.host}") String host, @Value("${mail.port:25}") int port) { }
+}
+```
+
+- The `Environment` asks its sources in order. System properties come before environment variables, and both before `@PropertySource` files.
+- `25` after the colon is the default. In plain Spring, a missing value **without** a default stays as the text `${mail.host}`. Spring Boot stops with an error.
+- `@Profile("prod")` registers a bean only if the profile is active. `!prod` and `prod & eu` work too.
+
+### 7. Events
+
+```java
+record OrderPlaced(long id) { }
+
+@Component
+class Orders {
+    private final ApplicationEventPublisher events;
+    Orders(ApplicationEventPublisher events) { this.events = events; }
+    void place(long id) { events.publishEvent(new OrderPlaced(id)); }
+}
+
+@Component
+class Points {
+    @EventListener
+    void add(OrderPlaced event) { System.out.println("points for " + event.id()); }
+}
+```
+
+Listeners run in the **same thread**, one after the other, before `publishEvent` returns. An exception in one reaches the publisher, and the rest isn't called.
+
+### 8. What `refresh()` does
+
+1. Prepare the environment and an empty bean factory.
+2. Call each `BeanFactoryPostProcessor`. One of them reads the `@Configuration` classes and scans. After that, all **recipes** are known.
+3. Create each `BeanPostProcessor`.
+4. Prepare messages and events. Spring Boot creates the web server here.
+5. Create all singletons that aren't lazy.
+6. Start the `SmartLifecycle` beans, the lowest phase first. Then publish `ContextRefreshedEvent`.
+
+If a step fails, the beans created so far are destroyed, and the error is thrown.
+
+## Code
+
+Add your own step for every bean, for example to find the slow ones:
+
+```java
+class SlowInit implements BeanPostProcessor {
+    private final Map<String, Long> started = new ConcurrentHashMap<>();
+
+    @Override
+    public Object postProcessBeforeInitialization(Object bean, String name) {
+        started.put(name, System.nanoTime());
+        return bean;
+    }
+
+    @Override
+    public Object postProcessAfterInitialization(Object bean, String name) {
+        Long start = started.remove(name);
+        long ms = start == null ? 0 : (System.nanoTime() - start) / 1_000_000;
+        if (ms > 100) System.out.println(name + " took " + ms + " ms to initialize");
+        return bean;                                                 // the bean, or a proxy for it
+    }
+}
+
+@Configuration
+class Diagnostics {
+    @Bean static SlowInit slowInit() { return new SlowInit(); }      // static, so it exists early
+}
+```
+
+`@Transactional` and `@Async` work in the same way: a post-processor returns a proxy instead of the bean. More about that in [Spring AOP](/full-stack-java/spring-aop).
+
+## Gotchas
+
+- **`new Checkout(…)`** gives a normal object. Spring doesn't know it and injects nothing.
+- **A field with request data in a singleton** mixes the data of two users.
+- **A prototype in a singleton** is created once and then stays.
+- **`close()` of a prototype** is never called. That's your task.
+- **`@Transactional` called from `@PostConstruct`** has no effect. There's no proxy yet.
+- **A `BeanPostProcessor` that isn't `static`** creates its configuration class too early.
+- **The return type of a `@Bean` method** is all that Spring knows before creating it. Name the concrete class if somebody needs it.
+- **`@Order`** sorts lists. It doesn't change the order of creation. `@DependsOn` does.
+- **Two beans with the same name:** plain Spring keeps the last one. Spring Boot refuses to start.
+- **`@Lazy` everywhere** only moves the errors to the first user.
+
+## What changed
+
+- **3.0:** `@Configuration` and `@Bean`. **4.2:** `@EventListener`, and any object can be an event.
+- **4.3:** a single constructor needs no `@Autowired`.
+- **6.0:** Java 17 and `jakarta.*` instead of `javax.*`.
+- **6.1:** names of parameters come only from `-parameters`.
+- **6.2:** `@Fallback`, and beans that are created in the background.
+- **7.0:** `BeanRegistrar` for registering beans in a loop. `javax.annotation` and `javax.inject` are no longer recognized.
+- **7.1:** a `BeanRegistrar` can ask which beans exist already.
+- **Spring Boot 2.1 and 2.6:** two beans with the same name, and later circles, are forbidden by default.
+
+How Boot finds its own configuration is the subject of [Spring Boot internals](/full-stack-java/spring-boot-internals).
