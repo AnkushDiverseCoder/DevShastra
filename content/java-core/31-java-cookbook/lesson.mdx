@@ -1,0 +1,440 @@
+## TL;DR
+
+- Small file: `Files.readString`. Large file: `Files.lines` in a `try (…)`.
+- Replace a file with **temp file + move**, so nobody reads half of it.
+- One `JsonMapper`, one `HttpClient` and one compiled `Pattern` for the whole program.
+- An HTTP status such as 404 or 500 is **not** an exception. Check `statusCode()`.
+- Every call to another system needs a **timeout** and a **limit**.
+- Repeat a call only if doing it twice does no harm.
+- `toMap` needs an answer for keys that appear twice.
+
+## The idea
+
+Most everyday programs are the same four steps:
+
+```mermaid
+flowchart LR
+  A["Get<br/>file, HTTP"] --> B["Parse<br/>JSON, regex, dates"]
+  B --> C["Change<br/>streams"]
+  C --> D["Send or save<br/>with limits"]
+```
+
+Each recipe here has the code, the reason, and **one trap**. The full story is in the topic behind the link.
+
+All code runs on JDK 21. JSON uses Jackson 3 (package `tools.jackson`), the version in Spring Boot 4.
+
+## Files
+
+More: [I/O and serialization](/java-core/io-and-serialization)
+
+**Read and write a small file**
+
+```java
+static void addTitle(Path file, String title) throws IOException {
+    String text = Files.readString(file);
+    Files.writeString(file, "# " + title + "\n\n" + text);
+}
+```
+
+- **Why:** one line each, always UTF-8.
+- **Trap:** the whole file is in memory. Not for a log of 10 GB.
+
+**Read a large file line by line**
+
+```java
+static long countErrors(Path log) throws IOException {
+    try (Stream<String> lines = Files.lines(log)) {
+        return lines.filter(line -> line.contains(" ERROR ")).count();
+    }
+}
+```
+
+- **Why:** only a small part is in memory at a time.
+- **Trap:** without `try (…)`, the file stays open.
+
+**Find files in a folder tree**
+
+```java
+static List<Path> find(Path root, String ending) throws IOException {
+    try (Stream<Path> paths = Files.walk(root)) {
+        return paths.filter(Files::isRegularFile)
+            .filter(p -> p.getFileName().toString().endsWith(ending))
+            .sorted()
+            .toList();
+    }
+}
+```
+
+- **Why:** `walk` visits all levels, and you filter like any stream.
+- **Trap:** `path.endsWith(".csv")` compares whole names and finds nothing. Compare the text.
+
+**Replace a file safely**
+
+```java
+static void replace(Path target, String text) throws IOException {
+    Path temp = Files.createTempFile(target.toAbsolutePath().getParent(), "new", ".tmp");
+    try {
+        Files.writeString(temp, text);
+        Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE);
+    } finally {
+        Files.deleteIfExists(temp);
+    }
+}
+```
+
+- **Why:** readers see the old or the new content, never a half.
+- **Trap:** the temp file must be in the **same folder**. On Linux and macOS, it's also readable only for its owner (`rw-------`), and the target gets these rights.
+
+## JSON
+
+**Read and write records**
+
+```java
+static final JsonMapper JSON = JsonMapper.builder().build();
+
+record Item(String name, int count) { }
+record Order(long id, List<Item> items, Instant created) { }
+
+static Order parse(String text) {
+    return JSON.readValue(text, Order.class);
+}
+```
+
+- **Why:** a record is the whole mapping. Dates are ISO text such as `2026-03-05T09:30:00Z`. The mapper can't be changed and is safe for all threads.
+- **Trap:** Jackson 3 ignores fields it doesn't know. A renamed field silently becomes `null`. A missing `int`, though, is an error.
+
+**Read a list**
+
+```java
+static List<Item> parseItems(String text) {
+    return JSON.readValue(text, new TypeReference<List<Item>>() { });
+}
+```
+
+- **Why:** the type in `<…>` is erased at run time. `TypeReference` keeps it. More: [Generics](/java-core/generics)
+- **Trap:** `readValue(text, List.class)` compiles and gives you a list of **maps**.
+
+**Read a huge array**
+
+```java
+static long countPens(Path file) {
+    try (MappingIterator<Item> items = JSON.readerFor(Item.class).readValues(file)) {
+        long pens = 0;
+        while (items.hasNext()) {
+            if (items.next().name().equals("pen")) pens++;
+        }
+        return pens;
+    }
+}
+```
+
+- **Why:** one element at a time, so the size of the file doesn't matter.
+- **Trap:** if the end of the file is broken, you've already worked on the first part.
+
+## HTTP
+
+**One client, with timeouts**
+
+```java
+static final HttpClient HTTP = HttpClient.newBuilder()
+    .connectTimeout(Duration.ofSeconds(2))
+    .followRedirects(HttpClient.Redirect.NORMAL)
+    .build();
+
+static String get(URI uri) throws IOException, InterruptedException {
+    HttpRequest request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(5)).build();
+    HttpResponse<String> response = HTTP.send(request, BodyHandlers.ofString());
+    if (response.statusCode() != 200) {
+        throw new IOException(uri.getPath() + " answered " + response.statusCode());
+    }
+    return response.body();
+}
+```
+
+- **Why:** the client keeps connections open and uses them again.
+- **Trap:** without `timeout`, `send` can wait **forever**. And up to JDK 25, the request timeout ends when the headers arrive, not when the body is complete.
+
+**Send JSON**
+
+```java
+static HttpRequest postJson(URI uri, Object value) {
+    return HttpRequest.newBuilder(uri)
+        .timeout(Duration.ofSeconds(5))
+        .header("Content-Type", "application/json")
+        .POST(BodyPublishers.ofString(JSON.writeValueAsString(value)))
+        .build();
+}
+```
+
+- **Why:** the mapper takes care of quotes and line breaks in the values.
+- **Trap:** without the `Content-Type` header, many servers refuse the request with 415.
+
+**Try again, but politely**
+
+```java
+static HttpResponse<String> getWithRetry(URI uri, int attempts) throws IOException, InterruptedException {
+    HttpRequest request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(5)).build();
+    long wait = 200;
+    for (int i = 1; ; i++, wait *= 2) {
+        try {
+            HttpResponse<String> response = HTTP.send(request, BodyHandlers.ofString());
+            boolean temporary = Set.of(429, 502, 503, 504).contains(response.statusCode());
+            if (!temporary || i == attempts) return response;
+        } catch (IOException e) {
+            if (i == attempts) throw e;
+        }
+        Thread.sleep(ThreadLocalRandom.current().nextLong(wait / 2, wait + 1));
+    }
+}
+```
+
+- **Why:** the pause doubles, and the random part keeps many clients from coming back at the same moment.
+- **Trap:** only for calls that may happen twice. A `GET` may. A payment may not, unless it carries a key that the server checks.
+
+## Regular expressions
+
+**Take a line apart**
+
+```java
+private static final Pattern LINE =
+    Pattern.compile("(?<ip>\\S+) (?<method>[A-Z]+) (?<path>\\S+) (?<status>\\d{3})");
+
+static Optional<String> failedPath(String line) {
+    Matcher m = LINE.matcher(line);
+    if (!m.matches() || !m.group("status").startsWith("5")) return Optional.empty();
+    return Optional.of(m.group("path"));
+}
+```
+
+- **Why:** names survive when somebody adds a group in front. Compile once: a `Pattern` is safe for all threads, a `Matcher` isn't.
+- **Trap:** `matches()` wants the **whole** text, `find()` a part of it. Before one of them, `group` throws an exception.
+
+**Fill in a template**
+
+```java
+private static final Pattern FIELD = Pattern.compile("\\{\\{(\\w+)}}");
+
+static String fill(String template, Map<String, String> values) {
+    return FIELD.matcher(template).replaceAll(m ->
+        Matcher.quoteReplacement(values.getOrDefault(m.group(1), "")));
+}
+```
+
+- **Why:** the function decides for each match.
+- **Trap:** without `quoteReplacement`, a value such as `US$15` throws an exception, because `$1` means group 1.
+
+**When a pattern takes a minute**
+
+If two parts of a pattern can match the same characters, Java may try every way to split them. With `^(['"]?)(\w+\s?)+\1$`, a word of 28 letters and a `!` took 4 seconds. Each further letter doubles it.
+
+- **Way out:** make the split clear, as in `\w+(?:\s\w+)*`, and limit the length of the input first.
+- **Trap:** never compile a pattern that a user typed. Use `Pattern.quote(text)`.
+
+More: [Strings](/java-core/strings)
+
+## Dates
+
+More: [java.time](/java-core/java-time)
+
+```java
+static final DateTimeFormatter GERMAN = DateTimeFormatter.ofPattern("dd.MM.uuuu");
+
+static String toIso(String german) {
+    return LocalDate.parse(german, GERMAN).toString();        // 24.12.2026 → 2026-12-24
+}
+
+static boolean isToday(Instant moment, ZoneId zone, Clock clock) {
+    Instant start = LocalDate.now(clock.withZone(zone)).atStartOfDay(zone).toInstant();
+    Instant end = LocalDate.now(clock.withZone(zone)).plusDays(1).atStartOfDay(zone).toInstant();
+    return !moment.isBefore(start) && moment.isBefore(end);
+}
+
+static long monthsBetween(LocalDate from, LocalDate to) {
+    return ChronoUnit.MONTHS.between(YearMonth.from(from), YearMonth.from(to));
+}
+```
+
+- **Why:** a day begins at another moment in each zone. So the zone is a parameter, never an accident.
+- **Trap:** `MONTHS.between` counts **full** months for two `LocalDate`s: from 31 January to 28 February, it's 0. With `YearMonth`, it's 1.
+
+## Lists and maps
+
+More: [Streams](/java-core/streams)
+
+```java
+record Sale(String city, String product, int cents) { }
+
+static Map<String, Integer> centsPerCity(List<Sale> sales) {
+    return sales.stream().collect(Collectors.groupingBy(Sale::city, TreeMap::new,
+        Collectors.summingInt(Sale::cents)));
+}
+
+static List<Sale> top(List<Sale> sales, int n) {
+    return sales.stream().sorted(Comparator.comparingInt(Sale::cents).reversed()).limit(n).toList();
+}
+
+static Map<Boolean, List<Sale>> smallAndLarge(List<Sale> sales) {
+    return sales.stream().collect(Collectors.partitioningBy(s -> s.cents() >= 10_000));
+}
+
+static Map<String, Sale> largestPerProduct(List<Sale> sales) {
+    return sales.stream().collect(Collectors.toMap(Sale::product, s -> s,
+        BinaryOperator.maxBy(Comparator.comparingInt(Sale::cents))));
+}
+
+static <T> List<List<T>> chunks(List<T> list, int size) {
+    return IntStream.iterate(0, i -> i < list.size(), i -> i + size)
+        .mapToObj(i -> list.subList(i, Math.min(i + size, list.size())))
+        .toList();
+}
+```
+
+| You need | Use |
+|---|---|
+| count per key | `groupingBy(key, counting())` |
+| one entry per key | `toMap(key, value, (a, b) -> b, LinkedHashMap::new)` |
+| lists in lists to one list | `flatMap(order -> order.items().stream())` |
+| one text | `map(…).collect(joining(", "))` |
+
+- **Why:** the name of the collector says what you want.
+- **Trap:** `toMap` without the third argument throws an exception for the second row with the same key. And `chunks` returns **views**: change the list, and they change too.
+
+**Join two lists**
+
+```java
+record User(int id, String name) { }
+record Ticket(int userId, String title) { }
+
+static List<String> withNames(List<Ticket> tickets, List<User> users) {
+    Map<Integer, User> byId = users.stream().collect(Collectors.toMap(User::id, u -> u));
+    return tickets.stream().map(t -> {
+        User user = byId.get(t.userId());
+        return t.title() + " / " + (user == null ? "unknown" : user.name());
+    }).toList();
+}
+```
+
+- **Why:** one pass over each list, not one search for each ticket.
+- **Trap:** `byId.get` returns `null` for a user who was deleted.
+
+## Several things at once
+
+More: [java.util.concurrent](/java-core/java-util-concurrent), [Virtual threads](/java-core/virtual-threads)
+
+**Many calls, but only a few at a time**
+
+```java
+static <T, R> List<R> mapParallel(List<T> inputs, int limit, Function<T, R> call)
+        throws InterruptedException, ExecutionException {
+    Semaphore permits = new Semaphore(limit);
+    try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+        List<Future<R>> futures = new ArrayList<>();
+        for (T input : inputs) {
+            futures.add(pool.submit(() -> {
+                permits.acquire();
+                try {
+                    return call.apply(input);
+                } finally {
+                    permits.release();
+                }
+            }));
+        }
+        List<R> results = new ArrayList<>();
+        for (Future<R> f : futures) results.add(f.get());
+        return results;
+    }
+}
+```
+
+- **Why:** waiting costs almost nothing, the other side sees at most `limit` calls, and the order stays.
+- **Trap:** if one call fails, `close()` still waits for all the others.
+
+**Give up after a while**
+
+```java
+static <T> T within(Duration limit, ExecutorService pool, Callable<T> task) throws Exception {
+    Future<T> future = pool.submit(task);
+    try {
+        return future.get(limit.toMillis(), TimeUnit.MILLISECONDS);
+    } finally {
+        future.cancel(true);
+    }
+}
+```
+
+- **Why:** `get` ends the waiting, and `cancel(true)` asks the task to stop. For a finished task, `cancel` does nothing.
+- **Trap:** a task that ignores the interrupt runs on.
+
+**Do it once**
+
+```java
+static final ConcurrentMap<String, String> CACHE = new ConcurrentHashMap<>();
+static final AtomicBoolean STARTED = new AtomicBoolean();
+
+static String load(String key, Function<String, String> loader) {
+    return CACHE.computeIfAbsent(key, loader);
+}
+
+static void startOnce(Runnable start) {
+    if (STARTED.compareAndSet(false, true)) start.run();
+}
+```
+
+- **Why:** checking and doing are one step. Two threads can't both win.
+- **Trap:** this cache never forgets. It grows until the program ends.
+
+**Again and again**
+
+```java
+static void everyMinute(ScheduledExecutorService scheduler, Runnable job) {
+    scheduler.scheduleWithFixedDelay(() -> {
+        try {
+            job.run();
+        } catch (RuntimeException e) {
+            System.getLogger("jobs").log(System.Logger.Level.ERROR, "job failed", e);
+        }
+    }, 0, 1, TimeUnit.MINUTES);
+}
+```
+
+- **Why:** the pause starts when the run is over, so two runs never overlap.
+- **Trap:** without the `catch`, the first exception ends **all** later runs, silently.
+
+**Stop in an orderly way**
+
+```java
+static void stop(ExecutorService pool) {
+    pool.shutdown();
+    try {
+        if (!pool.awaitTermination(10, TimeUnit.SECONDS)) pool.shutdownNow();
+    } catch (InterruptedException e) {
+        pool.shutdownNow();
+        Thread.currentThread().interrupt();
+    }
+}
+```
+
+- **Why:** running tasks may finish, but not for longer than 10 seconds.
+- **Trap:** nobody calls it by itself. Register it with `Runtime.getRuntime().addShutdownHook(new Thread(() -> stop(pool)))`. In Spring, use a bean instead.
+
+## Gotchas
+
+- **`URI.create("…?q=" + text)`** breaks on spaces and on `&`. Use `URLEncoder.encode(text, UTF_8)`.
+- **`BodyHandlers.ofFile`** also saves the error page. Check the status first.
+- **`"a,\"b,c\"".split(",")`** isn't a CSV parser. Quotes and line breaks need a library.
+- **JSON joined from strings** breaks on the first quotation mark.
+- **`double` for money** loses cents. Declare `BigDecimal` in the record.
+- **`replaceAll`** takes a pattern, **`replace`** a plain text. For `.`, that's a big difference.
+- **`Executors.newFixedThreadPool` in a method** without closing leaves threads behind on every call.
+- **Catching `InterruptedException` and going on** makes a task impossible to stop.
+
+## What changed
+
+- **Java 8:** streams, `java.time`, `computeIfAbsent`, `Files.lines`.
+- **Java 9:** `takeWhile`, `Matcher.replaceAll` with a function, `List.of`.
+- **Java 11:** `HttpClient`, `Files.readString` and `writeString`.
+- **Java 16:** records and `Stream.toList()`.
+- **Java 18:** UTF-8 is the default charset everywhere.
+- **Java 21:** virtual threads. `HttpClient` can be closed.
+- **Java 26:** the request timeout also covers the body.
+- **Jackson 3:** new package `tools.jackson`, exceptions without `throws`, `java.time` built in, unknown fields are ignored.

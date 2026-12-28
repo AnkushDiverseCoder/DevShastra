@@ -1,0 +1,3468 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Every output below was run on JDK 21.0.13. JSON programs use Jackson 3.1.8,
+# which needs jackson-databind, jackson-core and jackson-annotations on the class path.
+# HTTP programs start their own small server on a free port.
+
+- id: cook-which-read-method
+  level: medium
+  type: concept
+  question: Java has five usual ways to read a text file. Which one do you take for each of the four cases below, and why?
+  code: |
+    1. a settings file of 2 KB, needed as one text
+    2. a list of 500 names, needed several times
+    3. a log of 8 GB, where you count the errors
+    4. a file where a line can continue on the next one
+  codeLang: text
+  short: >-
+    1 is readString. 2 is readAllLines, which gives a list. 3 is Files.lines, which reads bit by bit and must be closed. 4 is a BufferedReader, because you decide yourself when to read the next line. The first two hold the whole file in memory. All of them use UTF-8 by default.
+  answer: |
+    | Case | Method | In memory |
+    |---|---|---|
+    | 1 | `Files.readString(path)` | everything |
+    | 2 | `Files.readAllLines(path)` | everything, as a list |
+    | 3 | `Files.lines(path)` | a small part |
+    | 4 | `Files.newBufferedReader(path)` | a small part |
+    | bytes, such as images | `Files.readAllBytes(path)` or `newInputStream` | everything, or a small part |
+
+    The question behind it is always: **does the file fit into memory, whatever happens?** For a settings file, yes. For something that users upload, you don't know. So check `Files.size(path)` first, or read bit by bit.
+
+    Case 4 as code. A backslash at the end means that the line goes on:
+
+    ```java
+    static List<String> logicalLines(Path file) throws IOException {
+        List<String> result = new ArrayList<>();
+        try (BufferedReader in = Files.newBufferedReader(file)) {
+            for (String line = in.readLine(); line != null; line = in.readLine()) {
+                while (line.endsWith("\\")) {
+                    String next = in.readLine();
+                    line = line.substring(0, line.length() - 1) + (next == null ? "" : next);
+                }
+                result.add(line);
+            }
+        }
+        return result;
+    }
+    ```
+
+    With a stream, that's hard, because each line is handled alone.
+
+    `Files.lines` and `newBufferedReader` keep the file open. Both belong in a `try (…)`. `readString` and `readAllLines` close it themselves.
+  followUps:
+    - What happens if the file isn't UTF-8?
+    - How large can a String be at most?
+  mistakes:
+    - Taking readAllLines for a file whose size you don't know.
+    - Calling Files.lines without closing the stream.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/file/Files.html#readString(java.nio.file.Path)
+  tags: [files, reading, memory, basics]
+
+- id: cook-json-there-and-back
+  level: medium
+  type: output
+  question: A record with a list goes to JSON and back. What about the method total(), and what about fields that are missing in the text? What does this print?
+  code: |
+    import java.util.List;
+    import tools.jackson.databind.json.JsonMapper;
+
+    public class RoundTrip {
+        record Item(String name, int count) { }
+        record Order(long id, String customer, List<Item> items, boolean paid) {
+            int total() { return items.stream().mapToInt(Item::count).sum(); }
+        }
+
+        public static void main(String[] args) {
+            JsonMapper json = JsonMapper.builder().build();
+            Order order = new Order(7, "Asha", List.of(new Item("pen", 2), new Item("ink", 1)), true);
+
+            String text = json.writeValueAsString(order);
+            System.out.println(text);
+            Order back = json.readValue(text, Order.class);
+            System.out.println(back.equals(order) + " " + back.total());
+            System.out.println(json.readValue("{\"id\":8,\"paid\":false}", Order.class));
+        }
+    }
+  codeLang: java
+  short: >-
+    The JSON has the four components in the order of the record. total() isn't one, so it isn't written. Reading it back gives an equal order. In the last text, customer and items are missing, so both are null, and not an empty list.
+  answer: |
+    ```text
+    {"id":7,"customer":"Asha","items":[{"name":"pen","count":2},{"name":"ink","count":1}],"paid":true}
+    true 3
+    Order[id=8, customer=null, items=null, paid=false]
+    ```
+
+    A record needs no annotation and no setters. Jackson writes its components and calls its constructor when reading.
+
+    What you should remember:
+
+    - Only **components** are fields of the JSON. A method such as `total()` is ignored. If it were called `getTotal()`, it would appear, since that looks like a getter.
+    - `equals` of a record compares all values. So one line is enough to test that nothing gets lost.
+    - A missing object becomes `null`. That's a trap with lists: `items.size()` then fails later, far from the cause.
+
+    The best place for a cure is the constructor of the record. It runs for JSON too:
+
+    ```java
+    record SafeOrder(long id, String customer, List<String> items) {
+        SafeOrder {
+            Objects.requireNonNull(customer, "customer");
+            items = items == null ? List.of() : List.copyOf(items);
+        }
+    }
+    ```
+
+    Now a text without a customer fails at once, with a clear message, and nobody ever sees a list that's `null`.
+
+    The first text has no spaces. For people, use `JSON.writerWithDefaultPrettyPrinter()`.
+  followUps:
+    - Which exception do you get if the constructor throws one?
+    - How do you leave out fields that are null?
+  mistakes:
+    - Expecting an empty list for a missing field.
+    - Writing classes with setters only for JSON.
+  docs: https://github.com/FasterXML/jackson-databind#1-minute-tutorial-pojos-to-json-and-back
+  tags: [json, jackson, records, "null"]
+
+- id: cook-json-field-renamed
+  level: medium
+  type: output
+  question: The other team renamed email to mail and added age. The record is still the old one. What does this print?
+  code: |
+    import com.fasterxml.jackson.annotation.JsonProperty;
+    import tools.jackson.core.JacksonException;
+    import tools.jackson.databind.DeserializationFeature;
+    import tools.jackson.databind.json.JsonMapper;
+
+    public class Renamed {
+        record User(@JsonProperty("user_name") String name, String email) { }
+
+        public static void main(String[] args) {
+            String text = "{\"user_name\":\"asha\",\"mail\":\"a@example.com\",\"age\":30}";
+
+            JsonMapper relaxed = JsonMapper.builder().build();
+            System.out.println(relaxed.readValue(text, User.class));
+
+            JsonMapper strict = relaxed.rebuild()
+                .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES).build();
+            try {
+                strict.readValue(text, User.class);
+            } catch (JacksonException e) {
+                System.out.println(e.getClass().getSimpleName());
+                System.out.println(e.getOriginalMessage().lines().findFirst().orElse(""));
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The normal mapper of Jackson 3 ignores mail and age, and email becomes null without any message. With FAIL_ON_UNKNOWN_PROPERTIES switched on, reading fails with an UnrecognizedPropertyException that names the field mail.
+  answer: |
+    ```text
+    User[name=asha, email=null]
+    UnrecognizedPropertyException
+    Unrecognized property "mail" (class Renamed$User), not marked as ignorable
+    ```
+
+    `@JsonProperty` connects `user_name` with `name`. That part works in both cases.
+
+    In Jackson 2, unknown fields were an error unless you switched that off. **Jackson 3 ignores them.** Spring Boot has done the same for years.
+
+    | | Good | Bad |
+    |---|---|---|
+    | ignore | the other side may add fields without breaking you | a renamed field turns into `null`, silently |
+    | fail | you notice each change | each new field stops your program |
+
+    For an API that others change, ignoring is right. But then check the fields you really need, for example in the constructor of the record. For your own settings file, `fail` is better, since it finds typing errors.
+
+    You don't need two mappers for this. A reader can have other rules than its mapper:
+
+    ```java
+    static <T> T strictly(JsonMapper json, String text, Class<T> type) {
+        return json.readerFor(type).with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES).readValue(text);
+    }
+    ```
+
+    `JacksonException` has no `throws` in the method, because it's a `RuntimeException` in Jackson 3. Nothing reminds you to catch it.
+  followUps:
+    - How do you accept both names for a while?
+    - Which of the two rules would you take for a payment?
+  mistakes:
+    - Trusting that a missing field causes an exception.
+    - Changing the rule for the whole program because of one text.
+  docs: https://github.com/FasterXML/jackson/blob/main/jackson3/MIGRATING_TO_JACKSON_3.md#5-default-config-setting-changes
+  tags: [json, jackson, compatibility, annotations]
+
+- id: cook-json-list-of-maps
+  level: medium
+  type: output
+  question: The first readValue compiles with only a warning. What is really in the list, and what does this print?
+  code: |
+    import java.util.List;
+    import tools.jackson.core.type.TypeReference;
+    import tools.jackson.databind.json.JsonMapper;
+
+    public class PriceList {
+        record Product(String name, int cents) { }
+
+        public static void main(String[] args) {
+            JsonMapper json = JsonMapper.builder().build();
+            String text = "[{\"name\":\"pen\",\"cents\":150},{\"name\":\"ink\",\"cents\":900}]";
+
+            List<Product> wrong = json.readValue(text, List.class);
+            System.out.println(wrong.size() + " " + wrong.get(0));
+            try {
+                Product first = wrong.get(0);
+                System.out.println(first.cents());
+            } catch (ClassCastException e) {
+                System.out.println("ClassCastException");
+            }
+
+            List<Product> right = json.readValue(text, new TypeReference<>() { });
+            System.out.println(right.get(0));
+            Product[] array = json.readValue(text, Product[].class);
+            System.out.println(array.length + " " + array[1].cents());
+        }
+    }
+  codeLang: java
+  short: >-
+    The list has two elements, but they are maps, so it prints {name=pen, cents=150}. Taking one out as a Product fails with a ClassCastException. With a TypeReference or an array type, Jackson knows the type of the elements, and real products come out.
+  answer: |
+    ```text
+    2 {name=pen, cents=150}
+    ClassCastException
+    Product[name=pen, cents=150]
+    2 900
+    ```
+
+    `List.class` says nothing about the elements. So Jackson takes what fits any JSON object: a `LinkedHashMap`. The compiler believes the declaration `List<Product>` and only warns about an *unchecked conversion*.
+
+    The error comes later, at the line where a product is needed. In a real program, that's often in another class. The line above it works, because `println` takes any `Object`.
+
+    Two ways out:
+
+    ```java
+    record Product(String name, int cents) { }
+
+    static List<Product> products(JsonMapper json, String text) {
+        return json.readValue(text, new TypeReference<List<Product>>() { });
+    }
+
+    static List<Product> productsFromArray(JsonMapper json, String text) {
+        return List.of(json.readValue(text, Product[].class));
+    }
+    ```
+
+    The braces after `TypeReference` create a small subclass. Its superclass is written into the class file with the full type, `TypeReference<List<Product>>`. So the type survives, although generics are normally erased.
+
+    The array needs no trick, since `Product[].class` is a real class.
+
+    Take warnings of the compiler seriously. `javac -Xlint:unchecked` shows the exact line.
+  followUps:
+    - How do you read a Map whose values are lists of products?
+    - Why does wrong.size() work without a problem?
+  mistakes:
+    - Casting the list to List<Product> and thinking that this changes the elements.
+    - Suppressing the warning.
+  docs: https://github.com/FasterXML/jackson-databind#3-minute-tutorial-generic-collections-tree-model
+  tags: [json, jackson, generics, type-erasure]
+
+- id: cook-http-404-is-an-answer
+  level: medium
+  type: output
+  question: One user exists, the other one doesn't, and at the end the server is gone. When does HttpClient throw an exception? What does this print?
+  code: |
+    import com.sun.net.httpserver.HttpServer;
+    import java.net.InetSocketAddress;
+    import java.net.URI;
+    import java.net.http.*;
+    import java.net.http.HttpResponse.BodyHandlers;
+
+    public class NotFound {
+        public static void main(String[] args) throws Exception {
+            HttpServer server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
+            server.createContext("/", ex -> {
+                boolean known = ex.getRequestURI().getPath().equals("/users/1");
+                byte[] body = (known ? "Asha" : "no such user").getBytes();
+                ex.sendResponseHeaders(known ? 200 : 404, body.length);
+                ex.getResponseBody().write(body);
+                ex.close();
+            });
+            server.start();
+            int port = server.getAddress().getPort();
+
+            HttpClient client = HttpClient.newHttpClient();
+            for (String path : new String[] {"/users/1", "/users/2"}) {
+                HttpRequest request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + path)).build();
+                HttpResponse<String> response = client.send(request, BodyHandlers.ofString());
+                System.out.println(response.statusCode() + " " + response.body());
+            }
+            server.stop(0);
+            try {
+                client.send(HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/")).build(), BodyHandlers.ofString());
+            } catch (java.io.IOException e) {
+                System.out.println(e.getClass().getSimpleName());
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    200 Asha and 404 no such user. A 404 is a normal answer, so send returns it like any other. Only when no answer comes at all is there an exception, here a ConnectException, since nobody listens on the port any more.
+  answer: |
+    ```text
+    200 Asha
+    404 no such user
+    ConnectException
+    ```
+
+    `HttpClient` divides the world into two parts:
+
+    | What happened | You get |
+    |---|---|
+    | the server answered, with any status | an `HttpResponse` |
+    | no connection, connection broken, time is up | an `IOException` or a subclass |
+    | your thread was interrupted | an `InterruptedException` |
+
+    So this common line is wrong. It passes the text of an error page on as if it were data:
+
+    ```text
+    return client.send(request, BodyHandlers.ofString()).body();
+    ```
+
+    With a check:
+
+    ```java
+    static Optional<String> find(HttpClient client, HttpRequest request) throws IOException, InterruptedException {
+        HttpResponse<String> response = client.send(request, BodyHandlers.ofString());
+        return switch (response.statusCode()) {
+            case 200 -> Optional.of(response.body());
+            case 404 -> Optional.empty();
+            default -> throw new IOException("status " + response.statusCode());
+        };
+    }
+    ```
+
+    404 is a real answer to the question *"is there such a user?"*, so it gets its own case. For 500, there's no answer to the question, so an exception fits.
+
+    Put the status and the path into the message, but not the whole body. It can be long or contain private data.
+
+    Other libraries decide differently: `RestClient` in Spring throws an exception for 4xx and 5xx by default.
+  followUps:
+    - What does a 200 with an empty body mean for your JSON parser?
+    - Which status codes would you try again?
+  mistakes:
+    - Reading the body without looking at the status.
+    - Turning every status into the same exception.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.net.http/java/net/http/HttpClient.html
+  tags: [http, httpclient, status-codes, exceptions]
+
+- id: cook-http-send-an-order
+  level: medium
+  type: code
+  question: Write a method that sends an order as JSON and returns the number that the server gave it. The server answers 201 with a JSON object. Which header is easy to forget?
+  code: |
+    record NewOrder(String customer, List<String> items) { }
+    record Created(long id) { }
+
+    long create(URI uri, NewOrder order) { … }
+    // POST /orders  {"customer":"O\"Hara","items":["pen"]}
+    // 201           {"id":42}
+  codeLang: java
+  short: >-
+    Turn the record into text with the JsonMapper and send it with BodyPublishers.ofString. Set Content-Type to application/json, because HttpClient doesn't do it for you. Set a timeout, check for 201, and only then read the body as JSON.
+  answer: |
+    ```java
+    record NewOrder(String customer, List<String> items) { }
+    record Created(long id) { }
+
+    private static final JsonMapper JSON = JsonMapper.builder().build();
+    private static final HttpClient HTTP = HttpClient.newBuilder()
+        .connectTimeout(Duration.ofSeconds(2)).build();
+
+    static long create(URI uri, NewOrder order) throws IOException, InterruptedException {
+        HttpRequest request = HttpRequest.newBuilder(uri)
+            .timeout(Duration.ofSeconds(5))
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .POST(BodyPublishers.ofString(JSON.writeValueAsString(order)))
+            .build();
+        HttpResponse<String> response = HTTP.send(request, BodyHandlers.ofString());
+        if (response.statusCode() != 201) {
+            throw new IOException("creating the order failed with status " + response.statusCode());
+        }
+        return JSON.readValue(response.body(), Created.class).id();
+    }
+    ```
+
+    Why each part is there:
+
+    - **`Content-Type`** tells the server how to read the body. `HttpClient` adds no such header. A Spring server answers 415 without it.
+    - **`Accept`** says what you want back. Otherwise, some servers send HTML for errors.
+    - **The mapper** escapes the quotation mark in `O"Hara`. With `"{\"customer\":\"" + name + "\"}"`, the text would be broken.
+    - **The status** comes before the JSON. An error page as input for the mapper gives a confusing message.
+
+    `BodyPublishers.ofString` uses UTF-8, and that's what JSON needs.
+
+    What if the time runs out? Then you don't know whether the order exists. Don't simply send it again. That's a question of its own: the server needs a key by which it can recognise the second try.
+  followUps:
+    - How do you send a file of 1 GB as the body?
+    - What does the Location header of a 201 contain?
+  mistakes:
+    - Forgetting Content-Type and searching for the error in the JSON.
+    - Joining the JSON from strings.
+  docs: https://openjdk.org/groups/net/httpclient/recipes.html
+  tags: [http, httpclient, json, post]
+
+- id: cook-regex-whole-or-part
+  level: medium
+  type: output
+  question: The same pattern, three methods. Which one wants the whole text, which one the beginning, and which one any place? What does this print?
+  code: |
+    import java.util.regex.*;
+
+    public class OrderNumber {
+        public static void main(String[] args) {
+            Pattern number = Pattern.compile("[A-Z]{2}-\\d{4}");
+
+            for (String s : new String[] {"DE-2041", "DE-2041 urgent", "Order DE-2041"}) {
+                Matcher m = number.matcher(s);
+                System.out.println(m.matches() + " " + m.lookingAt() + " " + m.reset().find());
+            }
+
+            Matcher m = number.matcher("DE-2041, FR-1000 and XDE-20415");
+            while (m.find()) System.out.print(m.group() + "@" + m.start() + " ");
+            System.out.println();
+            System.out.println(Pattern.compile("\\b[A-Z]{2}-\\d{4}\\b").matcher("DE-2041, FR-1000 and XDE-20415").results().count());
+        }
+    }
+  codeLang: java
+  short: >-
+    matches wants the whole text, lookingAt the beginning, find any place. So true true true, then false true true, then false false true. In the long line, find also discovers a number in the middle of XDE-20415. With word boundaries, only two remain.
+  answer: |
+    ```text
+    true true true
+    false true true
+    false false true
+    DE-2041@0 FR-1000@9 DE-2041@22
+    2
+    ```
+
+    | Method | Must fit |
+    |---|---|
+    | `matches()` | the whole text |
+    | `lookingAt()` | the beginning |
+    | `find()` | any part, the next one each time |
+
+    `String.matches` and `Pattern.matches` also want the whole text. That's why `"DE-2041 urgent".matches("[A-Z]{2}-\\d{4}")` is `false`. In many other languages, *match* means *find*.
+
+    For **checking an input**, take `matches()`. With `find()`, `DE-2041; anything else` would be accepted.
+
+    For **searching**, take `find()` and think of the neighbours. `XDE-20415` isn't an order number, but it contains one. `\b` means that a word begins or ends at this place, and that solves it here.
+
+    The program calls `reset()` before `find()`. Without it, `find()` would continue after the previous match and not start at the beginning.
+
+    `results()` gives all matches as a stream:
+
+    ```java
+    static List<String> orderNumbers(String text) {
+        return Pattern.compile("\\b[A-Z]{2}-\\d{4}\\b").matcher(text).results()
+            .map(MatchResult::group)
+            .toList();
+    }
+    ```
+  followUps:
+    - What does the anchor $ change for find?
+    - Does \b work next to the letter Ä?
+  mistakes:
+    - Checking an input with find.
+    - Adding .* in front and behind so that matches works.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/regex/Matcher.html#matches()
+  tags: [regex, matcher, validation]
+
+- id: cook-regex-named-groups
+  level: medium
+  type: output
+  question: The time at the end of a line is optional, and one line is something else. What do the groups contain? What does this print?
+  code: |
+    import java.util.regex.*;
+
+    public class LogLine {
+        private static final Pattern LINE =
+            Pattern.compile("(?<ip>\\S+) (?<method>[A-Z]+) (?<path>\\S+) (?<status>\\d{3})(?: (?<ms>\\d+)ms)?");
+
+        public static void main(String[] args) {
+            for (String s : new String[] {"10.0.0.7 GET /cart 200 35ms", "10.0.0.8 POST /pay 503", "restarted"}) {
+                Matcher m = LINE.matcher(s);
+                if (m.matches()) {
+                    System.out.println(m.group("path") + " " + m.group("status") + " " + m.group("ms") + " " + m.group(2));
+                } else {
+                    System.out.println("skipped: " + s);
+                }
+            }
+            System.out.println(LINE.matcher("").groupCount());
+            try {
+                LINE.matcher("10.0.0.7 GET /cart 200").group("path");
+            } catch (IllegalStateException e) {
+                System.out.println(e.getMessage());
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The first line gives /cart 200 35 GET. In the second one, the group ms took no part, so it's null. The third one doesn't fit and is skipped. The pattern has five groups, since (?:…) doesn't count. Asking for a group before matches or find throws an IllegalStateException.
+  answer: |
+    ```text
+    /cart 200 35 GET
+    /pay 503 null POST
+    skipped: restarted
+    5
+    No match found
+    ```
+
+    - `(?<name>…)` is a group with a name. It has a number as well, so `group(2)` is the method.
+    - `(?:…)` holds things together and isn't a group. It's here because the space and the time belong together.
+    - `(…)?` that wasn't used gives **`null`**, not an empty text.
+
+    So reading the optional number needs a check:
+
+    ```java
+    private static final Pattern LINE = Pattern.compile(
+        "(?<ip>\\S+) (?<method>[A-Z]+) (?<path>\\S+) (?<status>\\d{3})(?: (?<ms>\\d+)ms)?");
+
+    record Hit(String path, int status, OptionalLong ms) { }
+
+    static Optional<Hit> parse(String line) {
+        Matcher m = LINE.matcher(line);
+        if (!m.matches()) return Optional.empty();
+        String ms = m.group("ms");
+        return Optional.of(new Hit(m.group("path"), Integer.parseInt(m.group("status")),
+            ms == null ? OptionalLong.empty() : OptionalLong.of(Long.parseLong(ms))));
+    }
+    ```
+
+    Names are better than numbers, since somebody will add a group in front one day. With numbers, all others move by one, and nobody notices.
+
+    Count the lines that didn't fit, and log one or two of them. A parser that silently skips everything looks like a quiet day.
+
+    The last line of the output is the usual beginner's error. Creating the `Matcher` does nothing yet. Only `matches()`, `find()` or `lookingAt()` does the work.
+  followUps:
+    - What happens if ms has thirty digits?
+    - How do you replace a text and use a named group in the new one?
+  mistakes:
+    - Calling group without matches or find.
+    - Expecting an empty text for an unused group.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/regex/Matcher.html#group(java.lang.String)
+  tags: [regex, groups, parsing, logs]
+
+- id: cook-regex-too-greedy
+  level: medium
+  type: output
+  question: Two words stand in bold tags. How far does each pattern reach? What does this print?
+  code: |
+    public class Tags {
+        public static void main(String[] args) {
+            String html = "<b>red</b> and <b>blue</b>";
+            System.out.println(html.replaceAll("<b>.*</b>", "X"));
+            System.out.println(html.replaceAll("<b>.*?</b>", "X"));
+            System.out.println(html.replaceAll("<b>([^<]*)</b>", "[$1]"));
+            System.out.println(html.replaceAll("<.+>", "|"));
+            System.out.println("a1b22c333".replaceAll("\\d*", "#"));
+        }
+    }
+  codeLang: java
+  short: >-
+    .* takes as much as possible, so from the first tag to the last one, and X remains. .*? takes as little as possible, so X and X. [^<]* can't cross a tag. <.+> swallows the whole line. And \d* also fits nothing at all, so there's a # at every empty place.
+  answer: |
+    ```text
+    X
+    X and X
+    [red] and [blue]
+    |
+    #a##b##c##
+    ```
+
+    | Form | Name | Takes |
+    |---|---|---|
+    | `*`, `+`, `?` | greedy | as much as possible, then gives back |
+    | `*?`, `+?`, `??` | reluctant | as little as possible, then takes more |
+
+    `<b>.*</b>` finds the first `<b>`. Then `.*` runs to the end of the line and goes back until `</b>` fits. That's the **last** `</b>`.
+
+    The third pattern says what's allowed inside: anything except `<`. That's the most precise one. It needs no going back, so it's fast, and it can't run too far even if the rest of the pattern grows.
+
+    The last line shows a classic trap. `\d*` allows zero digits, so it fits between all characters. After each number, it also fits once more, empty. You wanted `\d+`:
+
+    ```java
+    static String hideNumbers(String text) {
+        return text.replaceAll("\\d+", "#");
+    }
+    ```
+
+    That turns `a1b22c333` into `a#b#c#`.
+
+    For real HTML, regular expressions are the wrong tool. Tags can have attributes, comments can contain tags, and tags can be nested. Take a parser.
+  followUps:
+    - What does .* do with a line break?
+    - Why is [^<]* often better than the reluctant form?
+  mistakes:
+    - Using .* between two marks that occur more than once.
+    - Using * where at least one character is needed.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/regex/Pattern.html
+  tags: [regex, quantifiers, greedy]
+
+- id: cook-regex-dot-in-version
+  level: medium
+  type: output
+  question: Somebody typed 1.5 into the search field, and your program replaces it. Which of the lines does what you want? What does this print?
+  code: |
+    import java.util.regex.*;
+
+    public class Version {
+        public static void main(String[] args) {
+            String text = "1.5 105 1x5 1.5";
+            String typed = "1.5";
+
+            System.out.println(text.replaceAll(typed, "#"));
+            System.out.println(text.replaceAll(Pattern.quote(typed), "#"));
+            System.out.println(text.replace(typed, "#"));
+            System.out.println(Pattern.quote(typed));
+            try {
+                Pattern.compile("price (net");
+            } catch (PatternSyntaxException e) {
+                System.out.println(e.getDescription() + " " + e.getIndex());
+            }
+            System.out.println(Pattern.compile("price (net", Pattern.LITERAL).matcher("price (net)").find());
+        }
+    }
+  codeLang: java
+  short: >-
+    replaceAll reads the dot as any character, so 105 and 1x5 disappear too. Pattern.quote and the plain replace only hit the real 1.5. quote puts the text between \Q and \E. A typed bracket is a PatternSyntaxException, unless the pattern is LITERAL.
+  answer: |
+    ```text
+    # # # #
+    # 105 1x5 #
+    # 105 1x5 #
+    \Q1.5\E
+    Unclosed group 10
+    true
+    ```
+
+    | Method | First argument |
+    |---|---|
+    | `replaceAll`, `replaceFirst`, `split`, `matches` | a pattern |
+    | `replace`, `contains`, `indexOf` | a plain text |
+
+    `replace` also changes **all** places. The name `replaceAll` leads many to the wrong method.
+
+    When the text comes from a person and is only a part of the pattern, quote that part:
+
+    ```java
+    static long countWord(String text, String word) {
+        return Pattern.compile("(?<!\\w)" + Pattern.quote(word) + "(?!\\w)",
+                Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE)
+            .matcher(text).results().count();
+    }
+    ```
+
+    So a word like `C++` is found as it is.
+
+    Without the quoting, there are three dangers:
+
+    - Wrong hits, like here. Nobody notices them.
+    - An exception for `(`, `[` or `*`.
+    - A pattern that keeps the processor busy for minutes, written by somebody who wants exactly that.
+
+    `Pattern.LITERAL` treats the whole pattern as plain text. That's useful together with `CASE_INSENSITIVE`, because `replace` can't ignore upper and lower case.
+  followUps:
+    - What does split(".") return, and why?
+    - How do you quote the second argument of replaceAll?
+  mistakes:
+    - Taking replaceAll because of its name.
+    - Escaping only the dot by hand.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/regex/Pattern.html#quote(java.lang.String)
+  tags: [regex, quoting, strings, security]
+
+- id: cook-dates-three-formats
+  level: medium
+  type: code
+  question: A file contains dates in three formats. Write a method that reads all of them and rejects everything else. Why is 03/04/2026 not a job for a program?
+  code: |
+    2026-12-24
+    24.12.2026
+    24 Dec 2026
+    31.02.2026      reject
+    03/04/2026      reject
+  codeLang: text
+  short: >-
+    Try a short list of formatters one after the other, and throw an exception with the input if none fits. Use uuuu and ResolverStyle.STRICT, or 31 February becomes 28 February. Name the locale for month names. 03/04/2026 is March in the US and April in Europe, so only the sender knows.
+  answer: |
+    ```java
+    private static final List<DateTimeFormatter> FORMATS = List.of(
+        DateTimeFormatter.ISO_LOCAL_DATE,
+        DateTimeFormatter.ofPattern("d.M.uuuu").withResolverStyle(ResolverStyle.STRICT),
+        DateTimeFormatter.ofPattern("d MMM uuuu", Locale.ENGLISH).withResolverStyle(ResolverStyle.STRICT));
+
+    static LocalDate parseDate(String text) {
+        for (DateTimeFormatter format : FORMATS) {
+            try {
+                return LocalDate.parse(text.strip(), format);
+            } catch (DateTimeParseException e) {
+                // try the next format
+            }
+        }
+        throw new IllegalArgumentException("not a known date: '" + text + "'");
+    }
+    ```
+
+    The details that matter:
+
+    - **`STRICT`**: by default, a formatter from a pattern is *smart* and turns 31 February into the last day of February. Then a typing error becomes a wrong date.
+    - **`uuuu`** and not `yyyy`: with `STRICT`, `yyyy` is the year of an era, and parsing fails without the era.
+    - **`Locale.ENGLISH`**: otherwise `Dec` depends on the settings of the computer. On a German server, it fails.
+    - **One `d`** accepts `4.12.2026` and `04.12.2026`.
+
+    Using an exception to go on isn't pretty, but it's fine for three formats and a file. For millions of rows, look at the text first: a `.` at the third place means the second format.
+
+    `03/04/2026` can be 3 April or 4 March. Both are valid dates, so no program can find the error. Agree on `2026-04-03` with the sender. That's the ISO form, and it even sorts correctly as text.
+  followUps:
+    - How would you tell the user which line of the file is wrong?
+    - What does the smart mode do with day 32?
+  mistakes:
+    - Guessing the order of day and month.
+    - Leaving out the locale because it works on your computer.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/time/format/DateTimeFormatter.html#ofPattern(java.lang.String)
+  tags: [dates, parsing, formatter, locale]
+
+- id: cook-top-three-words
+  level: medium
+  type: output
+  question: Four words occur twice. Which three are printed, and is the answer the same on every run? What does this print?
+  code: |
+    import java.util.*;
+    import java.util.function.Function;
+    import java.util.stream.*;
+
+    public class TopWords {
+        public static void main(String[] args) {
+            String text = "To be, or not to be: that is the question. Or is it?";
+
+            Map<String, Long> counts = Arrays.stream(text.toLowerCase(Locale.ROOT).split("\\W+"))
+                .collect(Collectors.groupingBy(Function.identity(), Collectors.counting()));
+
+            List<String> top = counts.entrySet().stream()
+                .sorted(Map.Entry.<String, Long>comparingByValue().reversed().thenComparing(Map.Entry.comparingByKey()))
+                .limit(3)
+                .map(e -> e.getKey() + "=" + e.getValue())
+                .toList();
+            System.out.println(top);
+            System.out.println(counts.size() + " " + counts.get("question") + " " + counts.get("cat"));
+            System.out.println(Arrays.toString(" to be".split("\\W+")) + " " + " to be".split("\\W+").length);
+        }
+    }
+  codeLang: java
+  short: >-
+    be, is and or, each twice. to also occurs twice, but it comes last in the alphabet and is cut off. The second comparator makes the result the same on every run. There are nine different words, question occurs once, and cat gives null and not 0. A text that starts with a space gives an empty first word.
+  answer: |
+    ```text
+    [be=2, is=2, or=2]
+    9 1 null
+    [, to, be] 3
+    ```
+
+    The recipe for *the most frequent n* has three steps: count into a map, sort the **entries**, cut off.
+
+    ```java
+    static <T extends Comparable<T>> List<Map.Entry<T, Long>> mostFrequent(Collection<T> items, int n) {
+        Map<T, Long> counts = items.stream()
+            .collect(Collectors.groupingBy(Function.identity(), Collectors.counting()));
+        return counts.entrySet().stream()
+            .sorted(Map.Entry.<T, Long>comparingByValue().reversed().thenComparing(Map.Entry.comparingByKey()))
+            .limit(n)
+            .toList();
+    }
+    ```
+
+    **Ties:** without `thenComparing`, the order of equal counts comes from the `HashMap`. That can change with another Java version or another set of words. Then a test fails for no visible reason, or a list on a page jumps.
+
+    The strange `<String, Long>` in front of `comparingByValue()` helps the compiler. Before `.reversed()`, it can't guess the types.
+
+    `counts.get("cat")` is `null`. Use `getOrDefault("cat", 0L)` before you calculate.
+
+    `split("\\W+")` gives an **empty** first word if the text starts with a space or a quotation mark. So add `.filter(w -> !w.isEmpty())`. And `\W` knows only the letters from a to z: `Straße` falls into two pieces. For other languages, use `\\P{L}+`.
+  followUps:
+    - What if all words with the third highest count should be shown?
+    - How would you do it for a file of 50 GB?
+  mistakes:
+    - Ignoring ties.
+    - Sorting the map itself instead of its entries.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/stream/Collectors.html#groupingBy(java.util.function.Function,java.util.stream.Collector)
+  tags: [streams, counting, sorting, maps]
+
+- id: cook-latest-per-customer
+  level: medium
+  type: code
+  question: From a list of orders, you need the newest one for each customer, sorted by the name of the customer. Write it with toMap. What happens without the third argument?
+  code: |
+    record Order(String customer, LocalDate day, int cents) { }
+
+    // Asha 1 March 500, Ben 2 March 700, Asha 5 March 300
+    // → {Asha=5 March 300, Ben=2 March 700}
+  codeLang: java
+  short: >-
+    toMap with the customer as the key, the order itself as the value, and BinaryOperator.maxBy on the day as the merge function. TreeMap::new as the fourth argument sorts by the key. Without a merge function, the second order of Asha throws an IllegalStateException with the text Duplicate key.
+  answer: |
+    ```java
+    record Order(String customer, LocalDate day, int cents) { }
+
+    static Map<String, Order> newestPerCustomer(List<Order> orders) {
+        return orders.stream().collect(Collectors.toMap(
+            Order::customer,
+            Function.identity(),
+            BinaryOperator.maxBy(Comparator.comparing(Order::day)),
+            TreeMap::new));
+    }
+    ```
+
+    The four arguments are key, value, *what if the key is already there*, and which map.
+
+    The merge function gets the old and the new value and returns the one that stays. Common ones:
+
+    | Function | Meaning |
+    |---|---|
+    | `(a, b) -> a` | the first one wins |
+    | `(a, b) -> b` | the last one wins |
+    | `Integer::sum` | add up |
+    | `BinaryOperator.maxBy(…)` | the largest one wins |
+
+    `(a, b) -> b` would also be right **if** the list is sorted by day. But then the method depends on something that nobody can see in it.
+
+    Without the merge function, you get this, and that's a good thing. It tells you that your picture of the data is wrong:
+
+    ```text
+    java.lang.IllegalStateException: Duplicate key Asha (attempted merging values …)
+    ```
+
+    `groupingBy(Order::customer, maxBy(…))` works as well, but gives an `Optional<Order>` for each customer. A group is never empty, so the `Optional` is only in the way.
+
+    For two orders on the same day, `maxBy` keeps the first. If that matters, add `.thenComparing(…)`.
+
+    When the data is in a database, let the database do it.
+  followUps:
+    - What if the value function returns null?
+    - How do you get the two newest orders for each customer?
+  mistakes:
+    - Trusting the order of the list without saying so.
+    - Taking the merge function (a, b) -> a only to silence the exception.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/stream/Collectors.html#toMap(java.util.function.Function,java.util.function.Function,java.util.function.BinaryOperator,java.util.function.Supplier)
+  tags: [streams, collectors, maps, tomap]
+
+- id: cook-price-too-late
+  level: medium
+  type: output
+  question: One price takes 20 ms, the other one 5 seconds, and you wait for half a second. What does get do when the time is up, and what does the task do? What does this print?
+  code: |
+    import java.util.concurrent.*;
+
+    public class LatePrice {
+        static String price(int ms) throws InterruptedException {
+            try {
+                Thread.sleep(ms);
+                return "price after " + ms;
+            } catch (InterruptedException e) {
+                System.out.println("stopped");
+                throw e;
+            }
+        }
+
+        public static void main(String[] args) throws Exception {
+            try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+                for (int ms : new int[] {20, 5_000}) {
+                    Future<String> f = pool.submit(() -> price(ms));
+                    try {
+                        System.out.println(f.get(500, TimeUnit.MILLISECONDS));
+                    } catch (TimeoutException e) {
+                        System.out.println("too late " + f.isDone() + " " + e.getMessage());
+                        f.cancel(true);
+                        Thread.sleep(200);
+                        System.out.println(f.state());
+                    }
+                }
+            }
+            System.out.println("end");
+        }
+    }
+  codeLang: java
+  short: >-
+    The first price arrives. For the second one, get throws a TimeoutException, but the task isn't done and goes on running. Its message is null. cancel(true) interrupts it, so it prints stopped, and the state is CANCELLED. Without cancel, close would wait almost five more seconds.
+  answer: |
+    ```text
+    price after 20
+    too late false null
+    stopped
+    CANCELLED
+    end
+    ```
+
+    `stopped` comes from the task and `CANCELLED` from the main thread. The short sleep is only there to make the order certain.
+
+    Three things that people mix up:
+
+    - The timeout of `get` ends **your waiting**, not the task. `isDone()` is still `false`.
+    - `cancel(true)` marks the future as cancelled at once and **interrupts** the thread.
+    - The interrupt is a request. `Thread.sleep`, queues and `HttpClient.send` listen to it. A loop that only calculates doesn't, unless it asks `Thread.currentThread().isInterrupted()`.
+
+    As a small helper with a replacement value:
+
+    ```java
+    static <T> T orElseAfter(ExecutorService pool, Duration limit, Callable<T> task, T fallback)
+            throws InterruptedException, ExecutionException {
+        Future<T> future = pool.submit(task);
+        try {
+            return future.get(limit.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            return fallback;
+        } finally {
+            future.cancel(true);
+        }
+    }
+    ```
+
+    The `finally` also helps when **your** thread is interrupted while it waits. For a finished task, `cancel` does nothing.
+
+    `e.getMessage()` is `null`. So write your own text into the log: what you waited for, and how long.
+
+    For an HTTP call, set the timeout on the request as well. It's simpler and frees the connection.
+  followUps:
+    - What does get throw after cancel?
+    - Why is a timeout in close itself missing?
+  mistakes:
+    - Thinking that the timeout stops the task.
+    - Swallowing the InterruptedException inside the task.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/Future.html#get(long,java.util.concurrent.TimeUnit)
+  tags: [concurrency, future, timeout, cancellation]
+
+- id: cook-http-waits-forever
+  level: medium
+  type: debug
+  question: Once a month, the nightly job doesn't finish. There is no exception, and the thread dump shows it in send. What is missing, and how many different limits are there?
+  code: |
+    HttpClient client = HttpClient.newHttpClient();
+    HttpRequest request = HttpRequest.newBuilder(uri).build();
+    HttpResponse<String> response = client.send(request, BodyHandlers.ofString());
+
+    "main" WAITING
+      at java.net.http/jdk.internal.net.http.HttpClientImpl.send
+  codeLang: java
+  short: >-
+    There is no timeout, and the default is to wait forever. Set connectTimeout on the client for building the connection and timeout on the request for the answer. For the whole call including the body, use sendAsync with get and a limit, since up to Java 25 the request timeout ends with the headers.
+  answer: |
+    The other side accepted the connection and then went silent. TCP doesn't notice that. Without a limit, the thread waits until somebody restarts the job.
+
+    ```java
+    private static final HttpClient HTTP = HttpClient.newBuilder()
+        .connectTimeout(Duration.ofSeconds(2))
+        .build();
+
+    static String fetch(URI uri) throws Exception {
+        HttpRequest request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(5)).build();
+        CompletableFuture<HttpResponse<String>> call = HTTP.sendAsync(request, BodyHandlers.ofString());
+        try {
+            return call.get(20, TimeUnit.SECONDS).body();
+        } finally {
+            call.cancel(true);
+        }
+    }
+    ```
+
+    | Limit | What it covers |
+    |---|---|
+    | `connectTimeout` | until the connection stands |
+    | `timeout` of the request | until the headers of the answer are there |
+    | `get(20, SECONDS)` | everything, including the body |
+
+    The first two throw an `HttpConnectTimeoutException` or an `HttpTimeoutException`. Both are `IOException`s. The third one throws a `TimeoutException`.
+
+    How long should it be? Measure how long the call normally takes, and allow several times that. Five seconds for a call that needs 50 ms is generous. For a person who waits in front of a page, it's already too much.
+
+    And look at the chain. If your own caller gives up after 10 seconds, a limit of 30 seconds makes no sense. You'd work for nobody.
+
+    The same question applies to each library that talks to a network: database, mail, cache. Many of them wait forever by default.
+  followUps:
+    - Is the server's work undone when your timeout strikes?
+    - What does a program with 200 waiting threads look like from the outside?
+  mistakes:
+    - Setting only connectTimeout.
+    - Restarting the job each time instead of looking for the cause.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.net.http/java/net/http/HttpRequest.Builder.html#timeout(java.time.Duration)
+  tags: [http, httpclient, timeout, debugging]
+
+- id: cook-json-missing-number
+  level: hard
+  type: output
+  question: The field count is null, missing, a text, a decimal number, or followed by something. When does Jackson 3 complain? What does this print?
+  code: |
+    import tools.jackson.core.JacksonException;
+    import tools.jackson.databind.DeserializationFeature;
+    import tools.jackson.databind.json.JsonMapper;
+
+    public class MissingNumber {
+        record Stock(String product, int count) { }
+        record Stock2(String product, Integer count) { }
+
+        static void read(JsonMapper json, String text, Class<?> type) {
+            try {
+                System.out.println(json.readValue(text, type));
+            } catch (JacksonException e) {
+                System.out.println(e.getClass().getSimpleName());
+            }
+        }
+
+        public static void main(String[] args) {
+            JsonMapper json = JsonMapper.builder().build();
+            read(json, "{\"product\":\"pen\",\"count\":null}", Stock.class);
+            read(json, "{\"product\":\"pen\"}", Stock.class);
+            read(json, "{\"product\":\"pen\"}", Stock2.class);
+            read(json, "{\"product\":\"pen\",\"count\":\"12\"}", Stock.class);
+            read(json, "{\"product\":\"pen\",\"count\":1.9}", Stock.class);
+            read(json, "{\"product\":\"pen\",\"count\":\"many\"}", Stock.class);
+            read(json, "{\"product\":\"pen\",\"count\":1} oops", Stock.class);
+
+            JsonMapper old = json.rebuild().disable(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES).build();
+            read(old, "{\"product\":\"pen\"}", Stock.class);
+        }
+    }
+  codeLang: java
+  short: >-
+    An int can't be null, so null and a missing field are both errors in Jackson 3. With Integer, it's null. The text 12 is converted, 1.9 is cut to 1 without a word, and many is an InvalidFormatException. Text after the end is an error too. The switched-off feature brings back the 0 of Jackson 2.
+  answer: |
+    ```text
+    MismatchedInputException
+    MismatchedInputException
+    Stock2[product=pen, count=null]
+    Stock[product=pen, count=12]
+    Stock[product=pen, count=1]
+    InvalidFormatException
+    StreamReadException
+    Stock[product=pen, count=0]
+    ```
+
+    Two of these are new in Jackson 3 and change programs that move over from version 2:
+
+    | Default | Jackson 2 | Jackson 3 |
+    |---|---|---|
+    | `null` or nothing for `int` | becomes 0 | exception |
+    | text after the end of the JSON | ignored | exception |
+
+    The new ones are better. `0` for *I don't know* is a wrong statement about the stock.
+
+    So the type in the record says what you mean:
+
+    - `int`: must be there.
+    - `Integer`: may be missing, and then you handle the `null`.
+
+    The dangerous line is **1.9 → 1**. If a price or a weight arrives with decimals, you lose them silently. You can forbid it:
+
+    ```java
+    static JsonMapper strict() {
+        return JsonMapper.builder()
+            .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
+            .disable(MapperFeature.ALLOW_COERCION_OF_SCALARS)
+            .build();
+    }
+    ```
+
+    The second line also refuses `"12"` in quotation marks. Whether you want that depends on the other side. Many systems send numbers as texts.
+
+    All the exceptions here extend `JacksonException`. The message contains the path to the field, such as `Stock["count"]`. Give that to the sender. It saves a lot of searching.
+  followUps:
+    - What happens with a number that's too large for an int?
+    - How do you get all errors of a text at once?
+  mistakes:
+    - Making every field an Integer so that nothing complains.
+    - Moving to Jackson 3 without a test for missing fields.
+  docs: https://github.com/FasterXML/jackson/blob/main/jackson3/MIGRATING_TO_JACKSON_3.md#changes-deserializationfeature
+  tags: [json, jackson, "null", conversion]
+
+- id: cook-json-exact-money
+  level: hard
+  type: output
+  question: The amount has 18 digits. On which ways into your program does it stay exact, and what do JSON numbers look like when you write them? What does this print?
+  code: |
+    import java.math.BigDecimal;
+    import java.util.Map;
+    import tools.jackson.databind.*;
+    import tools.jackson.databind.json.JsonMapper;
+
+    public class Money {
+        record Bill(BigDecimal total) { }
+
+        public static void main(String[] args) {
+            JsonMapper json = JsonMapper.builder().build();
+            String text = "{\"total\":1234567890123456.70}";
+
+            System.out.println(json.readValue(text, Bill.class).total());
+            System.out.println(json.readValue(text, Map.class).get("total"));
+            System.out.println(json.readTree(text).get("total").decimalValue());
+
+            JsonMapper exact = json.rebuild().enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS).build();
+            System.out.println(exact.readValue(text, Map.class).get("total"));
+
+            System.out.println(json.writeValueAsString(Map.of("total", new BigDecimal("0.10"))));
+            System.out.println(json.writeValueAsString(Map.of("total", new BigDecimal("1E+3"))));
+            System.out.println(json.writeValueAsString(Map.of("id", 9007199254740993L)));
+        }
+    }
+  codeLang: java
+  short: >-
+    Into a BigDecimal component, it stays exact. In a Map, it becomes a double, and digits are lost. In the tree, it's a double too, so asking for a decimal comes too late. With USE_BIG_DECIMAL_FOR_FLOATS, the map is exact as well. When writing, 0.10 keeps its zero, and 1E+3 is written as it is.
+  answer: |
+    ```text
+    1234567890123456.70
+    1.2345678901234568E15
+    1234567890123456.8
+    1234567890123456.70
+    {"total":0.10}
+    {"total":1E+3}
+    {"id":9007199254740993}
+    ```
+
+    JSON itself has only *numbers*, with as many digits as you like. The loss happens when somebody reads them into a `double`.
+
+    - **Record with `BigDecimal`**: Jackson knows the target and reads the digits directly.
+    - **`Map` or `JsonNode`**: Jackson has to guess and takes `double`. `decimalValue()` then converts the damaged number.
+
+    So use a record for money, or switch the feature on.
+
+    `1E+3` is valid JSON, but some receivers don't like it. You get it from `stripTrailingZeros()`, for example. This writes it without the exponent:
+
+    ```java
+    static String plain(Object value) {
+        return JsonMapper.builder()
+            .enable(StreamWriteFeature.WRITE_BIGDECIMAL_AS_PLAIN)
+            .build()
+            .writeValueAsString(value);
+    }
+    ```
+
+    The last line is a trap for the **other** side. JavaScript has only `double` for its numbers, so `9007199254740993` becomes `9007199254740992` in a browser. Large ids therefore often travel as texts.
+
+    Many payment services avoid the question. They send the amount in cents as a whole number, together with the currency.
+  followUps:
+    - Is 0.10 equal to 0.1 for BigDecimal?
+    - How do you send a long as a text for one field only?
+  mistakes:
+    - Reading money through a Map.
+    - Calling decimalValue on a node and believing that it's exact.
+  docs: https://github.com/FasterXML/jackson-databind#10-minute-tutorial-configuration
+  tags: [json, jackson, bigdecimal, money]
+
+- id: cook-json-dates
+  level: hard
+  type: output
+  question: What do a day, a moment and a duration look like in JSON, and what is left of the offset +05:30 after reading? What does this print?
+  code: |
+    import com.fasterxml.jackson.annotation.JsonFormat;
+    import java.time.*;
+    import tools.jackson.core.JacksonException;
+    import tools.jackson.databind.cfg.DateTimeFeature;
+    import tools.jackson.databind.json.JsonMapper;
+
+    public class JsonDates {
+        record Event(LocalDate day, Instant created, Duration length) { }
+        record Local(@JsonFormat(pattern = "dd.MM.yyyy") LocalDate day) { }
+
+        public static void main(String[] args) {
+            JsonMapper json = JsonMapper.builder().build();
+            Event e = new Event(LocalDate.of(2026, 3, 5), Instant.parse("2026-03-05T09:30:00Z"), Duration.ofMinutes(90));
+            System.out.println(json.writeValueAsString(e));
+            System.out.println(json.rebuild().enable(DateTimeFeature.WRITE_DATES_AS_TIMESTAMPS).build().writeValueAsString(e));
+            System.out.println(json.writeValueAsString(new Local(e.day())));
+            System.out.println(json.readValue("{\"day\":\"24.12.2026\"}", Local.class).day());
+
+            record Trip(OffsetDateTime start) { }
+            System.out.println(json.readValue("{\"start\":\"2026-03-05T10:30:00+05:30\"}", Trip.class).start());
+            try {
+                json.readValue("{\"day\":\"05.03.2026\"}", Event.class);
+            } catch (JacksonException x) {
+                System.out.println(x.getClass().getSimpleName());
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Jackson 3 writes ISO texts by default. With timestamps switched on, the day becomes an array and the moment a number of seconds. The pattern makes 05.03.2026. When reading an OffsetDateTime, Jackson moves it to UTC, so 10:30+05:30 becomes 05:00Z. A day in the wrong format is an InvalidFormatException.
+  answer: |
+    ```text
+    {"day":"2026-03-05","created":"2026-03-05T09:30:00Z","length":"PT1H30M"}
+    {"day":[2026,3,5],"created":1772703000.000000000,"length":"PT1H30M"}
+    {"day":"05.03.2026"}
+    2026-12-24
+    2026-03-05T05:00Z
+    InvalidFormatException
+    ```
+
+    In Jackson 2, you needed an extra module for `java.time`, and dates were numbers and arrays by default. In Jackson 3, both are solved. `[2026,3,5]` in an old API usually comes from there.
+
+    | Type | Text | Good for |
+    |---|---|---|
+    | `LocalDate` | `2026-03-05` | birthdays, due dates |
+    | `Instant` | `2026-03-05T09:30:00Z` | when something happened |
+    | `Duration` | `PT1H30M` | how long |
+
+    `@JsonFormat` changes a single field. Use it for formats that others force on you. In your own API, stay with ISO.
+
+    **The offset disappears.** The moment is the same, but you no longer know that the clock showed 10:30 there. If that matters, switch the adjustment off:
+
+    ```java
+    record Trip(OffsetDateTime start) { }
+
+    static Trip keepOffset(String text) {
+        return JsonMapper.builder()
+            .disable(DateTimeFeature.ADJUST_DATES_TO_CONTEXT_TIME_ZONE)
+            .build()
+            .readValue(text, Trip.class);
+    }
+    ```
+
+    That also explains a common failure in tests: `assertEquals(before, after)` is `false`, because two `OffsetDateTime` with different offsets aren't equal, even for the same moment.
+
+    For a meeting in the future, send the local time **and** the zone, such as `Asia/Kolkata`. An offset doesn't know about later changes of the clock.
+  followUps:
+    - Why is LocalDateTime usually wrong for something that happened?
+    - What does Jackson do with an Instant that has microseconds?
+  mistakes:
+    - Sending dates in the format of one country.
+    - Comparing OffsetDateTime with equals after reading.
+  docs: https://github.com/FasterXML/jackson/blob/main/jackson3/MIGRATING_TO_JACKSON_3.md#9-embedding-and-removal-of-java-8-modules
+  tags: [json, jackson, dates, timezones]
+
+- id: cook-json-new-status
+  level: hard
+  type: output
+  question: The other system invents a new status. Which values does an enum accept, and how do you survive unknown ones? What does this print?
+  code: |
+    import com.fasterxml.jackson.annotation.*;
+    import tools.jackson.core.JacksonException;
+    import tools.jackson.databind.cfg.EnumFeature;
+    import tools.jackson.databind.json.JsonMapper;
+
+    public class NewStatus {
+        enum Plain { OPEN, PAID }
+        enum Safe { @JsonProperty("open") OPEN, @JsonProperty("paid") PAID, @JsonEnumDefaultValue UNKNOWN }
+        record A(Plain status) { }
+        record B(Safe status) { }
+
+        public static void main(String[] args) {
+            JsonMapper json = JsonMapper.builder().build();
+            System.out.println(json.readValue("{\"status\":\"PAID\"}", A.class));
+            for (String s : new String[] {"\"paid\"", "\"REFUNDED\"", "1"}) {
+                try {
+                    System.out.println(json.readValue("{\"status\":" + s + "}", A.class));
+                } catch (JacksonException e) {
+                    System.out.println(s + " " + e.getClass().getSimpleName());
+                }
+            }
+            JsonMapper safe = json.rebuild()
+                .enable(EnumFeature.READ_UNKNOWN_ENUM_VALUES_USING_DEFAULT_VALUE).build();
+            System.out.println(safe.readValue("{\"status\":\"refunded\"}", B.class));
+            System.out.println(safe.writeValueAsString(new B(Safe.PAID)));
+        }
+    }
+  codeLang: java
+  short: >-
+    PAID fits. paid in small letters and REFUNDED are InvalidFormatExceptions. The number 1 is accepted and taken as the position, which gives PAID. With a default value and the matching feature, an unknown text becomes UNKNOWN. The names from JsonProperty are used in both directions.
+  answer: |
+    ```text
+    A[status=PAID]
+    "paid" InvalidFormatException
+    "REFUNDED" InvalidFormatException
+    A[status=PAID]
+    B[status=UNKNOWN]
+    {"status":"paid"}
+    ```
+
+    Three surprises in seven lines:
+
+    1. **Upper and lower case count.** `MapperFeature.ACCEPT_CASE_INSENSITIVE_ENUMS` relaxes that.
+    2. **Numbers are positions.** `1` is the second constant. If somebody sorts the enum alphabetically, the meaning changes without an error. Forbid it with `EnumFeature.FAIL_ON_NUMBERS_FOR_ENUMS`.
+    3. **One unknown value breaks everything.** Not only the field: the whole answer with its 500 orders can't be read.
+
+    The third one happens in real life. The other team adds `REFUNDED`, which is harmless for them, and your import stops at night.
+
+    A default constant catches it. But then you must also handle it:
+
+    ```java
+    enum Status { OPEN, PAID, UNKNOWN }
+
+    static boolean mayShip(Status status) {
+        return switch (status) {
+            case PAID -> true;
+            case OPEN, UNKNOWN -> false;
+        };
+    }
+    ```
+
+    The `switch` without `default` is on purpose. When you add `REFUNDED` to the enum, the compiler shows all the places where you have to decide.
+
+    Never write `UNKNOWN` back to the other system. You'd overwrite a value that you simply didn't understand. If you pass data on, keep the original text next to the enum.
+  followUps:
+    - Would you store an enum by name or by position in a database?
+    - Is a new value in an answer a breaking change of an API?
+  mistakes:
+    - Treating the unknown value like one of the known ones.
+    - Believing that a number can't get into an enum.
+  docs: https://github.com/FasterXML/jackson-annotations/wiki/Jackson-Annotations#deserialization-details
+  tags: [json, jackson, enums, compatibility]
+
+- id: cook-json-built-by-hand
+  level: hard
+  type: debug
+  question: This worked for two years. Then the name in the second line arrived. What does the receiver get, and why is escaping the quotation mark not enough?
+  code: |
+    String body = "{\"name\":\"" + name + "\",\"role\":\"user\"}";
+    // name:  x","role":"admin","y":"
+    // name:  Anna "Ani" Berg
+    // name:  a text with a line break or a backslash
+  codeLang: java
+  short: >-
+    The first name closes the text and adds its own field role, so the JSON contains role twice, and some receivers take admin. The second one makes the JSON invalid. Line breaks, backslashes and control characters must be escaped too. Let the mapper write it, from a record or a map.
+  answer: |
+    What is sent for the first name:
+
+    ```json
+    {"name":"x","role":"admin","y":"","role":"user"}
+    ```
+
+    That's valid JSON with two `role` fields. Which one counts is up to the receiver. Most take the last one, some the first. If one system checks the text and another one uses it, they may see two different roles.
+
+    It's the same mistake as SQL injection: **a value was turned into a command**, because text was joined.
+
+    ```java
+    record NewUser(String name, String role) { }
+
+    private static final JsonMapper JSON = JsonMapper.builder().build();
+
+    static String body(String name) {
+        return JSON.writeValueAsString(new NewUser(name, "user"));
+    }
+    ```
+
+    Now each name arrives exactly as it was typed.
+
+    Why not `name.replace("\"", "\\\"")`?
+
+    - `\` itself has to be escaped, and before the quotation mark. Otherwise, the input `\"` gets through.
+    - Line breaks, tabs and all characters below 32 aren't allowed inside a JSON text.
+    - Somebody will copy the line to a place with a number or a list.
+
+    When **reading**, you can refuse double fields. By default, Jackson takes the last one:
+
+    ```java
+    static JsonMapper noDuplicates() {
+        return JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build();
+    }
+    ```
+
+    The same rule holds for XML, HTML, CSV and shell commands. Whenever a format has special characters, let a library write it.
+  followUps:
+    - Where does the same mistake occur with log files?
+    - What does a text block change about it?
+  mistakes:
+    - Escaping only the character that caused the last failure.
+    - Using String.format or a text block and thinking that this is safer.
+  docs: https://github.com/FasterXML/jackson-databind#1-minute-tutorial-pojos-to-json-and-back
+  tags: [json, injection, security, debugging]
+
+- id: cook-json-million-records
+  level: hard
+  type: code
+  question: A file contains one JSON array with a million products, about 2 GB. Add up the stock with 200 MB of memory. What changes if the file has one object per line?
+  code: |
+    [{"name":"pen","count":3},{"name":"ink","count":5}, …]
+
+    record Product(String name, int count) { }
+  codeLang: java
+  short: >-
+    readerFor(Product.class).readValues(path) gives a MappingIterator, which reads one element after the other. Close it with try. The same code reads one object per line, because it accepts both an array and a sequence of values. readTree or a list would hold everything in memory.
+  answer: |
+    ```java
+    record Product(String name, int count) { }
+
+    private static final ObjectReader PRODUCTS =
+        JsonMapper.builder().build().readerFor(Product.class);
+
+    static long totalStock(Path file) {
+        try (MappingIterator<Product> products = PRODUCTS.readValues(file)) {
+            long total = 0;
+            while (products.hasNext()) total += products.next().count();
+            return total;
+        }
+    }
+    ```
+
+    Each product is garbage right after it was counted. So the size of the file doesn't matter, only the size of one element.
+
+    If the text begins with `[`, the iterator goes through the elements. Otherwise, it reads one value after the other, separated by spaces or line breaks. So the same method reads both forms.
+
+    **One object per line** (often called NDJSON or JSON Lines) is still the better format for large data:
+
+    - You can add at the end without touching the rest.
+    - A broken line affects only itself. In an array, everything after it is lost.
+    - You can split the file and work on the parts in parallel.
+    - `grep`, `head` and `wc -l` work.
+
+    To skip a broken line, read the lines yourself:
+
+    ```java
+    static long totalOfGoodLines(Path file) throws IOException {
+        try (Stream<String> lines = Files.lines(file)) {
+            return lines.mapToLong(line -> {
+                try {
+                    return PRODUCTS.<Product>readValue(line).count();
+                } catch (JacksonException e) {
+                    return 0;       // count and report these
+                }
+            }).sum();
+        }
+    }
+    ```
+
+    Writing works the same way: `writer.writeValues(path)` gives a `SequenceWriter`, and you hand it one element after the other.
+  followUps:
+    - What do you do if the array is inside an object, such as {"items":[…]}?
+    - How do you save the products to a database at the same time?
+  mistakes:
+    - Reading everything into a list first and then using a stream.
+    - Raising -Xmx until it fits.
+  docs: https://github.com/FasterXML/jackson-databind#5-minute-tutorial-streaming-parser-generator
+  tags: [json, jackson, streaming, memory]
+
+- id: cook-http-client-per-call
+  level: hard
+  type: debug
+  question: Under load, the program has thousands of threads named HttpClient-…-SelectorManager, and the calls are slow. What is wrong with this method?
+  code: |
+    String price(URI uri) throws Exception {
+        HttpClient client = HttpClient.newHttpClient();
+        return client.send(HttpRequest.newBuilder(uri).build(), BodyHandlers.ofString()).body();
+    }
+  codeLang: java
+  short: >-
+    Each call builds a new client with its own thread, its own pool and no open connection. The threads live on until the client is closed or collected. And each call pays for a new TCP and TLS connection. Keep one client in a static field or a bean. It's safe for all threads.
+  answer: |
+    A client isn't a small object. Each one starts a thread that watches its connections. On one computer, 50 new clients gave 50 more threads.
+
+    ```java
+    private static final HttpClient HTTP = HttpClient.newBuilder()
+        .connectTimeout(Duration.ofSeconds(2))
+        .build();
+
+    static String price(URI uri) throws IOException, InterruptedException {
+        HttpRequest request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(3)).build();
+        HttpResponse<String> response = HTTP.send(request, BodyHandlers.ofString());
+        if (response.statusCode() != 200) throw new IOException("status " + response.statusCode());
+        return response.body();
+    }
+    ```
+
+    What you gain with one client:
+
+    - **Connections are used again.** For HTTPS, a new one needs several trips to the server before the first byte of your request leaves.
+    - With HTTP/2, many calls share **one** connection.
+    - Settings such as timeouts and redirects are in one place.
+
+    `HttpClient` can't be changed after it's built, and it's made for many threads.
+
+    Since Java 21, it's `AutoCloseable`. `try (HttpClient c = …)` around each call would stop the threads, but keep the main problem: a new connection every time. Close it only when the program or the test ends.
+
+    When do you need a second client? If its settings differ, for example another proxy, other certificates or other cookies.
+
+    The same mistake exists with `JsonMapper`, connection pools and `Pattern.compile`. Everything that's expensive to build and safe to share is built once.
+  followUps:
+    - How long does an unused connection stay open?
+    - How would you find this in a thread dump?
+  mistakes:
+    - Wrapping the client in try-with-resources for each call.
+    - Building a pool of clients.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.net.http/java/net/http/HttpClient.html
+  tags: [http, httpclient, performance, threads, debugging]
+
+- id: cook-http-hundred-calls
+  level: hard
+  type: code
+  question: Load 100 product pages, at most 8 at the same time. The result has the order of the input, and one failing page must not spoil the others. Write it for Java 21.
+  code: |
+    sealed interface Result permits Page, Failed { }
+    record Page(URI uri, String body) implements Result { }
+    record Failed(URI uri, String reason) implements Result { }
+
+    List<Result> loadAll(List<URI> uris) { … }
+  codeLang: java
+  short: >-
+    One virtual thread per page and a Semaphore with 8 permits around the call. Each task catches its own exception and returns a Failed. The futures are in a list in the order of the input, so reading them in turn keeps the order. Release the permit in finally.
+  answer: |
+    ```java
+    sealed interface Result permits Page, Failed { }
+    record Page(URI uri, String body) implements Result { }
+    record Failed(URI uri, String reason) implements Result { }
+
+    private static final HttpClient HTTP = HttpClient.newBuilder()
+        .connectTimeout(Duration.ofSeconds(2)).build();
+
+    static List<Result> loadAll(List<URI> uris) throws InterruptedException, ExecutionException {
+        Semaphore permits = new Semaphore(8);
+        try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            List<Future<Result>> futures = uris.stream()
+                .map(uri -> pool.submit(() -> load(uri, permits)))
+                .toList();
+            List<Result> results = new ArrayList<>();
+            for (Future<Result> f : futures) results.add(f.get());
+            return results;
+        }
+    }
+
+    private static Result load(URI uri, Semaphore permits) throws InterruptedException {
+        permits.acquire();
+        try {
+            HttpRequest request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(5)).build();
+            HttpResponse<String> r = HTTP.send(request, BodyHandlers.ofString());
+            return r.statusCode() == 200 ? new Page(uri, r.body()) : new Failed(uri, "status " + r.statusCode());
+        } catch (IOException e) {
+            return new Failed(uri, e.getClass().getSimpleName());
+        } finally {
+            permits.release();
+        }
+    }
+    ```
+
+    Three decisions:
+
+    - **The limit is a semaphore, not the size of the pool.** Virtual threads are never pooled. 92 waiting ones cost almost nothing.
+    - **Failures are values.** The caller has to look at them, because `Result` has two forms. With an exception, one bad page would throw away 99 good ones.
+    - **`InterruptedException` isn't caught.** If somebody stops the whole thing, it isn't a failed page.
+
+    `acquire()` stands **before** the `try`. If it's interrupted, no permit was taken, so none may be given back.
+
+    `parallelStream()` is the wrong tool: it shares a small pool with the whole program, and its size follows the processor cores, not the number of calls that the other side accepts.
+
+    Where does the 8 come from? From the other side. Ask, or start low and measure.
+  followUps:
+    - How do you stop everything after the third failure?
+    - What changes if the 100 pages are on 100 different servers?
+  mistakes:
+    - Starting all calls at once because virtual threads are cheap.
+    - Releasing the permit only when the call worked.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/Semaphore.html
+  tags: [http, concurrency, virtual-threads, semaphore]
+
+- id: cook-http-try-again
+  level: hard
+  type: code
+  question: Write a retry for GET calls. After which results do you try again, how long do you wait, and what do you do with the header Retry-After?
+  code: |
+    200                        → done
+    404                        → done, it won't get better
+    503, Retry-After: 2        → again
+    429                        → again
+    connection reset           → again
+    at most 4 attempts
+  codeLang: text
+  short: >-
+    Again for IOExceptions and for 429, 502, 503 and 504. The pause doubles each time and gets a random part. If the server sends Retry-After with seconds, wait at least that long, but not longer than you can afford. After the last attempt, hand on the answer or the exception.
+  answer: |
+    ```java
+    private static final Set<Integer> TEMPORARY = Set.of(429, 502, 503, 504);
+    private static final long MAX_WAIT_MS = 10_000;
+
+    static HttpResponse<String> get(HttpClient client, URI uri, int attempts)
+            throws IOException, InterruptedException {
+        HttpRequest request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(5)).build();
+        for (int attempt = 1; ; attempt++) {
+            long wait = pause(attempt);
+            try {
+                HttpResponse<String> r = client.send(request, BodyHandlers.ofString());
+                if (!TEMPORARY.contains(r.statusCode()) || attempt == attempts) return r;
+                wait = Math.max(wait, retryAfter(r));
+                if (wait > MAX_WAIT_MS) return r;
+            } catch (IOException e) {
+                if (attempt == attempts) throw e;
+            }
+            Thread.sleep(wait);
+        }
+    }
+
+    /** 200, 400, 800 … ms, and a random value between the half and the whole of it. */
+    static long pause(int attempt) {
+        long full = 200L << (attempt - 1);
+        return ThreadLocalRandom.current().nextLong(full / 2, full + 1);
+    }
+
+    static long retryAfter(HttpResponse<?> r) {
+        return r.headers().firstValue("Retry-After")
+            .filter(v -> v.matches("\\d{1,5}"))
+            .map(v -> Long.parseLong(v) * 1000)
+            .orElse(0L);
+    }
+    ```
+
+    - **Doubling** gives a server under load time to recover.
+    - **The random part** spreads the clients. Without it, all that failed together come back together.
+    - **`Retry-After`** can be a number of seconds or a date. This version only handles the number and otherwise uses its own pause.
+    - **An upper limit**: if the server says *in one hour*, waiting in this thread makes no sense. Give the answer back.
+
+    What isn't tried again: 400, 401, 403 and 404. The same question gets the same answer. For 500, it's a matter of taste, since it's usually a bug and not a short outage.
+
+    Mind the layers. If the browser, your service and the client library each try four times, one click turns into 64 calls.
+  followUps:
+    - When may you do the same with a POST?
+    - Why does a circuit breaker help in addition?
+  mistakes:
+    - Trying again at once and without a limit.
+    - Trying each status except 200 again.
+  docs: https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3
+  tags: [http, retry, backoff, resilience]
+
+- id: cook-http-search-url
+  level: hard
+  type: output
+  question: The search text contains spaces, an ampersand and a percent sign. What does each of the ways make out of it? What does this print?
+  code: |
+    import java.net.*;
+    import java.nio.charset.StandardCharsets;
+
+    public class SearchUrl {
+        public static void main(String[] args) throws Exception {
+            String q = "tea & milk 50%";
+            try {
+                URI.create("http://localhost/search?q=" + q);
+            } catch (IllegalArgumentException e) {
+                System.out.println("IllegalArgumentException");
+            }
+            URI open = URI.create("http://localhost/search?q=tea&milk");
+            System.out.println(open.getQuery());
+
+            String encoded = URLEncoder.encode(q, StandardCharsets.UTF_8);
+            System.out.println(encoded);
+            URI uri = URI.create("http://localhost/search?q=" + encoded);
+            System.out.println(uri.getRawQuery());
+            System.out.println(uri.getQuery());
+            System.out.println(URLDecoder.decode(encoded, StandardCharsets.UTF_8).equals(q));
+
+            System.out.println(new URI("http", "localhost", "/my files/a+b", null));
+        }
+    }
+  codeLang: java
+  short: >-
+    With a raw space, URI.create fails. An ampersand alone is accepted but splits the query, so only tea would be searched for. URLEncoder gives tea+%26+milk+50%25. getRawQuery shows that, getQuery decodes the percent signs but leaves the plus. The constructor with several parts encodes the space in a path, but not the plus.
+  answer: |
+    ```text
+    IllegalArgumentException
+    q=tea&milk
+    tea+%26+milk+50%25
+    q=tea+%26+milk+50%25
+    q=tea+&+milk+50%
+    true
+    http://localhost/my%20files/a+b
+    ```
+
+    The second line is the dangerous one. There's no exception. The server simply sees two parameters, `q=tea` and `milk`.
+
+    `URLEncoder` is made for **values of a form or a query**. It turns a space into `+`. In the **path** of an address, a plus is a normal character, and a space must be `%20`:
+
+    ```java
+    static URI withQuery(String base, Map<String, String> params) {
+        String query = params.entrySet().stream()
+            .map(e -> encode(e.getKey()) + "=" + encode(e.getValue()))
+            .collect(Collectors.joining("&"));
+        return URI.create(query.isEmpty() ? base : base + "?" + query);
+    }
+
+    private static String encode(String s) {
+        return URLEncoder.encode(s, StandardCharsets.UTF_8);
+    }
+
+    static String pathPart(String s) {
+        return encode(s).replace("+", "%20");
+    }
+    ```
+
+    Encode each **value** alone, never the finished address. Otherwise, `?`, `=` and `&` are encoded too, and nothing works.
+
+    And encode only once. `%26` encoded again becomes `%2526`, and the server searches for the text `%26`. If you see `%25` in a log, look for that.
+
+    `getQuery()` isn't good for splitting. After decoding, the `&` in the value looks like a separator. Split `getRawQuery()` first, then decode the parts.
+
+    In Spring, `UriComponentsBuilder` and the templates of `RestClient` do this for you.
+  followUps:
+    - Why does a slash in a path part need attention?
+    - What belongs in the query and what in the body?
+  mistakes:
+    - Replacing only the spaces.
+    - Encoding the whole address with URLEncoder.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/net/URLEncoder.html
+  tags: [http, uri, encoding, query]
+
+- id: cook-http-moved
+  level: hard
+  type: output
+  question: The address has moved, and you send a POST. What does the client do by default, and what arrives at the new address if it follows? What does this print?
+  code: |
+    import com.sun.net.httpserver.HttpServer;
+    import java.net.*;
+    import java.net.http.*;
+    import java.net.http.HttpClient.Redirect;
+    import java.net.http.HttpResponse.BodyHandlers;
+
+    public class Moved {
+        public static void main(String[] args) throws Exception {
+            HttpServer server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
+            server.createContext("/", ex -> {
+                System.out.println("  server: " + ex.getRequestMethod() + " " + ex.getRequestURI());
+                if (ex.getRequestURI().getPath().equals("/old")) {
+                    ex.getResponseHeaders().add("Location", "/new");
+                    ex.sendResponseHeaders(302, -1);
+                } else {
+                    ex.sendResponseHeaders(204, -1);
+                }
+                ex.close();
+            });
+            server.start();
+            URI old = URI.create("http://localhost:" + server.getAddress().getPort() + "/old");
+
+            for (Redirect r : new Redirect[] {HttpClient.newHttpClient().followRedirects(), Redirect.NORMAL}) {
+                HttpClient client = HttpClient.newBuilder().followRedirects(r).build();
+                HttpRequest post = HttpRequest.newBuilder(old).POST(HttpRequest.BodyPublishers.ofString("x")).build();
+                HttpResponse<Void> response = client.send(post, BodyHandlers.discarding());
+                System.out.println(r + " " + response.statusCode() + " " + response.uri().getPath());
+            }
+            server.stop(0);
+        }
+    }
+  codeLang: java
+  short: >-
+    The default is NEVER, so you get the 302 itself. With NORMAL, the client follows, but the POST becomes a GET without a body. The final answer is 204 from /new, and the order was never created. A 307 or 308 would keep the method.
+  answer: |
+    ```text
+      server: POST /old
+    NEVER 302 /old
+      server: POST /old
+      server: GET /new
+    NORMAL 204 /new
+    ```
+
+    | Setting | Follows |
+    |---|---|
+    | `NEVER` (default) | nothing, you get 301, 302, … yourself |
+    | `NORMAL` | everything, except from `https` to `http` |
+    | `ALWAYS` | everything |
+
+    The change from `POST` to `GET` looks like a bug, but the HTTP standard allows it for 301 and 302, for historical reasons. Browsers do it as well.
+
+    | Status | Method after the redirect |
+    |---|---|
+    | 301, 302 | `POST` may become `GET` |
+    | 303 | becomes `GET`, on purpose |
+    | 307, 308 | stays |
+
+    The bad thing: the program sees a **success**. 204 looks fine, but nothing was saved.
+
+    So for calls that change something, don't follow redirects. Treat them as an error, and correct the address in the settings:
+
+    ```java
+    static void requireSuccess(HttpResponse<?> r) throws IOException {
+        if (r.statusCode() / 100 == 2) return;
+        String target = r.headers().firstValue("Location").map(l -> " → " + l).orElse("");
+        throw new IOException("status " + r.statusCode() + target);
+    }
+    ```
+
+    When you load pages with `GET`, `NORMAL` is right. `response.uri()` tells where you ended up.
+
+    If your server loads addresses that users enter, be careful: a harmless address can redirect to an internal one. Check each step, not only the first.
+  followUps:
+    - Are headers such as Authorization sent to the new server?
+    - How can a redirect run in a circle, and who stops it?
+  mistakes:
+    - Setting ALWAYS because of one 302.
+    - Checking only for 2xx at the end and not the address.
+  docs: https://www.rfc-editor.org/rfc/rfc9110.html#section-15.4.3
+  tags: [http, redirects, post, status-codes]
+
+- id: cook-http-error-page-in-zip
+  level: hard
+  type: debug
+  question: Unpacking fails now and then. The file report.zip exists, but it's only 300 bytes long and begins with <html>. What happened, and how do you download correctly?
+  code: |
+    HttpResponse<Path> r = client.send(request, BodyHandlers.ofFile(Path.of("report.zip")));
+    unzip(r.body());
+  codeLang: java
+  short: >-
+    The server answered with an error, and ofFile saved the error page as report.zip. A broken download also leaves half a file under the right name. Decide in the body handler by the status, write into a temp file, and move it to its name only when everything is there.
+  answer: |
+    `BodyHandlers.ofFile` writes the body of **every** answer. The status is known before the body, and a handler of your own can use that:
+
+    ```java
+    static Path download(HttpClient client, URI uri, Path target) throws IOException, InterruptedException {
+        Path temp = Files.createTempFile(target.toAbsolutePath().getParent(), "download", ".part");
+        try {
+            HttpRequest request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(10)).build();
+            HttpResponse<Path> r = client.send(request, info -> info.statusCode() == 200
+                ? BodySubscribers.ofFile(temp)
+                : BodySubscribers.replacing(null));
+            if (r.statusCode() != 200) {
+                throw new IOException("download failed with status " + r.statusCode());
+            }
+            return Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE);
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+    ```
+
+    - `replacing(null)` throws the body away.
+    - The temp file is in the same folder. Then the move is only a new name and can't stop halfway.
+    - If the connection breaks, `send` throws an `IOException`, and `finally` cleans up. The old `report.zip` is still there.
+
+    So `report.zip` is always complete, or it's the old one. Whoever reads it doesn't need to check anything.
+
+    With `Content-Length`, the client notices a body that's too short. For important files, compare a checksum as well, if the other side offers one.
+
+    `ofFileDownload` takes the name from the header `Content-Disposition`. The other side then decides about the name, so allow it only for servers you trust.
+
+    After the move, the file has the rights of a temp file. On Linux, that's readable only for the owner. If another user has to read it, set the rights before the move.
+  followUps:
+    - How do you continue a broken download of 5 GB?
+    - How would you show the progress?
+  mistakes:
+    - Checking the status only after unpacking has failed.
+    - Deleting the old file before the new one is complete.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.net.http/java/net/http/HttpResponse.BodyHandlers.html#ofFile(java.nio.file.Path)
+  tags: [http, download, files, debugging]
+
+- id: cook-regex-mail-template
+  level: hard
+  type: output
+  question: A template is filled with values, and one value contains a dollar sign, another one a placeholder. What does this print?
+  code: |
+    import java.util.Map;
+    import java.util.regex.*;
+
+    public class MailTemplate {
+        private static final Pattern FIELD = Pattern.compile("\\{\\{(\\w+)}}");
+
+        static String fill(String template, Map<String, String> values) {
+            return FIELD.matcher(template).replaceAll(m ->
+                Matcher.quoteReplacement(values.getOrDefault(m.group(1), "?")));
+        }
+
+        public static void main(String[] args) {
+            Map<String, String> values = Map.of("name", "Asha", "price", "US$15", "note", "{{name}}");
+            System.out.println(fill("Hello {{name}}, you pay {{price}}.", values));
+            System.out.println(fill("{{note}} {{unknown}} {{two words}}", values));
+            try {
+                System.out.println("Total: {{price}}".replaceAll("\\{\\{price}}", values.get("price")));
+            } catch (RuntimeException e) {
+                System.out.println(e.getClass().getSimpleName() + ": " + e.getMessage());
+            }
+            System.out.println(Matcher.quoteReplacement("US$15"));
+        }
+    }
+  codeLang: java
+  short: >-
+    The first line is right, because quoteReplacement protects the dollar sign. In the second one, the inserted {{name}} stays as it is, since the result isn't searched again. An unknown name gives a question mark, and {{two words}} doesn't fit the pattern. The direct replaceAll fails with No group 1.
+  answer: |
+    ```text
+    Hello Asha, you pay US$15.
+    {{name}} ? {{two words}}
+    IndexOutOfBoundsException: No group 1
+    US\$15
+    ```
+
+    In the new text of `replaceAll`, `$` and `\` have a meaning: `$1` stands for the first group. `US$15` asks for group 1, which doesn't exist here.
+
+    It can be worse. If the pattern **has** a group, there's no exception, but a wrong text. So the rule is: a new text that you didn't write yourself goes through `Matcher.quoteReplacement`.
+
+    This also holds for the version with the function. Its result is handled like any other replacement, so it needs the quoting too.
+
+    Is a loop with `replace` simpler?
+
+    ```java
+    static String fillWithLoop(String template, Map<String, String> values) {
+        String result = template;
+        for (Map.Entry<String, String> e : values.entrySet()) {
+            result = result.replace("{{" + e.getKey() + "}}", e.getValue());
+        }
+        return result;
+    }
+    ```
+
+    It has two weak points:
+
+    - It searches in text that was already inserted. If somebody enters `{{price}}` as a name, it's filled as well. Whether that happens depends on the order of the map.
+    - It goes through the whole text once for each value.
+
+    The version with one pattern goes through the template once and never looks at the inserted values again.
+
+    In a real program, an unknown field shouldn't become `?`. Throw an exception. A mail with *Hello ?* is worse than one that wasn't sent.
+
+    For HTML mails, the values also need escaping. Take a template engine for that.
+  followUps:
+    - What does appendReplacement do, and when do you need it?
+    - How do you allow a default value such as {{name|customer}}?
+  mistakes:
+    - Forgetting quoteReplacement because the test data has no dollar sign.
+    - Replacing one field after the other.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/regex/Matcher.html#quoteReplacement(java.lang.String)
+  tags: [regex, replace, templates, strings]
+
+- id: cook-regex-one-line-one-minute
+  level: hard
+  type: debug
+  question: One request keeps a processor core busy for minutes. The profiler shows java.util.regex. What do the numbers tell, and how do you change the pattern?
+  code: |
+    // a word or several words, perhaps in quotation marks
+    Pattern.compile("^(['\"]?)(\\w+\\s?)+\\1$")
+
+    "a" x 24 + "!"     0.3 s
+    "a" x 26 + "!"     1.2 s
+    "a" x 28 + "!"     4.0 s
+  codeLang: java
+  short: >-
+    Two more letters make it about four times slower, so each letter doubles the time. The letters can be split among the rounds of the outer plus in countless ways, and because of the ! at the end, all of them are tried. Write it so that there is only one way, and limit the length first.
+  answer: |
+    `\s?` is optional. So `(\w+\s?)+` can read `aaaa` as `aaaa`, `aaa a`, `aa aa`, `a a a a`, and so on. For *n* letters, there are 2ⁿ⁻¹ ways. If the end doesn't fit, Java tries them all. At 40 letters, that's hours.
+
+    The cure is a pattern in which each character has exactly one place. A new round must begin with a space:
+
+    ```java
+    private static final Pattern WORDS = Pattern.compile("^(['\"]?)\\w+(?:\\s\\w+)*\\s?\\1$");
+
+    static boolean isWords(String text) {
+        return text.length() <= 200 && WORDS.matcher(text).matches();
+    }
+    ```
+
+    The signs of danger:
+
+    - a repetition **inside** a repetition: `(\w+\s?)+`, `(a*)*`
+    - two alternatives that can match the same: `(a|\w)+`
+    - two neighbours that overlap: `\d+\w*-` took 1 second for 1,000 digits and 8 seconds for 2,000
+
+    A detail about Java: since version 9, it remembers dead ends in many such patterns. Without the `\1`, this one is fast on JDK 21. With a reference back to a group, that no longer works. So don't rely on it. A small change to the pattern can switch the protection off.
+
+    The attack has a name, **ReDoS**. One short text is enough to block a core. So look at each pattern that's applied to input from outside.
+
+    `Matcher` has no timeout. And `Thread.interrupt()` doesn't stop it either.
+
+    Often, no pattern is needed at all: `text.strip().split(" ")` and a check of the parts is easier to read.
+  followUps:
+    - How would a possessive quantifier help here?
+    - How do you test a pattern for this?
+  mistakes:
+    - Testing only with texts that fit.
+    - Raising the number of servers.
+  docs: https://owasp.org/www-community/attacks/Regular_expression_Denial_of_Service_-_ReDoS
+  tags: [regex, performance, security, redos, debugging]
+
+- id: cook-regex-lines-and-flags
+  level: hard
+  type: output
+  question: A log with several lines is searched as one text. What do ^, $ and the dot mean, with and without flags? What does this print?
+  code: |
+    import java.util.regex.*;
+
+    public class Multi {
+        static long count(String regex, int flags, String text) {
+            return Pattern.compile(regex, flags).matcher(text).results().count();
+        }
+
+        public static void main(String[] args) {
+            String log = "ERROR one\nINFO two\nERROR three\n  at line 7\n";
+
+            System.out.println(count("^ERROR", 0, log));
+            System.out.println(count("^ERROR", Pattern.MULTILINE, log));
+            System.out.println(count("three.*line", 0, log));
+            System.out.println(count("three.*line", Pattern.DOTALL, log));
+            System.out.println(count("three$", 0, log) + " " + count("line 7$", 0, log) + " " + count("line 7\\z", 0, log));
+            System.out.println(count("(?im)^error \\w+$", 0, log));
+            System.out.println("yes\n".matches("yes") + " " + Pattern.compile("^yes$").matcher("yes\n").find());
+            System.out.println("ÄRGER".matches("(?i)ärger") + " " + "ÄRGER".matches("(?iu)ärger"));
+        }
+    }
+  codeLang: java
+  short: >-
+    Without MULTILINE, ^ is only the start of the text, so 1, then 2. The dot stops at a line break, so 0, and with DOTALL 1. $ also fits before the last line break, but \z doesn't, so 0 1 0. Then 2. matches wants the whole text, find with $ accepts the line break. (?i) alone only knows a to z.
+  answer: |
+    ```text
+    1
+    2
+    0
+    1
+    0 1 0
+    2
+    false true
+    false true
+    ```
+
+    | Flag | Short | Changes |
+    |---|---|---|
+    | `MULTILINE` | `(?m)` | `^` and `$` fit at each line |
+    | `DOTALL` | `(?s)` | the dot also fits a line break |
+    | `CASE_INSENSITIVE` | `(?i)` | `a` = `A`, only from a to z |
+    | `UNICODE_CASE` | `(?u)` | together with `(?i)`: `ä` = `Ä` as well |
+    | `COMMENTS` | `(?x)` | spaces and `#` comments in the pattern |
+
+    `MULTILINE` and `DOTALL` have confusing names. They have nothing to do with each other, and you can use both.
+
+    The line with `yes\n` is important for **checking input**. `find()` with `^yes$` accepts a line break at the end, since `$` also fits before the last one. Something that should be only a name then carries a line break into your log or your mail header. Use `matches()`, or `\z` instead of `$`.
+
+    `(?x)` makes long patterns readable. Together with a text block:
+
+    ```java
+    private static final Pattern DATE = Pattern.compile("""
+        (?x)
+        (?<year>\\d{4}) -        # four digits
+        (?<month>\\d{2}) -
+        (?<day>\\d{2})
+        """);
+
+    static boolean looksLikeDate(String s) {
+        return DATE.matcher(s).matches();
+    }
+    ```
+
+    If you only need single lines, don't search the whole text. `text.lines().filter(…)` is simpler, and none of these questions come up.
+  followUps:
+    - What does \R stand for?
+    - Which flag makes \w accept letters such as ß?
+  mistakes:
+    - Using MULTILINE so that the dot crosses lines.
+    - Checking input with find and a dollar sign.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/regex/Pattern.html#lt
+  tags: [regex, flags, multiline, validation]
+
+- id: cook-csv-comma-in-quotes
+  level: hard
+  type: debug
+  question: The import of a CSV file puts prices into the wrong column. Which four rules of the format does this line ignore, and what do you use instead?
+  code: |
+    String[] cells = line.split(",");
+
+    1,"Pen, blue",150
+    2,"Screen 24""",9900
+    3,"two
+    lines",100
+    4,ink,,
+  codeLang: java
+  short: >-
+    A comma may be inside quotation marks, a doubled quotation mark stands for one, and a cell may contain a line break, so a line of the file isn't always a row. And split drops empty cells at the end. Use a library. If you must do it yourself, go through the text character by character.
+  answer: |
+    What `split(",")` makes out of it:
+
+    - Row 1 has four cells instead of three. So the price is in the wrong place.
+    - Row 2 keeps the quotation marks.
+    - Row 3 is torn into two rows.
+    - Row 4 has two cells instead of four. `split(",", -1)` would keep the empty ones.
+
+    A pattern for the first rule is easy to find on the internet. None of them handles the third one if you've already read the file line by line.
+
+    A library such as Jackson CSV or Apache Commons CSV is the right answer. The core of it is a small machine with one question: *am I inside quotation marks?*
+
+    ```java
+    static List<List<String>> parseCsv(String text) {
+        List<List<String>> rows = new ArrayList<>();
+        List<String> row = new ArrayList<>();
+        StringBuilder cell = new StringBuilder();
+        boolean quoted = false;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (quoted) {
+                if (c != '"') cell.append(c);
+                else if (i + 1 < text.length() && text.charAt(i + 1) == '"') { cell.append('"'); i++; }
+                else quoted = false;
+            } else if (c == '"') quoted = true;
+            else if (c == ',') { row.add(cell.toString()); cell.setLength(0); }
+            else if (c == '\n') {
+                row.add(cell.toString()); cell.setLength(0);
+                rows.add(row); row = new ArrayList<>();
+            } else if (c != '\r') cell.append(c);
+        }
+        if (!cell.isEmpty() || !row.isEmpty()) { row.add(cell.toString()); rows.add(row); }
+        return rows;
+    }
+    ```
+
+    A library also handles what's missing here: another separator (Excel in Germany uses `;`), the title row, broken quotation marks, and files that don't fit into memory.
+
+    When you **write** CSV for Excel, one more thing: a cell that begins with `=`, `+`, `-` or `@` is run as a formula. Don't pass on such texts from users unchanged.
+  followUps:
+    - How do you notice early that a file has the wrong number of columns?
+    - Which charset does Excel expect?
+  mistakes:
+    - Extending the pattern with each new problem.
+    - Reading line by line before thinking about line breaks in cells.
+  docs: https://www.rfc-editor.org/rfc/rfc4180.html#section-2
+  tags: [csv, parsing, strings, debugging]
+
+- id: cook-files-ten-largest
+  level: hard
+  type: code
+  question: Find the ten largest files below a folder. One subfolder may not be readable, and the folder may contain millions of files. What does Files.walk do at the locked folder?
+  code: |
+    record Entry(Path path, long bytes) { }
+
+    List<Entry> largest(Path root, int n) { … }
+  codeLang: java
+  short: >-
+    Files.walk throws an UncheckedIOException at the first unreadable folder, and everything is lost. walkFileTree with a visitor lets you go on in visitFileFailed. It also hands you the size, so there's no second access. A PriorityQueue with ten elements is enough, no matter how many files there are.
+  answer: |
+    ```java
+    record Entry(Path path, long bytes) { }
+
+    static List<Entry> largest(Path root, int n) throws IOException {
+        PriorityQueue<Entry> best = new PriorityQueue<>(Comparator.comparingLong(Entry::bytes));
+        Files.walkFileTree(root, new SimpleFileVisitor<>() {
+            @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                if (attrs.isRegularFile()) {
+                    best.add(new Entry(file, attrs.size()));
+                    if (best.size() > n) best.poll();
+                }
+                return FileVisitResult.CONTINUE;
+            }
+            @Override public FileVisitResult visitFileFailed(Path file, IOException e) {
+                System.err.println("skipped " + file + ": " + e.getClass().getSimpleName());
+                return FileVisitResult.CONTINUE;
+            }
+        });
+        return best.stream().sorted(Comparator.comparingLong(Entry::bytes).reversed()).toList();
+    }
+    ```
+
+    **The queue** always holds the *n* largest so far, with the **smallest** of them in front. If a new one comes in, the smallest leaves. So the memory stays small, even for millions of files.
+
+    With a stream, it's shorter, but it holds an entry for each file while sorting:
+
+    ```text
+    paths.map(…).sorted(comparingLong(Entry::bytes).reversed()).limit(10)
+    ```
+
+    For a few thousand files, that's fine.
+
+    Why not `Files.walk` here?
+
+    - One locked folder ends everything with an `UncheckedIOException`. You can't continue such a stream.
+    - You'd call `Files.size` for each file, which asks the file system again. And if the file was deleted meanwhile, that's the next exception.
+
+    The visitor gets the attributes for free, as they were read anyway.
+
+    Links to other folders aren't followed by default. That's good, since they could run in a circle.
+  followUps:
+    - How do you skip a folder such as node_modules?
+    - How would you add up the size of each folder?
+  mistakes:
+    - Catching the exception outside the stream and calling it done.
+    - Sorting a list of all files for ten results.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/file/Files.html#walkFileTree(java.nio.file.Path,java.nio.file.FileVisitor)
+  tags: [files, walk, priority-queue, errors]
+
+- id: cook-files-temp-folder
+  level: hard
+  type: code
+  question: A job unpacks files into a temp folder, works on them, and must leave nothing behind, even after an exception. Write a small class for it. Why isn't deleteOnExit enough?
+  code: |
+    try (TempFolder temp = TempFolder.create("import")) {
+        Path file = temp.path().resolve("data.txt");
+        …
+    }   // the folder and everything in it is gone
+  codeLang: java
+  short: >-
+    A class that implements AutoCloseable, creates the folder with Files.createTempDirectory and deletes the tree in close, the deepest entries first. deleteOnExit only works when the JVM ends, which can be weeks for a server, it remembers each path until then, and it doesn't delete full folders.
+  answer: |
+    ```java
+    record TempFolder(Path path) implements AutoCloseable {
+        static TempFolder create(String prefix) throws IOException {
+            return new TempFolder(Files.createTempDirectory(prefix));
+        }
+
+        @Override public void close() throws IOException {
+            List<Path> all;
+            try (Stream<Path> tree = Files.walk(path)) {
+                all = tree.sorted(Comparator.reverseOrder()).toList();
+            }
+            for (Path p : all) Files.deleteIfExists(p);
+        }
+    }
+    ```
+
+    - A folder can only be deleted when it's empty. The reverse order puts `a/b/c` before `a/b` and `a`.
+    - `createTempDirectory` picks a new name each time. So two jobs at once don't disturb each other.
+    - On Linux and macOS, only the owner can look into it (`rwx------`). A fixed name such as `/tmp/import` can be read or prepared by others.
+
+    If the work throws an exception and `close` as well, the first one arrives, and the second one is attached to it as *suppressed*.
+
+    `close` runs after a normal end and after an exception. It doesn't run after `kill -9` or a power failure. So a server also needs a cleaner that deletes old folders, or a container whose files disappear with it.
+
+    `File.deleteOnExit()` is made for short programs. In a server that creates a file for each request, its list grows until the memory is full.
+
+    In a JUnit test, you don't need any of this:
+
+    ```text
+    @Test void imports(@TempDir Path folder) { … }
+    ```
+  followUps:
+    - How do you make sure that /tmp has enough space?
+    - What does DELETE_ON_CLOSE do?
+  mistakes:
+    - Deleting the folder only at the end of the normal way.
+    - Using a fixed name in /tmp.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/file/Files.html#createTempDirectory(java.lang.String,java.nio.file.attribute.FileAttribute...)
+  tags: [files, temp-files, try-with-resources, cleanup]
+
+- id: cook-join-orders-users
+  level: hard
+  type: code
+  question: Two lists come from two services. Join them so that each user has a list of orders, users without orders stay, and orders without a user are reported. What is wrong with a filter inside map?
+  code: |
+    record User(int id, String name) { }
+    record Order(int userId, String item) { }
+    record UserOrders(User user, List<Order> orders) { }
+
+    // users:  1 Asha, 2 Ben        orders: 1 pen, 1 ink, 9 cup
+    // → Asha [pen, ink], Ben []    without a user: cup
+  codeLang: java
+  short: >-
+    Group the orders by userId into a map, then go through the users and take the list from the map, or an empty one. The rest are orders whose userId isn't in the set of ids. A filter inside map searches the whole order list for each user, so 10,000 users and 100,000 orders mean a billion comparisons.
+  answer: |
+    ```java
+    record User(int id, String name) { }
+    record Order(int userId, String item) { }
+    record UserOrders(User user, List<Order> orders) { }
+    record Joined(List<UserOrders> users, List<Order> orphans) { }
+
+    static Joined join(List<User> users, List<Order> orders) {
+        Map<Integer, List<Order>> byUser = orders.stream().collect(Collectors.groupingBy(Order::userId));
+        List<UserOrders> result = users.stream()
+            .map(u -> new UserOrders(u, byUser.getOrDefault(u.id(), List.of())))
+            .toList();
+        Set<Integer> known = users.stream().map(User::id).collect(Collectors.toSet());
+        List<Order> orphans = orders.stream().filter(o -> !known.contains(o.userId())).toList();
+        return new Joined(result, orphans);
+    }
+    ```
+
+    It's the *hash join* that a database also uses: build an index on one side, go through the other one. That's *n + m* steps instead of *n × m*.
+
+    | SQL | Here |
+    |---|---|
+    | `LEFT JOIN` | `getOrDefault(id, List.of())` |
+    | `INNER JOIN` | leave out users whose list is empty |
+    | rows without a partner | the second result |
+
+    The order of the users stays, and so does the order of the items of each user, because `groupingBy` collects them as they come.
+
+    **Report the orphans.** Between two calls to two services, somebody can delete a user. If you drop such orders silently, the sums no longer fit, and nobody knows why.
+
+    If both lists come from the same database, let SQL do the join. Loading two whole tables to join them in Java is only right when the data really has two sources.
+
+    Watch the types of the keys: `Map<Long, …>.get(1)` with an `int` compiles and finds nothing.
+  followUps:
+    - What if the lists are too large for memory, but sorted by id?
+    - Which side would you put into the map?
+  mistakes:
+    - Searching the second list again for each element.
+    - Losing rows without a partner without noticing.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/stream/Collectors.html#groupingBy(java.util.function.Function)
+  tags: [streams, maps, join, performance]
+
+- id: cook-one-per-mail
+  level: hard
+  type: output
+  question: Four users, but only two or three different mail addresses, depending on how you look. Which users remain on each way? What does this print?
+  code: |
+    import java.util.*;
+    import java.util.stream.*;
+
+    public class OncePerMail {
+        record User(int id, String mail) { }
+
+        public static void main(String[] args) {
+            List<User> users = List.of(new User(3, "z@x.org"), new User(1, "a@x.org"),
+                new User(2, "Z@x.org"), new User(4, "a@x.org"));
+
+            System.out.println(users.stream().distinct().count());
+
+            Collection<User> first = users.stream().collect(Collectors.toMap(
+                u -> u.mail().toLowerCase(Locale.ROOT), u -> u, (a, b) -> a, LinkedHashMap::new)).values();
+            System.out.println(first.stream().map(User::id).toList());
+
+            Collection<User> last = users.stream().collect(Collectors.toMap(
+                u -> u.mail().toLowerCase(Locale.ROOT), u -> u, (a, b) -> b, LinkedHashMap::new)).values();
+            System.out.println(last.stream().map(User::id).toList());
+
+            Set<String> seen = new HashSet<>();
+            System.out.println(users.stream().filter(u -> seen.add(u.mail())).map(User::id).toList());
+            System.out.println(users.stream().filter(u -> seen.add(u.mail())).map(User::id).toList());
+        }
+    }
+  codeLang: java
+  short: >-
+    distinct compares whole records, so all four remain. The first toMap keeps the first user per address, 3 and 1. The second one keeps the last value but the place of the first, so 2 and 4. The filter with a set sees Z@ and z@ as different, so 3, 1, 2. The second time, the set is already full, so nothing remains.
+  answer: |
+    ```text
+    4
+    [3, 1]
+    [2, 4]
+    [3, 1, 2]
+    []
+    ```
+
+    | Way | Keeps | Order |
+    |---|---|---|
+    | `distinct()` | one of the elements that are `equals` | first place |
+    | `toMap(…, (a, b) -> a, LinkedHashMap::new)` | the first | first place |
+    | `toMap(…, (a, b) -> b, LinkedHashMap::new)` | the last | place of the **first** |
+    | `filter(x -> seen.add(key))` | the first | first place |
+
+    `[2, 4]` surprises many. In a `LinkedHashMap`, a new value for an existing key doesn't change its place.
+
+    The filter with `seen.add` is popular because it's short. But the lambda has a **state**. The set stays full after the first run, as the last line shows, and with a parallel stream, a `HashSet` can break. If you use it, create the set in the same method and don't pass it around.
+
+    As a method for any key:
+
+    ```java
+    static <T, K> List<T> distinctBy(Collection<T> items, Function<? super T, ? extends K> key) {
+        Map<K, T> first = new LinkedHashMap<>();
+        for (T item : items) first.putIfAbsent(key.apply(item), item);
+        return List.copyOf(first.values());
+    }
+    ```
+
+    Decide first **which** of the duplicates is the right one: the oldest, the newest, the one with a confirmed address? *The first in the list* is often an accident.
+
+    Comparing in small letters is usual for mail addresses. In the database, a unique index on `lower(mail)` prevents the duplicates from appearing at all.
+  followUps:
+    - Why should User not get an equals that only compares the mail?
+    - How do you find all addresses that occur more than once?
+  mistakes:
+    - Expecting distinct to compare one field.
+    - Keeping the seen set in a field of the class.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/stream/Collectors.html#toMap(java.util.function.Function,java.util.function.Function,java.util.function.BinaryOperator,java.util.function.Supplier)
+  tags: [streams, duplicates, linkedhashmap, state]
+
+- id: cook-settings-while-running
+  level: advanced
+  type: code
+  question: A server reads limits from a JSON file and should use changes without a restart. A file with a mistake must not stop anything, and a request must never see half of the old and half of the new settings. Write the class.
+  code: |
+    record Limits(int maxUsers, int maxUploadMb) { }
+
+    limits.current().maxUsers()     // called by many threads, all the time
+    limits.refresh()                // called every ten seconds by a scheduler
+  codeLang: java
+  short: >-
+    Keep the settings as an immutable record in a volatile field. refresh compares the time of the last change, reads the file, checks the values and only then replaces the reference. If anything fails, it logs and keeps the old record. A request takes current() once and uses that object to the end.
+  answer: |
+    ```java
+    record Limits(int maxUsers, int maxUploadMb) {
+        Limits {
+            if (maxUsers < 1 || maxUploadMb < 1) throw new IllegalArgumentException("limits must be positive");
+        }
+    }
+
+    static final class LiveLimits {
+        private static final System.Logger LOG = System.getLogger("limits");
+        private static final ObjectReader READER = JsonMapper.builder()
+            .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES).build().readerFor(Limits.class);
+
+        private final Path file;
+        private FileTime seen;
+        private volatile Limits current;
+
+        LiveLimits(Path file) throws IOException {
+            this.file = file;
+            this.seen = Files.getLastModifiedTime(file);
+            this.current = READER.readValue(Files.readString(file));
+        }
+
+        Limits current() { return current; }
+
+        synchronized void refresh() {
+            try {
+                FileTime now = Files.getLastModifiedTime(file);
+                if (now.equals(seen)) return;
+                Limits next = READER.readValue(Files.readString(file));
+                current = next;
+                seen = now;
+                LOG.log(System.Logger.Level.INFO, "new limits: " + next);
+            } catch (IOException | RuntimeException e) {
+                LOG.log(System.Logger.Level.WARNING, "limits not changed", e);
+            }
+        }
+    }
+    ```
+
+    - **One reference** is replaced, not two numbers. `volatile` makes sure that all threads see the new record, and see it complete.
+    - **Check first, then replace.** The constructor of the record refuses nonsense. A field with a typing error is refused by `FAIL_ON_UNKNOWN_PROPERTIES`.
+    - **At the start, a broken file is an exception.** Later, it's only a warning. A server that never had good settings shouldn't run.
+    - The time is read **before** the content. If somebody saves in between, the next round notices it.
+
+    A request should call `current()` **once**:
+
+    ```text
+    Limits limits = this.limits.current();
+    if (users >= limits.maxUsers()) …  limits.maxUploadMb() …
+    ```
+
+    Two calls can return two different records.
+
+    Whoever writes the file should do it with a temp file and a move. Otherwise, `refresh` can meet a half-written file. Here, that would only be a warning, and the next round makes it good, since `seen` wasn't changed.
+
+    In Kubernetes or Spring Cloud, there are ready-made ways. The idea is the same: an immutable snapshot that is exchanged as a whole.
+  followUps:
+    - Why not AtomicReference?
+    - How do you tell other parts of the program about the change?
+  mistakes:
+    - Setting the fields of a shared object one after the other.
+    - Letting an exception escape from the scheduled job, which ends it for good.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/file/Files.html#getLastModifiedTime(java.nio.file.Path,java.nio.file.LinkOption...)
+  tags: [files, json, volatile, immutability, configuration]
+
+- id: cook-json-two-payments
+  level: advanced
+  type: output
+  question: A sealed interface has two records, and the JSON says which one it is. Reading works. What happens when you write the whole list, and what about unknown types? What does this print?
+  code: |
+    import com.fasterxml.jackson.annotation.*;
+    import java.util.List;
+    import tools.jackson.core.JacksonException;
+    import tools.jackson.core.type.TypeReference;
+    import tools.jackson.databind.json.JsonMapper;
+
+    public class Shapes {
+        @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, property = "type")
+        @JsonSubTypes({
+            @JsonSubTypes.Type(value = Card.class, name = "card"),
+            @JsonSubTypes.Type(value = Cash.class, name = "cash")})
+        sealed interface Payment permits Card, Cash { }
+        record Card(String last4) implements Payment { }
+        record Cash(int cents) implements Payment { }
+
+        public static void main(String[] args) {
+            JsonMapper json = JsonMapper.builder().build();
+            List<Payment> list = json.readValue(
+                "[{\"type\":\"card\",\"last4\":\"4242\"},{\"cents\":500,\"type\":\"cash\"}]", new TypeReference<>() { });
+            for (Payment p : list) {
+                System.out.println(switch (p) {
+                    case Card c -> "card " + c.last4();
+                    case Cash c -> "cash " + c.cents();
+                });
+            }
+            System.out.println(json.writeValueAsString(list.get(0)));
+            System.out.println(json.writeValueAsString(list));
+            for (String s : new String[] {"{\"type\":\"voucher\"}", "{\"cents\":5}"}) {
+                try {
+                    json.readValue(s, Payment.class);
+                } catch (JacksonException e) {
+                    System.out.println(e.getClass().getSimpleName());
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Reading gives card 4242 and cash 500, wherever type stands in the object. A single payment is written with its type. In the list, the type is missing, because Jackson only sees a List without knowing the elements. An unknown type and a missing one are both InvalidTypeIdExceptions.
+  answer: |
+    ```text
+    card 4242
+    cash 500
+    {"type":"card","last4":"4242"}
+    [{"last4":"4242"},{"cents":500}]
+    InvalidTypeIdException
+    InvalidTypeIdException
+    ```
+
+    The fourth line is the trap. `writeValueAsString(list)` gets a `List`, and its type argument is erased. For each element, Jackson looks at the class `Card`, not at `Payment`, when it decides how the list is written. So what you wrote can't be read again.
+
+    Tell the writer the type:
+
+    ```java
+    @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, property = "type")
+    @JsonSubTypes({
+        @JsonSubTypes.Type(value = Card.class, name = "card"),
+        @JsonSubTypes.Type(value = Cash.class, name = "cash")})
+    sealed interface Payment permits Card, Cash { }
+    record Card(String last4) implements Payment { }
+    record Cash(int cents) implements Payment { }
+
+    static String write(JsonMapper json, List<Payment> list) {
+        return json.writerFor(new TypeReference<List<Payment>>() { }).writeValueAsString(list);
+    }
+    ```
+
+    Or put the list into a record: `record Payments(List<Payment> items) { }`. The type of a component isn't erased, so it works without help. That's also better for an API, since you can add fields later.
+
+    The names `card` and `cash` are a fixed list. **Never** use `Id.CLASS` for data from outside. Then the JSON contains the name of a Java class, and the sender decides what your program creates. That was the cause of many security holes.
+
+    `sealed` gives you the `switch` without `default`. If somebody adds a `Voucher`, the compiler shows the places that are missing.
+
+    An unknown type is an exception by default. If you prefer to go on, `defaultImpl` names a class for the rest.
+  followUps:
+    - How do you let the receiver of an old version survive a new type?
+    - Why does a test with a single payment not find the error?
+  mistakes:
+    - Testing only the way in and not the way back.
+    - Sending class names in the JSON.
+  docs: https://github.com/FasterXML/jackson-annotations/wiki/Jackson-Annotations#type-handling
+  tags: [json, jackson, polymorphism, sealed, type-erasure]
+
+- id: cook-json-null-or-absent
+  level: advanced
+  type: output
+  question: A PATCH request changes only the fields that are sent. How do you tell "delete the phone number" from "don't touch it"? What does this print?
+  code: |
+    import tools.jackson.databind.JsonNode;
+    import tools.jackson.databind.json.JsonMapper;
+
+    public class Patch {
+        record User(String name, String phone) { }
+
+        static User apply(User u, JsonNode patch) {
+            return new User(
+                patch.has("name") ? patch.get("name").asString() : u.name(),
+                !patch.has("phone") ? u.phone() : patch.get("phone").isNull() ? null : patch.get("phone").asString());
+        }
+
+        public static void main(String[] args) {
+            JsonMapper json = JsonMapper.builder().build();
+            User asha = new User("Asha", "555");
+            for (String s : new String[] {"{}", "{\"phone\":null}", "{\"phone\":\"777\"}"}) {
+                System.out.println(json.readValue(s, User.class) + " -> " + apply(asha, json.readTree(s)));
+            }
+            JsonNode node = json.readTree("{\"phone\":null}");
+            System.out.println(node.get("name") + " " + node.path("name").isMissingNode() + " " + node.get("phone").isNull());
+            System.out.println(node.at("/address/city").isMissingNode());
+        }
+    }
+  codeLang: java
+  short: >-
+    As a record, {} and {"phone":null} look the same, since both give null. In the tree, has tells whether the field was sent, and isNull whether it was null. So the first text changes nothing, the second one deletes the number, and the third one sets it. get gives a Java null for a missing field, path a missing node.
+  answer: |
+    ```text
+    User[name=null, phone=null] -> User[name=Asha, phone=555]
+    User[name=null, phone=null] -> User[name=Asha, phone=null]
+    User[name=null, phone=777] -> User[name=Asha, phone=777]
+    null true true
+    true
+    ```
+
+    There are three cases, and a normal field has only room for two:
+
+    | JSON | Meaning | `has` | `get(…).isNull()` |
+    |---|---|---|---|
+    | `{}` | don't touch | `false` | – |
+    | `{"phone":null}` | delete | `true` | `true` |
+    | `{"phone":"777"}` | set | `true` | `false` |
+
+    | Method | Missing field |
+    |---|---|
+    | `get("x")` | Java `null` |
+    | `path("x")` | a *missing node*, never `null` |
+    | `at("/a/b")` | the same, for a whole path |
+
+    With `path`, you can go deeper without a check at each step: `node.path("address").path("city").asString("")`.
+
+    For many fields, a small helper keeps it readable:
+
+    ```java
+    static String text(JsonNode patch, String field, String old) {
+        if (!patch.has(field)) return old;
+        JsonNode value = patch.get(field);
+        if (value.isNull()) return null;
+        if (!value.isString()) throw new IllegalArgumentException(field + " must be a text");
+        return value.asString();
+    }
+    ```
+
+    The check of the type matters: you've left the safe world of the record, and nobody else looks at it.
+
+    There's a standard for exactly this idea, *JSON Merge Patch* (RFC 7396). It has the same rule: `null` deletes.
+
+    Then check the **result** as a whole, for example in the constructor of the record. Each field can be fine on its own, and still they may not fit together.
+
+    Also write down which fields may be changed. A `PATCH` with `{"role":"admin"}` must not get through only because the helper is so convenient.
+  followUps:
+    - How do two people change the same user without losing something?
+    - Would Optional as a type of the field solve it?
+  mistakes:
+    - Taking null as "not sent" and making it impossible to delete.
+    - Applying all the fields that somebody sends.
+  docs: https://github.com/FasterXML/jackson-databind#tree-model
+  tags: [json, jackson, patch, "null", api]
+
+- id: cook-json-mapper-inside
+  level: advanced
+  type: internals
+  question: Why is one shared JsonMapper about 20 to 70 times faster here than a new one for each call? What does it remember, and why may all threads use it?
+  code: |
+    3,000 times: write a small record and read it back (JDK 21, one computer)
+
+    one mapper for all calls        about    4 to 5 µs per round
+    a new mapper for each call      about 100 to 280 µs per round
+  codeLang: text
+  short: >-
+    For each type, the mapper studies the class once with reflection and builds a serializer and a deserializer. It keeps them in a cache inside the mapper. A new mapper starts with an empty cache. In Jackson 3, a mapper can't be changed after build, and each call has its own parser and context, so sharing is safe.
+  answer: |
+    What happens at the first `readValue(text, User.class)`:
+
+    1. Look at the class: constructor, components, annotations.
+    2. Build a deserializer for the record and for the type of each component.
+    3. Put them into the cache of the mapper.
+    4. Create a parser for this text and read.
+
+    From the second call on, only step 4 is left. The first three cost most of the time.
+
+    ```java
+    private static final JsonMapper JSON = JsonMapper.builder().build();
+
+    static <T> T copy(T value, Class<T> type) {
+        return JSON.readValue(JSON.writeValueAsString(value), type);
+    }
+    ```
+
+    **Why it's safe:** the settings are fixed after `build()`. In Jackson 2, somebody could call `configure` on a shared mapper later. Whether it had an effect depended on what was already in the cache. In Jackson 3, these methods are gone. Everything that belongs to one call lives in objects that only this call has.
+
+    If one place needs other settings, there are two ways:
+
+    | Way | Cost |
+    |---|---|
+    | `mapper.readerFor(X.class).with(…)` | cheap, uses the same cache |
+    | `mapper.rebuild().….build()` | a new mapper with an empty cache. Do it once |
+
+    So `rebuild()` in a method that's called often has the same problem as `builder()`.
+
+    An `ObjectReader` or `ObjectWriter` can't be changed either. You can keep one per type in a static field.
+
+    The numbers come from a simple loop and not from a careful benchmark. They only show the size of the difference. With a real service, a network call costs more than both. But it's processor time that you pay on each request, for nothing.
+
+    In Spring Boot, take the mapper as a parameter of the constructor. It has the settings of the application, and it exists once.
+  followUps:
+    - What happens with the cache if classes are reloaded?
+    - Which other objects follow the same pattern?
+  mistakes:
+    - Creating a mapper in a static helper method on each call.
+    - Building one mapper per class of the project, each with slightly different settings.
+  docs: https://github.com/FasterXML/jackson/blob/main/jackson3/MIGRATING_TO_JACKSON_3.md#6-immutability-of-objectmapper-jsonfactory
+  tags: [json, jackson, caching, thread-safety, performance]
+
+- id: cook-http-paid-twice
+  level: advanced
+  type: scenario
+  question: Your shop sends a payment, and the timeout strikes. The retry sends it again, and the customer pays twice. What do you change on your side, and what must the other side offer?
+  code: |
+    shop                       payment service
+      POST /payments 49.90  →  booked
+           (answer lost)    ✗
+      timeout after 5 s
+      POST /payments 49.90  →  booked again
+  codeLang: text
+  short: >-
+    After a timeout, you don't know whether it was done. So give each payment a key of its own before the first try, save it, and send the same key with every retry. The service must recognise the key and return the first result instead of booking again. Without that, don't repeat, but ask for the state.
+  answer: |
+    A timeout means *I don't know*, not *it failed*. The HTTP standard says the same in its own words: a client shouldn't repeat a request automatically unless it knows that this does no harm.
+
+    | Method | Twice is the same as once |
+    |---|---|
+    | `GET`, `HEAD` | yes, nothing changes |
+    | `PUT`, `DELETE` | yes, by definition |
+    | `POST`, `PATCH` | no, unless somebody takes care of it |
+
+    **Your side:**
+
+    ```java
+    record Payment(UUID key, String orderId, long cents) { }
+
+    static HttpRequest request(URI uri, Payment p, JsonMapper json) {
+        return HttpRequest.newBuilder(uri)
+            .timeout(Duration.ofSeconds(5))
+            .header("Content-Type", "application/json")
+            .header("Idempotency-Key", p.key().toString())
+            .POST(BodyPublishers.ofString(json.writeValueAsString(p)))
+            .build();
+    }
+    ```
+
+    1. Create the key **once** per payment, not per try.
+    2. Save the payment with the key and the state `PENDING` **before** the first call. If your program crashes, it can go on after the restart with the same key.
+    3. Repeat with the same key until there's a clear answer.
+
+    **The other side** stores the key with a unique index, in the same transaction as the booking. If the key comes again, it sends the stored answer. The name of the header is a convention of many payment services. Look into the documentation of yours.
+
+    If the service has nothing like it: ask *is there a payment for order 4711?* before you repeat. If that isn't possible either, a person has to look.
+
+    The key must belong to the **payment**. If the customer really buys the same thing again, that's a new one. A hash of the content would treat both as the same.
+
+    Shorter timeouts make the problem **more** frequent, longer ones only rarer. They never solve it.
+
+    The same question comes up with messages from a queue, mails, and buttons that people click twice.
+  followUps:
+    - How long should the service remember the keys?
+    - What does it answer if the key is the same but the amount is different?
+  mistakes:
+    - Creating a new key for each try.
+    - Raising the timeout and calling it solved.
+  docs: https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2.2
+  tags: [http, idempotency, retry, payments, design]
+
+- id: cook-http-slow-body
+  level: advanced
+  type: output
+  question: One path is slow before it answers, the other one stops in the middle of the body. The request timeout is 500 ms. Which one does it catch on JDK 21? What does this print?
+  code: |
+    import com.sun.net.httpserver.HttpServer;
+    import java.net.*;
+    import java.net.http.*;
+    import java.net.http.HttpResponse.BodyHandlers;
+    import java.time.Duration;
+    import java.util.concurrent.*;
+
+    public class SlowBody {
+        static void pause(long ms) {
+            try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        }
+
+        public static void main(String[] args) throws Exception {
+            HttpServer server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
+            server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+            server.createContext("/", ex -> {
+                boolean slowHead = ex.getRequestURI().getPath().equals("/head");
+                if (slowHead) pause(1_500);
+                ex.sendResponseHeaders(200, 2);
+                ex.getResponseBody().write('o');
+                ex.getResponseBody().flush();
+                if (!slowHead) pause(1_500);
+                ex.getResponseBody().write('k');
+                ex.close();
+            });
+            server.start();
+            String base = "http://localhost:" + server.getAddress().getPort();
+            HttpClient client = HttpClient.newHttpClient();
+
+            for (String path : new String[] {"/head", "/body"}) {
+                HttpRequest r = HttpRequest.newBuilder(URI.create(base + path)).timeout(Duration.ofMillis(500)).build();
+                try {
+                    System.out.println(path + " " + client.send(r, BodyHandlers.ofString()).body());
+                } catch (HttpTimeoutException e) {
+                    System.out.println(path + " " + e.getMessage());
+                }
+            }
+            HttpRequest r = HttpRequest.newBuilder(URI.create(base + "/body")).build();
+            CompletableFuture<HttpResponse<String>> f = client.sendAsync(r, BodyHandlers.ofString());
+            try {
+                f.get(500, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException e) {
+                System.out.println("whole answer too late, cancelled " + f.cancel(true));
+            }
+            server.stop(0);
+            System.exit(0);
+        }
+    }
+  codeLang: java
+  short: >-
+    /head runs into the timeout, because no headers arrive in time. /body prints ok after 1.5 seconds, although the limit is 500 ms. Up to JDK 25, the timer stops when the headers are there. Only get with a limit covers everything, and cancel then ends the call. From JDK 26 on, the request timeout includes the body.
+  answer: |
+    ```text
+    /head request timed out
+    /body ok
+    whole answer too late, cancelled true
+    ```
+
+    The Javadoc of Java 21 speaks of the *response* that must arrive in time. What counts as received is left open there. The Javadoc of Java 26 says it clearly: its implementation measures until the body is consumed. On JDK 26 and later, the second line is therefore a timeout as well.
+
+    Why does it matter? A server that sends one byte per minute can hold your thread for hours, in spite of the timeout. It needn't be an attack. A proxy that hangs is enough.
+
+    So on Java 21, limit the whole call yourself:
+
+    ```java
+    static <T> HttpResponse<T> sendWithin(HttpClient client, HttpRequest request,
+            BodyHandler<T> handler, Duration limit) throws IOException, InterruptedException {
+        CompletableFuture<HttpResponse<T>> call = client.sendAsync(request, handler);
+        try {
+            return call.get(limit.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            throw new HttpTimeoutException("no complete answer within " + limit);
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof IOException io) throw io;
+            throw new IOException(e.getCause());
+        } finally {
+            call.cancel(true);
+        }
+    }
+    ```
+
+    - `cancel(true)` on the future from `sendAsync` also ends the exchange, so the connection isn't kept.
+    - The caller only sees `IOException`s, as with `send`.
+    - The size is a limit too. `ofString()` collects everything in memory. For answers from strangers, count the bytes.
+
+    With handlers such as `ofInputStream()` or `ofLines()`, the call is over as soon as the headers are there. You read the body later, and no timeout of the client watches that part, except on newer versions.
+
+    When you test it, use a server that stops **after** the first byte. Most tests only cover the slow start.
+  followUps:
+    - What would you see in a thread dump of the hanging call?
+    - How do you limit the size of the body?
+  mistakes:
+    - Believing that the request timeout is a limit for the whole call.
+    - Testing the timeout only with a server that doesn't answer at all.
+  docs: https://docs.oracle.com/en/java/javase/26/docs/api/java.net.http/java/net/http/HttpRequest.Builder.html#timeout(java.time.Duration)
+  tags: [http, httpclient, timeout, versions]
+
+- id: cook-five-per-second
+  level: advanced
+  type: code
+  question: The other side allows five calls per second. A semaphore limits how many run at once, but not how many start per second. Write a limiter that many threads can use, and make it testable without waiting.
+  code: |
+    RateLimiter limiter = new RateLimiter(5, Duration.ofSeconds(1));
+
+    limiter.acquire();      // waits if necessary
+    client.send(…);
+  codeLang: java
+  short: >-
+    Give each call its own moment. The limiter keeps the time of the next free slot, moves it on by 200 ms per call and returns how long to wait. Only this calculation is locked, the sleeping happens outside. A LongSupplier for the time makes it testable. It works inside one JVM only.
+  answer: |
+    ```java
+    static final class RateLimiter {
+        private final long intervalNanos;
+        private final LongSupplier clock;
+        private long next;
+
+        RateLimiter(int calls, Duration period) { this(calls, period, System::nanoTime); }
+
+        RateLimiter(int calls, Duration period, LongSupplier clock) {
+            this.intervalNanos = period.toNanos() / calls;
+            this.clock = clock;
+            this.next = clock.getAsLong();
+        }
+
+        /** Books the next slot and returns the nanoseconds until it begins. */
+        synchronized long reserve() {
+            long now = clock.getAsLong();
+            if (next - now < 0) next = now;
+            long wait = next - now;
+            next += intervalNanos;
+            return wait;
+        }
+
+        void acquire() throws InterruptedException {
+            TimeUnit.NANOSECONDS.sleep(reserve());
+        }
+    }
+    ```
+
+    - **Sleep outside the lock.** With `Thread.sleep` inside `synchronized`, all the others wait for the lock, and on Java 21, a virtual thread would also block its carrier thread.
+    - **An unused time isn't saved up.** After a break of a minute, the next call may start at once, but not 300 of them. That's what `next = now` does.
+    - `System.nanoTime()` never jumps, unlike `currentTimeMillis()`. Its values are compared by their **difference**, since they may be negative.
+
+    A test needs no waiting:
+
+    ```java
+    static List<Long> plan() {
+        AtomicLong time = new AtomicLong();
+        RateLimiter limiter = new RateLimiter(5, Duration.ofSeconds(1), time::get);
+        List<Long> waits = new ArrayList<>();
+        for (int i = 0; i < 3; i++) waits.add(limiter.reserve() / 1_000_000);
+        time.addAndGet(Duration.ofSeconds(10).toNanos());
+        waits.add(limiter.reserve() / 1_000_000);
+        return waits;       // [0, 200, 400, 0]
+    }
+    ```
+
+    The calls are spread evenly. If the other side allows short bursts, you give away some speed. Then a *token bucket* fits better.
+
+    | Limit | Tool |
+    |---|---|
+    | at most *n* **at the same time** | `Semaphore` |
+    | at most *n* **per second** | this class |
+
+    Often you need both. And with three instances of your program, each may only use a third, or they share the count, for example in Redis.
+
+    Still handle 429. Your clock and the one of the other side don't count the same second.
+  followUps:
+    - What happens to the slot if the waiting thread is interrupted?
+    - How would you add "give up if it takes longer than two seconds"?
+  mistakes:
+    - Sleeping while holding the lock.
+    - Releasing a semaphore with a scheduler and losing permits after an exception.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/Semaphore.html
+  tags: [concurrency, rate-limit, synchronized, testing]
+
+- id: cook-log-by-hour
+  level: advanced
+  type: code
+  question: From a log of 20 GB, you want for each hour the number of requests, the share of 5xx answers and the slowest path. The memory stays small. Write it, and say what you do with lines that don't fit.
+  code: |
+    2026-03-05T14:02:11Z GET /cart 200 35
+    2026-03-05T14:02:12Z POST /pay 503 1200
+    java.lang.IllegalStateException: no connection
+    2026-03-05T15:00:01Z GET /cart 200 28
+  codeLang: text
+  short: >-
+    Files.lines reads bit by bit, a compiled pattern takes each line apart, and groupingBy puts it into one small object per hour. So the memory depends on the number of hours and not on the lines. Lines that don't fit are counted and reported, since a parser that skips everything looks like a quiet day.
+  answer: |
+    ```java
+    private static final Pattern LINE = Pattern.compile("(\\S+)Z ([A-Z]+) (\\S+) (\\d{3}) (\\d{1,9})");
+
+    static final class Hour {
+        long requests, errors;
+        int slowestMs = -1;
+        String slowestPath = "";
+
+        void add(String path, int status, int ms) {
+            requests++;
+            if (status >= 500) errors++;
+            if (ms > slowestMs) { slowestMs = ms; slowestPath = path; }
+        }
+        double errorShare() { return requests == 0 ? 0 : (double) errors / requests; }
+    }
+
+    record Report(SortedMap<LocalDateTime, Hour> hours, long skipped) { }
+
+    static Report read(Path log) throws IOException {
+        SortedMap<LocalDateTime, Hour> hours = new TreeMap<>();
+        long skipped = 0;
+        try (BufferedReader in = Files.newBufferedReader(log)) {
+            Matcher m = LINE.matcher("");
+            for (String line = in.readLine(); line != null; line = in.readLine()) {
+                if (!m.reset(line).matches()) { skipped++; continue; }
+                LocalDateTime hour = LocalDateTime.parse(m.group(1)).truncatedTo(ChronoUnit.HOURS);
+                hours.computeIfAbsent(hour, h -> new Hour())
+                    .add(m.group(3), Integer.parseInt(m.group(4)), Integer.parseInt(m.group(5)));
+            }
+        }
+        return new Report(hours, skipped);
+    }
+    ```
+
+    A loop and not a stream? Both work. Here, the loop counts two things at once, the hours and the skipped lines. In a stream, the second one would be a side effect.
+
+    - **Memory:** a month has 744 hours, so 744 small objects. The 20 GB pass through.
+    - **`m.reset(line)`** uses one `Matcher` again. That saves an object per line. It's only right inside one thread.
+    - **`\\d{1,9}`** can't overflow an `int`. With `\\d+`, one broken line would end the program.
+    - **The hour is in UTC**, because the log is. Convert it when you show it.
+
+    How many lines may be skipped? If it's more than you expect, say 5 percent, stop with an error. Then the format has changed, and every number would be wrong.
+
+    A median or a 95th percentile isn't possible this way, since you'd need all values. Counting in steps of time, such as 0 to 10 ms and 10 to 20 ms, gives a good estimate with little memory.
+
+    To use several cores, split by **files**, one per task, and join the small maps at the end.
+  followUps:
+    - How do you join two Hour objects?
+    - What if the lines aren't in order of time?
+  mistakes:
+    - Collecting the parsed lines in a list before grouping.
+    - Skipping broken lines without counting them.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/file/Files.html#newBufferedReader(java.nio.file.Path)
+  tags: [files, regex, logs, memory, grouping]
+
+- id: cook-regex-never-gives-back
+  level: advanced
+  type: output
+  question: A plus behind a quantifier changes how the search goes back. Which of the patterns still find something? What does this print?
+  code: |
+    import java.util.regex.*;
+
+    public class Possessive {
+        public static void main(String[] args) {
+            String s = "\"red\" and \"blue\"";
+            for (String regex : new String[] {"\".*\"", "\".*?\"", "\".*+\"", "\"[^\"]*+\""}) {
+                Matcher m = Pattern.compile(regex).matcher(s);
+                System.out.println(regex + "  " + (m.find() ? m.group() : "no match"));
+            }
+            System.out.println("12345".matches("\\d+5") + " " + "12345".matches("\\d++5") + " " + "12345".matches("(?>\\d+)5"));
+            System.out.println("aaa".matches("a?+aaa") + " " + "aaa".matches("a?aaa"));
+        }
+    }
+  codeLang: java
+  short: >-
+    .* takes everything and goes back to the last quotation mark. .*? stops at the next one. .*+ takes everything and never gives anything back, so the closing mark is never found. [^"]*+ can't take the mark anyway, so it works. In the same way, \d++5 fails, because the 5 is already taken.
+  answer: |
+    ```text
+    ".*"  "red" and "blue"
+    ".*?"  "red"
+    ".*+"  no match
+    "[^"]*+"  "red"
+    true false false
+    false true
+    ```
+
+    | Form | Name | Behaviour |
+    |---|---|---|
+    | `x*` | greedy | takes all, gives back step by step |
+    | `x*?` | reluctant | takes little, adds step by step |
+    | `x*+` | possessive | takes all, gives **nothing** back |
+
+    `(?>…)` does the same for any group and is called *atomic*.
+
+    When is that useful? When going back can't help. In `"[^"]*"`, what was taken contains no quotation mark. So if the closing one is missing, giving back letters is pointless. The possessive form says so, and the search fails at once.
+
+    ```java
+    private static final Pattern QUOTED = Pattern.compile("\"((?:[^\"\\\\]++|\\\\.)*+)\"");
+
+    static List<String> quoted(String text) {
+        return QUOTED.matcher(text).results().map(r -> r.group(1)).toList();
+    }
+    ```
+
+    This one also handles `\"` inside: either a run of normal characters or a backslash with the character behind it. The two alternatives can't match the same thing, and nothing is given back. So it can't explode.
+
+    Two limits you should know:
+
+    - It isn't always faster. `\w++@` on 20,000 letters without an `@` still took 0.6 seconds, since the search begins again at **each** letter. The way out is an anchor or a `\b` in front.
+    - It changes **what** is found, as line 3 shows. So don't add a plus blindly to a pattern that works.
+
+    In the last line of the output, `a?+aaa` takes the first `a` and keeps it. Then only two are left.
+  followUps:
+    - Why does the shape (?:a|b)*+ need less stack for long texts?
+    - Can you write an atomic group with a lookahead?
+  mistakes:
+    - Reading *+ as "at least one".
+    - Expecting that possessive always means fast.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/regex/Pattern.html#special
+  tags: [regex, possessive, backtracking, performance]
+
+- id: cook-regex-look-around
+  level: advanced
+  type: output
+  question: These patterns look at the neighbours without taking them. Where do the commas go, and how do you split a name in camel case? What does this print?
+  code: |
+    import java.util.*;
+    import java.util.regex.*;
+
+    public class Look {
+        public static void main(String[] args) {
+            System.out.println("1234567".replaceAll("(?<=\\d)(?=(\\d{3})+$)", ","));
+            System.out.println(Arrays.toString("orderItemId".split("(?=[A-Z])")));
+            System.out.println("orderItemID".replaceAll("(?<=[a-z])(?=[A-Z])", "_").toLowerCase(Locale.ROOT));
+
+            Pattern price = Pattern.compile("\\d+(?= EUR)");
+            System.out.println(price.matcher("20 USD, 35 EUR").results().map(MatchResult::group).toList());
+            Pattern notTest = Pattern.compile("^(?!test_).+\\.csv$");
+            for (String f : new String[] {"sales.csv", "test_sales.csv", "sales.txt"}) System.out.print(notTest.matcher(f).matches() + " ");
+            System.out.println();
+            System.out.println(Pattern.compile("(?=(aa))").matcher("aaaa").results().count() + " "
+                + Pattern.compile("aa").matcher("aaaa").results().count());
+            try {
+                Pattern.compile("(?<=a+)b");
+            } catch (PatternSyntaxException e) {
+                System.out.println(e.getDescription());
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    1,234,567, since a comma goes where a digit is in front and groups of three follow to the end. The split keeps the capital letters, as nothing is taken away. order_item_id, because the place between a small and a capital letter is empty. Then [35], true false false, 3 2, and an error for a look back without an obvious limit.
+  answer: |
+    ```text
+    1,234,567
+    [order, Item, Id]
+    order_item_id
+    [35]
+    true false false
+    3 2
+    ```
+
+    | Form | True if |
+    |---|---|
+    | `(?=x)` | x follows |
+    | `(?!x)` | x doesn't follow |
+    | `(?<=x)` | x is in front |
+    | `(?<!x)` | x isn't in front |
+
+    They match a **place** and take no characters. That's why `split` loses nothing and `replaceAll` only inserts.
+
+    **`3 2`:** a normal search goes on **behind** a hit, so `aa` fits twice into `aaaa`. The lookahead takes nothing, so the search moves on by one and finds all three places, also the ones that overlap. The text itself is in group 1.
+
+    **The error:** for a look back, Java has to know how far to go at most. `a+` has no limit. `(?<=a{1,20})b` is allowed.
+
+    `(?!test_)` right behind `^` is the usual way for *everything except*:
+
+    ```java
+    static List<String> realFiles(List<String> names) {
+        Pattern p = Pattern.compile("(?!test_|\\.).+\\.csv");
+        return names.stream().filter(n -> p.matcher(n).matches()).toList();
+    }
+    ```
+
+    Often, two conditions in Java are easier to read:
+
+    ```text
+    n.endsWith(".csv") && !n.startsWith("test_")
+    ```
+
+    And for the commas, use `NumberFormat.getIntegerInstance(Locale.US)`. It handles the minus sign and decimals. With `Locale.GERMANY`, the separator is a dot. The Indian form `12,34,567` is beyond both: on JDK 21, `NumberFormat` gives `1,234,567` for India as well, since it knows only one group size.
+
+    `HTTPServer` stays in one piece with this rule for camel case, because there's no small letter before the `S`. You'd need a second rule for that.
+  followUps:
+    - How do you check that a password has a digit and a letter with one pattern?
+    - Why does split("(?=[A-Z])") give no empty first part here?
+  mistakes:
+    - Formatting numbers with a pattern.
+    - Thinking that a lookahead is part of the match.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/regex/Pattern.html#special
+  tags: [regex, lookahead, lookbehind, split]
+
+- id: cook-batches-half-failed
+  level: advanced
+  type: code
+  question: You send 10,000 records to a service that takes at most 500 at once. Batch 7 fails. What happens to the rest, and how does the next run know what is missing? Write the sending part.
+  code: |
+    interface Sender<T> { void send(List<T> batch) throws IOException; }
+
+    record Outcome<T>(int sent, List<T> notSent) { }
+
+    <T> Outcome<T> sendAll(List<T> items, int size, Sender<T> sender) { … }
+  codeLang: java
+  short: >-
+    Cut the list into parts of 500 and send each one on its own. A failed batch is tried again as a whole, then its records go to the list of those not sent, and the others go on. After several failures in a row, stop, since the service is probably down. Save what was sent, so that the next run only takes the rest.
+  answer: |
+    ```java
+    interface Sender<T> { void send(List<T> batch) throws IOException; }
+
+    record Outcome<T>(int sent, List<T> notSent) { }
+
+    static <T> Outcome<T> sendAll(List<T> items, int size, Sender<T> sender) {
+        int sent = 0, failuresInARow = 0;
+        List<T> notSent = new ArrayList<>();
+        for (int from = 0; from < items.size(); from += size) {
+            List<T> batch = List.copyOf(items.subList(from, Math.min(from + size, items.size())));
+            if (failuresInARow < 3 && trySend(sender, batch)) {
+                sent += batch.size();
+                failuresInARow = 0;
+            } else {
+                notSent.addAll(batch);
+                failuresInARow++;
+            }
+        }
+        return new Outcome<>(sent, notSent);
+    }
+
+    private static <T> boolean trySend(Sender<T> sender, List<T> batch) {
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            try {
+                sender.send(batch);
+                return true;
+            } catch (IOException e) {
+                System.getLogger("batches").log(System.Logger.Level.WARNING, "attempt " + attempt, e);
+            }
+        }
+        return false;
+    }
+    ```
+
+    - **The result says both**: how many went through and which ones didn't. A `void` method would hide the second part.
+    - **Three failures in a row** end the sending. Otherwise, 14 more batches each wait for their timeout, although nobody is there.
+    - `List.copyOf` makes a real copy. `subList` is a view, and a sender that keeps it would see later changes.
+
+    **One bad record in a batch** makes the whole batch fail again and again. If the service rejects it with 400, split the batch in two and send both halves, until the bad record is alone. For 503, that makes no sense.
+
+    **The next run** needs a memory outside the program. Mark the sent records in the database after each batch, not at the end. Then a crash costs one batch at most.
+
+    That one batch is sent **twice**, if the crash comes between sending and marking. So the receiver must recognise a record by its id. Without that, *exactly once* can't be done.
+
+    In parallel? Only if the service allows it and the order doesn't matter. Then use a semaphore, and collect the results from the futures instead of a shared list.
+  followUps:
+    - How large should a batch be?
+    - What changes if the records come from a stream that never ends?
+  mistakes:
+    - Ending everything at the first error.
+    - Logging the failure and reporting success.
+  docs: https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2.2
+  tags: [batch, errors, retry, design]
+
+- id: cook-stop-in-order
+  level: advanced
+  type: debug
+  question: On every deployment, some orders fail with these errors, although the program has a shutdown hook. In which order do you stop, and what goes wrong here?
+  code: |
+    Runtime.getRuntime().addShutdownHook(new Thread(() -> database.close()));
+    Runtime.getRuntime().addShutdownHook(new Thread(() -> workers.shutdownNow()));
+    Runtime.getRuntime().addShutdownHook(new Thread(() -> server.stop(0)));
+
+    java.lang.IllegalStateException: pool is closed
+    java.lang.InterruptedException
+  codeLang: java
+  short: >-
+    Several hooks run at the same time and in no fixed order, so the database can close first. shutdownNow interrupts orders in the middle, and stop(0) cuts off answers. Use one hook that goes from the outside to the inside. First accept nothing new, then let the running work finish with a limit, and close the database last.
+  answer: |
+    ```java
+    static void stopAll(HttpServer server, ExecutorService workers, AutoCloseable database) {
+        server.stop(5);                          // nothing new, running answers get 5 seconds
+        workers.shutdown();
+        try {
+            if (!workers.awaitTermination(10, TimeUnit.SECONDS)) {
+                List<Runnable> never = workers.shutdownNow();
+                System.err.println(never.size() + " tasks never started");
+                workers.awaitTermination(2, TimeUnit.SECONDS);
+            }
+        } catch (InterruptedException e) {
+            workers.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
+        try {
+            database.close();
+        } catch (Exception e) {
+            System.err.println("closing the database failed: " + e);
+        }
+    }
+
+    static void register(HttpServer server, ExecutorService workers, AutoCloseable database) {
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> stopAll(server, workers, database)));
+    }
+    ```
+
+    The rule: **stop in the reverse order of the start**. What others need is closed last.
+
+    The time has to fit into what the environment gives you. `docker stop` sends `SIGTERM` and kills after 10 seconds by default, Kubernetes after 30. The 5 + 10 + 2 seconds here would be too long for Docker without another setting.
+
+    What a hook can't do:
+
+    - It doesn't run after `kill -9`, a crash of the JVM or a power failure. So orders must survive that anyway, for example through a transaction or a second run.
+    - It may not call `System.exit`. That waits forever.
+    - The log may already be closed, since the logging library can have a hook of its own. That's why `System.err` is used here.
+
+    Another common cause: the process never gets the signal. If a shell script starts Java without `exec`, the shell gets it. Then the hook never runs, and after 10 seconds everything is killed.
+
+    And before all of this, the load balancer should stop sending new requests. That's what a *readiness* check is for.
+
+    In Spring Boot, beans are closed in the right order, and `server.shutdown=graceful` is the default in the newer versions.
+  followUps:
+    - What do you do with a task that takes an hour?
+    - How do you test the stopping?
+  mistakes:
+    - One hook per resource.
+    - Waiting without a limit.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Runtime.html#addShutdownHook(java.lang.Thread)
+  tags: [shutdown, executors, deployment, debugging]
+
+- id: cook-cache-for-a-minute
+  level: advanced
+  type: code
+  question: Exchange rates may be one minute old. A hundred threads ask at once when the value has expired, but only one call may go out. If the call fails, the next one should try again. Write it with a ConcurrentHashMap.
+  code: |
+    ExpiringCache<String, Rate> rates = new ExpiringCache<>(Duration.ofMinutes(1), this::load);
+
+    Rate r = rates.get("EUR/INR");
+  codeLang: java
+  short: >-
+    compute locks a single key while its function runs. In it, return the old entry if it's still fresh, otherwise load a new one. The others wait for the same key and then see the fresh one. If loading throws an exception, nothing changes, and the next caller tries again. First look with get, so that the normal case takes no lock.
+  answer: |
+    ```java
+    static final class ExpiringCache<K, V> {
+        private record Entry<V>(V value, long loadedAt) { }
+
+        private final ConcurrentMap<K, Entry<V>> entries = new ConcurrentHashMap<>();
+        private final long ttlNanos;
+        private final Function<K, V> loader;
+        private final LongSupplier clock;
+
+        ExpiringCache(Duration ttl, Function<K, V> loader) { this(ttl, loader, System::nanoTime); }
+
+        ExpiringCache(Duration ttl, Function<K, V> loader, LongSupplier clock) {
+            this.ttlNanos = ttl.toNanos();
+            this.loader = loader;
+            this.clock = clock;
+        }
+
+        V get(K key) {
+            Entry<V> e = entries.get(key);
+            if (fresh(e)) return e.value();
+            return entries.compute(key, (k, old) ->
+                fresh(old) ? old : new Entry<>(loader.apply(k), clock.getAsLong())).value();
+        }
+
+        private boolean fresh(Entry<V> e) {
+            return e != null && clock.getAsLong() - e.loadedAt() < ttlNanos;
+        }
+    }
+    ```
+
+    **The second check** inside `compute` is the important one. 99 threads waited while the first one loaded. Each of them now runs its own function, sees a fresh entry and returns it.
+
+    `computeIfAbsent` isn't enough, because the old entry is still there. And *remove, then computeIfAbsent* has a gap in which two threads load.
+
+    | Weak point | Consequence |
+    |---|---|
+    | a slow loader holds the lock | others may wait, sometimes also for a neighbouring key |
+    | on Java 21, waiting inside `compute` pins virtual threads | few carrier threads remain |
+    | expired entries are never removed | the map grows with each new key |
+    | the loader must not touch the same map | exception or a hang |
+
+    So this fits a few keys and a loader with a **timeout**. For more, store a `CompletableFuture` as the value, or take a library. Caffeine has a maximum size, refreshes in the background and counts hits.
+
+    If the service is down for an hour, is an old rate better than none? Sometimes. Then catch the exception in the function, return the old entry and write a warning. That's a decision for the business, not for the cache.
+
+    With the clock as a parameter, a test can move a minute forward without waiting.
+  followUps:
+    - How do you keep all entries from expiring at the same moment?
+    - What does the cache do on three servers?
+  mistakes:
+    - Checking for freshness only outside of compute.
+    - Forgetting that a cache without a limit is a memory leak.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ConcurrentHashMap.html#compute(K,java.util.function.BiFunction)
+  tags: [cache, concurrenthashmap, expiry, concurrency]
+
+- id: cook-sales-by-month
+  level: advanced
+  type: output
+  question: A report shows the sales per month. February had none, and two sales are close to midnight. How do the two reports differ? What does this print?
+  code: |
+    import java.time.*;
+    import java.util.*;
+    import java.util.stream.*;
+
+    public class MonthReport {
+        record Sale(Instant at, int cents) { }
+
+        static Map<YearMonth, Integer> perMonth(List<Sale> sales, ZoneId zone, YearMonth from, YearMonth to) {
+            Map<YearMonth, Integer> sums = sales.stream().collect(Collectors.groupingBy(
+                s -> YearMonth.from(s.at().atZone(zone)), TreeMap::new, Collectors.summingInt(Sale::cents)));
+            Map<YearMonth, Integer> report = new LinkedHashMap<>();
+            for (YearMonth m = from; !m.isAfter(to); m = m.plusMonths(1)) report.put(m, sums.getOrDefault(m, 0));
+            return report;
+        }
+
+        public static void main(String[] args) {
+            List<Sale> sales = List.of(
+                new Sale(Instant.parse("2025-12-31T20:00:00Z"), 100),
+                new Sale(Instant.parse("2026-01-15T10:00:00Z"), 200),
+                new Sale(Instant.parse("2026-03-31T18:30:00Z"), 400));
+            YearMonth from = YearMonth.of(2025, 12), to = YearMonth.of(2026, 4);
+            System.out.println(perMonth(sales, ZoneOffset.UTC, from, to));
+            System.out.println(perMonth(sales, ZoneId.of("Asia/Kolkata"), from, to));
+            try {
+                YearMonth.from(sales.get(0).at());
+            } catch (DateTimeException e) {
+                System.out.println(e.getClass().getSimpleName());
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    In UTC, the sales belong to December, January and March. In India, it's five and a half hours later, so the first one falls into January and the last one into April, exactly at midnight. Months without sales appear with 0, because the loop goes through all months. An Instant alone has no month, so YearMonth.from fails.
+  answer: |
+    ```text
+    {2025-12=100, 2026-01=200, 2026-02=0, 2026-03=400, 2026-04=0}
+    {2025-12=0, 2026-01=300, 2026-02=0, 2026-03=0, 2026-04=400}
+    DateTimeException
+    ```
+
+    Both reports are right. They answer two different questions. The second one is what a shop in India expects, since its day ends at its own midnight.
+
+    `2026-03-31T18:30Z` is exactly `2026-04-01T00:00` in Kolkata. Midnight belongs to the new day.
+
+    **The missing month:** `groupingBy` only creates groups that have elements. A chart without February then draws a line straight from January to March and hides the bad month. So first group, then walk through **all** months of the report.
+
+    The same with weeks or days:
+
+    ```java
+    static Map<LocalDate, Long> perDay(List<Instant> moments, ZoneId zone, LocalDate from, LocalDate to) {
+        Map<LocalDate, Long> counts = moments.stream()
+            .collect(Collectors.groupingBy(m -> m.atZone(zone).toLocalDate(), Collectors.counting()));
+        return from.datesUntil(to.plusDays(1)).collect(Collectors.toMap(
+            d -> d, d -> counts.getOrDefault(d, 0L), (a, b) -> a, LinkedHashMap::new));
+    }
+    ```
+
+    **In the database,** the same zone must be used, and the range is half open:
+
+    ```sql
+    SELECT date_trunc('month', at AT TIME ZONE 'Asia/Kolkata') AS month, sum(cents)
+    FROM sale
+    WHERE at >= timestamptz '2025-12-01 00:00 Asia/Kolkata'
+      AND at <  timestamptz '2026-05-01 00:00 Asia/Kolkata'
+    GROUP BY 1 ORDER BY 1;
+    ```
+
+    If the borders of the range are in UTC, but the groups in local time, the first and the last month are wrong. That's hard to see, since all the others fit.
+
+    Write the zone into the title of the report. Two departments with two zones otherwise compare numbers that can never be equal.
+  followUps:
+    - Which zone do you take for a shop that sells in ten countries?
+    - How do you compare a month with 28 days to one with 31?
+  mistakes:
+    - Using the zone of the server.
+    - Showing only months that have sales.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/time/YearMonth.html
+  tags: [dates, timezones, grouping, reports]
+
+- id: cook-review-the-importer
+  level: advanced
+  type: debug
+  question: This method runs once an hour in a server. Find at least six mistakes from the recipes, say what each of them causes, and rewrite it.
+  code: |
+    List<Map> importUsers(String city) {
+        try {
+            HttpClient client = HttpClient.newHttpClient();
+            String url = "http://users/api?city=" + city;
+            String body = client.send(HttpRequest.newBuilder(URI.create(url)).build(),
+                BodyHandlers.ofString()).body();
+            List<Map> users = new ObjectMapper().readValue(body, List.class);
+            Files.writeString(Path.of("users.json"), body);
+            return users;
+        } catch (Exception e) {
+            e.printStackTrace();
+            return List.of();
+        }
+    }
+  codeLang: java
+  short: >-
+    A new client and a new mapper for each run, no timeout, a city that isn't encoded, no check of the status, maps instead of a type, a file that can be read half-written, and all exceptions turned into an empty list. The last one is the worst, because the caller can't tell a failure from a city without users.
+  answer: |
+    | Mistake | Consequence |
+    |---|---|
+    | no timeout | the job hangs one day, and there's no message |
+    | status not checked | an error page is parsed as users |
+    | `city` not encoded | `New York` fails, `x&admin=1` adds a parameter |
+    | `catch (Exception)`, then `List.of()` | a failure looks like *no users*. The caller may delete them all |
+    | `InterruptedException` swallowed | the server can't stop the job |
+    | `List.class` and `Map` | wrong types appear far away from here |
+    | `writeString` directly | a reader sees half a file, a crash destroys the old one |
+    | new client, new mapper | threads and work for nothing |
+
+    ```java
+    record User(long id, String name) { }
+
+    private static final JsonMapper JSON = JsonMapper.builder().build();
+    private static final HttpClient HTTP = HttpClient.newBuilder()
+        .connectTimeout(Duration.ofSeconds(2)).build();
+
+    static List<User> importUsers(URI base, String city, Path target) throws IOException, InterruptedException {
+        URI uri = base.resolve("/api?city=" + URLEncoder.encode(city, StandardCharsets.UTF_8));
+        HttpRequest request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(10)).build();
+        HttpResponse<String> response = HTTP.send(request, BodyHandlers.ofString());
+        if (response.statusCode() != 200) {
+            throw new IOException("import of users failed with status " + response.statusCode());
+        }
+        List<User> users = JSON.readValue(response.body(), new TypeReference<List<User>>() { });
+
+        Path temp = Files.createTempFile(target.toAbsolutePath().getParent(), "users", ".tmp");
+        try {
+            Files.writeString(temp, response.body());
+            Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE);
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+        return users;
+    }
+    ```
+
+    The method now throws its exceptions. The **scheduler** catches them, logs them and tries again in an hour. It's the only place that knows what to do.
+
+    The file is written after parsing. So a broken answer never replaces the good file.
+
+    If you may repair only one thing today, take the empty list. All the others stop the import or slow it down. This one can lose data, if the next step is *delete all users that aren't in the list*.
+
+    A last question for a review: is the file needed at all? If not, the shortest version is the best.
+  followUps:
+    - Which of these mistakes would a test have found?
+    - What would you measure and report about this job?
+  mistakes:
+    - Cleaning up the style first and overlooking the empty list.
+    - Adding a retry before there's a timeout.
+  docs: https://openjdk.org/groups/net/httpclient/recipes.html
+  tags: [review, http, json, files, errors, debugging]
