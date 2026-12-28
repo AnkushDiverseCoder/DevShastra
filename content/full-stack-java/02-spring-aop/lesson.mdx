@@ -1,0 +1,218 @@
+## TL;DR
+
+- **AOP** puts code around your methods without changing them: transactions, security, caching, metrics.
+- Spring does it with a **proxy**, an object that stands in front of your bean.
+- Only calls that come **through the proxy** get the advice. A call on `this` doesn't.
+- `private`, `final` and `static` methods can't be advised.
+- **Advice** says what and when. A **pointcut** says where.
+- `@Around` must call `proceed()` and **return its result**.
+- Between two aspects, `@Order` decides. The lower number is further outside.
+- `@Transactional`, `@Async`, `@Cacheable` and `@PreAuthorize` work with the same proxies, so they have the same traps.
+
+## The idea
+
+Some code is needed everywhere and belongs to no single class. AOP gives it a place of its own.
+
+```mermaid
+flowchart LR
+  C["Caller"] --> P["Proxy<br/>runs the advice"]
+  P --> T["Target<br/>your object"]
+```
+
+| Word | Meaning |
+|---|---|
+| **Aspect** | a class for one such concern |
+| **Join point** | a moment where something can be added. In Spring: a method of a bean runs |
+| **Pointcut** | an expression that selects join points |
+| **Advice** | the code that runs there |
+| **Target** | your real object |
+| **Weaving** | connecting them. Spring does it at runtime, with a proxy |
+
+## Under the hood
+
+### 1. A first aspect
+
+```java
+@Aspect
+@Component
+class ServiceLog {
+    @Before("execution(* com.shop.order.OrderService.*(..))")
+    void log(JoinPoint call) {
+        System.out.println("-> " + call.getSignature().toShortString());
+    }
+}
+```
+
+- `@Aspect` doesn't make it a bean. `@Component` does.
+- Plain Spring needs `@EnableAspectJAutoProxy`. Spring Boot switches it on when `aspectjweaver` is there, for example with `spring-boot-starter-aspectj`.
+- The annotations come from AspectJ, but the class files aren't changed.
+
+### 2. Two kinds of proxies
+
+| | JDK proxy | CGLIB proxy |
+|---|---|---|
+| Is a | class with the same interfaces | subclass of your class |
+| Injection by class | fails | works |
+| `final` class | works, if it has an interface | impossible |
+| Default in | plain Spring, if there's an interface | Spring Boot, and classes without an interface |
+
+`@EnableAspectJAutoProxy(proxyTargetClass = true)` asks for CGLIB. In Spring Boot, `spring.aop.proxy-target-class=false` turns it off. `@Proxyable` decides for a single bean.
+
+A CGLIB proxy is made **without running a constructor**. So its own fields are empty:
+
+```java
+class Shop {
+    String name = "Corner shop";
+    String name() { return name; }
+    final String label() { return name; }
+}
+// shop is the bean with advice
+// shop.name()  → "Corner shop"   runs in the target
+// shop.name    → null            field of the proxy
+// shop.label() → null            final, runs in the proxy
+```
+
+### 3. Advice and its order
+
+| Advice | Runs | Sees |
+|---|---|---|
+| `@Before` | before, can stop by throwing | arguments |
+| `@AfterReturning` | after success | result |
+| `@AfterThrowing` | after an exception, which flies on | exception |
+| `@After` | in both cases, like `finally` | neither |
+| `@Around` | around everything | everything |
+
+Take the weakest one that's enough. In one aspect, the order is fixed:
+
+```text
+around 1 → before → method → afterReturning / afterThrowing → after → around 2
+```
+
+With several aspects, think of an onion. `@Order(1)` is the outer skin: first in, last out. Without `@Order`, an aspect has the lowest precedence, just as `@Transactional` has. Then nobody promises an order between them.
+
+### 4. The rules of @Around
+
+```java
+@Around("within(com.shop.order..*)")
+Object measure(ProceedingJoinPoint pjp) throws Throwable {
+    long start = System.nanoTime();
+    try {
+        return pjp.proceed();
+    } finally {
+        System.out.println(pjp.getSignature().getName() + " " + (System.nanoTime() - start));
+    }
+}
+```
+
+- **The caller gets what the advice returns.** With `void`, that's always `null`.
+- `proceed()` may run never, once or several times.
+- `proceed(args)` needs **all** arguments, and they stay changed.
+- Swallowing an exception inside a transaction leads to a **commit**.
+- State belongs into local variables. There's one aspect for all threads.
+- A checked exception that the method doesn't declare arrives as `UndeclaredThrowableException`.
+
+### 5. Pointcuts
+
+| Expression | Selects |
+|---|---|
+| `execution(* com.shop.Cart.add(..))` | this method, any parameters |
+| `execution(String *(..))` | result `String` |
+| `within(com.shop.order..*)` | code in this package and below |
+| `@annotation(com.shop.Timed)` | methods with the annotation |
+| `@within(org.springframework.stereotype.Service)` | classes with the annotation |
+| `args(id, ..)` | by the real argument, and hands it over |
+| `target(com.shop.Cart)` | the object behind the proxy is a `Cart` |
+| `this(com.shop.Cart)` | the **proxy** is a `Cart`, so only with CGLIB |
+| `bean(*Service)` | by the name of the bean, only in Spring |
+
+Join them with `&&`, `||` and `!`, and give the parts names:
+
+```java
+@Pointcut("within(com.shop..*)")
+void inShop() { }
+
+@Pointcut("inShop() && execution(public * *(..))")
+void operation() { }
+```
+
+Always add `within` or a type in `execution`. A pattern such as `execution(* *(..))` makes proxies for nearly everything, and fails at the first `final` class.
+
+### 6. The self-invocation trap
+
+```java
+@Service
+class Orders {
+    void placeAll(List<Long> ids) { ids.forEach(this::place); }   // goes past the proxy
+
+    @Transactional
+    void place(long id) { … }                                     // no transaction here
+}
+```
+
+`this` is the target. The call never comes back to the proxy, and there's no warning. Ways out, best first:
+
+1. **Move `place` into another bean.**
+2. Inject the bean into itself, with `@Lazy`. Or use a `TransactionTemplate`.
+3. `AopContext.currentProxy()` with `exposeProxy = true`. The documentation strongly advises against it.
+4. **AspectJ** with weaving. It changes the class itself, so there's no proxy.
+
+The same reason applies in the constructor and in `@PostConstruct`: the proxy doesn't exist yet. Use an event such as `ApplicationReadyEvent`.
+
+### 7. Where proxies already work for you
+
+`@Transactional`, `@Async`, `@Cacheable`, `@Retryable` and method security are advice too. A bean normally gets **one** proxy with a list of all of them.
+
+Is a bean a proxy? `AopUtils.isAopProxy(bean)` tells you, and a class name with `$$SpringCGLIB$$` or `$Proxy` in a stack trace too.
+
+A call through a proxy took about 50 ns in a rough measurement. Next to a query, that's nothing. In a loop with a million calls, it's 50 ms.
+
+## Code
+
+A retry with an annotation:
+
+```java
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.METHOD)
+@interface Retry {
+    int times() default 3;
+    Class<? extends Exception> on();
+}
+
+@Aspect
+@Component
+@Order(100)                                    // outside of the transaction
+class RetryAdvice {
+    @Around("@annotation(retry)")              // the name of the parameter
+    Object retry(ProceedingJoinPoint pjp, Retry retry) throws Throwable {
+        for (int call = 1; ; call++) {
+            try {
+                return pjp.proceed();
+            } catch (Exception e) {
+                if (call >= retry.times() || !retry.on().isInstance(e)) throw e;
+            }
+        }
+    }
+}
+```
+
+Since Spring 7.0, there's a finished one: `@Retryable` with `@EnableResilientMethods`. Repeat only what may safely run twice.
+
+## Gotchas
+
+- **`new OrderService()`** has no advice. Only beans do.
+- **An annotation without `RetentionPolicy.RUNTIME`** is never found.
+- **An annotation on an interface method** isn't seen by `@annotation`.
+- **`UserService.*(..)`** leaves out inherited methods.
+- **Two `@Before` methods in one aspect** have no defined order.
+- **Aspects don't advise aspects.**
+- **A bean that a `BeanPostProcessor` needs** can be created too early for a proxy. Look for `not eligible for auto-proxying`.
+- **`equals` with fields** fails between a bean and its target.
+- **Business rules in aspects** are hard to find. Keep them in the method.
+
+## What changed
+
+- **Spring Boot 2.0:** CGLIB proxies became the default.
+- **Spring 5.0:** `@Transactional` on interface methods also works with class proxies.
+- **Spring 6.0:** `protected` and package-private methods can be transactional with class proxies.
+- **Spring 7.0:** `@Proxyable` for single beans, one default for all proxies, also for `@Async`. `@Retryable` is part of the framework.
+- **Spring Boot 4.0:** `spring-boot-starter-aop` is now called `spring-boot-starter-aspectj`.

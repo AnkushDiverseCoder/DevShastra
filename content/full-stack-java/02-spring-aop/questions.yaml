@@ -1,0 +1,3474 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Every output below was run on JDK 21 with Spring Framework 7.1.0 and AspectJ 1.9.27,
+# compiled with -parameters and with logging switched off.
+
+- id: aop-copied-into-every-method
+  level: medium
+  type: concept
+  question: Three methods of this service look almost the same. What belongs to the business, what doesn't, and what would AOP change?
+  code: |
+    void cancel(long id) {
+        long start = System.nanoTime();
+        if (!user.hasRole("CLERK")) throw new AccessDeniedException("cancel");
+        try {
+            repository.markCancelled(id);
+        } finally {
+            metrics.record("cancel", System.nanoTime() - start);
+        }
+    }
+    // ship(id) and refund(id) have the same frame around another line in the middle
+  codeLang: java
+  short: >-
+    One line is business, markCancelled. The clock and the check of the role are cross-cutting concerns, needed in many classes and copied into each. With AOP, that code stands once in an aspect, and a pointcut says for which methods it runs. The method keeps its one line.
+  answer: |
+    After moving the frame out, the class says only what it's for:
+
+    ```java
+    class OrderService {
+        private final OrderRepository repository;
+        OrderService(OrderRepository repository) { this.repository = repository; }
+
+        @Timed @AllowedFor("CLERK")
+        void cancel(long id) { repository.markCancelled(id); }
+    }
+    ```
+
+    What's wrong with the copies?
+
+    - **Forgotten:** a new method without the check of the role works. Nobody notices.
+    - **Different:** after a year, one copy measures milliseconds and another one nanoseconds.
+    - **Hard to change:** a new rule means changing every method.
+    - **Hard to read:** one line in seven is about cancelling.
+
+    Inheritance doesn't help much. A base class could offer `measured(…)`, but a class has only one parent, and each method still has to call it.
+
+    A helper with a lambda is a good solution without AOP, for a few places:
+
+    ```java
+    void cancel(long id) {
+        metrics.timed("cancel", () -> repository.markCancelled(id));
+    }
+    ```
+
+    You can see that something happens around the call. That's an advantage. AOP pays off when the same thing is needed in **many** places and has nothing to do with the business. Typical examples are transactions, security, caching, metrics and retries.
+
+    The price is that you no longer see everything in the method. The annotation at least leaves a trace.
+  followUps:
+    - Which of these does Spring already offer?
+    - Would you put the calculation of a discount into an aspect?
+  mistakes:
+    - Calling every kind of shared code a cross-cutting concern.
+    - Thinking that AOP replaces object orientation.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/introduction-defn.html
+  tags: [aop, basics, cross-cutting]
+
+- id: aop-name-the-parts
+  level: medium
+  type: concept
+  question: Find the aspect, the advice, the pointcut, a join point and the target. What do proxy and weaving mean here?
+  code: |
+    @Aspect
+    @Component
+    class AuditAspect {
+        @Before("execution(* com.shop.order.OrderService.*(..))")
+        void audit(JoinPoint call) {
+            log.info("{}", call.getSignature().toShortString());
+        }
+    }
+
+    @Service
+    class OrderService {
+        void ship(long id) { … }
+        void cancel(long id) { … }
+    }
+  codeLang: java
+  short: >-
+    The aspect is the class AuditAspect. The advice is the method audit with its kind, before. The pointcut is the expression in the annotation. Each run of ship or cancel is a join point. The target is the OrderService object. The proxy stands in front of it, and weaving means connecting the two.
+  answer: |
+    | Word | Here |
+    |---|---|
+    | **Aspect** | `AuditAspect`, a class for one concern |
+    | **Advice** | `audit`, **what** runs and when, here before |
+    | **Pointcut** | `execution(…)`, **where** it runs |
+    | **Join point** | one execution of `ship` or `cancel` |
+    | **Target** | the real `OrderService` object |
+    | **Proxy** | the object that others get in place of the target |
+    | **Weaving** | putting advice and target together |
+
+    A sentence to remember: the *advice* runs at every *join point* that the *pointcut* selects.
+
+    In full AspectJ, there are many kinds of join points, for example reading a field or calling a constructor. In Spring AOP, there's only one: the execution of a **method of a bean**.
+
+    When does the weaving happen?
+
+    - **Spring AOP:** when the program runs. Spring creates a proxy while it creates the bean. Your class file stays as it is.
+    - **AspectJ:** when compiling or when loading the class. The bytecode of your class is changed.
+
+    The annotations `@Aspect` and `@Before` come from the AspectJ project in both cases. Spring only borrows the language. That's why `aspectjweaver` has to be on the classpath, even though nothing is woven in the AspectJ sense.
+
+    `JoinPoint` tells the advice about the current call: `getArgs()`, `getSignature()`, `getTarget()` and `getThis()`, which is the proxy.
+  followUps:
+    - Can one advice belong to several pointcuts?
+    - How many AuditAspect objects are there?
+  mistakes:
+    - Mixing up join point and pointcut. One is a moment, the other one a filter.
+    - Believing that @Aspect in Spring needs the AspectJ compiler.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/introduction-defn.html
+  tags: [aop, terms, basics]
+
+- id: aop-first-before-and-after
+  level: medium
+  type: output
+  question: One call goes to the bean, the other one to an object made with new. What does this print?
+  code: |
+    import org.aspectj.lang.JoinPoint;
+    import org.aspectj.lang.annotation.*;
+    import org.springframework.context.annotation.*;
+
+    public class FirstAdvice {
+        @EnableAspectJAutoProxy static class Config { }
+
+        static class Shop {
+            int price(String item) { System.out.println("looking up " + item); return item.length() * 10; }
+        }
+
+        @Aspect static class Log {
+            @Before("execution(* price(..))")
+            void before(JoinPoint jp) { System.out.println("-> " + jp.getSignature().getName() + " " + jp.getArgs()[0]); }
+
+            @AfterReturning(pointcut = "execution(* price(..))", returning = "result")
+            void after(Object result) { System.out.println("<- " + result); }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Config.class, Shop.class, Log.class)) {
+                System.out.println("total " + (ctx.getBean(Shop.class).price("pen") + 1));
+                System.out.println("total " + (new Shop().price("ink") + 1));
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Three lines around the first call, namely the arrow with the name and pen, looking up pen, and the arrow with 30. Then total 31. The second object was made with new. Spring doesn't know it, so there is no proxy and no advice. It only prints looking up ink and total 31.
+  answer: |
+    ```text
+    -> price pen
+    looking up pen
+    <- 30
+    total 31
+    looking up ink
+    total 31
+    ```
+
+    `ctx.getBean(Shop.class)` returns the **proxy**. Its `price` runs the advice before, then the real method, then the advice after. The caller continues with `+ 1` only when all of this is finished.
+
+    `new Shop()` is just a `Shop`. The aspect isn't a part of the class. It belongs to the bean.
+
+    About the details:
+
+    - `returning = "result"` has to be the name of the parameter. The value 30 comes as an `Integer` in an `Object`.
+    - `@AfterReturning` sees the result but can't put another one in its place.
+    - `getArgs()` returns the arguments as an array of `Object`.
+
+    If you need only the arguments, you can bind them with their type. That's clearer than a cast:
+
+    ```java
+    @Before("execution(* price(..)) && args(item)")
+    void before(String item) { System.out.println("-> " + item); }
+    ```
+
+    The names of parameters are read from the class file. That works when you compile with `-parameters`, as the plugins of Spring Boot do. Otherwise Spring tries other ways, and `argNames` in the annotation is the last one.
+
+    The same trap appears in tests. `new OrderService(…)` in a unit test has no transactions, no cache and no security. That's fine as long as the test isn't about them.
+  followUps:
+    - What would happen if the before advice threw an exception?
+    - How could the second object get the advice too?
+  mistakes:
+    - Thinking that the annotation changes the class itself.
+    - Expecting that AfterReturning can replace the result.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/ataspectj/advice.html#aop-advice-after-returning
+  tags: [advice, joinpoint, returning]
+
+- id: aop-aspect-does-nothing
+  level: medium
+  type: debug
+  question: The program starts without an error, but the log stays empty. What is missing, and what else would you check?
+  code: |
+    @Configuration
+    @ComponentScan("com.shop")
+    class AppConfig { }
+
+    package com.shop.log;
+
+    @Aspect
+    public class LogAspect {
+        @Before("execution(* com.shop.order.*.*(..))")
+        public void log(JoinPoint call) {
+            System.out.println(call.getSignature());
+        }
+    }
+  codeLang: java
+  short: >-
+    Two things are missing. @Aspect alone doesn't make a bean, so the scan ignores the class, and it needs @Component as well. And plain Spring looks for aspects only with @EnableAspectJAutoProxy. Spring Boot does the second one itself. After that, check the pointcut and whether the call goes through the proxy.
+  answer: |
+    ```java
+    @Configuration
+    @ComponentScan("com.shop")
+    @EnableAspectJAutoProxy
+    class AppConfig { }
+
+    @Aspect
+    @Component
+    class LogAspect { /* as before */ }
+    ```
+
+    A checklist for advice that doesn't run:
+
+    1. **Is the aspect a bean?** `@Component` or a `@Bean` method.
+    2. **Is the support switched on?** `@EnableAspectJAutoProxy`, or Spring Boot with `aspectjweaver` on the classpath.
+    3. **Is the target a bean?** Not made with `new`.
+    4. **Does the pointcut match?** `com.shop.order.*.*` means classes in exactly this package. For sub-packages, it's `com.shop.order..*.*`.
+    5. **Does the call come from outside?** `this.ship()` doesn't pass the proxy.
+    6. **Can the method be overridden?** `private`, `final` and `static` ones can't.
+    7. **Was the bean created too early?** Then there is a warning with `not eligible for auto-proxying`.
+
+    A quick test shows on which side the problem is:
+
+    ```java
+    System.out.println(AopUtils.isAopProxy(orderService));
+    ```
+
+    `false`: points 1 to 4 or 7. `true`: the bean has a proxy, but maybe for another method. Then look at 4 to 6.
+
+    Why is there no error? A pointcut that matches nothing is allowed. A library may bring aspects for classes that you don't have. A typing error in the **name** of a package looks the same. So write a test for each aspect that proves that it runs.
+
+    Without `aspectjweaver`, plain Spring does fail, since the annotation processing needs its classes.
+  followUps:
+    - How would you test that the aspect runs?
+    - Which starter brings aspectjweaver in Spring Boot 4?
+  mistakes:
+    - Adding @EnableAspectJAutoProxy in Spring Boot out of habit. It isn't required there.
+    - Looking for the mistake in the advice when the aspect isn't even a bean.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/ataspectj/at-aspectj.html
+  tags: [aspect, configuration, debugging]
+
+- id: aop-which-proxy-comes
+  level: medium
+  type: output
+  question: One class has an interface, the other one doesn't. Proxy.isProxyClass is true only for JDK proxies. What does this print?
+  code: |
+    import java.lang.reflect.Proxy;
+    import org.aspectj.lang.annotation.*;
+    import org.springframework.context.annotation.*;
+
+    public class WhichProxy {
+        @EnableAspectJAutoProxy static class Standard { }
+        @EnableAspectJAutoProxy(proxyTargetClass = true) static class AlwaysClass { }
+
+        interface Greeter { String greet(); }
+        static class Polite implements Greeter { public String greet() { return "Good morning"; } }
+        static class Loose { public String greet() { return "Hi"; } }
+
+        @Aspect static class Log { @Before("execution(* greet())") void log() { } }
+
+        static void show(Class<?> config) {
+            try (var ctx = new AnnotationConfigApplicationContext(config, Polite.class, Loose.class, Log.class)) {
+                Object polite = ctx.getBean(Greeter.class), loose = ctx.getBean(Loose.class);
+                System.out.println(Proxy.isProxyClass(polite.getClass()) + " " + (polite instanceof Polite)
+                    + " | " + Proxy.isProxyClass(loose.getClass()) + " " + (loose.getClass() == Loose.class));
+            }
+        }
+
+        public static void main(String[] args) {
+            show(Standard.class);
+            show(AlwaysClass.class);
+        }
+    }
+  codeLang: java
+  short: >-
+    true false | false false, then false true | false false. In plain Spring, a class with an interface gets a JDK proxy, which is no instance of the class. Without an interface, it's a CGLIB proxy. With proxyTargetClass, both get CGLIB, a subclass, so instanceof Polite is true.
+  answer: |
+    ```text
+    true false | false false
+    false true | false false
+    ```
+
+    | | JDK proxy | CGLIB proxy |
+    |---|---|---|
+    | Built by | the JDK | Spring, CGLIB is inside `spring-core` |
+    | Is a | class with the same **interfaces** | **subclass** of the target |
+    | `instanceof Polite` | `false` | `true` |
+    | Catches | methods of the interfaces | all methods that can be overridden |
+    | Needs | an interface | a class that isn't `final` |
+
+    The last `false` in both lines says that the class of the bean isn't `Loose` itself. It's the generated subclass. So comparing with `getClass()` is a trap for both kinds.
+
+    **Which one comes when?**
+
+    - Plain Spring, target with at least one interface: JDK proxy for all its interfaces.
+    - Plain Spring, no interface: CGLIB.
+    - `proxyTargetClass = true`: always CGLIB.
+    - **Spring Boot:** CGLIB by default. `spring.aop.proxy-target-class=false` switches to the behaviour of plain Spring.
+
+    Since Spring 7.0, a single bean can decide differently:
+
+    ```java
+    @Component
+    @Proxyable(ProxyType.INTERFACES)
+    class PoliteGreeter implements Greeter {
+        public String greet() { return "Good morning"; }
+    }
+    ```
+
+    Technical interfaces don't count. A class that implements only `InitializingBean`, for example, still gets a CGLIB proxy.
+  followUps:
+    - What does the setting mean for a class with a final method?
+    - Why did Spring Boot choose CGLIB as the default?
+  mistakes:
+    - Saying that Spring always uses JDK proxies when there is an interface. In Spring Boot it doesn't.
+    - Adding CGLIB as a separate dependency.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/proxying.html
+  tags: [proxy, cglib, jdk-proxy]
+
+- id: aop-cast-to-the-class
+  level: medium
+  type: debug
+  question: This worked until somebody added an aspect for price. Why can't the bean be found any more, and which repairs are there?
+  code: |
+    interface PriceService { int price(); }
+
+    @Service
+    class DefaultPriceService implements PriceService {
+        public int price() { return 5; }
+    }
+
+    @Service
+    class Checkout {
+        Checkout(DefaultPriceService prices) { … }
+    }
+    // NoSuchBeanDefinitionException: No qualifying bean of type
+    // 'DefaultPriceService' available
+  codeLang: java
+  short: >-
+    With the aspect, the bean became a JDK proxy. It implements PriceService but isn't a DefaultPriceService, so nothing fits the constructor. The best repair is to ask for the interface. Or make Spring use CGLIB with proxyTargetClass, for all beans or with @Proxyable for this one.
+  answer: |
+    What the container says, depending on how you ask:
+
+    ```text
+    getBean(PriceService.class)             works
+    getBean(DefaultPriceService.class)      NoSuchBeanDefinitionException
+    getBean("priceService", DefaultPriceService.class)
+      Bean named 'priceService' is expected to be of type
+      'DefaultPriceService' but was actually of type '$Proxy…'
+    (DefaultPriceService) bean              ClassCastException
+    ```
+
+    A name with `$Proxy` in the message is the sign of a JDK proxy.
+
+    **1. Ask for the interface.** That's what it's there for:
+
+    ```java
+    @Service
+    class Checkout {
+        private final PriceService prices;
+        Checkout(PriceService prices) { this.prices = prices; }
+    }
+    ```
+
+    **2. Use class proxies.**
+
+    ```java
+    @Configuration
+    @EnableAspectJAutoProxy(proxyTargetClass = true)
+    class AopConfig { }
+    ```
+
+    In Spring Boot, that's the default already. If this error appears there, look for `spring.aop.proxy-target-class=false`, or for a proxy that was built by hand.
+
+    **3. Drop the interface** if there's only one implementation and nobody else needs it.
+
+    A method that exists only in the class has the same problem. With a JDK proxy, nobody can call it on the bean. It isn't visible and it isn't advised.
+
+    The surprising part is the distance. The aspect may stand in another module, and the constructor of `Checkout` breaks. With `@Transactional`, `@Async` or `@Cacheable`, it happens in the same way, since these use a proxy too.
+  followUps:
+    - Why does it work with CGLIB?
+    - How would you see at start-up which proxies exist?
+  mistakes:
+    - Catching the exception and creating the object with new.
+    - Removing the aspect, because it must be the bug.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/proxying.html
+  tags: [jdk-proxy, injection, debugging]
+
+- id: aop-five-kinds-of-advice
+  level: medium
+  type: concept
+  question: Which kind of advice is the weakest one that can do each of these jobs? Why not simply take @Around for all of them?
+  code: |
+    1. refuse a call when the user has no permission
+    2. write the id of every order that was saved successfully
+    3. count failed payments by the type of the exception
+    4. give a lock back, however the method ends
+    5. measure how long a method takes
+  codeLang: text
+  short: >-
+    In this order, @Before, which refuses by throwing. @AfterReturning with the result. @AfterThrowing with the exception. @After, like a finally block. And @Around, since time has to be shared between before and after. The weaker ones can't forget proceed, can't lose the result, and tell the reader what to expect.
+  answer: |
+    | Job | Advice | Can |
+    |---|---|---|
+    | 1 | `@Before` | look at the arguments, stop by throwing |
+    | 2 | `@AfterReturning` | see the result |
+    | 3 | `@AfterThrowing` | see the exception |
+    | 4 | `@After` | run in both cases, but sees neither |
+    | 5 | `@Around` | everything |
+
+    ```java
+    @AfterThrowing(pointcut = "within(com.shop.pay..*)", throwing = "e")
+    void failed(PaymentException e) {
+        metrics.count("payment.failed", e.getClass().getSimpleName());
+    }
+    ```
+
+    The type of the parameter is a filter. For another exception, this advice doesn't run at all.
+
+    `@Around` can do all five jobs. The documentation of Spring still recommends the least powerful one that's enough. Reasons:
+
+    - **Nothing to forget.** `@Around` has to call `proceed()` and return its result. Without the first, the method never runs. Without the second, the caller gets `null`.
+    - **Easier to read.** `@Before` promises that the result isn't changed.
+    - **Exceptions pass by themselves.** With `@Around`, it's easy to swallow one.
+
+    What the others can't do: none of them can replace the result, repeat the call, skip it silently or change the arguments. For that, you need `@Around`.
+
+    `@AfterThrowing` isn't a `catch`. The exception flies on to the caller afterwards. The advice can only throw a different one in its place.
+
+    For job 4, the lock would have to be taken before. If both should be in one place, `@Around` with `try` and `finally` is better again.
+  followUps:
+    - Can @Before change an argument?
+    - What happens if the @After advice itself throws?
+  mistakes:
+    - Taking @Around for everything because it can do everything.
+    - Expecting that @AfterThrowing stops the exception.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/ataspectj/advice.html
+  tags: [advice, before, around]
+
+- id: aop-around-forgets-return
+  level: medium
+  type: output
+  question: The advice calls proceed, but its method is void. What does this print?
+  code: |
+    import org.aspectj.lang.ProceedingJoinPoint;
+    import org.aspectj.lang.annotation.*;
+    import org.springframework.context.annotation.*;
+
+    public class LostResult {
+        @EnableAspectJAutoProxy static class Config { }
+
+        static class Shop {
+            String name() { return "Corner shop"; }
+            int open() { return 9; }
+            void close() { System.out.println("closed"); }
+        }
+
+        @Aspect static class Trace {
+            @Around("within(LostResult.Shop)")
+            void trace(ProceedingJoinPoint pjp) throws Throwable {
+                System.out.println("> " + pjp.getSignature().getName());
+                pjp.proceed();
+            }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Config.class, Shop.class, Trace.class)) {
+                Shop shop = ctx.getBean(Shop.class);
+                shop.close();
+                System.out.println(shop.name());
+                try { System.out.println(shop.open()); }
+                catch (RuntimeException e) { System.out.println(e.getClass().getSimpleName()); }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The names appear and close prints closed. But name gives null, since a void advice always returns null to the caller. For open, null can't become an int, and the proxy throws an AopInvocationException. The method itself did run each time. The advice has to return Object, the result of proceed.
+  answer: |
+    ```text
+    > close
+    closed
+    > name
+    null
+    > open
+    AopInvocationException
+    ```
+
+    The caller doesn't get the result of the method. It gets the result of the **advice**. A `void` advice has none, so it's `null`.
+
+    - For `close()`, nobody misses anything. That's why such an aspect can live for a long time.
+    - For `name()`, a `null` appears far away from the cause.
+    - For `open()`, there's no `null` in an `int`. The message says it well:
+
+    ```text
+    Null return value from advice does not match primitive return type for: int LostResult$Shop.open()
+    ```
+
+    The correct form is always the same:
+
+    ```java
+    @Around("within(LostResult.Shop)")
+    Object trace(ProceedingJoinPoint pjp) throws Throwable {
+        System.out.println("> " + pjp.getSignature().getName());
+        return pjp.proceed();
+    }
+    ```
+
+    Three parts belong together:
+
+    1. the return type `Object`,
+    2. `throws Throwable`, as the method may throw anything,
+    3. `return pjp.proceed()`.
+
+    For this job, `@Before` would be enough, and the mistake couldn't happen.
+
+    An advice with `Object` that ends in `return null` after a `catch` has the same effect, but only when something fails. That's harder to find.
+
+    Can the advice return something of another type? The compiler can't check it. If a `String` method gets an `Integer` back, there's a `ClassCastException` at the place of the call.
+  followUps:
+    - What does the caller get if proceed is never called?
+    - How would a test have found this?
+  mistakes:
+    - Looking for the null in the method, which is correct.
+    - Writing a catch around proceed that returns null.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/ataspectj/advice.html#aop-ataspectj-around-advice
+  tags: [around, proceed, "null"]
+
+- id: aop-self-call
+  level: medium
+  type: output
+  question: The audit should run for every order. What does this print?
+  code: |
+    import org.aspectj.lang.annotation.*;
+    import org.springframework.context.annotation.*;
+
+    public class SelfCall {
+        @EnableAspectJAutoProxy static class Config { }
+
+        static class Orders {
+            void placeAll(int n) { for (int i = 1; i <= n; i++) place(i); }
+            void place(int id) { System.out.println("order " + id); }
+        }
+
+        @Aspect static class Audit {
+            @Before("execution(* place(int)) && args(id)")
+            void audit(int id) { System.out.println("audit " + id); }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Config.class, Orders.class, Audit.class)) {
+                Orders orders = ctx.getBean(Orders.class);
+                orders.place(7);
+                orders.placeAll(2);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    audit 7 and order 7, then only order 1 and order 2. The call place(7) comes from outside and passes the proxy. placeAll runs in the target, and its place(i) means this.place(i). this is the real object and not the proxy, so there is no audit.
+  answer: |
+    ```text
+    audit 7
+    order 7
+    order 1
+    order 2
+    ```
+
+    ```text
+    main ── placeAll ──▶ proxy (advice) ──▶ Orders ── this.place ──▶ Orders
+                                            the proxy isn't asked again
+    ```
+
+    The proxy is a **separate object** in front of `Orders`. It can only catch what passes it. As soon as the call has reached the target, `this` is the target. A call to itself never goes back to the door.
+
+    There's no error and no warning. The orders are placed, only the audit is missing.
+
+    The most expensive version of this trap has a different name:
+
+    ```java
+    @Service
+    class ImportService {
+        public void importAll(List<Row> rows) { rows.forEach(r -> importOne(r)); }
+
+        @Transactional
+        public void importOne(Row row) { … }             // no transaction from importAll
+    }
+    ```
+
+    `@Transactional`, `@Async`, `@Cacheable` and `@PreAuthorize` work with the same kind of proxy. All of them are skipped here.
+
+    What helps, from good to bad:
+
+    1. Move `place` into another bean.
+    2. Put the annotation on the method that's called from outside.
+    3. Inject the bean into itself with `@Lazy`.
+    4. `AopContext.currentProxy()`.
+    5. Full AspectJ, which changes the class itself and has no proxy.
+  followUps:
+    - Does it help to write place(i) without this?
+    - What if placeAll matched the pointcut as well?
+  mistakes:
+    - Making the method public and hoping for the best.
+    - Saying that CGLIB doesn't have this problem because it's a subclass.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/proxying.html#aop-understanding-aop-proxies
+  tags: [self-invocation, proxy, trap]
+
+- id: aop-split-the-bean
+  level: medium
+  type: code
+  question: A file with 10,000 lines is imported. Each line should have its own transaction, so that one bad line doesn't spoil the others. Repair this class.
+  code: |
+    @Service
+    class OrderImport {
+        void importAll(List<String> lines) {
+            for (String line : lines) save(line);
+        }
+
+        @Transactional
+        void save(String line) { … }
+    }
+  codeLang: java
+  short: >-
+    save is called on this, so no transaction starts. Put save into its own bean and inject it. Then each call goes through the proxy of the second bean and gets its own transaction. importAll itself has no transaction, so a line that fails is rolled back alone.
+  answer: |
+    Two beans, two jobs:
+
+    ```java
+    @Service
+    class OrderImport {
+        private final OrderSaver saver;
+        OrderImport(OrderSaver saver) { this.saver = saver; }
+
+        List<String> importAll(List<String> lines) {
+            List<String> failed = new ArrayList<>();
+            for (String line : lines) {
+                try { saver.save(line); }
+                catch (RuntimeException e) { failed.add(line); }
+            }
+            return failed;
+        }
+    }
+
+    @Service
+    class OrderSaver {
+        @Transactional
+        void save(String line) { … }
+    }
+    ```
+
+    With a small aspect in place of the transaction, a run of the split version shows that it's reached each time:
+
+    ```text
+    begin, save a
+    begin, save b
+    ```
+
+    Why this is the best way:
+
+    - It's plain Java. Nobody needs to know about proxies to understand it.
+    - The border of the transaction is the border of a class.
+    - Each part can be tested alone.
+
+    **The `catch` stands outside** of the transactional method. That's important. The exception has to leave `save`, otherwise the proxy doesn't see it and commits.
+
+    What if you put `@Transactional` on `importAll`? Then there's **one** transaction for all lines. That's right when the file should be all or nothing. For this task, it's wrong.
+
+    And with the annotation on both? `save` joins the transaction that's running, as `REQUIRED` is the default. If one line fails then, the whole transaction can't be committed any more, even though the exception was caught.
+
+    A programmatic alternative without a second bean is `TransactionTemplate`: `tx.executeWithoutResult(s -> save(line))`.
+  followUps:
+    - What would REQUIRES_NEW change?
+    - How would you import 100 lines per transaction?
+  mistakes:
+    - Adding @Transactional to importAll without thinking about the rollback.
+    - Catching the exception inside the transactional method.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/proxying.html#aop-understanding-aop-proxies
+  tags: [self-invocation, design, transactions]
+
+- id: aop-read-the-pattern
+  level: medium
+  type: concept
+  question: The class Shop has these four methods. Which of them does each of the seven patterns select?
+  code: |
+    public int    price(String item)
+    public String find(long id)
+    public String find(long id, String lang)
+           void   save(Object o)
+
+    1. execution(public * *(..))
+    2. execution(String *(..))
+    3. execution(* find(*))
+    4. execution(* find(long, ..))
+    5. execution(* *(*, String))
+    6. execution(* s*(String))
+    7. execution(* Shop.*())
+  codeLang: text
+  short: >-
+    1 selects the three public methods, 2 both find methods, 3 only find with one parameter, 4 both, 5 only find with two. 6 selects nothing, since save declares Object and not String. 7 selects nothing either, because empty brackets mean no parameters. Two dots mean any number.
+  answer: |
+    The parts of `execution`:
+
+    ```text
+    execution( public   String   com.shop.Shop.   find    (long, ..)   throws …)
+               access   result   class + dot      name    parameters
+               optional          optional                              optional
+    ```
+
+    Only result, name and parameters are required.
+
+    | In the brackets | Means |
+    |---|---|
+    | `()` | no parameter |
+    | `(*)` | exactly one, of any type |
+    | `(..)` | any number |
+    | `(*, String)` | two, the second a `String` |
+    | `(long, ..)` | first a `long`, then anything |
+
+    For packages, the two dots have a second meaning: `com.shop..*` is `com.shop` and all packages below it.
+
+    A `String` in a pattern means `java.lang.String`. Other types need their full name, unless the aspect can see them.
+
+    Pattern 6 is the interesting one. `execution` compares the **declared** types. `save("pen")` passes a `String`, but the method says `Object`. The designator that looks at the real argument is `args(String)`.
+
+    You can try out a pattern without starting an application:
+
+    ```java
+    static boolean selects(String pattern, Method method, Class<?> type) {
+        var pointcut = new AspectJExpressionPointcut();
+        pointcut.setExpression(pattern);
+        return pointcut.matches(method, type);
+    }
+    ```
+
+    `execution(* *(..))` without any class is a bad pattern. It selects methods of almost all beans, also those of libraries.
+  followUps:
+    - How do you select all methods whose class ends with Service?
+    - How do you write the pattern for methods that return a list?
+  mistakes:
+    - Reading (*) as any number of parameters.
+    - Forgetting the result type in front of the name.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/ataspectj/pointcuts.html#aop-pointcuts-examples
+  tags: [pointcut, execution, patterns]
+
+- id: aop-measure-with-annotation
+  level: medium
+  type: code
+  question: Write an annotation @Timed with an optional name, and an aspect that prints how long each marked method took. It must also work for methods that fail.
+  short: >-
+    An annotation with RUNTIME retention, and an @Around advice with the pointcut @annotation(timed). The name in the pointcut is the name of the parameter, so the advice gets the annotation itself and can read its value. The time is taken in a finally block, so it's printed after an exception too.
+  answer: |
+    ```java
+    @Retention(RetentionPolicy.RUNTIME)
+    @Target(ElementType.METHOD)
+    @interface Timed { String value() default ""; }
+
+    @Aspect
+    static class Timing {
+        @Around("@annotation(timed)")
+        Object time(ProceedingJoinPoint pjp, Timed timed) throws Throwable {
+            String name = timed.value().isEmpty() ? pjp.getSignature().toShortString() : timed.value();
+            long start = System.nanoTime();
+            try {
+                return pjp.proceed();
+            } finally {
+                long ms = (System.nanoTime() - start) / 1_000_000;
+                System.out.println(name + " took " + ms + " ms");
+            }
+        }
+    }
+    ```
+
+    A run with a method that waits 50 ms, one without the annotation and one that throws:
+
+    ```text
+    monthly took 55 ms
+    report
+    quick
+    Reports.broken() took 0 ms
+    no data
+    ```
+
+    What matters:
+
+    - **`RetentionPolicy.RUNTIME`.** The default is `CLASS`. Then the annotation isn't visible while the program runs, and nothing would ever match.
+    - **`@annotation(timed)`** with a small letter is the name of the parameter. `@annotation(com.shop.Timed)` with the type also works, but doesn't give you the object.
+    - **`finally`** prints for both ways out. The exception flies on by itself.
+    - **A local variable** for `start`, not a field. There's only one aspect for all threads.
+    - **`nanoTime`** and not `currentTimeMillis`. The clock of the computer can be corrected in between.
+
+    `toShortString()` gives `Reports.broken()`. It's a good default name.
+
+    The number contains everything that's further inside: other aspects and maybe the transaction. Which ones, is decided by `@Order`.
+
+    Before you use this in production, look at Micrometer. It has a `@Timed` with an aspect that writes real metrics with percentiles, instead of lines of text.
+  followUps:
+    - How would you allow the annotation on a whole class?
+    - What does this measure for an @Async method?
+  mistakes:
+    - Forgetting the retention and searching for the mistake in the pointcut.
+    - Printing the time only after proceed, so that failures are missing.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/ataspectj/advice.html#aop-ataspectj-advice-params-passing
+  tags: [annotation, around, metrics]
+
+- id: aop-is-it-a-proxy
+  level: medium
+  type: output
+  question: How do you find out in a running program whether a bean is a proxy? What does this print?
+  code: |
+    import org.aspectj.lang.annotation.*;
+    import org.springframework.aop.framework.Advised;
+    import org.springframework.aop.support.AopUtils;
+    import org.springframework.context.annotation.*;
+
+    public class IsProxy {
+        @EnableAspectJAutoProxy static class Config { }
+        static class Orders { void place() { } }
+        static class Stock { void count() { } }
+        @Aspect static class Log { @Before("execution(* place())") void log() { } }
+
+        static void show(Object bean) {
+            System.out.println(AopUtils.isAopProxy(bean) + " " + AopUtils.isCglibProxy(bean) + " "
+                + AopUtils.getTargetClass(bean).getSimpleName() + " " + bean.getClass().getSimpleName().contains("$$"));
+        }
+
+        public static void main(String[] args) throws Exception {
+            try (var ctx = new AnnotationConfigApplicationContext(Config.class, Orders.class, Stock.class, Log.class)) {
+                show(ctx.getBean(Orders.class));
+                show(ctx.getBean(Stock.class));
+                show(((Advised) ctx.getBean(Orders.class)).getTargetSource().getTarget());
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    true true Orders true for the bean with the advice. false false Stock false for the other one, since no pointcut fits and Spring makes no proxy. false false Orders false for the target, which can be taken out of the proxy. The two dollar signs are the mark of a CGLIB class.
+  answer: |
+    ```text
+    true true Orders true
+    false false Stock false
+    false false Orders false
+    ```
+
+    | Question | Answer |
+    |---|---|
+    | Is it a Spring proxy? | `AopUtils.isAopProxy(bean)` |
+    | Which kind? | `isCglibProxy`, `isJdkDynamicProxy` |
+    | What is behind it? | `AopUtils.getTargetClass(bean)` |
+    | Which advice does it have? | `((Advised) bean).getAdvisors()` |
+
+    **Without code**, the debugger or a stack trace shows it. A name such as `Orders$$SpringCGLIB$$0` is a CGLIB proxy. `$Proxy42` is a JDK proxy. The number isn't fixed, so never compare it.
+
+    The second line says something about cost: a bean that no pointcut selects stays the plain object. The aspect costs nothing there while the program runs.
+
+    `getTargetClass` is useful for frameworks and logs. `bean.getClass().getSimpleName()` would give the long name with the dollar signs. And annotations of a class aren't always found on the generated class.
+
+    Taking out the target, as in the last line, is only for tests and debugging. Whoever works with the target goes around all advice: no transaction, no security.
+
+    A proxy says nothing about a single method. `isAopProxy` may be `true`, though only one of ten methods has advice.
+  followUps:
+    - What does isAopProxy say about a proxy that you made with java.lang.reflect.Proxy?
+    - Why isn't getClass() == Orders.class a good test?
+  mistakes:
+    - Building logic on the name of the generated class.
+    - Taking the target out of the proxy in production code to get around a problem.
+  docs: https://docs.spring.io/spring-framework/docs/current/javadoc-api/org/springframework/aop/support/AopUtils.html
+  tags: [proxy, debugging, aoputils]
+
+- id: aop-private-method
+  level: medium
+  type: debug
+  question: The annotation @Timed works on other methods, but this one never appears in the log. There is no error. Why, and what can you do?
+  code: |
+    @Service
+    class ReportService {
+        public byte[] monthly() {
+            Data data = load();
+            return render(data);
+        }
+
+        @Timed("render")
+        private byte[] render(Data data) { … }
+    }
+  codeLang: java
+  short: >-
+    There are two reasons, and each one is enough. A private method can't be overridden, so the subclass that CGLIB makes can't catch it. And monthly calls it on this, which goes past the proxy anyway. Making it public solves only the first one. Move render into its own bean or measure the part inside the method.
+  answer: |
+    | Visibility | JDK proxy | CGLIB proxy |
+    |---|---|---|
+    | `public` in the interface | yes | yes |
+    | `public`, only in the class | not callable | yes |
+    | `protected`, without a word | not callable | yes, from outside |
+    | `private` | no | **no** |
+    | `final`, `static` | no | **no** |
+
+    And in **every** line: only when the call comes from outside.
+
+    So the obvious repair, `public` instead of `private`, changes nothing. The call is still `this.render(data)`.
+
+    **What helps:**
+
+    1. A bean of its own. Rendering is a job of its own:
+
+    ```java
+    @Service
+    class ReportService {
+        private final ReportRenderer renderer;
+        ReportService(ReportRenderer renderer) { this.renderer = renderer; }
+
+        public byte[] monthly() { return renderer.render(load()); }
+    }
+    ```
+
+    2. No aspect. For one place, a line of code is honest:
+
+    ```java
+    public byte[] monthly() {
+        Data data = load();
+        return metrics.timed("render", () -> render(data));
+    }
+    ```
+
+    3. AspectJ with weaving. It also reaches `private` methods. For one measurement, that's too much.
+
+    Why doesn't Spring warn? It checks which methods of a bean match, and the class has none that can be caught. An annotation of your own means nothing to Spring.
+
+    A test can protect you: go through all classes with reflection and fail if `@Timed` stands on a `private`, `final` or `static` method. IDEs also warn about the well-known annotations such as `@Transactional`.
+  followUps:
+    - Why does the JDK proxy not even offer the protected method?
+    - Does a package-private method work if the caller is in another package?
+  mistakes:
+    - Changing only the visibility and closing the ticket.
+    - Making internal methods public just for the sake of an aspect.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/ataspectj/pointcuts.html#aop-pointcuts-designators
+  tags: [visibility, private, self-invocation]
+
+- id: aop-where-proxies-hide
+  level: medium
+  type: scenario
+  question: You've never written an aspect. Why do you still have to know how proxies work in Spring? Name annotations that depend on them, and the rules that follow for all of them.
+  short: >-
+    @Transactional, @Async, @Cacheable, @Retryable and @PreAuthorize work with the same proxies. So the same rules hold for each. The object must be a bean, the call must come from outside, the method can't be private, final or static, and it doesn't work in the constructor or in @PostConstruct.
+  answer: |
+    | Annotation | What the proxy does | If it's skipped |
+    |---|---|---|
+    | `@Transactional` | begin, commit or roll back | half of the changes stay |
+    | `@Async` | hands the call to another thread | the caller waits |
+    | `@Cacheable` | looks into the cache first | slow, but correct |
+    | `@Retryable` | repeats after an exception | the first error counts |
+    | `@PreAuthorize` | checks the permission | **everybody may do it** |
+
+    None of them reports an error when it's skipped. The program does its work, only without the extra. So you notice it late, and for security that's the worst.
+
+    **Rules for all:**
+
+    1. Get the object from Spring, never with `new`.
+    2. Call it from another bean.
+    3. Methods `public`, not `final`, not `static`.
+    4. Not in the constructor and not in `@PostConstruct`.
+    5. The exception has to leave the method if the proxy should react to it.
+
+    `@Configuration` classes use a similar trick with a CGLIB subclass, so that a call to a `@Bean` method returns the same object. This one isn't Spring AOP, and the call to its own methods **does** work there, as the subclass overrides them.
+
+    What about `@Scheduled` and `@EventListener`? Spring calls these methods itself, so they don't need a proxy. But when the bean has one, the call goes through it, and a `@Transactional` next to `@Scheduled` works.
+
+    A test that proves the behaviour is worth more than an annotation: does a failure really roll back? Does somebody without the role really get an exception?
+  followUps:
+    - Which of the five would you test first?
+    - What do @Async and @Transactional do on the same method?
+  mistakes:
+    - Treating the annotations as a part of the Java language that always works.
+    - Checking permissions only on a method that's also called from inside.
+  docs: https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/annotations.html
+  tags: [transactional, async, cacheable, security]
+
+- id: aop-order-in-one-aspect
+  level: hard
+  type: output
+  question: One aspect has all five kinds, written in a mixed order. What does this print, once for success and once for an exception?
+  code: |
+    import org.aspectj.lang.ProceedingJoinPoint;
+    import org.aspectj.lang.annotation.*;
+    import org.springframework.context.annotation.*;
+
+    public class OrderInside {
+        @EnableAspectJAutoProxy static class Config { }
+        static class Shop {
+            void sell(int n) { System.out.println("  sell"); if (n < 1) throw new IllegalArgumentException(); }
+        }
+
+        @Aspect static class All {
+            @Pointcut("execution(* sell(..))") void sale() { }
+            @After("sale()") void after() { System.out.println("after"); }
+            @AfterThrowing("sale()") void throwing() { System.out.println("throwing"); }
+            @AfterReturning("sale()") void returning() { System.out.println("returning"); }
+            @Before("sale()") void before() { System.out.println("before"); }
+            @Around("sale()") Object around(ProceedingJoinPoint pjp) throws Throwable {
+                System.out.println("around 1");
+                Object result = pjp.proceed();
+                System.out.println("around 2");
+                return result;
+            }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Config.class, Shop.class, All.class)) {
+                ctx.getBean(Shop.class).sell(1);
+                System.out.println("---");
+                try { ctx.getBean(Shop.class).sell(0); } catch (IllegalArgumentException e) { System.out.println("caught"); }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Success gives around 1, before, sell, returning, after, around 2. With the exception, it's around 1, before, sell, throwing, after, caught. The order in the source code doesn't matter. Around is the outermost, before comes next, and after runs behind returning or throwing, like finally. around 2 is missing, since proceed threw.
+  answer: |
+    ```text
+    around 1
+    before
+      sell
+    returning
+    after
+    around 2
+    ---
+    around 1
+    before
+      sell
+    throwing
+    after
+    caught
+    ```
+
+    Within **one** aspect, the kind decides. The precedence from high to low is: `@Around`, `@Before`, `@After`, `@AfterReturning`, `@AfterThrowing`.
+
+    High precedence means *further outside*: earlier on the way in and later on the way out. That's why `@After` prints behind `@AfterReturning`, though it stands before it in the list.
+
+    As plain Java, it looks like this:
+
+    ```text
+    around 1
+    try {
+        before
+        sell()
+        returning          // only when it went well
+    } catch (…) {
+        throwing           // only for an exception, then thrown again
+    } finally {
+        after
+    }
+    around 2
+    ```
+
+    The two halves of the `@Around` advice enclose all of it. Without a `try` around `proceed()`, the second half is skipped after an exception. That's normal Java.
+
+    What if there are two `@Before` methods in one aspect? The order is **undefined**. `javac` doesn't store the order of the source, so reflection can't find it. The documentation recommends joining them into one method or splitting them into two aspects with `@Order`.
+
+    Never rely on what you observe there. It can change with the compiler.
+  followUps:
+    - Where would a second aspect stand in this picture?
+    - What changes if @Before throws?
+  mistakes:
+    - Learning by heart that After comes directly after the method.
+    - Relying on the order of two advice methods of the same kind.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/ataspectj/advice.html#aop-ataspectj-advice-ordering
+  tags: [order, advice, around]
+
+- id: aop-two-aspects
+  level: hard
+  type: output
+  question: Three aspects match the same method, and two of them have @Order. What does this print?
+  code: |
+    import org.aspectj.lang.ProceedingJoinPoint;
+    import org.aspectj.lang.annotation.*;
+    import org.springframework.context.annotation.*;
+    import org.springframework.core.annotation.Order;
+
+    public class TwoAspects {
+        @EnableAspectJAutoProxy static class Config { }
+        static class Shop { void sell() { System.out.println("sell"); } }
+
+        @Aspect @Order(2) static class Timer {
+            @Around("execution(* sell())") Object time(ProceedingJoinPoint pjp) throws Throwable {
+                System.out.println("timer on");
+                try { return pjp.proceed(); } finally { System.out.println("timer off"); }
+            }
+        }
+        @Aspect @Order(1) static class Guard {
+            @Before("execution(* sell())") void check() { System.out.println("guard"); }
+            @After("execution(* sell())") void done() { System.out.println("guard done"); }
+        }
+        @Aspect static class Log {
+            @Before("execution(* sell())") void log() { System.out.println("log"); }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(
+                    Config.class, Shop.class, Log.class, Timer.class, Guard.class)) {
+                ctx.getBean(Shop.class).sell();
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    guard, timer on, log, sell, timer off, guard done. The lower number is further outside. It comes first on the way in and last on the way out. An aspect without @Order has the lowest precedence, so Log is the innermost. The order in which the classes were registered doesn't matter here.
+  answer: |
+    ```text
+    guard
+    timer on
+    log
+    sell
+    timer off
+    guard done
+    ```
+
+    Think of an onion:
+
+    ```text
+    Guard (1)  →  Timer (2)  →  Log (no order)  →  sell()
+    ```
+
+    The way back goes in the opposite direction. So `guard done` comes last, although the guard was first.
+
+    - `@Order(1)` on the **class** of the aspect or the interface `Ordered` sets the number.
+    - Without it, it's `Ordered.LOWEST_PRECEDENCE`, the largest `int`.
+    - Two aspects with the same number have no defined order.
+
+    `@Order` on a single advice **method** has no effect here. The number belongs to the aspect.
+
+    **What belongs where?** From outside to inside, this is often useful:
+
+    1. Logging with the id of the request, metrics
+    2. Security
+    3. Retry
+    4. Cache
+    5. Transaction
+    6. Your own aspects that need the transaction
+
+    Whether the timer should be outside or inside is a question of meaning. Outside, it also measures the waiting for a connection and the repeated calls. Inside, it measures only the work.
+
+    The advice of Spring has a number as well. For `@Transactional` and `@Cacheable`, it's the lowest precedence, too. So an aspect with **any** smaller number stands around the transaction. If you need it inside, give the transaction a smaller one: `@EnableTransactionManagement(order = 100)`.
+
+    Leave gaps, such as 100, 200, 300. Then a new aspect fits in between.
+  followUps:
+    - How would you put an aspect inside the transaction?
+    - What happens to Timer when Guard throws?
+  mistakes:
+    - Thinking that a higher number means more important.
+    - Relying on the order without @Order, because it happens to fit.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/ataspectj/advice.html#aop-ataspectj-advice-ordering
+  tags: [order, precedence, aspects]
+
+- id: aop-fields-through-the-proxy
+  level: hard
+  type: output
+  question: The proxy is a subclass of Shop. What do you see if you read its field directly or call a final method? What does this print?
+  code: |
+    import org.aspectj.lang.annotation.*;
+    import org.springframework.context.annotation.*;
+
+    public class EmptyFields {
+        @EnableAspectJAutoProxy static class Config { }
+
+        static class Shop {
+            String name = "Corner shop";
+            final int open = 9;
+            String name() { return name; }
+            final String label() { return "[" + name + "]"; }
+            final String viaGetter() { return "[" + name() + "]"; }
+        }
+
+        @Aspect static class Log { @Before("within(EmptyFields.Shop)") void log() { System.out.print("log "); } }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Config.class, Shop.class, Log.class)) {
+                Shop shop = ctx.getBean(Shop.class);
+                System.out.println(shop.name);
+                System.out.println(shop.name());
+                System.out.println(shop.label());
+                System.out.println(shop.viaGetter());
+                System.out.println(shop.open);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    null, log Corner shop, [null], log [Corner shop], 9. The proxy is its own object, and its fields were never filled. A normal method goes to the target. A final one can't be overridden, so it runs in the proxy itself and reads the empty field. Only when it calls a normal method does it reach the target. The 9 is a constant that the compiler put in.
+  answer: |
+    ```text
+    null
+    log Corner shop
+    [null]
+    log [Corner shop]
+    9
+    ```
+
+    There are **two objects**: the target with its values and the proxy, a subclass with the same fields. Spring creates the proxy without running a constructor. So the initial value `"Corner shop"` was never assigned there.
+
+    | Access | Runs in | Result |
+    |---|---|---|
+    | `shop.name` | proxy, fields can't be overridden | `null` |
+    | `shop.name()` | target, with advice | value |
+    | `shop.label()`, `final` | **proxy**, without advice | reads `null` |
+    | `shop.viaGetter()`, `final` | proxy, but `name()` goes to the target | value |
+    | `shop.open` | nowhere, `9` was copied by `javac` | value |
+
+    For the `final` method, two things go wrong at once: the advice is missing, and the fields are empty. In real code it's a `NullPointerException` at a field that's surely filled:
+
+    ```java
+    @Service
+    class PriceService {
+        private final PriceRepository repository;
+        PriceService(PriceRepository repository) { this.repository = repository; }
+
+        @Transactional
+        public final Price find(long id) { return repository.find(id); }   // NullPointerException
+    }
+    ```
+
+    The debugger shows `repository = null`, although the constructor has set it. It has, but in the other object.
+
+    **Repair:** remove `final` from the method. The class may keep `private final` fields, they aren't the problem.
+
+    A JDK proxy doesn't have this trap. It has only the methods of the interface and no fields.
+
+    In Kotlin, classes and methods are `final` unless you say `open`. That's why there is a compiler plugin for Spring that opens them.
+  followUps:
+    - What would happen with a primitive field that isn't a constant?
+    - Why doesn't Spring copy the fields into the proxy?
+  mistakes:
+    - Reading fields of another bean directly.
+    - Searching for the mistake in the constructor, which did its work.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/proxying.html
+  tags: [cglib, fields, final]
+
+- id: aop-final-class
+  level: hard
+  type: debug
+  question: A colleague wants to log everything and writes this aspect. Now the application doesn't start any more. Explain the message and repair it.
+  code: |
+    @Around("within(com.shop..*)")
+    Object log(ProceedingJoinPoint pjp) throws Throwable { … }
+
+    @Bean
+    Settings settings() { return new Settings("https://pay.example"); }
+
+    public record Settings(String payUrl) { }
+
+    // Error creating bean with name 'settings': Could not generate CGLIB
+    // subclass of class com.shop.Settings: Common causes of this problem
+    // include using a final class or a non-visible class
+  codeLang: java
+  short: >-
+    The pointcut selects every bean in the packages, also the record Settings. A record is final and has no interface, so neither CGLIB nor a JDK proxy is possible, and Spring stops. The real mistake is the pointcut, which is far too wide. Name the layer or an annotation that should be logged.
+  answer: |
+    The chain of causes ends with a clear sentence:
+
+    ```text
+    BeanCreationException → AopConfigException → IllegalArgumentException
+    Cannot subclass final class com.shop.Settings
+    ```
+
+    **Bad repairs:** turning the record into a normal class, or excluding `Settings` with `!within(…)`. The next record will break it again.
+
+    **Good repair:** say what you mean.
+
+    ```java
+    @Aspect
+    @Component
+    class ServiceLog {
+        @Pointcut("within(com.shop..*) && @within(org.springframework.stereotype.Service)")
+        void service() { }
+
+        @Around("service() && execution(public * *(..))")
+        Object log(ProceedingJoinPoint pjp) throws Throwable {
+            log.debug("-> {}", pjp.getSignature().toShortString());
+            return pjp.proceed();
+        }
+    }
+    ```
+
+    `@within` selects classes that carry the annotation.
+
+    What else is wrong with a wide pointcut?
+
+    - **Every** bean gets a proxy: controllers, configuration classes, filters. The start takes longer, and each call costs a bit.
+    - `final` methods suddenly run in the proxy with empty fields.
+    - Logs become unreadable, and may contain passwords.
+    - Each new class takes part in it without anybody deciding so.
+
+    Records with an interface would get a JDK proxy in plain Spring. In Spring Boot, CGLIB is the default and it fails as well.
+
+    `sealed` classes have a similar problem: the generated subclass isn't in the `permits` list. Services should therefore be plain classes.
+  followUps:
+    - Why did it work before the aspect existed?
+    - How do you find out which beans a pointcut selects?
+  mistakes:
+    - Excluding one class after the other.
+    - Using a record as a service, because it saves the constructor.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/proxying.html
+  tags: [final, record, pointcut, cglib]
+
+- id: aop-constructor-runs-once
+  level: hard
+  type: output
+  question: The proxy is a subclass of Cache. Does the constructor run twice, and which list does each object have? What does this print?
+  code: |
+    import org.aspectj.lang.annotation.*;
+    import org.springframework.aop.framework.Advised;
+    import org.springframework.context.annotation.*;
+
+    public class OneConstructor {
+        @EnableAspectJAutoProxy static class Config { }
+        static int created;
+
+        static class Cache {
+            final java.util.List<String> entries = new java.util.ArrayList<>();
+            Cache() { created++; }
+            void add(String s) { entries.add(s); }
+            int size() { return entries.size(); }
+        }
+
+        @Aspect static class Log { @Before("execution(* add(..))") void log() { } }
+
+        public static void main(String[] args) throws Exception {
+            try (var ctx = new AnnotationConfigApplicationContext(Config.class, Cache.class, Log.class)) {
+                Cache cache = ctx.getBean(Cache.class);
+                Cache target = (Cache) ((Advised) cache).getTargetSource().getTarget();
+                cache.add("a");
+                target.add("b");
+                System.out.println(created + " " + (cache instanceof Cache) + " " + (cache == target));
+                System.out.println(cache.size() + " " + target.size());
+                System.out.println(cache.entries + " " + target.entries);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    1 true false, then 2 2, then null [a, b]. The constructor ran once, for the target. Spring creates the proxy with Objenesis, without any constructor. Both calls of add end in the one list of the target. The proxy has the same field, but nobody ever filled it.
+  answer: |
+    ```text
+    1 true false
+    2 2
+    null [a, b]
+    ```
+
+    Usually, `new` for a subclass always runs the constructor of the parent. Objenesis is a small library inside `spring-core` that creates an object **around** the constructors.
+
+    Why does Spring do that?
+
+    - The constructor would run twice. If it opens a file or registers something, that would happen twice.
+    - A constructor with parameters would need them again.
+    - The proxy doesn't need the fields. It only passes calls on.
+
+    So a bean with constructor injection can get a CGLIB proxy without a problem, and it doesn't need an empty constructor.
+
+    **What follows from that:**
+
+    | In the proxy | State |
+    |---|---|
+    | object fields | `null` |
+    | numbers | `0` |
+    | `boolean` | `false` |
+    | `final` constants such as `9` or `"x"` | copied by the compiler, so visible |
+    | `static` fields | the same as always, there's only one |
+
+    `cache == target` is `false`. If the target passes **itself** to somebody, for example with `registry.add(this)`, then this somebody has the object without the proxy, and all calls from there have no advice.
+
+    If the JVM doesn't allow going around constructors, Spring uses the normal way, and the constructor runs a second time. That's rare, and Spring writes it to the log.
+  followUps:
+    - What does the proxy itself need as a field?
+    - How would you repair registry.add(this)?
+  mistakes:
+    - Adding an empty constructor only for the proxy.
+    - Comparing the injected bean with this.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/proxying.html
+  tags: [cglib, constructor, objenesis]
+
+- id: aop-changed-arguments
+  level: hard
+  type: output
+  question: The advice calls proceed three times, once with changed arguments. What does this print?
+  code: |
+    import org.aspectj.lang.ProceedingJoinPoint;
+    import org.aspectj.lang.annotation.*;
+    import org.springframework.context.annotation.*;
+
+    public class OtherArguments {
+        @EnableAspectJAutoProxy static class Config { }
+        static class Search {
+            String find(String text, int max) { return "'" + text + "' " + max; }
+            String count(String text) { return "'" + text + "'"; }
+        }
+
+        @Aspect static class Clean {
+            @Around("execution(* find(..))")
+            Object find(ProceedingJoinPoint pjp) throws Throwable {
+                Object[] a = pjp.getArgs();
+                a[0] = ((String) a[0]).trim();
+                return pjp.proceed() + " | " + pjp.proceed(a) + " | " + pjp.proceed();
+            }
+            @Around("execution(* count(..))")
+            Object count(ProceedingJoinPoint pjp) throws Throwable {
+                return pjp.proceed(new Object[] { "x", "y" });
+            }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Config.class, Search.class, Clean.class)) {
+                Search search = ctx.getBean(Search.class);
+                System.out.println(search.find(" pen ", 5));
+                try { search.count("a"); } catch (RuntimeException e) { System.out.println(e.getClass().getSimpleName()); }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The first result has the spaces, the second one is trimmed, and the third is trimmed as well, although proceed has no arguments there. proceed(a) sets the arguments of this call, and they stay. getArgs returned a copy, so the change of the array alone had no effect. With two arguments for one parameter comes an IllegalArgumentException.
+  answer: |
+    ```text
+    ' pen ' 5 | 'pen' 5 | 'pen' 5
+    IllegalArgumentException
+    ```
+
+    Step by step:
+
+    1. `pjp.getArgs()` returns a **copy**. Changing `a[0]` doesn't change the call. So the first `proceed()` still sends `" pen "`.
+    2. `pjp.proceed(a)` replaces the arguments and calls the method.
+    3. The replaced arguments remain in the `ProceedingJoinPoint`. The last `proceed()` uses them.
+
+    The third point surprises many. If an advice repeats a call and wants the originals, it should keep them and always pass them.
+
+    The number has to fit. The message is `Expecting 1 arguments to proceed, but was passed 2 arguments`. The types have to fit too, but that's noticed only at the call.
+
+    With a bound parameter, the task is easier to read:
+
+    ```java
+    @Around("execution(* find(..)) && args(text, max)")
+    Object find(ProceedingJoinPoint pjp, String text, int max) throws Throwable {
+        return pjp.proceed(new Object[] { text.trim(), max });
+    }
+    ```
+
+    If all parameters are bound in their order, the advice behaves the same in Spring AOP and in full AspectJ. The documentation recommends that.
+
+    A warning: an object as an argument isn't copied. If the advice changes a list that it got from `getArgs()`, the caller sees the change.
+
+    Should an aspect change arguments at all? For trimming or a default language, maybe. Somebody who debugs the method sees a value that nobody passed. So write it down where people look, for example with an annotation at the parameter.
+  followUps:
+    - What does a before advice reach by changing the array?
+    - Is it allowed to call proceed several times in general?
+  mistakes:
+    - Changing the array and calling proceed without it.
+    - Passing only the changed argument instead of all.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/ataspectj/advice.html#aop-ataspectj-advice-proceeding-with-the-call
+  tags: [around, proceed, arguments]
+
+- id: aop-write-a-retry
+  level: hard
+  type: code
+  question: Write @Retry with a number of calls, a pause and the exceptions that are worth a new attempt. A mistake in the program must not be repeated. When is this aspect dangerous?
+  short: >-
+    An @Around advice with a loop around proceed. For a listed exception, it waits and calls again. After the last attempt or for any other exception, it throws the original. With @Order, it has to stand outside of the transaction. It's dangerous for methods that aren't idempotent, such as a payment.
+  answer: |
+    ```java
+    @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.METHOD)
+    @interface Retry {
+        int times() default 3;                                 // calls in total
+        long waitMillis() default 100;
+        Class<? extends Exception>[] on();
+    }
+
+    @Aspect @Order(100)                                        // outside of @Transactional
+    static class RetryAdvice {
+        @Around("@annotation(retry)")
+        Object retry(ProceedingJoinPoint pjp, Retry retry) throws Throwable {
+            for (int call = 1; ; call++) {
+                try {
+                    return pjp.proceed();
+                } catch (Exception e) {
+                    if (call >= retry.times() || !matches(e, retry.on())) throw e;
+                    Thread.sleep(retry.waitMillis() * call);
+                }
+            }
+        }
+
+        private static boolean matches(Exception e, Class<? extends Exception>[] types) {
+            for (var type : types) if (type.isInstance(e)) return true;
+            return false;
+        }
+    }
+    ```
+
+    A test with a method that fails 0, 2 and 3 times with an `IOException`, and once with an `IllegalStateException`:
+
+    ```text
+    ok after 1
+    ok after 3
+    timeout after 3
+    bug after 1
+    ```
+
+    Decisions in the code:
+
+    - **`on` has no default.** Whoever uses it has to think about which error goes away by itself. A timeout does. A `NullPointerException` doesn't.
+    - **`throw e`** keeps the original exception with its stack trace.
+    - **The pause grows.** Many clients that repeat at once would hit a weak server again. In real systems, add a random part.
+    - **`Thread.sleep` can be interrupted.** `InterruptedException` then leaves the advice, and for a method without `throws` it arrives as an `UndeclaredThrowableException`. In production, catch it, set the flag again and throw the last error.
+    - **`@Order(100)`** is smaller than the number of the transaction. So each attempt gets a new transaction.
+
+    **When is it dangerous?**
+
+    - The method charges a card, the answer gets lost, and the retry charges again. The method has to be idempotent, for example with a key per order.
+    - Several layers repeat. Three times three times three are 27 calls.
+    - The user waits: calls × timeout + pauses.
+
+    Since Spring Framework 7.0, you don't have to write it yourself. `@Retryable` together with `@EnableResilientMethods` has `includes`, `maxRetries`, `delay`, `multiplier` and `jitter`. Note the difference: `maxRetries = 3` means **four** calls.
+  followUps:
+    - What would you log, and at which level?
+    - How does a circuit breaker differ from this?
+  mistakes:
+    - Catching Throwable and repeating after an OutOfMemoryError.
+    - Putting the retry inside the transaction.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/ataspectj/example.html
+  tags: [retry, annotation, around]
+
+- id: aop-swallowed-exception
+  level: hard
+  type: debug
+  question: take fails halfway, the log shows the error, and yet half of the changes are in the database. How can an aspect for logging be the cause?
+  code: |
+    @Aspect
+    @Component
+    class ErrorLog {
+        @Around("within(com.shop..*)")
+        Object log(ProceedingJoinPoint pjp) throws Throwable {
+            try {
+                return pjp.proceed();
+            } catch (Exception e) {
+                log.error("failed: {}", pjp.getSignature(), e);
+                return null;
+            }
+        }
+    }
+
+    @Transactional
+    public Receipt take(Order order) { … }
+  codeLang: java
+  short: >-
+    The advice catches the exception and returns null. If it stands inside the transaction, the transaction sees a normal return and commits. If it stands outside, the rollback happens, but the caller gets null and believes all went well. Use @AfterThrowing for logging, since it can't stop the exception.
+  answer: |
+    With a transaction manager that only prints, the two positions look like this:
+
+    ```text
+    aspect outside, @Order(1):          begin take rollback, logged, result null
+    aspect inside or without an order:  begin take logged, commit,  result null
+    ```
+
+    `@Transactional` works like this: start, call, then **commit** if the method returns and **roll back** for a `RuntimeException`. It can only see what reaches it. An aspect further inside that swallows the exception changes the outcome.
+
+    And without `@Order`? Then both have the lowest precedence, and nobody promises an order. In this run, the aspect was inside.
+
+    **Repair:**
+
+    ```java
+    @AfterThrowing(pointcut = "within(com.shop..*)", throwing = "e")
+    void log(JoinPoint call, Exception e) {
+        log.error("failed: {}", call.getSignature().toShortString(), e);
+    }
+    ```
+
+    This advice can't return anything. The exception always flies on.
+
+    If it has to be `@Around`, the last line in the `catch` must be `throw e`.
+
+    The pointcut has a second problem. For a call through three layers, the same error is in the log three times. Log at **one** place, usually at the border: in the `@RestControllerAdvice` or in the job.
+
+    How do you find something like this? Look for `catch` blocks in aspects that don't throw. And write a test that lets the method fail and then looks into the database.
+  followUps:
+    - What happens for a checked exception, even without the aspect?
+    - What does the caller do with the null?
+  mistakes:
+    - Looking for the mistake in the database or in the transaction settings.
+    - Giving the aspect @Order(1) and leaving the null.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/ataspectj/advice.html#aop-ataspectj-advice-ordering
+  tags: [exceptions, transactions, rollback, order]
+
+- id: aop-checked-from-the-advice
+  level: hard
+  type: output
+  question: The advice throws an IOException. The three methods declare different exceptions, or none. What does this print?
+  code: |
+    import java.io.IOException;
+    import java.lang.reflect.UndeclaredThrowableException;
+    import org.aspectj.lang.annotation.*;
+    import org.springframework.context.annotation.*;
+
+    public class CheckedFromAdvice {
+        @EnableAspectJAutoProxy static class Config { }
+        static class Files {
+            String read() { return "text"; }
+            String load() throws IOException { return "text"; }
+            String copy() throws Exception { return "text"; }
+        }
+
+        @Aspect static class Quota {
+            @Before("within(CheckedFromAdvice.Files)")
+            void check() throws IOException { throw new IOException("quota"); }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Config.class, Files.class, Quota.class)) {
+                Files files = ctx.getBean(Files.class);
+                try { files.load(); } catch (IOException e) { System.out.println("1 " + e.getMessage()); }
+                try { files.copy(); } catch (Exception e) { System.out.println("2 " + e.getClass().getSimpleName()); }
+                try { files.read(); }
+                catch (UndeclaredThrowableException e) { System.out.println("3 " + e.getMessage() + " " + e.getCause().getMessage()); }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    1 quota, 2 IOException, 3 null quota. If the method declares the exception or a parent of it, it arrives as it is. read declares none, so the proxy may not throw a checked exception and wraps it in an UndeclaredThrowableException. Its own message is null, and the real error is the cause.
+  answer: |
+    ```text
+    1 quota
+    2 IOException
+    3 null quota
+    ```
+
+    Java promises: a method without `throws` throws no checked exception. The compiler checks that for the class, but it knows nothing about the advice. So the proxy takes care of it at runtime.
+
+    | The method declares | The caller gets |
+    |---|---|
+    | `IOException` | `IOException` |
+    | `Exception` | `IOException` |
+    | nothing | `UndeclaredThrowableException` with a cause |
+
+    A `RuntimeException` always goes through unchanged.
+
+    `UndeclaredThrowableException` is a class of the JDK. It was made for `java.lang.reflect.Proxy`, and Spring behaves the same with CGLIB.
+
+    **Why it hurts:**
+
+    - `getMessage()` is `null`. In a log that prints only the message, you see nothing.
+    - A `catch (IOException e)` isn't allowed by the compiler around `read()`, and a `catch` for your own exception doesn't fit.
+    - `@Transactional` on the same method sees the original `IOException`. For a checked exception, it **commits** by default, even though the caller gets a `RuntimeException`.
+
+    **Rule:** advice throws only unchecked exceptions. Wrap it yourself, with a good message:
+
+    ```java
+    @Before("within(com.shop.files..*)")
+    void check() {
+        try { quota.check(); }
+        catch (IOException e) { throw new UncheckedIOException("quota can't be read", e); }
+    }
+    ```
+
+    Where does it happen by accident? With `Thread.sleep` in a retry, with `lock.lockInterruptibly()` and with `Class.forName` in an advice. `throws Throwable` at the `@Around` method hides it, and the compiler says nothing.
+  followUps:
+    - What does a normal lambda do with a checked exception?
+    - How should a log print an exception so that this doesn't matter?
+  mistakes:
+    - Catching UndeclaredThrowableException everywhere instead of repairing the advice.
+    - Reading only the message of an exception.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/reflect/UndeclaredThrowableException.html
+  tags: [exceptions, checked, proxy]
+
+- id: aop-this-or-target
+  level: hard
+  type: concept
+  question: CardPayment implements Payment. Which of the three expressions match for a JDK proxy, and which ones for a CGLIB proxy? How can the answer change without anybody touching the aspect?
+  code: |
+    A  execution(* pay()) && this(com.shop.Payment)
+    B  execution(* pay()) && target(com.shop.CardPayment)
+    C  execution(* pay()) && this(com.shop.CardPayment)
+  codeLang: text
+  short: >-
+    this asks for the type of the proxy, target for the type of the real object. A matches for both, since each proxy implements the interface. B matches for both, since the target is always a CardPayment. C matches only for CGLIB, because a JDK proxy isn't a CardPayment. So a setting of the proxy decides about C.
+  answer: |
+    A run with both kinds confirms it:
+
+    ```text
+    this:interface target:class pay
+    this:interface target:class this:class pay
+    ```
+
+    | | JDK proxy | CGLIB proxy |
+    |---|---|---|
+    | A `this(Payment)` | yes | yes |
+    | B `target(CardPayment)` | yes | yes |
+    | C `this(CardPayment)` | **no** | yes |
+
+    With expression C, the same aspect works in Spring Boot, where CGLIB is the default, and does nothing in a small test with plain Spring. Or it stops working when somebody sets `spring.aop.proxy-target-class=false`.
+
+    **Recommendation:** use `target` when you mean your class. Use `this` only if you need the proxy itself:
+
+    ```java
+    @Before("execution(* pay()) && target(payment)")
+    void before(CardPayment payment) { payment.check(); }     // the real object, typed
+    ```
+
+    In full AspectJ, there's no proxy. `this` and `target` are the same object for an `execution`.
+
+    How do they differ from `within`? `within(com.shop.CardPayment)` looks at **where the method is written**. `target` looks at the object **at runtime**, so inherited methods count as well.
+
+    `this`, `target` and `args` have a cost. They depend on the object, so Spring may have to test them at each call. And without `execution` or `within` next to them, they're candidates for almost every bean. So don't use them alone.
+  followUps:
+    - What does JoinPoint.getThis() return?
+    - Which one would you take to call a method of the target in the advice?
+  mistakes:
+    - Learning them as two words for the same thing.
+    - Using this with a class.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/ataspectj/pointcuts.html#aop-pointcuts-designators
+  tags: [this, target, pointcut, proxy]
+
+- id: aop-inherited-methods
+  level: hard
+  type: concept
+  question: UserService inherits load from BaseService and overrides save. The bean is a UserService. Which of the expressions match for load and which ones for save?
+  code: |
+    class BaseService {
+        void load() { … }
+        void save() { … }
+    }
+    class UserService extends BaseService {
+        @Override void save() { … }
+    }
+
+    // A  within(UserService)          D  execution(* UserService.*(..))
+    // B  within(BaseService)          E  execution(* BaseService.*(..))
+    // C  within(BaseService+)         F  target(UserService)
+  codeLang: java
+  short: >-
+    For load, B, C, E and F match. It's written in BaseService, so within(UserService) and execution with UserService don't fit. For save, A, C, D, E and F match. E does too, since save overrides a method that BaseService declares. The object is a UserService in both cases, so target always fits.
+  answer: |
+    | Expression | `load()` | `save()` |
+    |---|---|---|
+    | A `within(UserService)` | no | yes |
+    | B `within(BaseService)` | **yes** | no |
+    | C `within(BaseService+)` | yes | yes |
+    | D `execution(* UserService.*(..))` | **no** | yes |
+    | E `execution(* BaseService.*(..))` | yes | **yes** |
+    | F `target(UserService)` | yes | yes |
+
+    Three different questions:
+
+    - **`within`:** in which class does the code of this method **stand**? Overriding plays no part.
+    - **`execution` with a type:** does this type **declare** the method? An overriding method also counts for the parent.
+    - **`target`:** what **is** the object?
+
+    The `+` means *and all subclasses*.
+
+    **The trap in practice** is D. You write a pointcut for `UserService.*` and expect all methods of the bean. The inherited ones from the base class are missing, for example `findById` from a general `BaseService`. They run without advice, and nothing tells you.
+
+    Which one should you take?
+
+    - All methods of a layer: `within(com.shop.service..*)`, and the base class should be in the same place.
+    - Everything that this bean can do: `target(…)` together with `execution`, or `bean(userService)`.
+    - One operation in all implementations: `execution(* com.shop.Payment.pay(..))` with the **interface**. It finds every class that implements it.
+
+    These answers come from a run on Spring 7.1, where each expression printed its name.
+  followUps:
+    - What do you get from within(Payment) if Payment is an interface?
+    - What changes if load calls save?
+  mistakes:
+    - Expecting that UserService.* contains the inherited methods.
+    - Thinking that within looks at the type of the object.
+  docs: https://eclipse.dev/aspectj/doc/released/progguide/semantics-pointcuts.html
+  tags: [within, execution, inheritance, pointcut]
+
+- id: aop-args-at-runtime
+  level: hard
+  type: output
+  question: One advice looks at the declared type, the other one at the real argument. What does this print?
+  code: |
+    import org.aspectj.lang.annotation.*;
+    import org.springframework.context.annotation.*;
+
+    public class RuntimeArgs {
+        @EnableAspectJAutoProxy static class Config { }
+        static class Store {
+            void put(Object value) { System.out.println("put " + value); }
+            void name(String value) { System.out.println("name " + value); }
+        }
+
+        @Aspect static class Log {
+            @Before("execution(* *(String)) && within(RuntimeArgs.Store)")
+            void declared() { System.out.print("declared "); }
+            @Before("args(text) && within(RuntimeArgs.Store)")
+            void atRuntime(String text) { System.out.print("runtime:" + text.length() + " "); }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Config.class, Store.class, Log.class)) {
+                Store store = ctx.getBean(Store.class);
+                store.put("pen");
+                store.put(42);
+                store.name("ink");
+                store.put(null);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    For put with pen, only the runtime advice runs, since the parameter is declared as Object but a String arrives. For 42, none runs. For name, both run. For null, none runs, because null isn't an instance of String and the method declares only Object.
+  answer: |
+    ```text
+    runtime:3 put pen
+    put 42
+    runtime:3 declared name ink
+    put null
+    ```
+
+    | | `execution(* *(String))` | `args(String)` |
+    |---|---|---|
+    | Looks at | the declaration of the method | the value that arrives |
+    | Decided | once, when the proxy is made | at each call, if it's necessary |
+    | `put(Object)` with a text | no | yes |
+
+    `args(text)` with a name does two things: it selects, and it hands over the value with its type. The type stands at the parameter of the advice.
+
+    **About `null`:** `put(null)` doesn't match, just as `null instanceof String` is `false`. For `name(String)`, the case is different. The declared type is already `String`, so nothing has to be tested, and the advice would get `null`. Here, `text.length()` would then fail. So an advice should be ready for `null`.
+
+    **Don't use `args` alone.** `args(String)` fits every method with one parameter in all beans. Spring would have to make proxies for all of them and test each call. The part `within(…)` keeps it small.
+
+    `args(text, ..)` takes the first argument and allows more of them. `args(.., text)` takes the last one.
+
+    In the output, the runtime advice comes first for `name`. That's not a promise, as the order of two `@Before` methods in one aspect is undefined.
+
+    Good use: an audit that needs the id of the order, no matter which method it is.
+
+    ```java
+    @Before("within(com.shop.order..*) && args(orderId, ..)")
+    void audit(OrderId orderId) { trail.add(orderId); }
+    ```
+
+    With a type of its own such as `OrderId`, that's safe. With `long`, any number would match.
+  followUps:
+    - How do you select methods that have a parameter with an annotation?
+    - Why is the static decision faster?
+  mistakes:
+    - Expecting execution(* *(String)) to match put with a text.
+    - Relying on the order that you see here.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/ataspectj/pointcuts.html#aop-pointcuts-examples
+  tags: [args, execution, pointcut]
+
+- id: aop-annotation-on-the-interface
+  level: hard
+  type: debug
+  question: "@Audited stands on open in the interface, but only close is audited. The aspect uses @annotation. Why, and why does the same thing work with @Transactional?"
+  code: |
+    interface Accounts {
+        @Audited void open();
+        void close();
+    }
+
+    class DefaultAccounts implements Accounts {
+        public void open() { System.out.println("open"); }
+        @Audited public void close() { System.out.println("close"); }
+    }
+
+    // output:   open
+    //           audit close
+  codeLang: java
+  short: >-
+    Java doesn't inherit annotations of methods. @annotation looks at the method that really runs, and that is DefaultAccounts.open, which has none. @Transactional isn't found by a pointcut of this kind. Spring has its own search for it, which also looks at interfaces. For your own aspect, put the annotation on the class.
+  answer: |
+    `@Inherited` doesn't help. It works only for annotations on **classes** that are inherited from another class. It has no effect for methods or interfaces.
+
+    **Repairs:**
+
+    1. **Annotation on the method of the class.** Simple, and the Spring team recommends it for `@Transactional` as well.
+
+    2. **Name the interface in the pointcut.** Then no annotation is needed:
+
+    ```java
+    @Before("execution(* com.shop.Accounts.open(..))")
+    void audit() { … }
+    ```
+
+    3. **Search yourself.** Spring has a tool that also looks at interfaces and parents. With it, you can build the pointcut as an `Advisor`:
+
+    ```java
+    @Bean
+    Advisor auditAdvisor(AuditInterceptor audit) {
+        var pointcut = new AnnotationMatchingPointcut(null, Audited.class, true);
+        return new DefaultPointcutAdvisor(pointcut, audit);
+    }
+    ```
+
+    The `true` means that interfaces and parent classes are searched too.
+
+    How does `@Transactional` do it? Since Spring 5.0, an annotation on the interface works for both kinds of proxies. The documentation still advises against it: with AspectJ weaving it's ignored, and nobody notices until the first rollback is missing.
+
+    A second rule in the same family: `@within(Audited)` looks at the class where the method is written, and `@target(Audited)` at the class of the object.
+
+    For annotations with meta annotations, such as your own `@AuditedWrite` that carries `@Audited`, `@annotation` doesn't look through it either.
+  followUps:
+    - What does @Inherited really do?
+    - Where would you put the annotations of a REST interface?
+  mistakes:
+    - Adding @Inherited and expecting that it works for methods.
+    - Concluding from @Transactional how all annotations behave.
+  docs: https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/annotations.html
+  tags: [annotation, interface, pointcut]
+
+- id: aop-inject-yourself
+  level: hard
+  type: code
+  question: A colleague solves the self-invocation problem by injecting the bean into itself. The first version doesn't start. Repair it. When would you accept this solution?
+  code: |
+    @Service
+    class Orders {
+        private final Orders self;
+        Orders(Orders self) { this.self = self; }
+
+        void placeAll(int n) { for (int i = 1; i <= n; i++) self.place(i); }
+
+        @Transactional
+        void place(int id) { … }
+    }
+    // BeanCurrentlyInCreationException: Error creating bean with name 'orders':
+    // Requested bean is currently in creation: Is there an unresolvable
+    // circular reference …?
+  codeLang: java
+  short: >-
+    To create Orders, Spring needs a finished Orders. @Lazy at the parameter breaks the circle. Spring passes a small stand-in, which looks up the bean at the first call and finds the proxy with the advice. It's acceptable when splitting the bean would be artificial. Two beans are still easier to understand.
+  answer: |
+    ```java
+    @Service
+    class Orders {
+        private final Orders self;
+        Orders(@Lazy Orders self) { this.self = self; }
+
+        void placeAll(int n) { for (int i = 1; i <= n; i++) self.place(i); }
+
+        @Transactional
+        void place(int id) { … }
+    }
+    ```
+
+    What a run with several versions shows:
+
+    | Version | Circular references allowed | Not allowed |
+    |---|---|---|
+    | constructor, plain | fails | fails |
+    | field with `@Autowired` | works | **fails** |
+    | constructor with `@Lazy` | works | works |
+
+    Plain Spring allows circular references between singletons through fields. **Spring Boot** forbids them by default (`spring.main.allow-circular-references=false`). So a field that works in a small example can stop a Boot application from starting. With `@Lazy`, it works in both.
+
+    `self` isn't `this`. It's a stand-in in front of the proxy, which stands in front of the target.
+
+    Alternatives that need no field of the own type:
+
+    ```java
+    Orders(ObjectProvider<Orders> self) { this.self = self; }      // self.getObject().place(i)
+    Orders(TransactionTemplate tx) { this.tx = tx; }               // tx.executeWithoutResult(s -> place(i))
+    ```
+
+    The second one is honest for transactions. You see where it starts and ends, and it doesn't need a proxy at all.
+
+    The documentation calls self injection a last resort. The reader wonders why a class needs itself, and the next colleague "cleans it up" to `place(i)`. So write a comment that explains it.
+
+    In a unit test with `new Orders(null)`, `self` is `null`. You have to pass something there as well.
+  followUps:
+    - What exactly does @Lazy inject here?
+    - How do you prevent somebody from replacing self.place by place?
+  mistakes:
+    - Allowing circular references for the whole application because of one class.
+    - Forgetting the comment that explains the field.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/annotation-config/autowired.html
+  tags: [self-injection, lazy, self-invocation]
+
+- id: aop-current-proxy
+  level: hard
+  type: output
+  question: AopContext gives a method its own proxy. The two configurations differ in one attribute. What does this print?
+  code: |
+    import org.aspectj.lang.annotation.*;
+    import org.springframework.aop.framework.AopContext;
+    import org.springframework.context.annotation.*;
+
+    public class CurrentProxy {
+        @EnableAspectJAutoProxy static class Hidden { }
+        @EnableAspectJAutoProxy(exposeProxy = true) static class Exposed { }
+
+        static class Orders {
+            void placeAll() { ((Orders) AopContext.currentProxy()).place(); }
+            void place() { System.out.println("order"); }
+        }
+        @Aspect static class Audit { @Before("execution(* place*())") void audit() { System.out.print("audit, "); } }
+
+        static void run(Class<?> config) {
+            try (var ctx = new AnnotationConfigApplicationContext(config, Orders.class, Audit.class)) {
+                ctx.getBean(Orders.class).placeAll();
+            } catch (IllegalStateException e) {
+                System.out.println(e.getMessage());
+            }
+        }
+
+        public static void main(String[] args) {
+            run(Exposed.class);
+            run(Hidden.class);
+            try { new Orders().placeAll(); } catch (IllegalStateException e) { System.out.println("no proxy at all"); }
+        }
+    }
+  codeLang: java
+  short: >-
+    With exposeProxy, audit appears for placeAll and again for place, then order. Without it, the audit for placeAll still runs, and then currentProxy throws an IllegalStateException that names the missing setting. For an object made with new, there's no proxy at all, so it fails too.
+  answer: |
+    ```text
+    audit, audit, order
+    audit, Cannot find current proxy: Set 'exposeProxy' property on Advised to 'true' to make it available, and ensure that AopContext.currentProxy() is invoked in the same thread as the AOP invocation context.
+    no proxy at all
+    ```
+
+    `exposeProxy = true` tells Spring to put the current proxy into a `ThreadLocal` for the time of the call. `AopContext.currentProxy()` reads it. It's off by default, since it costs a bit for every call and is rarely needed.
+
+    Why the documentation strongly advises against it:
+
+    - The class now **knows** that it's called through a proxy. A unit test with `new Orders()` fails, as the last line shows.
+    - The cast `(Orders)` works only for a CGLIB proxy. With a JDK proxy, you'd have to cast to the interface.
+    - It's bound to the thread. In a lambda that runs on another thread, there's no current proxy.
+    - The setting stands far away, in a configuration class. If somebody removes it, it fails when it runs, not when it compiles.
+
+    One more trap: the proxy is exposed only if the call came **through** a proxy. When `placeAll` isn't advised itself, the setting still works, because the CGLIB proxy exposes itself for each call. But if somebody calls the method on the target directly, there's nothing.
+
+    The order of preference:
+
+    1. Another bean
+    2. `self` with `@Lazy`, or a `TransactionTemplate`
+    3. `AopContext`, only when old code leaves no other way
+
+    You'll meet it in old projects. Then it's good to know what it is and that it can be replaced.
+  followUps:
+    - Why does @Async lose the current proxy?
+    - Is it enough to set exposeProxy for one bean?
+  mistakes:
+    - Taking this as the first solution because it needs only one line.
+    - Setting exposeProxy without need for the whole application.
+  docs: https://docs.spring.io/spring-framework/docs/current/javadoc-api/org/springframework/aop/framework/AopContext.html#currentProxy()
+  tags: [aopcontext, expose-proxy, self-invocation]
+
+- id: aop-during-start-up
+  level: hard
+  type: debug
+  question: init should fill a table in one transaction. The rows arrive, but after an error in the middle, half of them stay. What is wrong, and where does such code belong?
+  code: |
+    @Service
+    class PriceLoader {
+        private final PriceRepository repository;
+        PriceLoader(PriceRepository repository) { this.repository = repository; }
+
+        @PostConstruct
+        @Transactional
+        public void init() {
+            repository.deleteAll();
+            repository.insertAll(readFile());
+        }
+    }
+  codeLang: java
+  short: >-
+    @PostConstruct is called on the target, before the proxy exists. So there's no transaction, and each statement stands alone. Let an event start it instead, such as ApplicationReadyEvent. Listeners are called when all beans are ready, and the call goes through the proxy. A separate bean that calls this one works too.
+  answer: |
+    The order when a bean is created:
+
+    ```text
+    constructor  →  injection, @PostConstruct  →  proxy is made  →  events, calls
+    ```
+
+    An aspect that prints for each method shows it. The same method `load` is called at four moments:
+
+    ```text
+    load from constructor
+    load from post construct
+    advice for ready
+    load from event
+    advice for load
+    load from main
+    ```
+
+    In the first two, there's no advice, even though the pointcut matches everything in the class. In the event, `ready` itself was called through the proxy. The call to `load` inside is a self-invocation, so it has none.
+
+    **Repair:**
+
+    ```java
+    @Transactional
+    @EventListener(ApplicationReadyEvent.class)
+    public void init() {
+        repository.deleteAll();
+        repository.insertAll(readFile());
+    }
+    ```
+
+    `ApplicationReadyEvent` belongs to Spring Boot. In plain Spring, take `ContextRefreshedEvent`, but it can come several times.
+
+    Other ways:
+
+    - `ApplicationRunner` in Spring Boot, as its own bean that calls the service.
+    - `TransactionTemplate` inside `@PostConstruct`. It needs no proxy.
+
+    The documentation says it clearly for `@Transactional`: don't rely on it in initialization code. For `@Async`, it's the same. `@PostConstruct` with `@Async` runs on the main thread and blocks the start.
+
+    Decide also what should happen when loading fails. An exception in `@PostConstruct` stops the start. That's sometimes what you want. With an event, the application is already running.
+  followUps:
+    - When does @PreDestroy run, with or without the proxy?
+    - What happens with several instances of the application that all load at the start?
+  mistakes:
+    - Moving the code into the constructor.
+    - Believing it's fine because the rows are there.
+  docs: https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/annotations.html
+  tags: [postconstruct, constructor, lifecycle, events]
+
+- id: aop-async-on-the-same-class
+  level: hard
+  type: debug
+  question: The registration should answer at once and send the mail in the background. It still takes four seconds. A log line shows the thread. What is the cause?
+  code: |
+    @Service
+    class Registration {
+        public void register(User user) {
+            repository.save(user);
+            sendWelcome(user);
+        }
+
+        @Async
+        public void sendWelcome(User user) {
+            log.info("mail on {}", Thread.currentThread().getName());
+            mail.send(user.address(), "Welcome");
+        }
+    }
+    // mail on http-nio-8080-exec-3
+  codeLang: java
+  short: >-
+    The thread is the one of the request, so @Async had no effect. register calls sendWelcome on this and goes past the proxy. Put the mail into its own bean. Also check that @EnableAsync is there. And send only after the commit, or the mail goes out for a registration that is rolled back.
+  answer: |
+    A small program with a pool whose threads are called `mail-…` shows the difference:
+
+    ```text
+    called from outside:   mail-1
+    called by register:    main
+    ```
+
+    **Repair:**
+
+    ```java
+    @Service
+    class Registration {
+        private final ApplicationEventPublisher events;
+        …
+        @Transactional
+        public void register(User user) {
+            repository.save(user);
+            events.publishEvent(new UserRegistered(user.id()));
+        }
+    }
+
+    @Component
+    class WelcomeMail {
+        @Async
+        @TransactionalEventListener
+        public void on(UserRegistered event) { … }
+    }
+    ```
+
+    This solves two things. The listener is another bean, so `@Async` works. And `@TransactionalEventListener` waits for the **commit** by default.
+
+    If a direct call is enough, inject a `WelcomeMail` and call it.
+
+    What else to think of with `@Async`:
+
+    - Without `@EnableAsync`, the annotation does nothing, also without a warning.
+    - An exception in a `void` method doesn't reach the caller. It lands in the `AsyncUncaughtExceptionHandler`, which writes a log by default.
+    - The transaction doesn't come along, as it's bound to the thread. The other thread sees the user only after the commit.
+    - If the program stops, waiting mails are lost. For something that must arrive, store it in a table first (outbox).
+
+    How can you see it in a test? Compare the name of the thread, as in this log line. A test that only checks that a mail was sent is green in both cases.
+  followUps:
+    - Which pool does Spring Boot take for @Async?
+    - What does an @Async method return if you need the result?
+  mistakes:
+    - Making the pool larger.
+    - Starting a new thread by hand in register.
+  docs: https://docs.spring.io/spring-framework/reference/integration/scheduling.html#scheduling-annotation-support-async
+  tags: [async, threads, self-invocation]
+
+- id: aop-retry-around-transaction
+  level: hard
+  type: output
+  question: The first call fails, the second one works. The transaction manager only prints. The two aspects differ only in @Order. What does this print?
+  code: |
+    import org.aspectj.lang.ProceedingJoinPoint;
+    import org.aspectj.lang.annotation.*;
+    import org.springframework.context.annotation.*;
+    import org.springframework.core.annotation.Order;
+    import org.springframework.transaction.*;
+    import org.springframework.transaction.annotation.*;
+    import org.springframework.transaction.support.*;
+
+    public class RetryAndTransaction {
+        static class PrintingManager extends AbstractPlatformTransactionManager {
+            protected Object doGetTransaction() { return new Object(); }
+            protected void doBegin(Object tx, TransactionDefinition d) { System.out.print("begin "); }
+            protected void doCommit(DefaultTransactionStatus s) { System.out.println("commit"); }
+            protected void doRollback(DefaultTransactionStatus s) { System.out.println("rollback"); }
+        }
+        @EnableAspectJAutoProxy @EnableTransactionManagement static class Config {
+            @Bean PlatformTransactionManager manager() { return new PrintingManager(); }
+        }
+        static class Stock {
+            private int calls;
+            @Transactional public void take() {
+                System.out.print("take ");
+                if (++calls == 1) throw new IllegalStateException("deadlock");
+            }
+        }
+
+        static Object twice(ProceedingJoinPoint pjp) throws Throwable {
+            try { return pjp.proceed(); } catch (IllegalStateException e) { return pjp.proceed(); }
+        }
+        @Aspect static class Plain {
+            @Around("execution(* take())") public Object retry(ProceedingJoinPoint pjp) throws Throwable { return twice(pjp); }
+        }
+        @Aspect @Order(1) static class Ordered {
+            @Around("execution(* take())") public Object retry(ProceedingJoinPoint pjp) throws Throwable { return twice(pjp); }
+        }
+
+        public static void main(String[] args) {
+            for (Class<?> aspect : new Class<?>[] { Plain.class, Ordered.class })
+                try (var ctx = new AnnotationConfigApplicationContext(Config.class, Stock.class, aspect)) {
+                    System.out.println(aspect.getSimpleName());
+                    ctx.getBean(Stock.class).take();
+                }
+        }
+    }
+  codeLang: java
+  short: >-
+    Plain gives begin take take commit. The retry stands inside, so both attempts share one transaction. Ordered gives begin take rollback, then begin take commit. The retry stands outside, and each attempt gets a fresh transaction. That is what you want after a deadlock.
+  answer: |
+    ```text
+    Plain
+    begin take take commit
+    Ordered
+    begin take rollback
+    begin take commit
+    ```
+
+    | | Retry inside | Retry outside |
+    |---|---|---|
+    | Transactions | one for all attempts | one for each |
+    | Work of the failed attempt | **stays** and is committed | is rolled back |
+    | After a deadlock in PostgreSQL | every further statement fails | works |
+
+    In the first case, half of the work of the failed attempt may be in the database, and the second attempt adds to it. Nothing reports that.
+
+    With PostgreSQL, it often doesn't even get that far. After an error, the transaction is broken and accepts only a rollback. So the retry inside can never succeed.
+
+    **Why is the plain aspect inside?** The transaction has the lowest precedence by default, and an aspect without `@Order` as well. Equal numbers have no defined order. In this run, the aspect came inside. So write the number down: any value smaller than `Ordered.LOWEST_PRECEDENCE` puts it outside.
+
+    `@Retryable` from Spring 7 does it right by itself. The documentation describes the chain as retry outside, transaction inside.
+
+    Two warnings from there and from practice:
+
+    - An exception from the **commit** itself may mean that the commit arrived and only the answer was lost. A retry would then do the work twice. So repeat only for the exceptions of the data access, and make the method idempotent.
+    - If `take` is called from a method that already has a transaction, there's no new one. `REQUIRED` joins the old one, and the retry is inside again. Then the retry belongs to the outer method.
+  followUps:
+    - What happens with a third aspect that sends a mail after each success?
+    - How would you test this without a database?
+  mistakes:
+    - Assuming that the order of the annotations on the method decides.
+    - Testing the retry only with an exception that comes before any change.
+  docs: https://docs.spring.io/spring-framework/reference/core/resilience.html#resilience-annotations-retryable-combining-transactional
+  tags: [retry, transactions, order]
+
+- id: aop-changing-the-result
+  level: hard
+  type: output
+  question: One advice changes a list and then assigns another one. The other advice wants a String. What does this print?
+  code: |
+    import java.util.*;
+    import org.aspectj.lang.annotation.*;
+    import org.springframework.context.annotation.*;
+
+    public class ChangeResult {
+        @EnableAspectJAutoProxy static class Config { }
+        static class Menu {
+            List<String> drinks() { return new ArrayList<>(List.of("tea")); }
+            Object today() { return "soup"; }
+            Object price() { return 4; }
+        }
+
+        @Aspect static class Extra {
+            @AfterReturning(pointcut = "execution(* drinks())", returning = "list")
+            void more(List<String> list) { list.add("milk"); list = List.of("water"); }
+
+            @AfterReturning(pointcut = "within(ChangeResult.Menu)", returning = "text")
+            void onlyText(String text) { System.out.println("text " + text); }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Config.class, Menu.class, Extra.class)) {
+                Menu menu = ctx.getBean(Menu.class);
+                System.out.println(menu.drinks());
+                System.out.println(menu.today());
+                System.out.println(menu.price());
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    [tea, milk], then text soup and soup, then 4. The advice has the same list as the caller, so add is visible. Assigning a new list changes only the local variable. The String parameter is a filter, so this advice runs for soup, but not for the list or the 4, although the method declares Object.
+  answer: |
+    ```text
+    [tea, milk]
+    text soup
+    soup
+    4
+    ```
+
+    `@AfterReturning` gets a **copy of the reference**, as every parameter in Java does.
+
+    - `list.add("milk")` changes the object. The caller has the same object.
+    - `list = List.of("water")` lets the local variable point to something else. Nobody outside notices.
+
+    If the method had returned `List.of("tea")`, `add` would throw an `UnsupportedOperationException`, and the caller would get this exception in place of the menu. So this kind of change is fragile and surprising.
+
+    To replace a result, you need `@Around`:
+
+    ```java
+    @Around("execution(* drinks())")
+    Object more(ProceedingJoinPoint pjp) throws Throwable {
+        var all = new ArrayList<Object>((List<?>) pjp.proceed());
+        all.add("milk");
+        return List.copyOf(all);
+    }
+    ```
+
+    **The type in `returning` filters**, at runtime and by the real value:
+
+    | Method | Value | `String text` |
+    |---|---|---|
+    | `drinks()` | `ArrayList` | no |
+    | `today()` | `"soup"` | yes |
+    | `price()` | `4` | no |
+
+    With `Object` as the type, it runs for all. A `void` method then gives `null`.
+
+    `throwing` in `@AfterThrowing` works in the same way with the type of the exception.
+
+    Good jobs for `@AfterReturning`: an audit, a counter, publishing an event about the new object. For changing results, a normal method in the service is almost always clearer.
+  followUps:
+    - What does the advice see for a CompletableFuture?
+    - Does the filter also work for List<String> against List<Integer>?
+  mistakes:
+    - Assigning to the parameter and expecting a new result.
+    - Changing objects from a cache in this way, so that they grow with each call.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/ataspectj/advice.html#aop-advice-after-returning
+  tags: [afterreturning, result, types]
+
+- id: aop-one-field-for-all
+  level: hard
+  type: debug
+  question: In production, the times in the log are far too short, and only under load. In tests, they're right. Find the mistake.
+  code: |
+    @Aspect
+    @Component
+    class Timer {
+        private long start;
+
+        @Before("@annotation(com.shop.Timed)")
+        void begin() { start = System.nanoTime(); }
+
+        @After("@annotation(com.shop.Timed)")
+        void end(JoinPoint call) {
+            long ms = (System.nanoTime() - start) / 1_000_000;
+            log.info("{} took {} ms", call.getSignature().getName(), ms);
+        }
+    }
+  codeLang: java
+  short: >-
+    There's one Timer object for the whole application, and all threads share its field. A second call overwrites the start of the first one, which is still running. Its time then counts from the later start. Use @Around with a local variable, since each call has its own.
+  answer: |
+    A run with two threads shows it. One call takes 600 ms, and a second one starts 400 ms later:
+
+    ```text
+    took about 200 ms      ← in reality 600
+    took about 500 ms
+    ```
+
+    **Repair:**
+
+    ```java
+    @Around("@annotation(com.shop.Timed)")
+    Object time(ProceedingJoinPoint pjp) throws Throwable {
+        long start = System.nanoTime();
+        try {
+            return pjp.proceed();
+        } finally {
+            log.info("{} took {} ms", pjp.getSignature().getName(), (System.nanoTime() - start) / 1_000_000);
+        }
+    }
+    ```
+
+    Exactly for this case the documentation names `@Around`: when before and after have to share something.
+
+    Without threads, the field is wrong as well. If one measured method calls another one in a different bean, the inner one overwrites the start of the outer one.
+
+    What about a `ThreadLocal`? It solves the threads, but not the nested calls. For that, you'd need a stack, and you must clean up, since threads are used again. A local variable has none of these problems.
+
+    `perthis` and `pertarget` create one aspect per **object**. That doesn't help either, since many threads use the same service.
+
+    **Rule:** an aspect is a singleton like any other bean. Its fields are only for things that don't belong to a single call: other beans, settings, thread-safe counters such as `LongAdder`.
+  followUps:
+    - Which kinds of fields are fine in an aspect?
+    - Why does a test with ten calls one after the other not find it?
+  mistakes:
+    - Writing synchronized on both methods.
+    - Making the aspect prototype-scoped and expecting one object per call.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/ataspectj/instantiation-models.html
+  tags: [threads, state, singleton, timer]
+
+- id: aop-build-the-chain
+  level: advanced
+  type: code
+  question: How can several pieces of advice work around one call without knowing each other? Build it without Spring, with a JDK proxy, a list of interceptors and proceed.
+  short: >-
+    Each interceptor gets a call object with proceed. proceed starts the next one in the list, and at the end the real method with reflection. An object remembers how far the chain has come. If each step is a new object, an interceptor can call proceed twice, and the rest runs again. Spring works in the same way.
+  answer: |
+    ```java
+    import java.lang.reflect.*;
+    import java.util.*;
+
+    public class MiniChain {
+        interface Call { Object proceed() throws Throwable; Method method(); Object[] args(); }
+        interface Interceptor { Object invoke(Call call) throws Throwable; }
+
+        record Step(Object target, Method method, Object[] args, List<Interceptor> chain, int next) implements Call {
+            public Object proceed() throws Throwable {
+                if (next == chain.size()) {
+                    try { return method.invoke(target, args); }
+                    catch (InvocationTargetException e) { throw e.getCause(); }
+                }
+                return chain.get(next).invoke(new Step(target, method, args, chain, next + 1));
+            }
+        }
+
+        static <T> T proxy(Class<T> type, T target, Interceptor... chain) {
+            return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] { type },
+                (p, method, args) -> new Step(target, method, args, List.of(chain), 0).proceed()));
+        }
+
+        interface Shop { int price(String item); }
+
+        public static void main(String[] args) {
+            int[] failures = { 1 };
+            Shop real = item -> {
+                System.out.println("price of " + item);
+                if (failures[0]-- > 0) throw new IllegalStateException("busy");
+                return item.length();
+            };
+            Interceptor log = call -> {
+                Object result = call.proceed();
+                System.out.println(call.method().getName() + " = " + result);
+                return result;
+            };
+            Interceptor retry = call -> {
+                try { return call.proceed(); } catch (IllegalStateException e) { return call.proceed(); }
+            };
+            System.out.println(proxy(Shop.class, real, log, retry).price("pen"));
+        }
+    }
+    ```
+
+    It prints:
+
+    ```text
+    price of pen
+    price of pen
+    price = 3
+    3
+    ```
+
+    `retry` is inside of `log`. It calls `proceed()` twice, so the method runs twice, but `log` sees only one result.
+
+    The heart is `Step`. It's immutable and knows its position `next`:
+
+    - Not at the end: call the interceptor and give it a **new** step with `next + 1`.
+    - At the end: call the real method.
+
+    With one counter shared by the whole chain, the second `proceed()` of the retry would start behind the end. That's a typical mistake in own solutions.
+
+    `InvocationTargetException` has to be unpacked. Otherwise the caller gets the wrapper of the reflection in place of the real exception, and `retry` wouldn't recognise it.
+
+    **In Spring**, the parts have these names:
+
+    | Here | Spring |
+    |---|---|
+    | `Interceptor` | `MethodInterceptor` |
+    | `Call` | `MethodInvocation` |
+    | `Step` | `ReflectiveMethodInvocation` |
+    | `proxy(…)` | `ProxyFactory.getProxy()` |
+
+    Spring turns `@Before`, `@AfterReturning` and the others into interceptors of this kind. `ReflectiveMethodInvocation` has a counter that moves on. For `@Around`, Spring makes a copy of the invocation at each `proceed()`, so calling it several times is safe there.
+
+    The same pattern appears in many places: servlet filters, the filter chain of Spring Security and the interceptors of HTTP clients.
+
+    What is still missing here: `equals`, `hashCode` and `toString` go through the chain as well, and pointcuts that decide which interceptors belong to which method. Spring computes that list once per method and keeps it.
+  followUps:
+    - How would you add a pointcut to this program?
+    - How can the chain avoid the reflection?
+  mistakes:
+    - Sharing one counter between all calls or all attempts.
+    - Passing the InvocationTargetException on.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/proxying.html#aop-understanding-aop-proxies
+  tags: [proxy, chain, interceptor, jdk-proxy]
+
+- id: aop-when-advice-fails
+  level: advanced
+  type: output
+  question: In Inner, one advice throws after a success, and another one translates an exception. Who sees what? What does this print?
+  code: |
+    import org.aspectj.lang.annotation.*;
+    import org.springframework.context.annotation.*;
+    import org.springframework.core.annotation.Order;
+
+    public class FailingAdvice {
+        @EnableAspectJAutoProxy static class Config { }
+        static class Shop {
+            void sell() { System.out.println("sell"); }
+            void refund() { throw new IllegalStateException("no money"); }
+        }
+
+        @Aspect @Order(2) static class Inner {
+            @AfterReturning("execution(* sell())") void check() { throw new IllegalArgumentException("check failed"); }
+            @AfterThrowing(pointcut = "within(FailingAdvice.Shop)", throwing = "e")
+            void translate(IllegalStateException e) { throw new RuntimeException("translated", e); }
+            @AfterThrowing(pointcut = "within(FailingAdvice.Shop)", throwing = "e")
+            void own(IllegalArgumentException e) { System.out.println("inner saw " + e.getMessage()); }
+            @After("within(FailingAdvice.Shop)") void after() { System.out.println("inner after"); }
+        }
+        @Aspect @Order(1) static class Outer {
+            @AfterThrowing(pointcut = "within(FailingAdvice.Shop)", throwing = "e")
+            void log(Exception e) { System.out.println("outer saw " + e.getMessage()); }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Config.class, Shop.class, Inner.class, Outer.class)) {
+                Shop shop = ctx.getBean(Shop.class);
+                try { shop.sell(); } catch (RuntimeException e) { System.out.println("caller " + e.getMessage()); }
+                try { shop.refund(); } catch (RuntimeException e) { System.out.println("caller " + e.getMessage()); }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    For sell, the method succeeds, then check throws. The advice own in the same aspect doesn't see it, but inner after runs, and the outer aspect sees check failed. For refund, translate replaces the exception, so inner after runs, and the outer aspect and the caller get translated.
+  answer: |
+    ```text
+    sell
+    inner after
+    outer saw check failed
+    caller check failed
+    inner after
+    outer saw translated
+    caller translated
+    ```
+
+    **The rule:** `@AfterThrowing` hears only about exceptions of the **method** (and of what lies further inside), not about those of its own colleagues. The documentation says so explicitly: it isn't a general handler for exceptions.
+
+    That's why `own` is silent, although type and pointcut fit. In the order within one aspect, `@AfterThrowing` is further **inside** than `@AfterReturning`. What's thrown outside can't be caught inside.
+
+    `@After` is further outside than both. So `inner after` appears each time.
+
+    The other aspect, `Outer`, encloses `Inner` completely. For it, there's no difference between an exception of the method and one of the inner advice.
+
+    **Two lessons:**
+
+    1. A failing check **after** the work comes late. `sell` is done. If a transaction lies outside, it's rolled back. If not, the caller gets an error for something that has happened. Checks belong into `@Before`.
+
+    2. Translating exceptions is a good job for `@AfterThrowing`. Spring does it for `@Repository` classes: exceptions of the database become `DataAccessException`. Always pass the original as the cause, as in this program.
+
+    A side effect of an advice, such as sending a metric, shouldn't be able to break the call. So catch its own errors inside the advice:
+
+    ```java
+    @AfterReturning("execution(* sell())")
+    void count() {
+        try { metrics.count("sale"); }
+        catch (RuntimeException e) { log.warn("metric lost", e); }
+    }
+    ```
+  followUps:
+    - What does the caller see if @After throws while an exception is on its way?
+    - Would @Around in the same aspect see check failed?
+  mistakes:
+    - Expecting AfterThrowing to catch the errors of all advice in the aspect.
+    - Losing the cause when translating.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/ataspectj/advice.html#aop-advice-after-throwing
+  tags: [exceptions, order, afterthrowing]
+
+- id: aop-who-is-visible
+  level: advanced
+  type: output
+  question: All methods are called on the bean from outside, and the pointcut selects the whole class. What does this print?
+  code: |
+    import org.aspectj.lang.annotation.*;
+    import org.springframework.context.annotation.*;
+
+    public class Visibility {
+        @EnableAspectJAutoProxy static class Config { }
+
+        static class Shop {
+            private final String name = new String("Shop");
+            public String open() { return name; }
+            protected String visit() { return name; }
+            String count() { return name; }
+            private String secret() { return name; }
+            static String help() { return "help"; }
+        }
+
+        @Aspect static class Log { @Before("within(Visibility.Shop)") void log() { System.out.print("log "); } }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Config.class, Shop.class, Log.class)) {
+                Shop shop = ctx.getBean(Shop.class);
+                System.out.println(shop.open());
+                System.out.println(shop.visit());
+                System.out.println(shop.count());
+                System.out.println(shop.secret());
+                System.out.println(shop.help());
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    log Shop three times, for public, protected and package-private. Then null, since the private method can't be overridden and runs in the proxy, whose field is empty. Then help without advice, because static methods belong to the class and not to an object.
+  answer: |
+    ```text
+    log Shop
+    log Shop
+    log Shop
+    null
+    help
+    ```
+
+    The CGLIB proxy is a subclass in the **same package** and with the same class loader. So it can override everything except `private`, `final` and `static` methods.
+
+    The fourth line is the dangerous one. How can somebody call a `private` method from outside? In Java, all classes nested in the same outer class may do so. It's rare for services, but it happens:
+
+    - in tests with everything in one file, as here
+    - with reflection
+    - in a lambda or a static method of the class that gets the **bean** as a parameter
+    - in `equals`, which reads `other.name`
+
+    In each case, the code reads the empty fields of the proxy. The result is `null`, `0` or `false`, without any error.
+
+    The `new String("Shop")` is on purpose. A `final` field with a constant would be copied into the method by the compiler, and the program would print `Shop`.
+
+    **Package-private methods** have a limit. If the class of the parent stands in another package, the method isn't visible for the subclass and can't be caught.
+
+    What about the annotations of Spring? `@Transactional` also works on `protected` and package-private methods with class proxies since Spring 6.0. Before that, only `public` ones counted.
+
+    The documentation still recommends: whatever goes through a proxy should be `public`. Then it doesn't matter which kind of proxy it is, and the reader sees that it's meant to be called from outside.
+
+    If a pointcut should select only public methods, write it: `execution(public * *(..)) && within(…)`.
+  followUps:
+    - What would a JDK proxy do with these five calls?
+    - How does equals have to be written so that it survives a proxy?
+  mistakes:
+    - Thinking that only public methods get advice.
+    - Reading private fields of another object that could be a bean.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/ataspectj/pointcuts.html#aop-pointcuts-designators
+  tags: [visibility, cglib, private, protected]
+
+- id: aop-equal-to-its-proxy
+  level: advanced
+  type: debug
+  question: A plugin registers itself with this and is removed later with the injected bean. The list never gets shorter. Why, and what changes if you write equals?
+  code: |
+    @Component
+    class PriceListener {
+        private final int id = nextId();
+
+        PriceListener(Registry registry) { registry.add(this); }
+
+        @Timed void changed(Price p) { … }
+
+        @Override public boolean equals(Object o) {
+            return o instanceof PriceListener l && l.id == id;
+        }
+        @Override public int hashCode() { return id; }
+    }
+
+    registry.remove(listenerBean);      // finds nothing
+  codeLang: java
+  short: >-
+    this in the constructor is the target, the injected bean is the proxy. They're two objects. The equals of the proxy never answers true for the target. The equals of the target reads l.id from the proxy, and that field is empty. Register the bean and not this, and compare with getters if you compare at all.
+  answer: |
+    A test with three classes shows the results:
+
+    | | proxy = proxy | proxy = target | target = proxy | same `hashCode` |
+    |---|---|---|---|---|
+    | no own `equals` | true | false | false | no |
+    | `equals` reads the **field** | true | false | **false** | no |
+    | `equals` calls a **method** `l.id()` | true | false | **true** | no |
+
+    Three facts explain the table:
+
+    1. Spring answers `equals` and `hashCode` for the proxy **itself**. Two proxies are equal if they have the same target and the same advice. Your `equals` isn't asked.
+    2. A field that's read through the proxy is empty. `l.id` is `0`.
+    3. `toString()` does go to the target. So in a log, both look the same, and that makes the search difficult.
+
+    In the last row, `equals` isn't even symmetric. Collections may then behave differently, depending on who asks whom.
+
+    **Repair:**
+
+    - Never hand out `this` from the constructor. Besides the proxy, the object isn't finished there.
+    - Let the registry collect the beans itself. Spring passes the proxies:
+
+    ```java
+    @Component
+    class Registry {
+        private final List<PriceListener> listeners;
+        Registry(List<PriceListener> listeners) { this.listeners = listeners; }
+    }
+    ```
+
+    - Or use `@EventListener`, then there's no registry at all.
+
+    Beans are services and not values. They don't need an own `equals`. If you compare services, identity is enough, as long as everybody has the same object: the proxy.
+  followUps:
+    - How does Hibernate solve the same problem for entities?
+    - What happens if you use the bean as a key in a HashMap?
+  mistakes:
+    - Repairing equals and leaving registry.add(this).
+    - Trusting toString when two objects have to be told apart.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/proxying.html#aop-understanding-aop-proxies
+  tags: [equals, hashcode, identity, proxy]
+
+- id: aop-how-many-proxies
+  level: advanced
+  type: concept
+  question: A bean has two aspects of your own and an @Async method. How many proxies are created, and in which order do the pieces run? How do you look into it?
+  short: >-
+    Normally one proxy with a list of advisors. The auto-proxy creator collects all aspects and also transactions and caching. @Async has its own post-processor. If the bean is already a proxy, it adds its advisor to the existing one, at the front. You can see the list with Advised.getAdvisors.
+  answer: |
+    A bean with `@Async` and two aspects, printed with the program below:
+
+    ```text
+    AnnotationAsyncExecutionInterceptor
+    ExposeInvocationInterceptor
+    AspectJMethodBeforeAdvice
+    AspectJMethodBeforeAdvice
+    false
+    ```
+
+    The last line, `false`, says that the target behind the proxy is the plain object. So there aren't two proxies inside one another.
+
+    ```java
+    static void print(Object bean) {
+        if (bean instanceof Advised proxy)
+            for (Advisor advisor : proxy.getAdvisors())
+                System.out.println(advisor.getAdvice().getClass().getSimpleName());
+    }
+    ```
+
+    What's in the list?
+
+    - `AnnotationAsyncExecutionInterceptor`: from `@EnableAsync`. It stands **first**. So everything after it runs on the other thread.
+    - `ExposeInvocationInterceptor`: Spring adds it for `@Aspect` classes. It keeps the current call, so that expressions such as `args(…)` can read it.
+    - Two entries for the two `@Before` methods. Each advice method is an advisor of its own.
+
+    **The consequences of the order:** with `@Async` at the front, a time measurement in an aspect measures the real work, but on the other thread. A `ThreadLocal` with the id of the request is empty there. And the security check of an aspect fails in the background, where the caller doesn't see it.
+
+    An advisor is a pair: a pointcut and an advice. The list belongs to the **bean**. For each method, Spring picks the ones that match and remembers this smaller list.
+
+    When do you get two proxies after all? If a proxy is `opaque` or `frozen`, if you build one yourself in a `@Bean` method, or with a scope. `@Scope(proxyMode = TARGET_CLASS)` puts a separate proxy in front, which only looks up the right object. Its target may be an AOP proxy again.
+
+    It works, but `AopUtils.getTargetClass` and direct access to the target have to go through both.
+  followUps:
+    - How would you put @Async behind your own aspect?
+    - What is a scoped proxy for?
+  mistakes:
+    - Imagining a new shell around the bean for each annotation.
+    - Forgetting that aspects behind @Async run on another thread.
+  docs: https://docs.spring.io/spring-framework/reference/core/resilience.html#resilience-annotations-retryable-combining-transactional
+  tags: [advisor, chain, async, proxy]
+
+- id: aop-created-too-early
+  level: advanced
+  type: debug
+  question: Since this class exists, the calls of PriceService are no longer transactional. There's only one warning at the start. What happened, and how do you repair it?
+  code: |
+    @Component
+    class PriceChecker implements BeanPostProcessor, PriorityOrdered {
+        private final PriceService prices;
+        …
+        public int getOrder() { return 0; }
+    }
+    // WARN  Bean 'priceService' of type [com.shop.PriceService] is not eligible
+    //       for getting processed by all BeanPostProcessors (for example: not
+    //       eligible for auto-proxying). Is this bean getting eagerly injected
+    //       into a currently created BeanPostProcessor [priceChecker]? …
+  codeLang: java
+  short: >-
+    Proxies are made by a BeanPostProcessor. Spring creates all of them first, in the order of their priority. This one comes very early and needs PriceService, so that bean has to be created before the one for proxies is ready. It stays the plain object for everybody. Get the service lazily, with an ObjectProvider.
+  answer: |
+    A small program with an aspect, two services and such a checker confirms it. Only the bean that the checker needs has no advice:
+
+    ```text
+    log 9 true
+    5 false
+    ```
+
+    The order at the start of a context:
+
+    1. Definitions of all beans are read.
+    2. The `BeanPostProcessor` beans are created: first `PriorityOrdered`, then `Ordered`, then the rest.
+    3. All other singletons are created, and each one passes through **all** processors.
+
+    The auto-proxy creator belongs to the group `Ordered`. Whatever is created before it misses it for good. A singleton is made only once.
+
+    It also catches everything that `PriceService` needs itself: its repository and the `DataSource`. One small dependency can take a whole tree of beans out of the game.
+
+    **Repair:**
+
+    ```java
+    @Component
+    class PriceChecker implements BeanPostProcessor {
+        private final ObjectProvider<PriceService> prices;
+        PriceChecker(ObjectProvider<PriceService> prices) { this.prices = prices; }
+
+        @Override
+        public Object postProcessAfterInitialization(Object bean, String name) {
+            if (bean instanceof PriceList list) prices.getObject().check(list);
+            return bean;
+        }
+    }
+    ```
+
+    The service is fetched only when it's needed.
+
+    Better still: does it have to be a `BeanPostProcessor`? For a check after the start, an `ApplicationRunner` or an event is enough.
+
+    If you write one in a `@Configuration` class, make the `@Bean` method `static`. Then Spring doesn't have to create the configuration class so early.
+
+    **Take the warning seriously.** The same line for infrastructure beans is harmless. For a bean of your own with `@Transactional`, it means that the annotation doesn't work.
+  followUps:
+    - Would the same happen without PriorityOrdered?
+    - How do you prove in a test that a bean has its proxy?
+  mistakes:
+    - Switching off the log level of the warning.
+    - Adding @Transactional again at other places.
+  docs: https://docs.spring.io/spring-framework/reference/core/beans/factory-extension.html
+  tags: [beanpostprocessor, lifecycle, proxy, warning]
+
+- id: aop-advice-for-aspects
+  level: advanced
+  type: concept
+  question: You want to measure how long your own aspects take, with an aspect for aspects. Does that work? What about the beans that an aspect uses?
+  short: >-
+    No. A class with @Aspect is excluded from auto-proxying, so no other aspect can advise it. Without this rule, an aspect could select itself and run without end. The beans that it uses are normal ones and do get proxies. That can lead to a circle if their methods match the pointcut of the aspect.
+  answer: |
+    In this program, `Stats` is an aspect that uses the bean `Counter`. The aspect `Log` selects methods of `Shop`, `Stats` and `Counter`:
+
+    ```java
+    @Before("execution(* onSale()) || execution(* add()) || execution(* sell())")
+    void log(JoinPoint jp) { System.out.println("log " + jp.getSignature().getName()); }
+    ```
+
+    ```text
+    stats
+    log add
+    count
+    log sell
+    sell
+    false true
+    ```
+
+    `log onSale` is missing. The last line says why: the aspect is no proxy, the counter is one.
+
+    **The circle.** A frequent case:
+
+    ```java
+    @Aspect
+    @Component
+    class AuditAspect {
+        private final AuditService audit;
+        …
+        @Before("within(com.shop..*)")
+        void before(JoinPoint call) { audit.write(call.toShortString()); }
+    }
+    ```
+
+    If `AuditService` is in `com.shop` too, `write` matches the pointcut. The advice calls `write`, that calls the advice, and it ends in a `StackOverflowError`.
+
+    Two repairs: keep the helpers of the aspect in another package, or exclude them with `&& !within(com.shop.audit..*)`.
+
+    There's a second reason for few dependencies in aspects. To make a proxy for a bean, the aspect has to be created. So beans that an aspect needs exist earlier than others. In bad cases, they miss their own proxies.
+
+    **How do you measure an aspect then?**
+
+    - Use the helper. Put the work into a normal bean such as `Counter` and measure this one.
+    - Measure inside the advice, around everything except `proceed()`.
+    - A profiler, for example Java Flight Recorder. It needs no change in the code.
+
+    Full AspectJ is different. There, an aspect can advise another one, with its own rules for the order.
+  followUps:
+    - How does an endless circle look in the stack trace?
+    - What happens if an aspect needs a bean with @Transactional?
+  mistakes:
+    - Searching for the mistake in the pointcut of the second aspect.
+    - Writing within(com.shop..*) while the aspect uses services from there.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/ataspectj/at-aspectj.html
+  tags: [aspect, limits, proxy]
+
+- id: aop-weave-it-yourself
+  level: advanced
+  type: scenario
+  question: An audit must see every change of an order, including private methods, calls on this, and objects that are made with new. Can Spring AOP do it? What would you need, and what does it cost?
+  short: >-
+    Spring AOP can't, since it sees only calls from outside to beans. AspectJ changes the bytecode, either at compile time or when classes are loaded, with an agent. Then there's no proxy, and all of it works. The cost is an extra step in the build or a flag at the start, and behaviour that is harder to see. Domain events are often the better answer.
+  answer: |
+    The class and the aspect. `Order` isn't a bean and is created with `new`:
+
+    ```java
+    class Order {
+        Order() { }
+        void placeAll() { place(); }
+        private void place() { System.out.println("place"); }
+    }
+
+    @Aspect
+    public class Audit {
+        @After("execution(shop.Order.new(..))")
+        public void created() { System.out.println("audit new"); }
+
+        @Before("execution(* shop.Order.*(..))")
+        public void called(JoinPoint jp) { System.out.println("audit " + jp.getSignature().getName()); }
+    }
+    ```
+
+    The file `META-INF/aop.xml` says what is woven:
+
+    ```xml
+    <aspectj>
+      <weaver><include within="shop.*"/></weaver>
+      <aspects><aspect name="shop.Audit"/></aspects>
+    </aspectj>
+    ```
+
+    `main` calls `new Order()` and `placeAll()`. Without the agent, it prints only `place`. With it:
+
+    ```text
+    $ java -javaagent:aspectjweaver.jar -cp … shop.Main
+    audit new
+    audit placeAll
+    audit place
+    place
+    ```
+
+    The constructor, the private method and the self-invocation are all there. No Spring is involved, and `getClass()` is still `Order`.
+
+    | | Spring AOP | AspectJ |
+    |---|---|---|
+    | Works with | proxies for beans | changed bytecode |
+    | Join points | methods | also constructors, fields, calls |
+    | `this.place()` | no | yes |
+    | `private`, `final` | no | yes |
+    | Needs | nothing | compiler plugin or agent |
+
+    **Weaving in Spring:** `@EnableLoadTimeWeaving` uses the class loader of the server or an agent. `@EnableTransactionManagement(mode = AdviceMode.ASPECTJ)` lets `@Transactional` work that way, with `spring-aspects`.
+
+    **Before you do it:**
+
+    - Everybody has to start the program with the agent, also in tests and in the IDE. If it's missing, the audit is silently gone.
+    - Restrict `include` to your packages, or the start takes much longer.
+    - Compile with `-g`, or AspectJ can't read the names of parameters.
+
+    For this task, ask first: could `Order` record its own changes? A list of domain events, or a trigger or a history table in the database, can't be forgotten at the start and is visible in the code.
+  followUps:
+    - What is the advantage of weaving at compile time?
+    - What happens if a proxy and weaving apply to the same annotation?
+  mistakes:
+    - Taking AspectJ only because of one self-invocation.
+    - Forgetting the agent in one of the environments.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/using-aspectj.html#aop-aj-ltw
+  tags: [aspectj, weaving, load-time, agent]
+
+- id: aop-what-does-it-cost
+  level: advanced
+  type: scenario
+  question: A colleague wants to remove all aspects because proxies are slow. How do you answer, with numbers? Where can AOP really cost something?
+  short: >-
+    In a rough measurement, a call through a proxy took about 30 to 50 nanoseconds, a direct one less than 1. A query to the database takes as long as ten thousand of them. So it matters only for tiny methods in hot loops. The real cost is what the advice does, how many beans get proxies, and the time at the start.
+  answer: |
+    A loop with 5 million calls, after warming up, on one computer with JDK 21:
+
+    | Call | About |
+    |---|---|
+    | direct | under 1 ns, the JIT inlines it |
+    | proxy, method without advice | 30 ns |
+    | proxy, empty `@Before` or `@Around` | 50 ns |
+
+    JDK proxies and CGLIB were close together. This was a simple loop and not JMH, so take only the order of magnitude from it.
+
+    Compare:
+
+    - a query in the local network: about 500,000 ns
+    - a request with JSON: often a million and more
+
+    So 10 proxies in a request are about 0.05 % of a millisecond's work. Removing them changes nothing that you could measure.
+
+    **Where it does count:**
+
+    1. **What the advice does.** Writing a log line with `toString()` of large objects, or a query in each call.
+    2. **Loops.** A million calls of `price.of(item)` through a proxy are 50 ms. Offer a method that takes the whole list. That also needs only one transaction.
+    3. **Wide pointcuts.** Spring tests at the start for each bean and method whether it matches. `execution(* *(..))` has to look at everything. With `within(com.shop.order..*)`, most of it is dismissed quickly.
+    4. **Tests at runtime.** `args(…)`, `this(…)` and `target(…)` with a subtype have to be tested at each call.
+    5. **Deep stack traces.** Each layer adds some lines. That's a cost for people.
+
+    The order inside a pointcut doesn't matter. AspectJ sorts the parts by itself, the cheap ones first.
+
+    A good answer to the colleague: measure with a profiler first. If the proxies aren't in the first places, they stay.
+  followUps:
+    - How would you measure it properly?
+    - What does a CGLIB class cost in memory?
+  mistakes:
+    - Arguing about nanoseconds next to a query.
+    - Concluding from a small loop how an application behaves.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/ataspectj/pointcuts.html#writing-good-pointcuts
+  tags: [performance, proxy, pointcut]
+
+- id: aop-reference-to-this
+  level: advanced
+  type: debug
+  question: Nobody calls save directly, it's passed as a method reference. The transaction is still missing. Why does it work in the second line?
+  code: |
+    @Service
+    class PriceImport {
+        void all(List<String> lines) { lines.forEach(this::save); }
+
+        @Transactional
+        void save(String line) { … }
+    }
+
+    priceImport.all(lines);                  // no transaction
+    lines.forEach(priceImport::save);        // one transaction per line
+  codeLang: java
+  short: >-
+    this::save binds the object this, which is the target. So forEach calls the target directly, just like this.save would. In the second line, the reference is bound to the injected bean, and that is the proxy. It's the old trap of self-invocation in new clothes.
+  answer: |
+    A run with an advice in place of the transaction:
+
+    ```text
+    save a
+    begin save b
+    ```
+
+    `this::save` looks as if somebody else made the call. But a method reference is an object with a **receiver** in it. The receiver is evaluated when the reference is created.
+
+    | Written | Receiver |
+    |---|---|
+    | `save(x)` | target |
+    | `this::save` | target |
+    | `x -> save(x)` | target |
+    | `new Thread(this::run)` | target |
+    | `CompletableFuture.runAsync(this::save)` | target |
+    | `priceImport::save` from another bean | proxy |
+
+    The same holds for an inner class that calls `PriceImport.this.save(…)`, and for a callback that the bean registers somewhere: `scheduler.schedule(this::refresh, …)`.
+
+    **Find them:** search for `this::` and for calls without a receiver in classes that have annotated methods. Some static checks and IDEs report direct self-invocations of `@Transactional`. References in lambdas are easily missed.
+
+    **Repair:** as always, a second bean:
+
+    ```java
+    @Service
+    class PriceImport {
+        private final PriceSaver saver;
+        PriceImport(PriceSaver saver) { this.saver = saver; }
+
+        void all(List<String> lines) { lines.forEach(saver::save); }
+    }
+    ```
+
+    A detail of parallel streams: `lines.parallelStream().forEach(saver::save)` does pass the proxy. But each thread needs its own connection, and there's no common transaction. If the caller has one, the other threads don't see it.
+
+    Is one transaction per line even what you want? For 10,000 lines, one per 100 or 500 lines is a lot faster. Then the transactional method takes a list.
+  followUps:
+    - Does it help to store the bean in a static field?
+    - What does saver::save do if saver is null?
+  mistakes:
+    - Thinking that forEach is a call from outside.
+    - Testing only the second line and transferring the result to the first.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/proxying.html#aop-understanding-aop-proxies
+  tags: [self-invocation, lambda, method-reference]
+
+- id: aop-only-some-beans
+  level: advanced
+  type: code
+  question: There are three beans of the same class Mailer, for customers, for the staff and for tests. Only the one for customers should be limited. The class can't be changed. Write the pointcut.
+  short: >-
+    The class and its methods are the same for all three, so execution and within can't tell them apart. Spring has its own designator, bean, which selects by the name of the bean and allows a star. bean(customerMailer) is enough. It belongs to Spring and doesn't exist in full AspectJ.
+  answer: |
+    ```java
+    import org.aspectj.lang.annotation.*;
+    import org.springframework.aop.support.AopUtils;
+    import org.springframework.context.annotation.*;
+
+    public class ByName {
+        static class Mailer { final String to; Mailer(String to) { this.to = to; } void send() { System.out.println("to " + to); } }
+
+        @EnableAspectJAutoProxy static class Config {
+            @Bean Mailer customerMailer() { return new Mailer("customer"); }
+            @Bean Mailer internalMailer() { return new Mailer("staff"); }
+            @Bean Mailer testDouble() { return new Mailer("nobody"); }
+        }
+        @Aspect static class Limit {
+            @Before("bean(*Mailer) && !bean(internal*)") void limit() { System.out.print("limited "); }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Config.class, Limit.class)) {
+                for (String name : new String[] { "customerMailer", "internalMailer", "testDouble" }) {
+                    Mailer m = ctx.getBean(name, Mailer.class);
+                    m.send();
+                    System.out.println(AopUtils.isAopProxy(m));
+                }
+            }
+        }
+    }
+    ```
+
+    Output:
+
+    ```text
+    limited to customer
+    true
+    to staff
+    false
+    to nobody
+    false
+    ```
+
+    With `bean(*Mailer) && !bean(internal*)`, all mailers are limited, except the internal ones. The third bean doesn't end with `Mailer`. For this task, `bean(customerMailer)` alone would do.
+
+    Only the selected bean gets a proxy. The other two stay plain objects.
+
+    All other designators look at **types** and **methods**. `bean` looks at the single **object**. That's possible, because Spring knows the name of each bean while it makes the proxy. AspectJ changes classes and has no idea of names.
+
+    **Where it's useful:**
+
+    - several `DataSource` or `RestClient` beans, and only one needs a retry
+    - a group with a naming rule, such as `bean(*Repository)`
+    - classes from libraries that you can't annotate
+
+    **The weak point is the name.** It's a text. If somebody renames the `@Bean` method, the limit is gone and the compiler says nothing. For beans from a scan, the name is the class with a small first letter, so renaming a class breaks it too.
+
+    Therefore a test belongs to it:
+
+    ```java
+    @Test
+    void customerMailIsLimited() {
+        assertThat(AopUtils.isAopProxy(context.getBean("customerMailer"))).isTrue();
+    }
+    ```
+
+    Without a pointcut, you can say it at the bean itself. Wrap it in the `@Bean` method with a small class that has the same interface, and limit there. That's the decorator pattern. Everybody can read it, and no name can break.
+  followUps:
+    - What is the name of a bean from a @Bean method with name = "mail"?
+    - When would you prefer the decorator?
+  mistakes:
+    - Trying to tell the beans apart with target or within.
+    - Using bean in an aspect that is also woven with AspectJ.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/ataspectj/pointcuts.html#aop-pointcuts-designators
+  tags: [bean, pointcut, names]
+
+- id: aop-remember-results
+  level: advanced
+  type: code
+  question: Write an aspect that remembers the results of methods with @Memo. What has to be in the key, and what would you still have to add before anybody uses it?
+  short: >-
+    The key needs the object, the method and the arguments, all of them. A null result has to be stored as well, or it's loaded again each time. An array as an argument never matches, since arrays compare by identity. There's no limit, no expiry and no protection against two threads that load at once. So use @Cacheable in real code.
+  answer: |
+    ```java
+    @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.METHOD) @interface Memo { }
+
+    record Key(Object target, Method method, List<Object> args) {
+        @Override public boolean equals(Object o) {
+            return o instanceof Key k && k.target == target && k.method.equals(method) && k.args.equals(args);
+        }
+        @Override public int hashCode() { return Objects.hash(System.identityHashCode(target), method, args); }
+    }
+
+    @Aspect static class Memory {
+        private final Map<Key, Optional<Object>> results = new ConcurrentHashMap<>();
+
+        @Around("@annotation(MemoAspect.Memo)")
+        Object remember(ProceedingJoinPoint pjp) throws Throwable {
+            Method method = ((MethodSignature) pjp.getSignature()).getMethod();
+            Key key = new Key(pjp.getTarget(), method, Arrays.asList(pjp.getArgs()));
+            Optional<Object> known = results.get(key);
+            if (known == null) {
+                known = Optional.ofNullable(pjp.proceed());
+                results.put(key, known);
+            }
+            return known.orElse(null);
+        }
+    }
+    ```
+
+    The calls `rate("EUR")` twice, `rate("XXX")` twice, which gives `null`, and `sum(int[])` twice:
+
+    ```text
+    loading EUR
+    loading XXX
+    1 1 null null
+    adding
+    adding
+    3 3
+    ```
+
+    **The key**
+
+    - Only the arguments: `rate("EUR")` and `name("EUR")` would share a result.
+    - Without the object: two beans of the same class would share theirs.
+    - The name of the method isn't enough because of overloading. A `Method` contains the parameters.
+    - For the object, identity counts, so that an own `equals` can't mix two services.
+
+    **What the last two lines of the output show:** `adding` appears twice. A new array with the same content isn't equal to the old one. You'd have to convert arrays into lists, or refuse such methods.
+
+    **A trap with changeable arguments:** if a list is a part of the key and is changed later, the entry can't be found any more. If the *result* is a list and a caller changes it, all others get the changed one.
+
+    **What's missing:**
+
+    | Problem | Consequence |
+    |---|---|
+    | no limit | memory fills up |
+    | no expiry | old values forever |
+    | no deleting | a change isn't seen |
+    | two threads at once | both load |
+
+    `computeIfAbsent` would solve the last point, but `proceed()` throws checked exceptions, and loading while the map is locked can block others. A method that calls itself through the cache fails with `Recursive update`.
+
+    `@Cacheable` with a library such as Caffeine has all of it: limits, expiry, `sync = true` for one thread per key, `@CacheEvict` for deleting. It works with a proxy as well, so self-invocation goes past it.
+
+    A cache in an aspect is a good exercise. As a solution, it's a library that you'd have to maintain yourself.
+  followUps:
+    - What should happen when the method throws?
+    - What does the key look like for a method without parameters in Spring's cache?
+  mistakes:
+    - Building the key by joining texts, so that ("a", "bc") and ("ab", "c") are the same.
+    - Forgetting null results.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/ataspectj/advice.html#aop-ataspectj-around-advice
+  tags: [cache, around, key, concurrency]
+
+- id: aop-test-an-aspect
+  level: advanced
+  type: code
+  question: How do you test an aspect without starting the whole application? Write a test for a retry aspect, and one that proves that the real service is covered.
+  short: >-
+    AspectJProxyFactory builds a proxy around any object with your aspect, without a context. With it, you test the logic of the advice quickly. A second, small test with a Spring context checks the wiring, so that the aspect is a bean and its pointcut matches the real method. You need both kinds.
+  answer: |
+    **1. The logic**, without Spring's context:
+
+    ```java
+    class RetryAdviceTest {
+        static class Flaky {
+            int calls;
+            @Retry(on = IOException.class, waitMillis = 1)
+            String load(int failures) throws IOException {
+                if (++calls <= failures) throw new IOException("timeout");
+                return "ok";
+            }
+        }
+
+        private final Flaky target = new Flaky();
+        private final Flaky proxy = proxyFor(target);
+
+        static Flaky proxyFor(Flaky target) {
+            var factory = new AspectJProxyFactory(target);
+            factory.addAspect(new RetryAdvice());
+            return factory.getProxy();
+        }
+
+        @Test void repeatsUntilItWorks() throws IOException {
+            assertThat(proxy.load(2)).isEqualTo("ok");
+            assertThat(target.calls).isEqualTo(3);
+        }
+
+        @Test void givesUpAfterThree() {
+            assertThatThrownBy(() -> proxy.load(5)).isInstanceOf(IOException.class);
+            assertThat(target.calls).isEqualTo(3);
+        }
+    }
+    ```
+
+    Count on the **target**. `proxy.calls` would be `0`, as the field of the proxy is never filled.
+
+    `Flaky` belongs to the test. So the test doesn't depend on a real service, and all cases can be forced.
+
+    **2. The wiring**, with the real beans:
+
+    ```java
+    @SpringJUnitConfig({ AopConfig.class, RateClient.class, RetryAdvice.class })
+    class RateClientWiringTest {
+        @Autowired RateClient client;
+
+        @Test void loadIsAdvised() throws Exception {
+            assertThat(AopUtils.isAopProxy(client)).isTrue();
+            Method load = RateClient.class.getMethod("load", String.class);
+            assertThat(load.isAnnotationPresent(Retry.class)).isTrue();
+        }
+    }
+    ```
+
+    This one finds the mistakes that the first can't see: a missing `@Component`, a wrong package in the pointcut, a method that became `private`.
+
+    Even better is a test of the behaviour. Let a mocked HTTP server fail once and expect that `client.load` still gives a result.
+
+    **What not to do:** calling the advice method directly with a mocked `ProceedingJoinPoint`. It's possible, but it tests neither the pointcut nor the binding of the annotation. Those are exactly the parts where most mistakes happen.
+  followUps:
+    - How do you test the order of two aspects?
+    - What do you do about the waiting time in such tests?
+  mistakes:
+    - Testing only that the aspect is a bean.
+    - Reading the counter from the proxy.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/aspectj-programmatic.html
+  tags: [testing, aspectjproxyfactory, aspect]
+
+- id: aop-add-an-interface
+  level: advanced
+  type: code
+  question: Two services should count their calls and offer the interface Counted, without changing their classes. Do it with an aspect. What are the limits?
+  short: >-
+    An introduction does that. @DeclareParents names the classes and an implementation. Each proxy then also implements Counted, with its own counter object. An advice that binds this(counted) can use it. It holds only for the beans, so an object made with new doesn't have the interface.
+  answer: |
+    ```java
+    import org.aspectj.lang.annotation.*;
+    import org.springframework.context.annotation.*;
+
+    public class Introduce {
+        interface Counted { int calls(); void count(); }
+        public static class Counter implements Counted {
+            private int calls;
+            public int calls() { return calls; }
+            public void count() { calls++; }
+        }
+        static class Shop { void sell() { } }
+        static class Bank { void pay() { } }
+
+        @Aspect static class Usage {
+            @DeclareParents(value = "Introduce.Shop || Introduce.Bank", defaultImpl = Counter.class)
+            static Counted mixin;
+            @Before("(execution(* sell()) || execution(* pay())) && this(counted)")
+            void count(Counted counted) { counted.count(); }
+        }
+        @EnableAspectJAutoProxy static class Config { }
+
+        public static void main(String[] args) {
+            try (var ctx = new AnnotationConfigApplicationContext(Config.class, Shop.class, Bank.class, Usage.class)) {
+                Shop shop = ctx.getBean(Shop.class);
+                shop.sell(); shop.sell();
+                ctx.getBean(Bank.class).pay();
+                System.out.println(((Counted) shop).calls() + " " + ((Counted) ctx.getBean(Bank.class)).calls());
+                System.out.println(ctx.getBeansOfType(Counted.class).size());
+                System.out.println((Object) new Shop() instanceof Counted);
+            }
+        }
+    }
+    ```
+
+    It prints:
+
+    ```text
+    2 1
+    2
+    false
+    ```
+
+    The proxy of `Shop` counts two calls, the one of `Bank` one call. `getBeansOfType(Counted.class)` finds both beans, as their proxies implement the interface. The plain `new Shop()` doesn't.
+
+    How it works:
+
+    1. The type of the field `mixin` is the new interface.
+    2. `value` says which classes get it. The pattern allows `+` for subclasses and `..*` for packages.
+    3. For each proxy, Spring creates its own `Counter`. Calls to methods of `Counted` go there, all others to the target.
+    4. `this(counted)` is the **proxy**, so the advice reaches the counter that belongs to it.
+
+    `Counter` needs a constructor without parameters. And `calls++` isn't safe with several threads. A `LongAdder` would be right for real use.
+
+    **The limits:**
+
+    - The compiler knows nothing about it. `shop.calls()` doesn't compile. You need a cast, and it fails when the aspect is missing.
+    - Nobody who reads `Shop` can guess that it has a second interface.
+    - The introduced object can't see the fields of the service.
+
+    **When is it useful?** For frameworks, monitoring or changing old code that you can't touch.
+
+    In an application, a counter bean is the simpler way: `metrics.count("shop.sell")`. It's visible, it can be tested, and it doesn't need a cast.
+
+    Good to know in an interview: an introduction adds **state and methods**, advice adds **behaviour** to existing methods.
+  followUps:
+    - What happens if Shop already implements Counted itself?
+    - How does a default method in an interface differ from this?
+  mistakes:
+    - Expecting one common counter for all beans.
+    - Using introductions to split a class that has grown too large.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/ataspectj/introductions.html
+  tags: [introduction, declareparents, mixin]
+
+- id: aop-should-this-be-an-aspect
+  level: advanced
+  type: scenario
+  question: In a review, you find four new aspects. One gives customers with a gold card 10 % off, one checks that arguments aren't null, one writes an audit for all changes of prices, and one sets the tenant for each request. Which ones would you accept?
+  short: >-
+    The discount no, it's a business rule and must be visible in the code. The null check no, since validation annotations or a line in the constructor do it better. The audit yes, it's a real cross-cutting concern, best with an annotation. The tenant is needed for every request, but a filter is the better place.
+  answer: |
+    | Aspect | Decision | Why |
+    |---|---|---|
+    | Discount | **no** | changes a result, and nobody who reads `Checkout` sees it |
+    | `null` check | **no** | `Objects.requireNonNull`, Bean Validation or `@NullMarked` say it at the right place |
+    | Audit | **yes** | same rule in many places, doesn't change the result |
+    | Tenant | **other place** | a servlet filter or a `HandlerInterceptor` runs once per request, for all controllers |
+
+    **Questions that help:**
+
+    1. If the aspect is missing, is the **result** wrong? Then it's business logic and belongs into the method.
+    2. Is it needed in many places that otherwise have nothing in common?
+    3. Can the reader see it? An annotation on the method is a trace. A pointcut over packages isn't.
+    4. What happens if it's skipped silently, for example by a self-invocation?
+    5. Is there a tool made for it? Filters, events, Bean Validation, Micrometer, `@Retryable`, `@Cacheable`.
+
+    For the **audit**, the fourth question deserves a second look. If the law requires a complete record, a proxy that can be passed by isn't enough. Then the entry should be written in the same transaction by the service, or by the database.
+
+    The **discount** as code is short, and anybody can test it:
+
+    ```java
+    Money total(Cart cart, Customer customer) {
+        Money sum = cart.sum();
+        return customer.hasGoldCard() ? sum.percentOff(10) : sum;
+    }
+    ```
+
+    A few rules for a team:
+
+    - Aspects live in one package, and there are few of them.
+    - They have an `@Order` and a test for the wiring.
+    - They select by annotation wherever possible.
+    - They change neither arguments nor results.
+
+    An aspect saves lines where it's written and costs time where somebody searches for a mistake. It's worth it when the same lines would be copied dozens of times.
+  followUps:
+    - How would you make the audit safe against self-invocation?
+    - Which of your own annotations would you remove today?
+  mistakes:
+    - Judging only by the number of lines that are saved.
+    - Hiding business rules, because the method then looks so nice and short.
+  docs: https://docs.spring.io/spring-framework/reference/core/aop/introduction-spring-defn.html
+  tags: [design, review, readability]
