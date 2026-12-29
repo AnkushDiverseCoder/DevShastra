@@ -1,0 +1,264 @@
+## TL;DR
+
+- A language model does one thing: it gives every possible **next token** a probability. One is picked, added to the text, and the loop starts again.
+- A **token** is a piece of a word, stored as a number. You pay per token, and the model doesn't see single letters.
+- **Attention** lets each token collect information from the tokens before it. A model is a stack of such blocks.
+- The knowledge sits in billions of **parameters**. They're set in the training and don't change when you use the model.
+- **Temperature**, **top-k** and **top-p** change only how the next token is picked, not what the model knows.
+- The **context window** is the working memory of one request. The model remembers nothing between two calls.
+- Reading the input runs in parallel. Writing goes token by token, so long answers are slow.
+- A likely text isn't always a true one. Facts, sums and permissions belong in your code, your database and your checks.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["Text<br/>so far"] --> B["Tokens<br/>as numbers"]
+  B --> C["Model<br/>a score per token"]
+  C --> D["Pick one,<br/>add it, repeat"]
+```
+
+The words around AI are circles inside each other, roughly:
+
+| Word | Meaning | Example |
+|---|---|---|
+| **AI** | a program that solves a task that seems to need intelligence | a chess program with fixed rules |
+| **Machine learning** | the rules are learned from data | a spam filter |
+| **Deep learning** | a neural network with several layers | speech recognition |
+| **Generative AI** | creates new content | an image generator |
+| **LLM** | a very large model that predicts text | the model behind a chat |
+
+The smallest language model is a table that counts which word follows which:
+
+```java
+Map<String, Map<String, Integer>> next = new TreeMap<>();
+String[] w = "the cat sat . the cat ran . the dog sat .".split(" ");
+for (int i = 0; i + 1 < w.length; i++)
+    next.computeIfAbsent(w[i], k -> new TreeMap<>()).merge(w[i + 1], 1, Integer::sum);
+System.out.println(next.get("the"));        // {cat=2, dog=1}
+```
+
+An LLM has the same task, but looks at thousands of tokens and not at one word. It also works with meanings, so it can continue sentences that nobody has ever written.
+
+The programs on this page show the ideas in a small form, and all of them were run. No real model was called for it. Statements about real models come from the linked papers and documentation.
+
+## Under the hood
+
+### 1. Text becomes tokens
+
+A vocabulary with all words would never be complete. One with single letters would make texts very long. **Byte-pair encoding** (BPE) lies between the two: start with single characters and join the most frequent neighbouring pair, again and again.
+
+```text
+l o w   l o w e r   l o w e s t      start
+lo w    lo w e r    lo w e s t       l+o joined
+low     low e r     low e s t        lo+w joined
+```
+
+Frequent words end up as one token, rare ones as several. No word is unknown. For English, [about four characters or three quarters of a word](https://developers.openai.com/api/docs/concepts#tokens) per token is a usual estimate.
+
+This explains some odd behaviour:
+
+| You see | Reason |
+|---|---|
+| miscounts the letters of a word | it sees pieces as numbers and no letters |
+| mistakes in long sums | digits are cut into groups that don't fit together |
+| Hindi costs more than English | fewer merges were learned, so there are more pieces. One study found [up to 15 times](https://arxiv.org/abs/2305.15425) |
+| another count with another model | each model family has its own tokenizer |
+
+### 2. Tokens become vectors
+
+The number of a token is only the row of a table. Each row holds a learned vector, the **embedding**, with hundreds or thousands of numbers. Tokens that are used in a similar way get similar vectors.
+
+Attention itself doesn't see the order. "Dog bites man" and "man bites dog" would be the same. So the **position** is added to the vector, or built into the comparison by a rotation (RoPE).
+
+### 3. Attention
+
+In "The bank of the river", the word "bank" needs information from "river". Each token gets three vectors, made with three learned matrices:
+
+- **Query:** what am I looking for?
+- **Key:** what can I be found by?
+- **Value:** what do I pass on?
+
+The query is compared with all keys by a dot product. Softmax turns the results into weights, and the values are added up with these weights. As a formula, it's `softmax(Q·Kᵀ / √d) · V`. A calculation by hand, with d = 2:
+
+| Word | Query · key | ÷ √2 | Weight |
+|---|---|---|---|
+| bank | 0 | 0 | 0.05 |
+| river | 4 | 2.83 | 0.89 |
+| money | 0 | 0 | 0.05 |
+
+So "bank" takes 89 percent of its new information from "river". The division by √d keeps the numbers small. Otherwise, softmax would choose nearly always one single token, and the training would get stuck.
+
+**Several heads** do this at the same time with their own matrices, so a token can follow several questions at once.
+
+**The causal mask:** when a model writes, the next words don't exist yet. In the training they do, so they're hidden. The scores for later tokens are set to minus infinity, and their weight becomes 0.
+
+### 4. The block and its parameters
+
+```text
+x = x + attention(norm(x))        collect from other tokens
+x = x + feedForward(norm(x))      process it, each token alone
+```
+
+`x + …` means that a part only adds something and never replaces the vector. `norm` keeps the numbers in a good range. A large model repeats such a block dozens of times. [Llama 3 with 405 billion parameters](https://arxiv.org/html/2407.21783v3) has 126 layers.
+
+**Parameters** are the numbers in all these matrices. A rule for the memory: 16 bits per number mean 2 GB per billion parameters. So a model with 8 billion needs 16 GB, only for the weights.
+
+### 5. Training
+
+| Stage | Data | Result |
+|---|---|---|
+| **Pretraining** | trillions of tokens of text | continues each text, knows a lot |
+| **Instruction tuning** | examples of questions and good answers | answers and follows instructions |
+| **Preference tuning** | "A is better than B" (RLHF, DPO) | tone, helpfulness, limits |
+
+Each step is the same: predict the next token, measure how low the probability of the right one was, and move all the parameters a little. People compared the results of these stages. They preferred a [tuned model with 1.3 billion parameters](https://arxiv.org/html/2203.02155v1) to the raw GPT-3 with 175 billion.
+
+The training data ends on some day, the **knowledge cutoff**. What happened later is unknown to the model, unless you put it into the prompt.
+
+### 6. From scores to a word
+
+The model returns one raw score per token of the vocabulary, a **logit**. Softmax makes probabilities out of them, and then one token is picked:
+
+| Way | Meaning |
+|---|---|
+| **Greedy** | always the most likely one. Steady, but often flat and repetitive |
+| **Temperature** | divides the scores. Below 1, the favourite gets stronger. Above 1, rare ones get a chance |
+| **Top-k** | only the k most likely ones stay |
+| **Top-p** | the most likely ones stay until their sum reaches p. Few when the model is sure, many when it's open |
+
+With the scores 3, 2 and 0:
+
+| Temperature | Probabilities |
+|---|---|
+| 0.5 | 0.879, 0.119, 0.002 |
+| 1 | 0.705, 0.259, 0.035 |
+| 2 | 0.547, 0.331, 0.122 |
+
+So the same prompt can lead to different answers. That's chance on purpose. And even with temperature 0, [results aren't fully deterministic](https://platform.claude.com/docs/en/about-claude/glossary#temperature). Rounding in parallel sums can swap two tokens with nearly the same score.
+
+Not every model lets you set these values. Newer Gemini models ignore them, according to [their documentation](https://ai.google.dev/gemini-api/docs/prompting-strategies) (read in December 2026).
+
+### 7. Context window, cache and costs
+
+Everything in one call shares the **context window**: instructions, old messages, documents, tool descriptions and the answer. A chat works only because the program sends the old messages again each time.
+
+| Phase | What happens | You notice |
+|---|---|---|
+| **Reading** the input | all tokens in parallel | the wait for the first word, longer with a long prompt |
+| **Writing** | one token per pass | the speed of the text |
+
+The **KV cache** keeps the keys and values of all earlier tokens. They never change, because no token looks to the right. For a prompt with 1,000 tokens and an answer with 200, the model computes 1,199 tokens. Without the cache, it would be 219,900.
+
+The price for this is memory. For a model with 13 billion parameters, it's [800 KB per token](https://arxiv.org/html/2309.06180v1#S3) of each conversation. That's why long prompts are expensive, and why output tokens often cost more than input tokens. If the beginning of your prompt is always the same, many providers can reuse its cache and charge less.
+
+A large window isn't a reason to paste everything. Models find details [less reliably in the middle](https://arxiv.org/abs/2307.03172) of long texts.
+
+### 8. Why models invent things
+
+A **hallucination** is a false statement that sounds right. It isn't a rare defect. It follows from the way models work:
+
+- They write **likely** text. Nothing in the loop checks if it's true.
+- Facts without a pattern, such as a birthday that occurs once, can't be derived.
+- Many tests give a point for a right answer and none for "I don't know". So [guessing is rewarded](https://arxiv.org/html/2509.04664v1#S4.SS1).
+
+What helps: put the right text into the prompt, allow "not found", ask for exact quotes, check them with code, and measure. Temperature 0 doesn't help. It only repeats the same mistake.
+
+### 9. Variants that you'll meet
+
+| Word | In short |
+|---|---|
+| **Reasoning model** | writes many steps before the answer. Better at hard tasks, slower, and [the thinking is billed as output](https://developers.openai.com/api/docs/guides/reasoning) |
+| **Multimodal** | images are cut into squares, and each becomes a vector like a token. So images cost tokens too |
+| **Mixture of experts** | only a few of many parts work on each token. Memory for all of them, computing time for a few |
+| **Quantization** | parameters with 8 or 4 bits. A half or a quarter of the memory, a little less quality |
+| **Open weight** | you can download the parameters and run them yourself. Training data and code may be missing, and the licence may have limits |
+| **Hosted** | you call an API. Quick to start, but the data leaves your house |
+
+### 10. What to give to a model, and what not
+
+| Weak point | Better |
+|---|---|
+| exact sums | `BigDecimal`, SQL, a tool |
+| today's prices, your own data | read them and put them into the prompt ([RAG](/ai/rag)) |
+| count letters, exact lengths | one line of code |
+| the same answer each time | store the answer |
+| permissions and payments | rules in your code, a person for the approval |
+
+It's strong where **language** is the problem: summarise, sort, translate, extract fields, draft, explain code.
+
+## Code
+
+A sampler with temperature and top-p. This is the last step of every language model:
+
+```java
+final class Sampler {
+    static int next(double[] logits, double temperature, double topP, RandomGenerator random) {
+        Integer[] order = new Integer[logits.length];
+        Arrays.setAll(order, i -> i);
+        Arrays.sort(order, Comparator.comparingDouble((Integer i) -> -logits[i]));
+        if (temperature == 0) return order[0];                      // greedy
+
+        double max = logits[order[0]], sum = 0;
+        double[] p = new double[logits.length];
+        for (int i : order) sum += p[i] = Math.exp((logits[i] - max) / temperature);
+
+        double kept = 0;
+        int last = 0;
+        for (int n = 0; n < order.length; n++) {                    // the smallest group that reaches topP
+            kept += p[order[n]] / sum;
+            last = n;
+            if (kept >= topP) break;
+        }
+        double u = random.nextDouble() * kept;                      // a point inside the group
+        for (int n = 0; n < last; n++) {
+            u -= p[order[n]] / sum;
+            if (u < 0) return order[n];
+        }
+        return order[last];
+    }
+}
+```
+
+And attention for one token, as in the table above:
+
+```python
+import math
+
+def attend(query, keys, values):
+    d = len(query)
+    scores = [sum(q * k for q, k in zip(query, key)) / math.sqrt(d) for key in keys]
+    e = [math.exp(s) for s in scores]
+    weights = [x / sum(e) for x in e]
+    return [sum(w * v[i] for w, v in zip(weights, values)) for i in range(len(values[0]))]
+
+result = attend([0, 2], keys=[[1, 0], [0, 2], [2, 0]], values=[[0, 0], [10, 0], [0, 10]])
+print([round(x, 2) for x in result])        # [8.94, 0.53]
+```
+
+How to call a real model from a program is the subject of [Prompts and LLM APIs](/ai/prompts-and-llm-apis).
+
+## Gotchas
+
+- **"The model remembers."** It doesn't. Your program sends the history again.
+- **Temperature 0 as a cure for mistakes.** It makes answers steadier, not truer.
+- **Counting tokens with `length()`.** The numbers differ by language and model. Use the counter of your provider.
+- **An answer that stops in the middle** has reached a limit. Check the reason for stopping before you parse it.
+- **Asking "Are you sure?"** gives another likely text. It isn't a check.
+- **A changing first line in the prompt**, such as the time, makes the cache for the beginning useless.
+- **Tests with `equals`** on generated text. Check fields, rules and the share of good answers.
+- **Fine-tuning to store facts.** It's good for style and form. Facts belong in the prompt.
+- **More parameters aren't automatically better.** Test with your own cases.
+
+## What changed
+
+| Year | Step |
+|---|---|
+| 2015 | byte-pair encoding for translation models |
+| 2017 | the transformer: attention without recurrence |
+| 2020 | GPT-3: one large model solves tasks from a few examples in the prompt |
+| 2022 | instruction and preference tuning make models usable for everyone |
+| 2023 | open weights, mixture of experts, better servers with paged caches |
+| 2024 and later | reasoning models, images and sound as input, much longer context windows |
+
+Names, limits and prices change every few months. The loop of "predict, pick, add" has stayed the same.
