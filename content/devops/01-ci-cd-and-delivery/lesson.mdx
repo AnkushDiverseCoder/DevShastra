@@ -1,0 +1,168 @@
+## TL;DR
+
+- **DevOps** means that building and running a system is one job with one goal. It's not a tool or a team name.
+- **Continuous integration**: everybody merges at least daily, and each merge is built and tested. **Delivery**: the result could go live at any time. **Deployment**: it goes live by itself.
+- **Build once.** The same package goes through all environments. Only the settings differ.
+- Put quick checks first, and run in parallel what doesn't depend on each other.
+- During a rollout, **old and new run together**. Every database change must fit both.
+- Going back must be a normal, tested step. When users suffer, go back first and search later.
+- A pipeline has the keys to production. Give it short-lived credentials and small rights.
+- Measure speed **and** stability, for one application over time.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["Commit"] --> B["Build and test<br/>one package"]
+  B --> C["Staging<br/>same package"]
+  C --> D["Production<br/>step by step"]
+```
+
+A large release every three months has a hundred changes. If it fails, which one was it? A release with **one** change is easy to test, to understand and to undo. A pipeline makes such small releases cheap, because no step depends on a person's memory.
+
+## Under the hood
+
+### 1. Small steps into one main line
+
+With **trunk-based development**, branches live for hours, not weeks. Unfinished work is merged too, but it's hidden:
+
+- a **feature flag** keeps it switched off;
+- or the visible part, such as the button, comes last.
+
+A flag separates *deploying* (the code is there) from *releasing* (users see it). Give each one an owner and an end date.
+
+If the main line is red, repairing it comes before any other work.
+
+### 2. The stages
+
+| Stage | Finds | Time |
+|---|---|---|
+| Format, compile | typing mistakes | seconds |
+| Unit tests | wrong logic | minutes |
+| Package | nothing, creates the **artifact** | |
+| Tests with a database | wrong queries, migrations | minutes |
+| Staging, a few browser tests | wrong settings, broken connections | minutes |
+
+Jobs form a graph. The longest chain, the **critical path**, decides how long everybody waits. Improving a job outside it changes nothing.
+
+A step is green if its exit status is 0. A pipeline looks at nothing else.
+
+**Flaky tests** fail without a reason. With 2,000 tests that each fail once in a thousand runs, only 13.5 % of the runs are green. Then red means nothing any more. Take them out at once, and repair or delete them. Tools for building and testing are in [Build and Test Tools](/java-core/build-and-test-tools).
+
+### 3. One package with a fixed name
+
+- Store it once, and never overwrite it. **Release** = package + settings.
+- `latest` is a label that moves. Use the commit hash, or the **digest**, which is computed from the content.
+- Libraries use **semantic versions**: MAJOR breaks, MINOR adds, PATCH repairs.
+- A **reproducible** build gives the same bytes from the same source. That needs fixed times, a fixed order and pinned tools.
+- A **cache** only saves time. If deleting it changes the result, something is wrong.
+
+### 4. Secrets and trust
+
+The best secret is one that doesn't exist. With **OIDC**, the pipeline service signs a token for each job: "repository shop, environment prod". The cloud checks it against a rule and returns a credential that expires soon.
+
+- A leaked secret is **replaced** first. Removing it from Git isn't enough.
+- Stars in the log are no protection. The same secret in Base64 isn't recognised.
+- Code from strangers is built **without** secrets.
+
+### 5. The supply chain
+
+Most of your program was written by others.
+
+| Tool | Question |
+|---|---|
+| Lock file | is it the same library as yesterday? |
+| Scanner | is a known hole in it? |
+| **SBOM** | which of the programs contain it? |
+| Signature, **provenance** | who built this, from which source? |
+
+**SLSA** describes how far you can trust the origin: level 1 has a record, level 2 a signed one from a hosted platform, level 3 a hardened platform. It helps only if somebody **checks** it before the deployment.
+
+### 6. Replacing a running version
+
+| | How | Way back | Cost |
+|---|---|---|---|
+| **Recreate** | stop all, start all | the same with a gap | a gap |
+| **Rolling** | a few at a time | minutes | both versions at once |
+| **Blue-green** | second environment, switch | seconds | double servers |
+| **Canary** | 1 %, 5 %, 25 %, all | take the share away | traffic and good numbers |
+
+A new copy gets requests when its **readiness** check succeeds. An old one gets the signal `TERM`, takes nothing new, finishes its work and ends. Spring Boot does this by default, but only if the signal reaches Java: start it with `exec` in a script.
+
+**Liveness** restarts a stuck process. Never check the database there, or a short outage restarts everything.
+
+### 7. The database
+
+The old version runs during the rollout and comes back after a rollback. So change in steps: **expand**, move, **contract**.
+
+1. Add the new column.
+2. The program writes both.
+3. Fill the old rows in portions.
+4. The program reads the new one.
+5. Weeks later, drop the old one.
+
+In PostgreSQL, ask two questions: how strong is the lock, and how long is it held?
+
+| Instead of | Write |
+|---|---|
+| `CREATE INDEX` | `CREATE INDEX CONCURRENTLY`, outside a transaction |
+| `ADD CONSTRAINT` | `… NOT VALID`, then `VALIDATE CONSTRAINT` |
+| waiting without a limit | `SET lock_timeout = '2s'`, then try again |
+
+The last line matters most. An `ALTER TABLE` that waits blocks **everybody behind it**, also simple reads.
+
+### 8. GitOps in short
+
+The wanted state stands in Git. A program inside the cluster compares it with what is running, again and again, and removes the difference. A rollback is a reverted commit. A change made by hand disappears.
+
+### 9. Five numbers
+
+DORA measures *throughput* with change lead time, deployment frequency and failed deployment recovery time. It measures *instability* with change fail rate and deployment rework rate. Fast teams are usually stable too. Don't turn the numbers into targets, and don't rank teams by them.
+
+## Code
+
+A safe start for every script in a pipeline:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail                              # stop at failures, unset variables, broken pipes
+: "${VERSION:?set VERSION to a commit hash}"   # also stops when it is empty
+
+work=$(mktemp -d)
+trap 'rm -r "$work"' EXIT                      # runs after a failure too
+
+echo "deploying $VERSION" | tee "$work/deploy.log"
+```
+
+And a migration that lets the shop go on. Each statement is its own transaction:
+
+```sql
+SET lock_timeout = '2s';
+ALTER TABLE orders ADD CONSTRAINT customer_set CHECK (customer IS NOT NULL) NOT VALID;
+ALTER TABLE orders VALIDATE CONSTRAINT customer_set;
+ALTER TABLE orders ALTER COLUMN customer SET NOT NULL;
+ALTER TABLE orders DROP CONSTRAINT customer_set;
+```
+
+The scripts, programs and SQL of this topic were run. Kubernetes, GitHub and cloud logins were not: those parts follow the official docs, read in December 2026. The concrete pipeline comes in [GitHub Actions](/devops/github-actions).
+
+## Gotchas
+
+- **`tests | tee log`** is green when the tests fail. Use `pipefail`.
+- **`if deploy; then`** switches `set -e` off inside `deploy`.
+- **An empty variable** passes `set -u`. `"${X:?}"` finds it.
+- **A build for each environment** means that production gets an untested package.
+- **A fixed cache key** keeps the first content for ever.
+- **A failed `CONCURRENTLY`** leaves an invalid index behind. Drop it before the next try.
+- **Two runs at once**: the older one can finish last and win. Compare the run numbers.
+- **A rolling update** checks health, not correctness. A wrong price spreads to all copies.
+- **More copies during a rollout** need more database connections.
+- **A rollback** doesn't bring back data, and the bad commit is still on the main line.
+
+## What changed
+
+- **DORA**: the well-known four metrics are five now. Recovery time counts only failed deployments, and the rework rate is new.
+- **SLSA 1.2**: besides the build, there's a separate track for the source.
+- **Credentials**: short-lived identities by OIDC replace stored cloud keys. New GitHub repositories (after 15 July 2026) put unchangeable ids into the token.
+- **Spring Boot**: graceful shutdown is on by default since 3.4.
+- **PostgreSQL**: since version 11, a column with a constant default doesn't rewrite the table. Since version 12, `SET NOT NULL` can use a validated check.
