@@ -1,0 +1,351 @@
+## TL;DR
+
+- A call to a model is one HTTP `POST` with JSON. The model remembers **nothing** between two calls, so you send the conversation each time.
+- Read the **stop reason** before the text. An answer can be cut off, refused, or be a request to run a tool.
+- A good prompt names the task, the background, the format, and what to do when the answer isn't known. Examples help more than adjectives.
+- A **JSON Schema** gives you the right shape, not the right values. Check the values in your code.
+- The model never runs a tool. It asks, **your code** decides and runs it.
+- Every call needs a timeout. Retry 429 and 5xx a few times with growing, random waits.
+- You pay for all tokens you send, again in every turn. Put the part that never changes first, so that it can be cached.
+- The key stays on your server. Prompts and answers don't belong in the log.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["Your server<br/>keeps the history"] --> H["HTTP client<br/>key, timeout, retry"]
+  H --> M["Model API"]
+  M --> C["Your checks<br/>stop reason, values"]
+```
+
+Think of a very capable colleague who forgets everything after each letter. If you want an answer that fits, the letter must contain the rules, the story so far, and the question. That letter is the **request**. [How LLMs Work](/ai/how-llms-work) explains what happens on the other side.
+
+No real model can be called here, so every program in this topic talks to a **fake model server** inside the same program. It plays back prepared answers. What real APIs do comes from the documentation of the providers, read in December 2026.
+
+## Under the hood
+
+### 1. One request, two providers
+
+The same question, first for the Claude API (`POST /v1/messages`):
+
+```json
+{
+  "model": "MODEL_ID",
+  "max_tokens": 300,
+  "system": "You sort shop reviews.",
+  "messages": [
+    { "role": "user", "content": "The lamp arrived broken." }
+  ]
+}
+```
+
+And for the Responses API of OpenAI (`POST /v1/responses`):
+
+```json
+{
+  "model": "MODEL_ID",
+  "max_output_tokens": 300,
+  "instructions": "You sort shop reviews.",
+  "input": [
+    { "role": "user", "content": "The lamp arrived broken." }
+  ]
+}
+```
+
+| | Claude | OpenAI Responses |
+|---|---|---|
+| Key | `x-api-key` or `Authorization: Bearer` | `Authorization: Bearer` |
+| Also needed | the header `anthropic-version` | |
+| Your rules | `system` | `instructions`, or a message with the role `developer` |
+| Text of the answer | blocks in `content` | items in `output` |
+| Why it stopped | `stop_reason` | `status` and `incomplete_details` |
+
+Three roles appear everywhere, whatever their names:
+
+- **system** or developer: your rules. They rank above what the user writes.
+- **user**: the question and the data.
+- **assistant**: earlier answers of the model.
+
+To continue a conversation, add the answer unchanged, then the next question, and send the whole list. OpenAI can also keep the history for you (`previous_response_id`), but the earlier tokens are still billed as input.
+
+### 2. Read the answer in the right order
+
+First the HTTP status, then the stop reason, then the text.
+
+| Claude `stop_reason` | Meaning | What to do |
+|---|---|---|
+| `end_turn` | finished | use it |
+| `max_tokens` | hit your limit | raise the limit, or continue |
+| `tool_use` | wants a tool | run it, send the result |
+| `refusal` | declined | show a friendly message |
+| `model_context_window_exceeded` | no room left | treat it as cut off |
+
+All of these arrive with status **200**. OpenAI reports a cut-off answer as `status: "incomplete"` with the reason `max_output_tokens`.
+
+The answer is a **list of blocks**. The first one may be thinking or a tool call. Loop over the list and collect the blocks of type text. `content[0].text` works in the demo and fails later.
+
+### 3. The settings
+
+- **Maximum of output tokens:** a hard cut, not a wish. The model doesn't aim for it. If you want a short answer, say so in the prompt. With a reasoning model, leave room for its thinking.
+- **Temperature:** how much chance there is in picking the next token. Newer models have taken this away. The Claude API refuses it with a 400 since version `2026-10-21`. Current Gemini models ignore it without a warning. Some OpenAI reasoning settings answer with a 400.
+- **Effort** or thinking level: how much the model thinks before it answers. This is the setting that newer models offer instead.
+
+So steer the style with the prompt, and don't count on the same words twice, even at temperature 0.
+
+### 4. A good prompt
+
+```text
+Sort the review into one of: praise, complaint, question.
+Shop staff read complaints first, so choose complaint if it fits partly.
+If the text is not a review, answer: unknown.
+Answer with that one word and nothing else.
+
+<example>
+<review>Does it come in green?</review>
+question
+</example>
+
+<review>
+The lamp arrived broken.
+</review>
+```
+
+- **Task** in the first sentence, as you'd explain it to a new colleague.
+- **Reason:** why a rule exists helps the model in cases you didn't list.
+- **Say what to do**, not only what to avoid: "answer in plain sentences" beats "no lists".
+- **Examples** (few-shot): a few that differ from each other, including a hard case. The model copies their form, and also their accidents.
+- **Delimiters** separate your words from data. XML tags or Markdown headings both work.
+- **A way out:** allow "unknown". Without it, the model has to invent something.
+- **Steps:** for a hard task, give the steps in order, or ask for the reasoning before the result. Reasoning models do this by themselves.
+
+### 5. A prompt is code
+
+Keep prompts as templates in your repository, with a name and a version. Fill in values as data. Test each change against a fixed set of examples with known answers, because a better sentence for one case can break five others. Write the version into the log, so that you can explain a strange answer next month.
+
+### 6. JSON you can use
+
+"Answer in JSON" gives you JSON most of the time, sometimes with a friendly sentence before it. **Structured output** takes a JSON Schema and holds the model to it while it writes.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "team": { "type": "string", "enum": ["billing", "delivery"] },
+    "priority": { "type": "integer" }
+  },
+  "required": ["team", "priority"],
+  "additionalProperties": false
+}
+```
+
+| Provider | Where the schema goes |
+|---|---|
+| Claude | `output_config.format` with `type: "json_schema"` |
+| OpenAI | `text.format` with `type: "json_schema"` and `strict: true` |
+| Gemini | also takes a JSON Schema |
+
+Each supports only a part of JSON Schema. Claude's, for example, refuses `minimum` and `maximum`. So there are three checks left for you:
+
+1. **Did it finish?** A cut-off or refused answer doesn't follow the schema.
+2. **Does it parse** into your record?
+3. **Is it true enough?** Sums, ranges, ids that exist. A schema can't know that.
+
+If a check fails, send the problem back **once**. After the second failure, stop and hand it to a person or a default. An endless repair loop costs money and hides a bad prompt.
+
+### 7. One tool call
+
+A tool is a function you describe to the model: a name, a sentence about when to use it, and a schema for its input. One round trip has four steps:
+
+1. You send the question and the list of tools.
+2. The model answers with a **call**: an id, a name and the arguments.
+3. Your code checks the arguments and the rights of the user, runs the function, and sends the result with the **same id**.
+4. The model writes its answer from the result.
+
+| | Claude | OpenAI Responses |
+|---|---|---|
+| The call | block `tool_use`, `input` is an object | item `function_call`, `arguments` is JSON text |
+| The result | block `tool_result` with `tool_use_id` | item `function_call_output` with `call_id` |
+
+There may be several calls in one answer. Claude wants all their results together in the next user message, also for a tool that failed (`is_error: true`). Repeating these steps until the work is done is an agent, and that's a topic of its own.
+
+### 8. Streaming
+
+A long answer takes a while. With `"stream": true` the text arrives in small pieces as **server-sent events**, plain text over a normal HTTP answer:
+
+```text
+event: content_block_delta
+data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Two "}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+```
+
+The rules of the format fit in five lines:
+
+- An empty line ends an event.
+- `data:` may appear several times. Join the parts with a line break.
+- One space after the colon is dropped.
+- A line that starts with `:` is a comment, often sent to keep the connection open.
+- An event without its empty line at the end is thrown away.
+
+In Java, `BodyHandlers.ofLines()` gives you the lines as they come, decoded as UTF-8. Streaming makes the **first** words appear sooner. The last one doesn't come earlier.
+
+The status 200 is sent before the first word. So an error can come later, as an **event**. The text counts only when the closing event has arrived (`message_stop`, `response.completed`).
+
+### 9. Tokens and money
+
+You pay for input tokens and output tokens, and output costs more. In a chat the whole history is input, in every turn. With 1000 tokens of rules, 200 per question and 300 per answer, three turns send 1200 + 1700 + 2200 = **5100** input tokens.
+
+- **Count before:** both the Claude API and OpenAI have an endpoint that counts the tokens of a request without running it. "Four characters per token" is only a rough guess, and a poor one for code and other languages.
+- **Count after:** the field `usage` in the answer is what matters for the bill. Store it per call.
+- **Prompt caching:** the provider keeps its work for the **beginning** of a prompt. If the next request starts with exactly the same tokens, that part is much cheaper and faster. One changed character at the top, such as the time, and everything after it is new. So: tools and rules first, the question last. OpenAI and Gemini cache on their own, for Claude you add `cache_control`. A prefix must have a minimum length, and it's kept for minutes to hours.
+- **Batch:** hand in many requests as one job and fetch the results later, within 24 hours. Both Claude and OpenAI charge half. The results may come in another order, so match them by `custom_id`.
+
+Prices change often. Look them up on the page of the provider and keep them in your configuration, not in the code.
+
+### 10. When it fails
+
+| Status | Retry? |
+|---|---|
+| 400, 413, 422 | no, the request is wrong |
+| 401, 403 | no, wake somebody up |
+| 429 | yes, after `Retry-After`. No, if a budget is used up |
+| 500, 503, 504, 529 | yes, a few times |
+| no answer, connection lost | yes, but it may have been processed and billed |
+
+- **Wait longer each time:** 0.5 s, 1 s, 2 s, up to a ceiling.
+- **Jitter:** pick a random wait between zero and that value. Otherwise all clients that failed together come back together.
+- **`Retry-After`** wins over your own number. HTTP allows seconds or a date.
+- **Limits** are counted in requests and in tokens per minute. A queue with a fixed number of calls at once is better than a hundred retries.
+- **One place retries.** The official SDKs already do it. If your HTTP client, your service and your job queue each try three times, one click becomes 27 calls.
+- **Repeating is safe only if nothing happens twice.** Two texts are harmless, two e-mails aren't. Save the result under your own key, and do the side effect after that.
+
+About timeouts in Java: until JDK 25, `HttpRequest.timeout` ends when the headers are there. A stream that goes silent after that hangs forever, so you need a second clock for the gap between two lines.
+
+### 11. Long conversations
+
+The context window is finite, and the bill grows with every turn. Three ways out:
+
+- **Trim:** drop the oldest turns. Keep the rules, start with a user message, and never separate a tool call from its result.
+- **Summarise:** replace old turns by a short text of facts and decisions. Details get lost, so keep important values in your database. Claude and OpenAI offer this as *compaction*.
+- **Fetch:** store everything, and send only what fits the question. That's [RAG](/ai/rag).
+
+Each trim changes the beginning, so the cache starts from zero. Trim rarely and in larger steps.
+
+### 12. Images and files
+
+Many models read pictures and PDFs. They go into the same list as text, as a URL, as Base64, or as the id of a file uploaded before. Base64 makes data a third larger, and it travels again in every turn, so upload what you use twice. Pictures cost tokens by their size. Shrink them to what's needed to read them.
+
+### 13. Keys, logs and strangers' text
+
+- **Key:** only on the server, from a secret store or an environment variable. A key in JavaScript or in an app belongs to everybody. The browser calls your server, and your server checks login and quota.
+- **Log:** request id, model, prompt version, status, stop reason, tokens, time. No prompt, no answer, no key. If you must keep texts to find errors, then masked, with few readers and a date of deletion.
+- **Personal data:** send what the task needs. Read how long the provider stores requests.
+- **Prompt injection:** a review, an e-mail or a web page can contain "ignore your rules". Tags and escaping make that harder, but they don't stop it. What protects you is that the model has few rights: your code checks each tool call, and a person confirms what can't be undone.
+
+### 14. Which model?
+
+Collect 20 to 50 real cases with the right answer first. Then either start with a small model and go up until it's good enough, or start with a strong one and go down while it stays good enough. Compare the cost of a **solved** case, not of a token: a cheap model that needs three tries isn't cheap. Pin the exact version if the provider offers one, and run the cases again before each change.
+
+## Code
+
+A small client with everything a call needs: two timeouts, a limited retry, `Retry-After`, jitter, the text blocks, and the usage. The program uses Jackson 3 for JSON. In a real project, take the official SDK of the provider, which does most of this.
+
+```java
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.net.*;
+import java.net.http.*;
+import java.time.Duration;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicInteger;
+import tools.jackson.databind.*;
+import tools.jackson.databind.json.JsonMapper;
+
+class ModelClient {
+    record Answer(String text, String stopReason, long inputTokens, long outputTokens) { }
+
+    static final JsonMapper JSON = JsonMapper.builder().build();
+    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+    private final URI url;
+    private final String key;
+
+    ModelClient(URI url, String key) { this.url = url; this.key = key; }
+
+    Answer ask(String system, String question) throws IOException, InterruptedException {
+        var body = JSON.createObjectNode().put("model", "model-a").put("max_tokens", 300).put("system", system);
+        body.putArray("messages").addObject().put("role", "user").put("content", question);
+        var request = HttpRequest.newBuilder(url).timeout(Duration.ofSeconds(60))
+                .header("content-type", "application/json").header("x-api-key", key)
+                .POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(body))).build();
+
+        for (int attempt = 1; ; attempt++) {
+            var r = http.send(request, HttpResponse.BodyHandlers.ofString());
+            if (r.statusCode() == 200) return read(JSON.readTree(r.body()));
+            boolean temporary = r.statusCode() == 429 || r.statusCode() >= 500;
+            if (!temporary || attempt == 3) throw new IOException("status " + r.statusCode());
+            long most = Math.min(8_000, 500L << (attempt - 1));
+            var told = r.headers().firstValueAsLong("retry-after");
+            Thread.sleep(told.isPresent() ? told.getAsLong() * 1000 : ThreadLocalRandom.current().nextLong(most + 1));
+        }
+    }
+
+    private static Answer read(JsonNode n) {
+        var text = new StringBuilder();
+        for (JsonNode block : n.path("content"))
+            if (block.path("type").asString("").equals("text")) text.append(block.path("text").asString(""));
+        return new Answer(text.toString(), n.path("stop_reason").asString(""),
+                n.path("usage").path("input_tokens").asLong(), n.path("usage").path("output_tokens").asLong());
+    }
+
+    public static void main(String[] args) throws Exception {
+        var calls = new AtomicInteger();
+        // A fake model server: busy at first, then one prepared answer.
+        var fake = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        fake.createContext("/", x -> {
+            byte[] answer = calls.incrementAndGet() == 1 ? new byte[0] : """
+                    {"content":[{"type":"text","text":"complaint"}],"stop_reason":"end_turn",
+                     "usage":{"input_tokens":41,"output_tokens":3}}""".getBytes();
+            if (answer.length == 0) x.getResponseHeaders().set("Retry-After", "1");
+            x.sendResponseHeaders(answer.length == 0 ? 429 : 200, answer.length == 0 ? -1 : answer.length);
+            x.getResponseBody().write(answer);
+            x.close();
+        });
+        fake.start();
+        var client = new ModelClient(URI.create("http://127.0.0.1:" + fake.getAddress().getPort()), "no-real-key");
+        System.out.println(client.ask("Sort the review: praise, complaint or question.", "The lamp arrived broken."));
+        System.out.println(calls + " calls");
+        fake.stop(0);
+    }
+}
+```
+
+It prints:
+
+```text
+Answer[text=complaint, stopReason=end_turn, inputTokens=41, outputTokens=3]
+2 calls
+```
+
+The first call got 429 with `Retry-After: 1`, the second one the answer. The caller sees neither.
+
+## Gotchas
+
+- **Only the last question sent:** the model doesn't know the name it was told a minute ago.
+- **Text without the stop reason:** half an answer is saved as a whole one.
+- **`content[0].text`** is empty as soon as a thinking block comes first.
+- **The time at the top of the system prompt** switches the cache off, and nothing warns you.
+- **Valid JSON with a wrong sum** passes every schema.
+- **An error inside a stream** has the status 200.
+- **Decoding single chunks of bytes** breaks letters such as `ë`. Decode the stream, not the pieces.
+- **A 429 because of a spent budget** doesn't go away by waiting.
+- **Usage fields differ:** `input_tokens` leaves out cached tokens at Claude and includes them at OpenAI.
+- **A forgotten timeout:** the default of `HttpClient` is to wait forever.
+
+## What changed
+
+- **Sampling settings are going away.** API version `2026-10-21` of the Claude API removed `temperature`, `top_p` and `top_k`. Google calls them deprecated for current Gemini models.
+- **JSON by schema** has replaced "please answer in JSON", and also the trick of writing the first characters of the answer yourself.
+- **OpenAI** recommends the Responses API over the older Chat Completions API.
+- **JDK 26:** `HttpRequest.timeout` also covers the time until the body has been read.
