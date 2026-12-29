@@ -1,0 +1,419 @@
+## TL;DR
+
+- A **workflow** is a YAML file in `.github/workflows`. An **event** starts it. It has **jobs**, and each job has **steps**.
+- Every job gets its own fresh machine, the **runner**. Jobs run at the same time unless `needs` puts them in order.
+- Nothing survives the end of a job, except **outputs**, **artifacts** and **caches**.
+- `${{ … }}` is replaced **before** the shell starts. So never put a title or a branch name of a stranger into `run`.
+- Give `GITHUB_TOKEN` only the `permissions` that the job needs. Pin actions of others to a commit SHA.
+- For a cloud, use **OIDC** instead of a stored key.
+- If a path filter skips a workflow, its required checks stay pending, and the pull request is blocked.
+- Write `shell: bash`. Only then does a failed command before a `|` stop the step.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["Event<br/>push, pull request"] --> B["Workflow<br/>a YAML file"]
+  B --> C["Jobs<br/>one runner each"]
+  C --> D["Steps<br/>run or uses"]
+```
+
+```yaml
+name: hello
+on: push
+
+jobs:
+  greet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: ls -la
+```
+
+| Word | Meaning |
+|---|---|
+| **Event** | what happened: a push, a pull request, a click, a time |
+| **Job** | steps on one machine. It becomes one check on the pull request |
+| **Step** | either a shell script (`run`) or a ready part (`uses`) |
+| **Action** | such a ready part, for example `actions/checkout` |
+| **Runner** | the machine that does a job. From GitHub, or your own (*self-hosted*) |
+
+The runner starts **empty**. Without `actions/checkout`, your code isn't there.
+
+The workflows on this page were checked with [actionlint](https://github.com/rhysd/actionlint), but not run on GitHub. What GitHub does comes from its documentation, read in December 2026. The shell scripts and small programs were run locally.
+
+## Under the hood
+
+### 1. What starts a workflow
+
+| Event | Good to know |
+|---|---|
+| `push` | branches **and** tags, unless you filter |
+| `pull_request` | tests the **merge** of both branches, not only yours. No secrets for forks |
+| `workflow_dispatch` | the *Run workflow* button, with inputs. The file must be on the default branch |
+| `schedule` | cron, in UTC by default. Default branch only, and it can start late |
+| `workflow_run` | after another workflow, even if that one failed. Has access to secrets |
+| `workflow_call` | another workflow calls this one |
+| `merge_group` | needed if you use a merge queue |
+
+Filters narrow it down:
+
+```yaml
+on:
+  push:
+    branches: [main, 'releases/**']
+    paths: ['api/**', '!api/**/*.md']
+  pull_request:
+```
+
+- `branches` **and** `paths` must both fit. Several events mean "or".
+- In one list, the **last** pattern that matches decides. So `!` comes after the positive one.
+- `*` stops at a `/`, `**` doesn't.
+- For `pull_request`, `branches` means the **target** branch.
+- For a push of a tag, `paths` isn't looked at.
+
+**The trap:** if a filter skips the workflow, its checks stay **pending**. If one of them is required, the pull request can't be merged. If a **job** is skipped by `if`, it counts as success. So start the workflow always, and decide inside.
+
+### 2. Jobs and `needs`
+
+```yaml
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    steps: [{ run: echo api }]
+  web:
+    runs-on: ubuntu-latest
+    steps: [{ run: echo web }]
+  image:
+    needs: [api, web]
+    runs-on: ubuntu-latest
+    steps: [{ run: echo image }]
+```
+
+`api` and `web` run at the same time. If one fails, `image` is **skipped**, and so is everything behind it.
+
+### 3. Expressions and `if`
+
+`${{ … }}` reads **contexts**: `github`, `env`, `vars`, `secrets`, `inputs`, `steps`, `needs`, `matrix`, `runner`, `job`.
+
+| Function | True when |
+|---|---|
+| `success()` | nothing before it failed. It's the hidden default of every `if` |
+| `failure()` | something before it failed |
+| `cancelled()` | the run was cancelled |
+| `always()` | always, even after a cancel |
+
+So `if: steps.tests.outcome == 'failure'` never runs: the hidden `success()` is false. Write `if: failure() && …`. For "whatever the result", `!cancelled()` is better than `always()`, as the run can still be stopped.
+
+`==` ignores upper and lower case. Different types become numbers, so `'true' == true` is **false**.
+
+### 4. Five places for a value
+
+| Where | What for | How to read it |
+|---|---|---|
+| `env:` in the file | visible settings | `$NAME` in the shell |
+| `vars` | settings from the repository page, not secret | `${{ vars.NAME }}` |
+| `secrets` | passwords. Shown as `***` in the log | `${{ secrets.NAME }}` |
+| `inputs` | of `workflow_dispatch` and `workflow_call` | `${{ inputs.name }}` |
+| `outputs` | results of a step or a job | `${{ steps.id.outputs.name }}` |
+
+Every `run` step is a **new shell process**. An `export` is gone at its end. To pass something on, write a line into a file whose path the runner gives you:
+
+```yaml
+steps:
+  - id: version
+    run: |
+      echo "tag=v42" >> "$GITHUB_OUTPUT"      # steps.version.outputs.tag
+      echo "TAG=v42" >> "$GITHUB_ENV"         # $TAG in all LATER steps
+  - run: echo "$TAG"
+```
+
+For another job, name it under `outputs:` of the job and read `needs.<job>.outputs.<name>`. Everything is text. A value with several lines needs a delimiter:
+
+```bash
+{
+  echo "notes<<END_OF_NOTES"
+  cat notes.md
+  echo "END_OF_NOTES"
+} >> "$GITHUB_OUTPUT"
+```
+
+### 5. The shell
+
+| You write | GitHub runs |
+|---|---|
+| nothing | `bash -e {0}` |
+| `shell: bash` | `bash --noprofile --norc -eo pipefail {0}` |
+
+`{0}` is a file with your script. The same step, run locally in both ways:
+
+```bash
+echo "testing"
+false | tee report.txt
+echo "report saved"
+```
+
+```text
+bash -e                 testing, report saved, exit code 0
+bash … -eo pipefail     testing, exit code 1
+```
+
+With the default, `./mvnw verify | tee build.log` is **green when the tests fail**: only the last command of a pipe counts. Set it once for the whole file:
+
+```yaml
+defaults:
+  run:
+    shell: bash
+```
+
+### 6. Matrix
+
+```yaml
+strategy:
+  fail-fast: false
+  matrix:
+    java: [21, 25]
+    os: [ubuntu-latest, windows-latest]
+    exclude:
+      - { java: 21, os: windows-latest }
+    include:
+      - { java: 25, os: ubuntu-latest, coverage: true }
+```
+
+One job for each combination, here three. `exclude` is applied first. An `include` entry **adds** to the combinations that it fits, and creates a new one if it fits none. By default, the first failure cancels the others (`fail-fast`).
+
+### 7. Cache or artifact
+
+| | Cache | Artifact |
+|---|---|---|
+| For | speed: `~/.m2`, `~/.npm` | results: reports, a JAR |
+| Shared between | runs | jobs of one run, and you |
+| If it's missing | the build is slower | the next job fails |
+| Changed | never. A new key makes a new one | one per name and run |
+
+The key contains a hash of the lock file: `npm-${{ runner.os }}-${{ hashFiles('**/package-lock.json') }}`. If it isn't found, `restore-keys` gives prefixes, and the newest match is taken. A branch sees its own caches and those of the default branch, but not those of a sibling. `setup-java` and `setup-node` do all this with `cache:`.
+
+### 8. Concurrency and timeouts
+
+```yaml
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:                      # also possible for the whole workflow
+      group: test-${{ github.ref }}
+      cancel-in-progress: true
+    steps: [{ run: ./mvnw -B verify }]
+```
+
+One job per group. By default, one more may **wait**, and a newer one replaces it. `cancel-in-progress` also stops the one that runs: good for tests, bad for a deployment. Without `timeout-minutes`, a stuck job runs for up to 6 hours.
+
+### 9. Reuse
+
+| | Reusable workflow | Composite action |
+|---|---|---|
+| Is | a whole workflow with `on: workflow_call` | a folder with `action.yml` |
+| Is called | as a **job** | as a **step** |
+| Has | its own jobs and runners | steps on your runner |
+| Secrets | handed in with `secrets:` | only as inputs |
+| Log | every step | one step |
+
+Several jobs, or a fixed way to deploy: reusable workflow. The five setup steps that each job repeats: composite action.
+
+### 10. Tokens, environments and OIDC
+
+- **`GITHUB_TOKEN`** is made for each job and ends with it. If you name one permission, all others are `none`. What it pushes doesn't start a new workflow by `push`.
+- An **environment** such as `production` has its own secrets and rules: who must approve, which branches may deploy. The job waits, and gets the secrets only after that.
+- **OIDC:** with `id-token: write`, the job gets a signed token that says who it is, such as `repo:acme/shop:environment:production`. The cloud checks this against its rules and gives credentials for a short time. No key is stored.
+
+### 11. Safety
+
+- **Script injection:** `run: echo "${{ github.event.pull_request.title }}"` puts the title **into the program**. A title such as `x"; curl … | sh; "` is then executed. Pass it through `env:` and use `"$TITLE"`.
+- **`pull_request`** from a fork: read-only token, no secrets. That's what makes it safe.
+- **`pull_request_target`** has secrets and runs the workflow of your default branch. Never check out **and run** the code of the pull request there.
+- **Actions of others** run with your token. A tag can be moved, a full commit SHA can't. A lock file (`gh actions-lock`) does this for all actions, also those used inside others.
+- **Self-hosted runners** and public repositories don't go together: anybody can open a pull request, and the machine isn't fresh afterwards.
+
+## Code
+
+Tests for a repository with `api/` (Spring Boot) and `web/` (Next.js):
+
+```yaml
+name: ci
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: shop
+          POSTGRES_PASSWORD: only-for-tests
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://localhost:5432/shop
+      SPRING_DATASOURCE_USERNAME: postgres
+      SPRING_DATASOURCE_PASSWORD: only-for-tests
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - run: ./mvnw -B verify
+        working-directory: api
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: api-test-reports
+          path: api/target/surefire-reports
+          retention-days: 5
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+
+  gate:
+    if: always()
+    needs: [api, web]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for r in $RESULTS; do [ "$r" = success ] || exit 1; done
+```
+
+Only `gate` is a required check. It always runs, so it's never pending, and it doesn't hide a job that was skipped after a failure.
+
+And the way to production. It calls the tests first, builds **one** image, and deploys exactly that one:
+
+```yaml
+name: deploy
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  tests:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  image:
+    needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/login-action@65b78e6e13532edd9afa3aa52ac7964289d1a9c1
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: push
+        uses: docker/build-push-action@f2a1d5e99d037542a71f64918e516c093c6f3fc4
+        with:
+          context: .
+          push: true
+          tags: ghcr.io/acme/shop:${{ github.sha }}
+
+  production:
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: production
+      url: https://shop.example.org
+    concurrency:
+      group: production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+        with:
+          role-to-assume: ${{ vars.DEPLOY_ROLE }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - run: ./scripts/deploy.sh "ghcr.io/acme/shop@$DIGEST"
+        env:
+          DIGEST: ${{ needs.image.outputs.digest }}
+```
+
+The versions and SHAs are those in GitHub's own examples. Look up the current ones before you copy them.
+
+If something fails:
+
+```bash
+gh run view 12345 --log-failed     # only the failed steps
+gh run rerun 12345 --failed --debug
+```
+
+A re-run uses the **same commit** and the same workflow file. A fix needs a new push.
+
+## Gotchas
+
+- **`on` becomes `true`** in many YAML parsers, because YAML 1.1 reads it as a boolean. GitHub is fine with it. Your own script, which reads `workflow["on"]`, isn't.
+- **`java-version: 1.10`** without quotes is the number 1.1. Always quote versions.
+- **`[ -n "$X" ] && echo …` as the last line** ends with code 1 if `X` is empty. The step fails.
+- **`grep` without a match** also returns 1 and stops the script.
+- **A secret that doesn't exist** is an empty text, not an error.
+- **`cd` in one step** has no effect on the next. Use `working-directory`.
+- **A scheduled workflow** in a public repository is switched off after 60 days without activity.
+- **`localhost` or `postgres`?** If the job runs directly on the runner, use `localhost` and `ports`. If the job has a `container`, use the name of the service.
+- **Minutes:** standard runners are free for public repositories. For private ones, you pay by the minute, macOS costs far more than Linux, and a failed run costs too. See the [billing page](https://docs.github.com/en/billing/concepts/product-billing/github-actions).
+
+## What changed
+
+- **`::set-output`** is in many old examples. The current reference doesn't list it any more. Write to `$GITHUB_OUTPUT`.
+- **Lock files** for actions, in `.github/workflows/actions.lock`. GitHub now recommends them over pinning by hand.
+- **`pull_request_target` is blocked by default** in public repositories, and `actions/checkout` refuses the code of a fork there.
+- **Caches are read-only** for triggers that strangers can set off, such as `pull_request_target` and `issue_comment`.
+- **OIDC subjects** contain the ids of owner and repository, for repositories created after 15 July 2026.
+- **`queue: max`** lets more than one run wait in a concurrency group.
+- **`background`, `wait` and `parallel`** run steps of one job at the same time.
+- **`$/…`** refers to an action or workflow in the same repository, at the same commit.
+
+What a good pipeline should do in general is the subject of [CI/CD and delivery](/devops/ci-cd-and-delivery).
