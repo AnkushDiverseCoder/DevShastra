@@ -1,0 +1,285 @@
+## TL;DR
+
+- An **embedding** is a list of numbers that a model computes for a text. Similar meaning gives **close** vectors.
+- **Cosine** compares the direction. If all vectors have the length 1, cosine, dot product and Euclidean distance give the same order.
+- Use **one model** for the stored texts and the queries. A new model means computing all vectors again.
+- Vector search finds meaning, keyword search finds exact words and codes. **Hybrid search** runs both and merges the places.
+- Exact search compares everything and is always right. **HNSW** and **IVF** are faster and can miss something.
+- **Recall@k** tells how much an index misses. Measure it against the exact search, with your own queries.
+- Filter **in** the search, not after it. Otherwise, too few results remain, or foreign data leaks.
+- Start with PostgreSQL. A separate vector database is a second system to keep consistent.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["Texts<br/>of your data"] --> B["Embedding<br/>model"]
+  B --> C["Vectors<br/>with an index"]
+  C --> D["Nearest ones<br/>to a query"]
+```
+
+A user types *my screen stays black*. The right page is called *Display shows nothing after start*. No word is the same, so a keyword search finds nothing.
+
+An embedding model turns both texts into vectors, and these are close together. So "find a text with the same meaning" becomes "find the nearest point". That's geometry, and a computer is good at it.
+
+All vectors in this topic are small and **made up**. Real ones have several hundred to a few thousand numbers. No model was called, and pgvector isn't installed here. What's said about them comes from their documentation, read in December 2026. All programs and all queries with plain PostgreSQL were run.
+
+## Under the hood
+
+### 1. What an embedding is
+
+A model reads the text and returns a fixed number of values:
+
+```text
+"a small dog"     → [ 0.61, -0.20,  0.77]
+"a puppy"         → [ 0.58, -0.17,  0.80]
+"the tax return"  → [-0.70,  0.66,  0.27]
+```
+
+No single number has a meaning with a name. Only the comparison of whole vectors says something. In training, the model saw pairs that belong together and others that don't, until the first ones were close.
+
+It measures **relatedness**. *I love it* and *I hate it* are about the same thing, so they can be close.
+
+### 2. Three measures
+
+| Measure | Best value | Looks at |
+|---|---|---|
+| Cosine similarity | large, at most 1 | the angle |
+| Dot product | large | angle and lengths |
+| Euclidean distance (L2) | small, at least 0 | the gap between the tips |
+
+For the query (3, 4), the vector (6, 8) has the cosine 1, the dot product 50 and the distance 5. Same direction, but twice as long.
+
+**Normalizing** means dividing a vector by its length. After that:
+
+```text
+distance² = 2 − 2 · cosine        cosine = dot product
+```
+
+So all three sort in the same way, and the dot product is the cheapest. Many models return normalized vectors. Check it on the model's page.
+
+A score isn't a percentage. The useful range depends on the model, and a search always returns the nearest texts, even if none fits.
+
+### 3. Choosing and calling a model
+
+- **Queries and documents** are different kinds of text. Voyage and Cohere have a parameter `input_type` for it, others want a prefix in the text. Use the right one on each side.
+- **Length:** a model reads only a limited number of tokens. Some services cut off the rest without an error.
+- **Language and subject:** test with your own texts, not with a public ranking list.
+- **Never mix models.** Two models with 1,024 numbers each still have two different spaces. Nothing fails, the results are just nonsense. So store the name of the model with each vector.
+- **Keep the texts.** You need them for the next model.
+
+**Fewer dimensions** save memory. Some models are trained so that the first numbers alone are a usable vector (*Matryoshka* training). If you cut a vector yourself, normalize it again.
+
+### 4. Keyword search and BM25
+
+Search engines rank with **BM25**. For each word of the query, it asks:
+
+1. Is the word rare in all documents? Then it counts more.
+2. How often does it occur here? More helps, but less and less.
+3. Is the document long? Then a single hit is worth less.
+
+PostgreSQL has a full-text search built in:
+
+```sql
+SELECT id FROM article
+WHERE to_tsvector('english', body) @@ websearch_to_tsquery('english', 'return shoes');
+```
+
+It reduces words to their stems, so *Returning shoes* and *The shoe was returned* are found. It knows no synonyms: *refund footwear* finds nothing. Its ranking `ts_rank` isn't BM25, because it doesn't know which words are rare.
+
+| Input | Better with |
+|---|---|
+| other words, other language, a description | vectors |
+| article numbers, error codes, names | keywords |
+
+### 5. Hybrid search
+
+Run both searches and merge the lists. The scores can't be added, since BM25 has no upper limit and cosine ends at 1. **Reciprocal rank fusion** uses only the places:
+
+```text
+score = 1 / (60 + place in list 1) + 1 / (60 + place in list 2)
+```
+
+A document that's in second and third place gets 0.0320. One that's first in only one list gets 0.0164. Agreement wins.
+
+After that, a **reranker** can read the best 50 to 100 texts together with the question and sort them again. It's slower and more exact.
+
+### 6. Exact search and its price
+
+Comparing a query with a million vectors of 1,024 numbers takes a billion multiplications and reads 4 GB. With 20,000 vectors, it's 80 MB, and nobody notices.
+
+So don't ask how large the table is. Ask how many rows **one** search has to compare after its filter. If each customer has 5,000 rows, an ordinary index on `customer_id` and an exact search are fast and complete.
+
+### 7. IVF: read only some lists
+
+An **IVF** index finds some centres with k-means and puts each vector into the list of its nearest centre. A search reads only the nearest lists. Their number is called **probes**.
+
+A small index of this kind with 20,000 made-up vectors in 64 lists gave:
+
+| Probes | Recall@10 | Rows read |
+|---|---|---|
+| 1 | 0.41 | 3 % |
+| 4 | 0.79 | 12 % |
+| 16 | 0.98 | 39 % |
+| 64 | 1.00 | 100 % |
+
+One list isn't enough, because a query is often near a border. The centres come from the data at the time of building. So load the data first, and build again when they have changed a lot.
+
+### 8. HNSW: walk through a graph
+
+**HNSW** links each vector with some near ones, in several layers. The top layer has few points and long steps, the lowest one has all points. The search goes from point to point, always nearer to the query, and then down.
+
+| Setting | Meaning | Change it |
+|---|---|---|
+| `m` | links per point | only by building again |
+| `ef_construction` | care while building | only by building again |
+| `ef_search` | length of the candidate list | for each query |
+
+Compared with IVF, it's faster at the same recall and needs no data for building. But it's slower to build and needs more memory. Best of all, the whole index fits into memory. Otherwise, each step may wait for the disk.
+
+### 9. Smaller numbers
+
+| Type | Bytes for 1,024 numbers | Factor |
+|---|---|---|
+| `float` | 4,096 | 1 |
+| half precision | 2,048 | 2 |
+| `int8` | 1,024 | 4 |
+| one bit, the sign | 128 | 32 |
+
+Coarse numbers find the right neighbourhood but not the right order. So search in two steps: take 200 candidates with the small vectors, and sort these with the full ones. In a test with made-up vectors, ten one-bit candidates gave a recall of 0.31 and 200 gave 0.97.
+
+### 10. Filters and permissions
+
+*Laptops like this one, for at most 1,000 euros.* Searching for three and then filtering left one result in the example of this topic, though there were three.
+
+- **Few rows pass the filter:** filter first, then compare exactly.
+- **Many pass:** search with the index and skip the others.
+- **In between:** the index has to go on until enough are found. pgvector calls this an *iterative scan*.
+
+The tenant and the permissions belong into the query too, never into the Java code after it. Row-level security in PostgreSQL is the second line of defence.
+
+### 11. Is it good?
+
+Two questions that are often mixed up:
+
+1. **Does the index find what an exact search finds?** That's the recall of the index.
+2. **Does the search find what people need?** For that, you need 50 to 200 real questions with marked right pages.
+
+Test the second one first, with an exact search. If the model doesn't fit, no index helps. Never test with random vectors: in many dimensions, random points are all about equally far apart.
+
+### 12. More than search
+
+- **Near duplicates:** pairs above a measured limit. Suggest them, don't delete them.
+- **Classification:** compare with the average of known examples. If two groups are equally close, or none is, ask a person.
+- **Clustering:** k-means finds groups in thousands of tickets. The number of groups is your choice.
+
+### 13. Vectors are data
+
+Researchers recovered 92 percent of short texts exactly from their embeddings. So protect a vector like the text it was made from. If somebody's data have to be deleted, delete the vectors, the caches and the copies in other systems too.
+
+## Code
+
+A complete search with exact comparison, in plain Java:
+
+```java
+import java.util.*;
+
+class TinySearch {
+    record Doc(String title, float[] v) { }
+    record Hit(String title, float score) { }
+
+    static float[] unit(float... v) {
+        double sum = 0;
+        for (float x : v) sum += x * x;
+        float length = (float) Math.sqrt(sum);
+        float[] out = new float[v.length];
+        for (int i = 0; i < v.length; i++) out[i] = v[i] / length;
+        return out;
+    }
+    static float dot(float[] a, float[] b) {
+        if (a.length != b.length) throw new IllegalArgumentException(a.length + " and " + b.length + " dimensions");
+        float sum = 0;
+        for (int i = 0; i < a.length; i++) sum += a[i] * b[i];
+        return sum;
+    }
+    /** Keeps only the best k in a small heap. So nothing large has to be sorted. */
+    static List<Hit> nearest(List<Doc> docs, float[] query, int k) {
+        var best = new PriorityQueue<Hit>(Comparator.comparingDouble(Hit::score));   // the worst first
+        for (Doc d : docs) {
+            best.add(new Hit(d.title(), dot(query, d.v())));
+            if (best.size() > k) best.poll();
+        }
+        return best.stream().sorted(Comparator.comparingDouble(Hit::score).reversed()).toList();
+    }
+    public static void main(String[] args) {
+        List<Doc> docs = List.of(                                        // [food, travel, money]
+            new Doc("Pasta in ten minutes", unit(0.9f, 0.1f, 0.0f)),
+            new Doc("Street food in Bangkok", unit(0.7f, 0.7f, 0.1f)),
+            new Doc("How a mortgage works", unit(0.0f, 0.0f, 1.0f)));
+        for (Hit h : nearest(docs, unit(0.6f, 0.6f, 0.0f), 2)) {
+            System.out.println("%.2f %s".formatted(h.score(), h.title()));
+        }
+    }
+}
+```
+
+```text
+0.99 Street food in Bangkok
+0.78 Pasta in ten minutes
+```
+
+The same with pgvector, according to its README:
+
+```sql
+CREATE EXTENSION vector;
+CREATE TABLE doc (
+    id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    title     text NOT NULL,
+    model     text NOT NULL,
+    embedding vector(1024) NOT NULL
+);
+CREATE INDEX ON doc USING hnsw (embedding vector_cosine_ops);
+
+SELECT title, 1 - (embedding <=> $1) AS similarity
+FROM doc
+ORDER BY embedding <=> $1          -- the distance itself, ascending
+LIMIT 10;
+```
+
+| Operator | Distance | Class for the index |
+|---|---|---|
+| `<=>` | cosine | `vector_cosine_ops` |
+| `<->` | L2 | `vector_l2_ops` |
+| `<#>` | negative dot product | `vector_ip_ops` |
+
+And to measure the recall, turn the index off for one transaction:
+
+```sql
+BEGIN;
+SET LOCAL enable_indexscan = off;
+SELECT id FROM doc ORDER BY embedding <=> $1 LIMIT 10;      -- the truth
+COMMIT;
+```
+
+## Gotchas
+
+- **Two models in one column.** The same length, no error, useless results.
+- **`ORDER BY similarity DESC`** can't use a pgvector index. Sort by the distance.
+- **The wrong operator class.** An index for L2 doesn't help a query with `<=>`.
+- **Fewer rows than `LIMIT`.** The filter was applied after the index.
+- **IVFFlat on an empty table.** The centres have nothing to learn from.
+- **The dot product without normalized vectors.** The longest one wins.
+- **A limit from a blog post.** Each model has its own range of scores.
+- **Error codes in a vector search.** `E4711` and `E4712` are nearly the same for a model.
+- **A vector instead of a filter.** *Without a fan* is close to *with a fan*. Hard conditions belong into `WHERE`.
+- **Calling the model inside a transaction.** The database connection waits for the network.
+
+## What changed
+
+- **2013:** word2vec, one vector for each word. **2019:** Sentence-BERT, one useful vector for a whole sentence.
+- **2016:** the HNSW paper. Today, most vector databases offer this index.
+- **2022:** Matryoshka training makes vectors that can be cut.
+- **pgvector 0.5:** HNSW. **0.7:** `halfvec`, `sparsevec`, one-bit vectors. **0.8:** iterative scans.
+- **pgvector 1.0:** iterative scans are on by default for HNSW, and the default number of probes is `√lists` instead of 1. Older advice often doesn't know this.
+
+How a language model answers questions with the texts that were found is the subject of [Retrieval-augmented generation](/ai/rag).
