@@ -120,7 +120,7 @@ public class ContentImporter {
 
     /**
      * Adds the sections, topics, projects and entries that appeared in the folder since the last start.
-     * Nothing stored is changed, and a page that was taken from the folder before and then deleted or
+     * Stored content isn't changed (only a section's place, to make room for a new one), and a page that was taken from the folder before and then deleted or
      * renamed in the admin console stays that way.
      */
     public AddReport addNewFromFolder() {
@@ -150,7 +150,10 @@ public class ContentImporter {
         int position = 0;
         for (SectionData s : bundle.sections()) {
             int at = ++position;
-            addOnce(key(s), seen, added, sections.findBySlug(s.slug()).isPresent(), () -> storeSection(s, at));
+            addOnce(key(s), seen, added, sections.findBySlug(s.slug()).isPresent(), () -> {
+                makeRoomAt(at);
+                storeSection(s, at);
+            });
             Section section = sections.findBySlug(s.slug()).orElse(null);
             for (TopicData t : s.topics()) {
                 if (section != null) {
@@ -167,6 +170,14 @@ public class ContentImporter {
         for (EntryData e : bundle.entries()) {
             addOnce(key(e), seen, added, entries.existsByKindAndSlug(e.kind(), e.slug()), () -> storeEntry(e));
         }
+    }
+
+    /** A new section takes its place from the folder; the stored ones from there on move down by one. */
+    private void makeRoomAt(int position) {
+        jdbc.sql("""
+                update section set position = position + 1
+                where position >= :p and exists (select 1 from section where position = :p)""")
+                .param("p", position).update();
     }
 
     private void addOnce(String key, Set<String> seen, List<String> added, boolean stored, Runnable store) {

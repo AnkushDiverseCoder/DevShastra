@@ -3,6 +3,7 @@ import {
   BookOpen,
   Box,
   Braces,
+  Brain,
   Briefcase,
   Languages,
   Bug,
@@ -14,6 +15,7 @@ import {
   Cpu,
   Database,
   GitGraph,
+  Infinity as InfinityIcon,
   Landmark,
   Layers,
   type LucideIcon,
@@ -47,6 +49,8 @@ const ICONS: Record<string, LucideIcon> = {
   calculator: Calculator,
   landmark: Landmark,
   languages: Languages,
+  brain: Brain,
+  infinity: InfinityIcon,
 };
 
 /** Maps the section's icon name (set in the admin console) to an icon. Unknown names fall back to a book. */

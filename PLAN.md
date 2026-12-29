@@ -78,9 +78,36 @@
 13. Microservices: gateway, config, discovery, Resilience4j, tracing
 14. Files and email: multipart, S3 presigned URLs, async mail
 15. Next.js with a Spring backend: server components, JWT cookies, server actions, caching
-16. Spring AI (theory + self-practice): ChatClient, prompts, structured output, embeddings, RAG, tool calling
+16. Spring AI: moved to the AI Engineering section
 17. **What changed: Spring Boot 2 → 3 → 4**
 18. **Starter template:** Spring Boot + PostgreSQL + Next.js
+
+### AI Engineering (first in line since 28 Dec 2026)
+1. How LLMs work: tokens, attention, sampling, context window
+2. Prompts and LLM APIs: messages, structured output, streaming, retries, cost
+3. Embeddings and vector search: similarity, HNSW, hybrid search, pgvector
+4. RAG: chunking, retrieval, reranking, citations, evaluation
+5. Tools and agents: tool calling, the agent loop, memory, limits
+6. MCP: hosts, clients, servers, tools and resources, security
+7. Testing and evaluating AI features: test sets, graders, regressions
+8. AI security: prompt injection, data leaks, OWASP Top 10 for LLM applications
+9. AI in production: cost, latency, caching, fallbacks, tracing
+10. Spring AI: ChatClient, structured output, vector stores, RAG, tool calling
+11. Machine learning basics: training, overfitting, metrics
+12. Fine-tuning and open models: LoRA, quantization, running your own
+
+### DevOps (first in line since 28 Dec 2026)
+1. CI/CD and delivery: pipelines, deployment strategies, DORA, safe database changes
+2. GitHub Actions
+3. Kubernetes core: pods, deployments, services, probes, configuration
+4. Kubernetes in production: resources, autoscaling, security, debugging
+5. Helm and GitOps
+6. Terraform: state, plans, modules
+7. Monitoring with Prometheus and Grafana
+8. Logs and traces with OpenTelemetry
+9. Reliability: SLOs, alerts, incidents
+
+The Docker and Deployment sections follow right after these.
 
 ### 3 — OOP: The 4 Pillars
 > **Difficulty note (decided 11 Dec 2026):** Medium questions match the *hard* level of common service-company hiring assessments. Hard and Advanced go clearly beyond it: dispatch rules, constructor-chaining traps, overriding vs hiding edge cases, the fragile base class, JLS-level detail.

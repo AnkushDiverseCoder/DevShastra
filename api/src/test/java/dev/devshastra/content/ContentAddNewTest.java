@@ -94,6 +94,16 @@ class ContentAddNewTest {
     }
 
     @Test
+    void aNewSectionTakesItsPlaceBetweenStoredOnes() throws IOException {
+        write("sections.yaml", section("add-new") + section("add-new-b"));
+        importer.addNewFromFolder();
+        write("sections.yaml", section("add-new") + section("add-new-x") + section("add-new-y") + section("add-new-b"));
+        assertThat(importer.addNewFromFolder().added()).containsExactly("section:add-new-x", "section:add-new-y");
+        assertThat(jdbc.sql("select slug from section where slug like 'add-new%' order by position").query(String.class).list())
+                .containsExactly("add-new", "add-new-x", "add-new-y", "add-new-b");
+    }
+
+    @Test
     void contentStoredBeforeThisRuleCountsAsSeen() {
         importer.addNewFromFolder();
         jdbc.sql("delete from content_seen where content_key like '%:add-new%'").update();
@@ -109,6 +119,10 @@ class ContentAddNewTest {
                 e -> assertThat(e.errors()).singleElement().asString().contains("tags"));
         write("add-new/01-one/meta.yaml", "title: One\nsummary: A summary.\ntags: [\"null\", strings]\n");
         assertThat(importer.addNewFromFolder().added()).contains("topic:add-new/one");
+    }
+
+    private static String section(String slug) {
+        return "- slug: " + slug + "\n  title: " + slug + "\n";
     }
 
     private static void topic(String folder, String title) throws IOException {
