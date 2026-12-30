@@ -1,0 +1,2669 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Commands were run on a small local cluster made with kind. Each script starts in an empty namespace.
+# Programs were run with JDK 21 and Python 3.9.
+# Facts come from kubernetes.io and docs.spring.io, read in December 2026.
+
+- id: k8s-what-does-it-add
+  level: medium
+  type: concept
+  question: You already start your containers with Docker Compose on one server. What does Kubernetes do that Compose on one server doesn't, and what do you pay for it?
+  short: >-
+    It spreads containers over many machines, starts them again when a machine dies, replaces versions step by step, and gives each group of copies a fixed name and address. The price is a second system that needs knowledge, updates, money and a lot of YAML.
+  answer: |
+    | Question | Compose on one server | Kubernetes |
+    |---|---|---|
+    | A container crashes | is restarted, if you say so | is restarted |
+    | The **server** dies | everything is down | the copies start on other nodes |
+    | More copies than one server can hold | no | yes, the scheduler finds a place |
+    | New version without a gap | your own script | a rolling update, built in |
+    | Where is the other service? | a name on this server | a name in the whole cluster |
+
+    What it doesn't do: build your image, run a database for you, collect logs, or make a slow program fast. For all of that you add other tools.
+
+    The price:
+
+    - a control plane that must run and be updated. A managed one from a cloud takes over a part of that, for money
+    - at least two or three nodes, or the main advantage is gone
+    - new kinds of errors: network, storage, certificates, permissions
+    - time to learn, for everybody who's on call
+
+    A good rule: use it when you have **several** services, need **more than one machine**, and have people who look after it. For one application with a few hundred users, a server with Compose or a managed container service is easier and often more reliable.
+  followUps:
+    - Is a cluster with one node useful for anything?
+    - What does a managed control plane not take off your hands?
+  mistakes:
+    - Saying that Kubernetes replaces Docker images. It runs the same images.
+    - Choosing it for the CV of the team and not for a problem.
+  docs: https://kubernetes.io/docs/concepts/overview/#why-you-need-kubernetes-and-what-can-it-do
+  tags: [basics, orchestration, trade-offs]
+
+- id: k8s-wanted-three
+  level: medium
+  type: output
+  question: One pod is started alone, three belong to a Deployment. Then all four are deleted. What do the last two lines print?
+  code: |
+    kubectl create deployment web --image=nginx:alpine --replicas=3
+    kubectl run single --image=nginx:alpine
+    kubectl wait --for=condition=Ready pod --all --timeout=60s > /dev/null
+
+    kubectl delete pod --all > /dev/null
+    kubectl rollout status deployment/web > /dev/null
+
+    echo "pods with the label app=web: $(kubectl get pods -l app=web -o name | grep -c .)"
+    echo "pods with the name single:   $(kubectl get pods -o name | grep -c single)"
+  codeLang: bash
+  short: >-
+    Three and zero. The Deployment says that three pods should exist, so its ReplicaSet makes new ones at once. Nobody has said that the single pod should exist, so it's gone.
+  answer: |
+    ```text
+    deployment.apps/web created
+    pod/single created
+    pods with the label app=web: 3
+    pods with the name single:   0
+    ```
+
+    `kubectl delete pod` changes only what **is**. What **should be** is written in the Deployment: `replicas: 3`. A controller compares the two all the time and makes up the difference.
+
+    The three pods are **new** ones, with new names and new addresses. Kubernetes doesn't repair a pod, it replaces it.
+
+    The single pod has no such owner. The same happens to it when its node dies: nobody makes a new one. So a pod without a controller is fine for a quick test and wrong for production.
+
+    To really get rid of the three, change what should be:
+
+    ```bash
+    kubectl delete deployment web            # or, to keep it for later:
+    kubectl scale deployment web --replicas=0
+    ```
+  followUps:
+    - What happens if you delete the ReplicaSet and not the pods?
+    - Which kind of object would you use for a task that should run only once?
+  mistakes:
+    - Deleting a pod again and again to stop an application.
+    - Expecting the new pods to have the old names.
+  docs: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/
+  tags: [desired-state, deployment, pods]
+
+- id: k8s-who-does-what
+  level: medium
+  type: concept
+  question: Name the parts of the control plane and the parts of a node, with one sentence for each. Which one starts the container, and which one holds the data?
+  short: >-
+    The control plane has the API server, etcd, the scheduler and the controller manager. A node has the kubelet, a container runtime and usually kube-proxy. The kubelet lets the runtime start the container. etcd holds the data, and only the API server talks to it.
+  answer: |
+    | Part | Where | Job |
+    |---|---|---|
+    | **API server** | control plane | the only door. Checks and stores every object, tells others about changes |
+    | **etcd** | control plane | the database behind it |
+    | **Scheduler** | control plane | picks a node for each new pod. Starts nothing |
+    | **Controller manager** | control plane | many loops: Deployment, ReplicaSet, Job, node and more |
+    | **kubelet** | every node | makes sure that the pods of its node run and are healthy |
+    | **Container runtime** | every node | pulls images and runs containers, for example containerd |
+    | **kube-proxy** | nearly every node | network rules that make Services work |
+
+    Two add-ons are found in nearly every cluster: a network plugin, which gives pods their addresses, and a DNS server, usually CoreDNS.
+
+    The parts don't call each other. The scheduler doesn't tell the kubelet "start this". It writes the name of the node into the pod, through the API server. The kubelet of that node sees it and acts.
+
+    You can look at them. In many clusters, they're pods themselves:
+
+    ```bash
+    kubectl get pods -n kube-system
+    kubectl get nodes
+    ```
+
+    In a managed cluster, you see only the nodes. The control plane belongs to the provider.
+  followUps:
+    - What still works when the scheduler is down?
+    - Why may some clusters do without kube-proxy?
+  mistakes:
+    - Saying that the scheduler starts containers.
+    - Mixing up kubectl, the program on your computer, and the kubelet, the agent on a node.
+  docs: https://kubernetes.io/docs/concepts/overview/components/
+  tags: [architecture, control-plane, kubelet]
+
+- id: k8s-why-a-pod
+  level: medium
+  type: concept
+  question: Why does Kubernetes have pods and not simply containers? What do two containers in one pod share, and when do they belong together?
+  short: >-
+    A pod is a group of containers that always run together on one node. They share the network, so they reach each other on localhost, and they can share volumes. Put two together only if one is useless without the other. A web application and its database belong in two pods.
+  answer: |
+    | Shared in a pod | Not shared |
+    |---|---|
+    | the IP address and the ports | the file system of the image |
+    | `localhost` | the processes, unless you ask for it |
+    | volumes that both mount | CPU and memory limits, usually set for each container |
+    | the node, the start and the end | |
+
+    Three kinds of containers in a pod:
+
+    - **App containers** in `containers`. They start together. Usually there's exactly one.
+    - **Init containers** in `initContainers`. They run one after the other and must end with success before the app starts. Good for waiting or preparing files.
+    - **Sidecars**: init containers with `restartPolicy: Always`. They start before the app, run beside it and end after it. Good for a log shipper or a proxy.
+
+    The test for "one pod or two": would you ever want three of the one and one of the other? Then two pods. Copies are made of whole pods, so a database next to the application would be copied too.
+
+    A pod is made to be thrown away. It's never moved to another node. If the node dies, a **new** pod with a new address is made somewhere else.
+  followUps:
+    - What happens if two containers in one pod listen on port 8080?
+    - Why did sidecars become a feature of their own?
+  mistakes:
+    - Putting the frontend, the API and the database into one pod, since they belong to one product.
+    - Storing data in the container and expecting it to survive.
+  docs: https://kubernetes.io/docs/concepts/workloads/pods/
+  tags: [pods, sidecar, init-containers]
+
+- id: k8s-pick-by-label
+  level: medium
+  type: output
+  question: Four pods with different labels. Which names does each of the four selectors print?
+  code: |
+    kubectl run a --image=nginx:alpine --labels=app=shop,tier=web > /dev/null
+    kubectl run b --image=nginx:alpine --labels=app=shop,tier=api > /dev/null
+    kubectl run c --image=nginx:alpine --labels=app=shop > /dev/null
+    kubectl run d --image=nginx:alpine --labels=app=blog,tier=web > /dev/null
+
+    show() { kubectl get pods -l "$1" -o jsonpath='{.items[*].metadata.name}'; echo; }
+
+    show 'app=shop,tier=web'
+    show 'app=shop,tier!=web'
+    show 'tier in (web,api)'
+    show '!tier'
+  codeLang: bash
+  short: >-
+    a, then b and c, then a, b and d, then c. A comma means "and". The selector tier!=web also takes pods that have no label tier at all. An exclamation mark in front of a key means that the label is missing.
+  answer: |
+    ```text
+    a
+    b c
+    a b d
+    c
+    ```
+
+    | Selector | Meaning |
+    |---|---|
+    | `app=shop,tier=web` | both must fit |
+    | `app=shop,tier!=web` | from shop, everything except web, **also without** a tier |
+    | `tier in (web,api)` | one of the two. This is the only "or" |
+    | `!tier` | the label doesn't exist |
+
+    Line 2 is the trap. Pod `c` has no label `tier`, and it still fits `tier!=web`. If you want only pods that have the label, say so: `tier,tier!=web`.
+
+    Labels aren't decoration. They're the glue between objects:
+
+    - A **Service** sends requests to the pods that fit its selector.
+    - A **ReplicaSet** counts the pods that fit its selector.
+    - **You** use them for everyday work: `kubectl logs -l app=shop`.
+
+    Nobody checks them for typing mistakes. A Service whose selector fits nothing is valid. It just leads nowhere.
+  followUps:
+    - What's the difference between a label and an annotation?
+    - Which labels does Kubernetes itself recommend?
+  mistakes:
+    - Reading the comma as "or".
+    - Using kubectl delete with a selector without trying it with get first.
+  docs: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors
+  tags: [labels, selectors, kubectl]
+
+- id: k8s-write-the-first-two
+  level: medium
+  type: code
+  question: Write the manifests for the application shop, three copies, port 8080, reachable for other pods under http://shop. Which values must be the same in several places?
+  short: >-
+    A Deployment with replicas 3 and a Service. The label app shop must be the same in the selector of the Deployment, in the pod template and in the selector of the Service. The targetPort of the Service must be the port on which the program listens.
+  answer: |
+    ```yaml
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: shop
+    spec:
+      replicas: 3
+      selector:
+        matchLabels:
+          app: shop            # 1
+      template:
+        metadata:
+          labels:
+            app: shop          # 1: must fit the selector above
+        spec:
+          containers:
+            - name: shop
+              image: ghcr.io/acme/shop:1.4.2
+              ports:
+                - name: http
+                  containerPort: 8080
+    ---
+    apiVersion: v1
+    kind: Service
+    metadata:
+      name: shop
+    spec:
+      selector:
+        app: shop              # 1: finds the pods, not the Deployment
+      ports:
+        - port: 80             # what callers use
+          targetPort: http     # 2: the name of the port in the pod
+    ```
+
+    ```bash
+    kubectl apply -f shop.yaml
+    kubectl rollout status deployment/shop
+    ```
+
+    - Three times the same label, for two different reasons. The Deployment uses it to count its pods, the Service to find them.
+    - If the first two don't fit each other, the API server refuses the file. If the third is wrong, **nobody complains**.
+    - `containerPort` is mostly information. The program must really listen on 8080, and on all addresses, not only on `127.0.0.1`.
+    - With a name such as `http`, you can change the port number in one place.
+
+    For production, there's more to add: probes, requests and limits, and a graceful end.
+  followUps:
+    - How do you reach the Service from your laptop for a test?
+    - What would change if the application had to be reachable from the internet?
+  mistakes:
+    - Writing the name of the Deployment into the selector of the Service.
+    - Mixing up port and targetPort.
+  docs: https://kubernetes.io/docs/concepts/services-networking/service/#defining-a-service
+  tags: [deployment, service, yaml]
+
+- id: k8s-which-service-type
+  level: medium
+  type: scenario
+  question: Choose a Service type for each case. A database that only the API uses, a website for customers in a cloud, a quick test on a cluster in the office, and a mail server outside the cluster that should have a short name inside.
+  short: >-
+    ClusterIP for the database, LoadBalancer or better one Gateway or Ingress in front of a ClusterIP for the website, NodePort for the test, and ExternalName for the mail server.
+  answer: |
+    | Case | Type | Why |
+    |---|---|---|
+    | Database for the API | `ClusterIP`, the default | only inside the cluster |
+    | Website in a cloud | `LoadBalancer`, or a Gateway or Ingress | an address for the outside |
+    | Test in the office | `NodePort`, or `kubectl port-forward` | a port from 30000 to 32767 on **every** node |
+    | Mail server outside | `ExternalName` | only a DNS alias, nothing is forwarded |
+
+    The first three build on each other. A `NodePort` also has a cluster address. A `LoadBalancer` usually also has a node port, and the cloud puts a real load balancer in front of it.
+
+    Without a cloud, nobody fulfils the wish for a load balancer. The Service then stays at `EXTERNAL-IP <pending>` for ever, unless something like MetalLB is installed.
+
+    For ten websites, ten load balancers would be expensive. So put **one** entrance there, a Gateway or an Ingress, which looks at the host name and the path. Behind it, everything is `ClusterIP`.
+
+    There's a fifth variant: `clusterIP: None`, called **headless**. It has no address of its own. DNS returns the addresses of the pods directly. A StatefulSet uses that.
+  followUps:
+    - Why isn't a NodePort a good entrance for customers?
+    - Does ExternalName work with HTTPS and virtual hosts?
+  mistakes:
+    - Making the database a LoadBalancer in order to reach it from the laptop.
+    - Thinking that ClusterIP is protected. Every pod in the cluster can reach it, unless a network policy forbids it.
+  docs: https://kubernetes.io/docs/concepts/services-networking/service/#publishing-services-service-types
+  tags: [service, networking, load-balancer]
+
+- id: k8s-image-cannot-be-pulled
+  level: medium
+  type: debug
+  question: After a deployment, one pod shows ErrImagePull and then ImagePullBackOff. What do the two words mean, how do you find the reason, and which reasons are likely?
+  code: |
+    kubectl get pods
+
+    # NAME     READY   STATUS             RESTARTS   AGE
+    # shop-…   0/1     ImagePullBackOff   0          …
+  codeLang: bash
+  short: >-
+    The node couldn't get the image. ErrImagePull is the failed try, ImagePullBackOff the pause before the next one. The events at the end of kubectl describe pod say why. Usually it's a typo in the name or the tag, an image that was never pushed, or a private registry without a credential.
+  answer: |
+    ```bash
+    kubectl describe pod -l app=shop | tail -15      # the events are at the end
+    kubectl get pod -l app=shop -o jsonpath='{.items[*].spec.containers[*].image}'
+    ```
+
+    | Text in the event | Reason |
+    |---|---|
+    | `not found` | wrong tag, or the pipeline never pushed it |
+    | `pull access denied`, `unauthorized` | private registry, and `imagePullSecrets` is missing or wrong. Also for a typo in the name |
+    | `no such host` | wrong registry, or the node has no DNS or internet |
+    | `no match for platform` | built for ARM on a Mac, but the node is AMD64 |
+
+    The program has never started. So `kubectl logs` shows nothing, and looking for an error in the Java code is a waste of time.
+
+    The waiting time between two tries grows up to five minutes. After you've pushed the missing image, you can wait, or delete the pod for a new try at once.
+
+    The old version is still running if the Deployment uses a rolling update. A pod that never gets ready doesn't replace a good one. If you need time, go back first:
+
+    ```bash
+    kubectl rollout undo deployment/shop
+    ```
+  followUps:
+    - Where does the credential for a private registry have to be?
+    - Why does the image work on your laptop?
+  mistakes:
+    - Looking at the logs of the container. There is none.
+    - Logging in to the registry on your laptop and expecting the node to know about it.
+  docs: https://kubernetes.io/docs/concepts/containers/images/#imagepullbackoff
+  tags: [debugging, images, registry]
+
+- id: k8s-service-leads-nowhere
+  level: medium
+  type: debug
+  question: Both pods are ready. But every call to http://shop fails with "Connection refused". The list of endpoints is empty. Find the mistake.
+  code: |
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: shop
+      labels: { app: shop }
+    spec:
+      replicas: 2
+      selector:
+        matchLabels: { app: shop-api }
+      template:
+        metadata:
+          labels: { app: shop-api }
+        spec:
+          containers:
+            - name: shop
+              image: nginx:alpine
+    ---
+    apiVersion: v1
+    kind: Service
+    metadata:
+      name: shop
+    spec:
+      selector: { app: shop }
+      ports: [{ port: 80 }]
+  codeLang: yaml
+  short: >-
+    The Service looks for pods with app shop, but the pods have app shop-api. The label app shop is only on the Deployment, and a Service doesn't look at Deployments. Take the label from the pod template into the selector of the Service.
+  answer: |
+    There are two places for labels in a Deployment:
+
+    | Place | Belongs to |
+    |---|---|
+    | `metadata.labels` | the Deployment itself |
+    | `spec.template.metadata.labels` | the **pods**. Only these count for a Service |
+
+    The check takes two commands:
+
+    ```bash
+    kubectl get endpointslices -l kubernetes.io/service-name=shop
+    kubectl get pods -l app=shop                  # with the selector of the Service
+    ```
+
+    The first shows `<unset>` in the column `ENDPOINTS`. The second finds nothing. So the selector is wrong, and not the network.
+
+    ```yaml
+    spec:
+      selector: { app: shop-api }
+    ```
+
+    If the second command **does** find pods, look at the column `READY`. A pod that isn't ready gets no requests. If the pods are ready too, compare `targetPort` with the port of the program.
+
+    So the order is always: Service → selector → pods → ready → port. Only after that comes the network.
+  followUps:
+    - What would you see if the selector were right, but the targetPort wrong?
+    - Why does Kubernetes not warn about a Service without pods?
+  mistakes:
+    - Restarting the pods. They're healthy.
+    - Looking at the labels of the Deployment and not at those of the pods.
+  docs: https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/#does-the-service-have-any-endpointslices
+  tags: [debugging, service, labels]
+
+- id: k8s-secret-in-plain-sight
+  level: medium
+  type: output
+  question: A password is stored as a Secret. What do the commands print, and what does that say about the protection?
+  code: |
+    kubectl create secret generic db --from-literal=password=pa55word
+
+    kubectl get secret db -o jsonpath='{.data.password}'
+    echo
+    kubectl get secret db -o jsonpath='{.data.password}' | base64 -d
+    echo
+  codeLang: bash
+  short: >-
+    First the password in Base64, then the password itself. Base64 is a way of writing bytes and not encryption. Everybody who may read the Secret has the password. The protection comes from the permissions and from encryption in etcd, which must be switched on.
+  answer: |
+    ```text
+    secret/db created
+    cGE1NXdvcmQ=
+    pa55word
+    ```
+
+    Base64 is there so that a Secret can also hold bytes that aren't text, for example a certificate. It has no key. Everybody can turn it back.
+
+    What a Secret does better than a ConfigMap:
+
+    - It's a kind of its own, so permissions can treat it differently.
+    - `kubectl describe` shows only the size, not the value.
+    - On the node, a mounted Secret is kept in memory and not written to the disk.
+
+    What it doesn't do:
+
+    - By default, it's stored **unencrypted** in etcd.
+    - Everybody who may create a pod in the namespace can mount it and read it.
+    - A file with `kind: Secret` in Git is a password in Git.
+
+    In a manifest, `stringData` saves you the Base64:
+
+    ```yaml
+    apiVersion: v1
+    kind: Secret
+    metadata:
+      name: db
+    stringData:
+      password: only-for-the-example
+    ```
+  followUps:
+    - How do you get a password into the cluster without having it in Git?
+    - Which is better, a Secret as an environment variable or as a file?
+  mistakes:
+    - Calling Base64 encryption.
+    - Forgetting that echo adds a line break before base64. The password then ends with a newline and is wrong.
+  docs: https://kubernetes.io/docs/concepts/configuration/secret/
+  tags: [secret, security, base64]
+
+- id: k8s-settings-into-the-pod
+  level: medium
+  type: code
+  question: A Spring Boot application needs a database address, a password and a log level. Write a ConfigMap and a Secret, and bring them into the container as environment variables. How does Spring find them?
+  short: >-
+    The ConfigMap holds the address and the log level, the Secret the password. envFrom takes all keys at once, valueFrom a single one. Spring maps SPRING_DATASOURCE_URL to spring.datasource.url by itself, so the application needs no code for it.
+  answer: |
+    ```yaml
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: shop
+    data:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/shop
+      LOGGING_LEVEL_ROOT: INFO
+    ---
+    apiVersion: v1
+    kind: Secret
+    metadata:
+      name: shop-db
+    stringData:
+      password: only-for-the-example
+    ---
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: shop
+    spec:
+      selector:
+        matchLabels: { app: shop }
+      template:
+        metadata:
+          labels: { app: shop }
+        spec:
+          containers:
+            - name: shop
+              image: ghcr.io/acme/shop:1.4.2
+              envFrom:
+                - configMapRef: { name: shop }
+              env:
+                - name: SPRING_DATASOURCE_PASSWORD
+                  valueFrom:
+                    secretKeyRef: { name: shop-db, key: password }
+    ```
+
+    | Way | Good for |
+    |---|---|
+    | `envFrom` | all keys of a ConfigMap. The key is the name of the variable |
+    | `valueFrom` | one key, also under another name |
+    | a mounted volume | whole files, such as an `application.yaml` or a certificate |
+
+    Spring turns the names around: capital letters and underscores instead of dots. `LOGGING_LEVEL_ROOT` becomes `logging.level.root`. Variables win over the `application.yaml` in the JAR. So the same image runs in every environment, and only the ConfigMap differs.
+
+    If the ConfigMap or the key is missing, the container doesn't start: `CreateContainerConfigError`. That's good, since the mistake is visible at once. With `optional: true`, it would start without the value.
+
+    The password in the file above is only for the example. In real life, the Secret isn't created from a file in Git, but by a tool that reads it from a safe store.
+  followUps:
+    - What happens in the running pod when you change the ConfigMap?
+    - How would you mount an application.yaml?
+  mistakes:
+    - Building one image for each environment.
+    - Putting the password into the ConfigMap, because it's shorter.
+  docs: https://kubernetes.io/docs/tasks/configure-pod-container/configure-pod-configmap/#configure-all-key-value-pairs-in-a-configmap-as-container-environment-variables
+  tags: [configmap, secret, spring-boot]
+
+- id: k8s-three-probes
+  level: medium
+  type: concept
+  question: What are the three probes for, and what does Kubernetes do when each one fails? Which one would you use for a program that hangs, one that needs 60 seconds to start, and one that is loading its cache again?
+  short: >-
+    A failed liveness probe restarts the container. A failed readiness probe only takes the pod out of the Service. The startup probe holds the other two back until the program is up. So liveness for the one that hangs, startup for the slow start, and readiness for the cache.
+  answer: |
+    | Probe | Question | If it fails |
+    |---|---|---|
+    | **Startup** | are you up yet? | the container is restarted. Until it succeeds, the other two don't run |
+    | **Liveness** | would a restart help you? | the container is restarted |
+    | **Readiness** | may I send you requests? | no restart. The pod gets no requests until it answers well again |
+
+    - The program **hangs** (a deadlock): liveness. Nothing but a restart helps.
+    - It needs **60 seconds to start**: startup. Without it, liveness would kill the program again and again before it's done.
+    - It's **loading its cache**: readiness. It works, but not now.
+
+    ```yaml
+    startupProbe:
+      httpGet: { path: /actuator/health/liveness, port: 8080 }
+      periodSeconds: 2
+      failureThreshold: 60        # up to 120 seconds for the start
+    livenessProbe:
+      httpGet: { path: /actuator/health/liveness, port: 8080 }
+    readinessProbe:
+      httpGet: { path: /actuator/health/readiness, port: 8080 }
+    ```
+
+    Without a readiness probe, a container counts as ready **as soon as it runs**. A Java program that needs 20 seconds then gets requests that it can't answer.
+
+    By default, a probe runs every 10 seconds, waits 1 second for the answer, and counts as failed after 3 failures in a row.
+  followUps:
+    - Does readiness still matter once the program has started?
+    - What can go wrong with a timeout of 1 second and a Java program?
+  mistakes:
+    - Using liveness for everything, since it's the best-known.
+    - Checking the database in liveness.
+  docs: https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/#types-of-probe
+  tags: [probes, health, spring-boot]
+
+- id: k8s-which-workload
+  level: medium
+  type: scenario
+  question: Which kind of object do you take for a REST API, a PostgreSQL server with a disk, a log collector on every machine, a migration before the release, and a report every night?
+  short: >-
+    Deployment for the API, StatefulSet for PostgreSQL, DaemonSet for the log collector, Job for the migration and CronJob for the report. All of them make pods. They differ in how many, where, with which name, and whether the pod is supposed to end.
+  answer: |
+    | Task | Kind | Because |
+    |---|---|---|
+    | REST API | **Deployment** | all copies are equal, any one may be replaced |
+    | PostgreSQL | **StatefulSet** | a fixed name and its own disk for each copy |
+    | Log collector | **DaemonSet** | one on each node, also on a new one |
+    | Migration | **Job** | runs until it has succeeded once, then it's done |
+    | Nightly report | **CronJob** | makes a Job by the clock |
+
+    Two questions lead to the answer:
+
+    1. **Should the program end?** Yes: Job or CronJob. No: go on.
+    2. **Are the copies interchangeable?** Yes: Deployment. No, each has its own data or name: StatefulSet. It's about the machine: DaemonSet.
+
+    A ReplicaSet isn't in the list. A Deployment makes and manages it for you.
+
+    A StatefulSet doesn't know anything about PostgreSQL. It gives you names and disks. Setting up a replica, a failover or a backup is up to you, or to an *operator*, a controller made for this one database. A managed database outside the cluster is often the better choice.
+  followUps:
+    - Why isn't a Deployment with one copy and a disk the same as a StatefulSet?
+    - What happens to a program that ends by itself in a Deployment?
+  mistakes:
+    - Running a one-time script as a Deployment. It's restarted for ever.
+    - Taking a StatefulSet for each application that uses a database.
+  docs: https://kubernetes.io/docs/concepts/workloads/controllers/
+  tags: [workloads, statefulset, job]
+
+- id: k8s-what-a-namespace-separates
+  level: medium
+  type: concept
+  question: A colleague says that test and production are safe from each other, as they're in two namespaces of one cluster. What does a namespace separate, and what not?
+  short: >-
+    It separates names, and it's the unit for permissions and quotas. It doesn't separate the network, the nodes or the control plane. A pod in test can call a Service in production, unless a network policy forbids it, and a program in test can take the memory of a node from production.
+  answer: |
+    | | Separated by a namespace? |
+    |---|---|
+    | Names: two Services called `shop` | yes |
+    | ConfigMaps and Secrets for pods | yes, a pod can use only those of its own namespace |
+    | Permissions | only if you set up roles for each namespace |
+    | CPU and memory | only with a ResourceQuota |
+    | Network | **no**, only with network policies |
+    | Nodes, kernel, control plane, cluster version | **no** |
+
+    From test, this simply works:
+
+    ```bash
+    kubectl -n test exec deploy/shop -- wget -qO- http://shop.production
+    ```
+
+    Some objects are in no namespace at all: nodes, PersistentVolumes, and the namespaces themselves.
+
+    Is it good enough? For several teams that trust each other, yes. Between test and production, two clusters are safer. You can then try out an update of Kubernetes itself, and a wrong `kubectl delete` can't hit the wrong side.
+
+    For daily work, set a default, and always look where you are before you delete something:
+
+    ```bash
+    kubectl config set-context --current --namespace=shop
+    ```
+  followUps:
+    - What happens to the objects inside when you delete a namespace?
+    - Why shouldn't you work in the namespace default?
+  mistakes:
+    - Believing that a namespace is a security border by itself.
+    - Making one namespace for each version of an application. Labels are made for that.
+  docs: https://kubernetes.io/docs/concepts/overview/working-with-objects/namespaces/
+  tags: [namespaces, isolation, security]
+
+- id: k8s-first-five-commands
+  level: medium
+  type: scenario
+  question: Somebody writes "the shop is down, and we've just deployed". You have kubectl and no other tools. Which commands do you use, in which order, and when do you go back to the old version?
+  short: >-
+    get pods for the overview, describe for the events, the logs, with --previous if the container has started again, then the EndpointSlices of the Service. If the time fits the deployment and users suffer, do rollout undo first and look for the reason afterwards.
+  answer: |
+    ```bash
+    kubectl get pods -l app=shop                                   # 1 overview
+    kubectl describe pod POD | tail -20                            # 2 events
+    kubectl logs POD                                               # 3 with --previous, if it runs again
+    kubectl get endpointslices -l kubernetes.io/service-name=shop  # 4 does the Service lead there?
+    kubectl rollout history deployment/shop                        # 5 what has changed?
+    ```
+
+    The column `STATUS` decides where to look next:
+
+    | Status | Next step |
+    |---|---|
+    | `Pending` | events: no node fits, or a disk is missing |
+    | `ImagePullBackOff` | events: name, tag, credential |
+    | `CrashLoopBackOff` | `logs`, perhaps with `--previous`: the program ends by itself |
+    | `CreateContainerConfigError` | events: a ConfigMap or Secret is missing |
+    | `Running`, but `0/1` ready | events: the readiness probe fails |
+    | `Running` and `1/1` | the pods are fine. Look at the Service, the entrance, the application |
+
+    **Go back first?** The problem began with the deployment, and customers notice it. So yes, at once:
+
+    ```bash
+    kubectl rollout undo deployment/shop
+    ```
+
+    Before that, save what you'll need afterwards: the logs and the events. They disappear with the pods.
+
+    Don't undo if the new version has already changed the database in a way that the old one can't handle. Then going back makes it worse.
+  followUps:
+    - Why does logs without --previous sometimes show no error, although the program has crashed?
+    - How long are events kept?
+  mistakes:
+    - Deleting pods at random until it works.
+    - Looking for the reason for an hour while the way back takes ten seconds.
+  docs: https://kubernetes.io/docs/tasks/debug/debug-application/debug-pods/
+  tags: [debugging, kubectl, rollback]
+
+- id: k8s-after-the-apply
+  level: hard
+  type: internals
+  question: You run kubectl apply with a new Deployment. Go through what happens until the first request reaches the program. Which component does each step?
+  short: >-
+    kubectl sends the object to the API server, which checks and stores it. The Deployment controller makes a ReplicaSet, the ReplicaSet controller makes pods without a node, the scheduler writes a node into each, and the kubelet of that node starts the containers. When the readiness probe succeeds, the EndpointSlice controller adds the address, and kube-proxy sends requests there.
+  answer: |
+    ```mermaid
+    flowchart LR
+      A["API server<br/>stores the wish"] --> B["Controllers<br/>make pods"]
+      B --> C["Scheduler<br/>picks a node"]
+      C --> D["kubelet<br/>starts it"]
+    ```
+
+    | Step | Who | What |
+    |---|---|---|
+    | 1 | kubectl | reads the file, sends a request to the API server |
+    | 2 | API server | who are you, may you do this, is the object valid? Fills in defaults and writes it to etcd |
+    | 3 | Deployment controller | sees a Deployment without a ReplicaSet and creates one |
+    | 4 | ReplicaSet controller | sees 0 of 3 pods and creates three, with an empty `nodeName` |
+    | 5 | Scheduler | sees pods without a node, filters and rates the nodes, writes `nodeName` |
+    | 6 | kubelet | sees a pod for its node: network and volumes, image, init containers, containers, probes |
+    | 7 | kubelet | reports the state. The pod becomes `Ready` |
+    | 8 | EndpointSlice controller | adds the address of the pod to the Service |
+    | 9 | kube-proxy on every node | changes the network rules. Now requests arrive |
+
+    Two things are remarkable:
+
+    - `kubectl` is finished after step 2. "created" means **stored** and not "running". That's why a pipeline needs `kubectl rollout status`.
+    - No component calls the next one. Each of them watches the API server and reacts to what it finds there. If the scheduler is down for a minute, the pods wait as `Pending`, and later everything goes on.
+
+    The events show the way in this order: `ScalingReplicaSet`, `SuccessfulCreate`, `Scheduled`, `Pulled`, `Created`, `Started`.
+  followUps:
+    - At which step does a pod with a wrong image name stop?
+    - Who does step 5 for a DaemonSet?
+  mistakes:
+    - Thinking that kubectl creates the pods.
+    - Leaving out the ReplicaSet.
+  docs: https://kubernetes.io/docs/concepts/architecture/controller/#control-via-api-server
+  tags: [internals, control-plane, scheduler]
+
+- id: k8s-broken-image-half-way
+  level: hard
+  type: output
+  question: Four copies are running. Then comes an image that doesn't exist. The strategy is the default, 25 percent for both values. What does the table show after a few seconds, and is the application down?
+  code: |
+    kubectl create deployment web --image=nginx:alpine --replicas=4
+    kubectl rollout status deployment/web > /dev/null
+
+    kubectl set image deployment/web nginx=registry.invalid/web:2
+    kubectl rollout status deployment/web --timeout=8s > /dev/null 2>&1
+    echo "exit code $?"
+
+    kubectl get replicasets --sort-by=.metadata.creationTimestamp \
+      -o custom-columns=IMAGE:.spec.template.spec.containers[0].image,WANTED:.spec.replicas,READY:.status.readyReplicas
+  codeLang: bash
+  short: >-
+    The old ReplicaSet keeps 3 ready pods, the new one wants 2 and has none ready. 25 percent of 4 is one more and one less. As no new pod gets ready, the rollout stops there. The application goes on with three copies.
+  answer: |
+    ```text
+    deployment.apps/web created
+    deployment.apps/web image updated
+    exit code 1
+    IMAGE                    WANTED   READY
+    nginx:alpine             3        3
+    registry.invalid/web:2   2        <none>
+    ```
+
+    The two limits with four copies:
+
+    | Setting | Value | Means |
+    |---|---|---|
+    | `maxSurge: 25%` | 1 | at most 5 pods at a time |
+    | `maxUnavailable: 25%` | 1 | at least 3 must be available |
+
+    So the controller may take one old pod away and start two new ones: 3 + 2 = 5. The next old pod may only go when a new one is ready. That never happens.
+
+    A rolling update protects you from a version that **doesn't start**. It depends on the readiness probe. Without one, "the process runs" counts as ready, and a program that answers every request with an error replaces the good one completely.
+
+    `rollout status` ended with 1, since its time was up. That's what makes the pipeline red. Kubernetes itself does **not** go back. It only marks the Deployment as not progressing, after 10 minutes by default (`progressDeadlineSeconds`). Going back is your job:
+
+    ```bash
+    kubectl rollout status deployment/web --timeout=5m || kubectl rollout undo deployment/web
+    ```
+  followUps:
+    - What would the table show with maxUnavailable 0?
+    - What happens with a single copy and the default values?
+  mistakes:
+    - Expecting an automatic rollback.
+    - Leaving out rollout status in the pipeline. kubectl apply alone is always green.
+  docs: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#rolling-back-a-deployment
+  tags: [rolling-update, replicaset, rollback]
+
+- id: k8s-undo-makes-a-new-number
+  level: hard
+  type: output
+  question: The Deployment has had three states, without a color, green and blue. Then comes an undo. Which revisions does the history show, and which color is running?
+  code: |
+    kubectl create deployment web --image=nginx:alpine
+    for color in green blue; do
+      kubectl set env deployment/web COLOR=$color > /dev/null
+      kubectl rollout status deployment/web > /dev/null
+    done
+
+    kubectl rollout undo deployment/web
+    kubectl rollout status deployment/web > /dev/null
+
+    kubectl rollout history deployment/web
+    kubectl exec deployment/web -- printenv COLOR
+  codeLang: bash
+  short: >-
+    1, 3 and 4, and green is running. Undo doesn't go back in the list. It takes the pod template of revision 2 and makes it the newest one, number 4. The number 2 disappears, since it's the same ReplicaSet.
+  answer: |
+    ```text
+    deployment.apps/web created
+    deployment.apps/web rolled back
+    deployment.apps/web
+    REVISION  CHANGE-CAUSE
+    1         <none>
+    3         <none>
+    4         <none>
+
+    green
+    ```
+
+    Each revision is a **ReplicaSet** that was kept with 0 pods. The Deployment finds that the old template already has a ReplicaSet, gives it the next number and scales it up. That's why going back is fast: the image is usually still on the node.
+
+    What you should know about `undo`:
+
+    - It brings back only the **pod template**: image, variables, probes. Not the number of replicas, not a ConfigMap, not the database.
+    - A second `undo` goes back to blue. It always means "the one before".
+    - `--to-revision=1` picks a certain one.
+    - `revisionHistoryLimit` says how many are kept, 10 by default.
+
+    The bigger problem: your files in Git still say *blue*. The next `kubectl apply` brings the bad version back. So `undo` is the fast help, and a commit that takes the change back is the repair.
+
+    The column `CHANGE-CAUSE` is empty as nobody has filled it. It comes from an annotation, `kubernetes.io/change-cause`.
+  followUps:
+    - Why does scaling not create a revision?
+    - How do you see what was in revision 3?
+  mistakes:
+    - Expecting revision 2 to be shown again.
+    - Counting on undo after a change in a ConfigMap.
+  docs: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#rolling-back-a-deployment
+  tags: [rollback, deployment, replicaset]
+
+- id: k8s-new-setting-old-value
+  level: hard
+  type: output
+  question: A ConfigMap is changed while the pod is running. What do the two printenv commands print? What would be different with a mounted file?
+  code: |
+    kubectl create configmap settings --from-literal=COLOR=green
+    kubectl create deployment web --image=nginx:alpine
+    kubectl set env deployment/web --from=configmap/settings
+    kubectl rollout status deployment/web > /dev/null
+
+    kubectl patch configmap settings -p '{"data":{"COLOR":"blue"}}'
+    kubectl exec deployment/web -- printenv COLOR
+
+    kubectl rollout restart deployment/web
+    kubectl rollout status deployment/web > /dev/null
+    kubectl exec deployment/web -- printenv COLOR
+  codeLang: bash
+  short: >-
+    First green, then blue. Environment variables are set when the container starts and never change afterwards. Only the restart brings the new value. A mounted file is updated by itself after a while, but the program has to read it again.
+  answer: |
+    ```text
+    configmap/settings created
+    deployment.apps/web created
+    deployment.apps/web env updated
+    configmap/settings patched
+    green
+    deployment.apps/web restarted
+    blue
+    ```
+
+    | The value comes as | After a change of the ConfigMap |
+    |---|---|
+    | environment variable | old until the container starts again |
+    | file in a mounted volume | new by itself, after seconds or after a minute or two |
+    | file mounted with `subPath` | old until the pod is replaced |
+
+    Spring Boot reads its settings at the start, from both. So a changed file alone doesn't help either.
+
+    There's a second trap. A changed ConfigMap doesn't change the Deployment. `kubectl apply` says that the ConfigMap is configured and the Deployment unchanged, and nothing happens. Weeks later, a node is replaced, the pods start again, and **then** the new value takes effect. Nobody connects the two.
+
+    Better: a new name for each content, for example with the hash in the name. Kustomize does this by itself with its `configMapGenerator`:
+
+    ```yaml
+    # kustomization.yaml
+    resources: [web.yaml]
+    configMapGenerator:
+      - name: settings
+        literals: [COLOR=blue]
+    ```
+
+    Then the pod template changes too. You get a normal rollout, with probes and a way back, as the old ConfigMap still exists.
+  followUps:
+    - What does rollout restart change in the Deployment?
+    - What does "immutable" on a ConfigMap give you?
+  mistakes:
+    - Changing a ConfigMap and assuming that it's active.
+    - Deleting all pods by hand. That makes a gap, and rollout restart doesn't.
+  docs: https://kubernetes.io/docs/concepts/configuration/configmap/#mounted-configmaps-are-updated-automatically
+  tags: [configmap, environment, rollout]
+
+- id: k8s-running-but-not-ready
+  level: hard
+  type: output
+  question: The readiness probe looks for a file. After it's been deleted, what do the two lines show for the phase, for ready, for the restarts and for the endpoint?
+  code: |
+    cat > web.yaml <<'EOF'
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: web
+      labels: { app: web }
+    spec:
+      containers:
+        - name: web
+          image: nginx:alpine
+          readinessProbe:
+            exec: { command: [test, -f, /usr/share/nginx/html/index.html] }
+            periodSeconds: 1
+            failureThreshold: 1
+    EOF
+    show() {
+      kubectl get pod web -o jsonpath='{.status.phase} ready={.status.containerStatuses[0].ready} restarts={.status.containerStatuses[0].restartCount}'
+      kubectl get endpointslices -l kubernetes.io/service-name=web -o jsonpath=' endpoint={.items[0].endpoints[0].conditions.ready}'
+      echo
+    }
+
+    kubectl apply -f web.yaml > /dev/null
+    kubectl expose pod web --port=80 > /dev/null
+    kubectl wait --for=condition=Ready pod/web > /dev/null; sleep 2; show
+
+    kubectl exec web -- rm /usr/share/nginx/html/index.html
+    kubectl wait --for=condition=Ready=false pod/web > /dev/null; sleep 2; show
+  codeLang: bash
+  short: >-
+    The phase stays Running and the restarts stay 0. Only ready changes to false, and the endpoint with it. A failed readiness probe doesn't touch the container. It only tells the Service not to send anything there.
+  answer: |
+    ```text
+    Running ready=true restarts=0 endpoint=true
+    Running ready=false restarts=0 endpoint=false
+    ```
+
+    `Running` says only that a container exists. It says nothing about whether the program works. The column `READY` in `kubectl get pods` does that.
+
+    What happens after the failure:
+
+    1. The kubelet sets the condition `Ready` of the pod to `False`.
+    2. The EndpointSlice controller sets `ready: false` at this address.
+    3. kube-proxy on each node takes it out of its rules.
+
+    That takes a moment, and connections that are already open stay open.
+
+    The pod remains in the list with `ready: false`. So an empty list and a list with unready addresses are two different problems: a wrong selector, or a probe that fails.
+
+    ```bash
+    kubectl get endpointslices -l kubernetes.io/service-name=web \
+      -o custom-columns=ADDRESS:.endpoints[*].addresses[0],READY:.endpoints[*].conditions.ready
+    ```
+
+    If the file comes back, the pod gets requests again, without a restart. And if **all** pods are unready at once, the Service has nobody left. A readiness probe that checks something all copies share, such as the database, does exactly that.
+  followUps:
+    - What would a liveness probe with the same command have done?
+    - Is it right to include the database in the readiness probe?
+  mistakes:
+    - Expecting a restart after a failed readiness probe.
+    - Reading Running as "works".
+  docs: https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/#readiness-probe
+  tags: [probes, endpointslice, service]
+
+- id: k8s-restart-or-replace
+  level: hard
+  type: output
+  question: The main process of the only container ends, and the kubelet starts it again. Is it the same pod? Which of the two files still exists?
+  code: |
+    cat > web.yaml <<'EOF'
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: web
+    spec:
+      containers:
+        - name: web
+          image: nginx:alpine
+          volumeMounts: [{ name: data, mountPath: /data }]
+      volumes:
+        - name: data
+          emptyDir: {}
+    EOF
+    kubectl apply -f web.yaml > /dev/null
+    kubectl wait --for=condition=Ready pod/web > /dev/null
+    before=$(kubectl get pod web -o jsonpath='{.metadata.uid} {.status.podIP}')
+
+    kubectl exec web -- touch /data/a /tmp/b
+    kubectl exec web -- nginx -s quit 2> /dev/null
+    kubectl wait --for=jsonpath='{.status.containerStatuses[0].restartCount}'=1 pod/web > /dev/null
+    kubectl wait --for=condition=Ready pod/web > /dev/null
+
+    after=$(kubectl get pod web -o jsonpath='{.metadata.uid} {.status.podIP}')
+    [ "$before" = "$after" ] && echo "same pod, same address" || echo "a new pod"
+    kubectl exec web -- sh -c 'ls /data/a /tmp/b 2>&1'
+  codeLang: bash
+  short: >-
+    It's the same pod with the same address, only the container is new. The file in the emptyDir volume is still there, as the volume belongs to the pod. The file in /tmp was in the container and is gone.
+  answer: |
+    ```text
+    same pod, same address
+    ls: /tmp/b: No such file or directory
+    /data/a
+    ```
+
+    | | Container restarted | Pod replaced |
+    |---|---|---|
+    | Who | kubelet, on the same node | a controller, perhaps on another node |
+    | When | the process ends, liveness fails | delete, rollout, the node dies |
+    | Name and IP | stay | new. A StatefulSet keeps the name |
+    | Files in the container | gone | gone |
+    | `emptyDir` | **stays** | gone |
+    | PersistentVolume | stays | stays |
+    | Column `RESTARTS` | plus 1 | starts at 0 |
+
+    The process ended with code 0, so without an error. It was started again all the same, since `restartPolicy` is `Always` by default. A Deployment allows nothing else. For something that should end, take a Job.
+
+    `emptyDir` is good for temporary files, for a cache, and for data that two containers of a pod share. It isn't a place for uploads of customers.
+
+    So a high number under `RESTARTS` means: the pod is old, but the program in it keeps ending. If it runs again, `kubectl logs --previous` shows the output of the container before.
+  followUps:
+    - Where do the logs of the old container go?
+    - Which kind of volume survives the replacement of the pod?
+  mistakes:
+    - Thinking that each restart creates a new pod.
+    - Saving uploads in the container, because it worked in the test.
+  docs: https://kubernetes.io/docs/concepts/storage/volumes/#emptydir
+  tags: [pods, volumes, restart]
+
+- id: k8s-apply-undoes-the-scaling
+  level: hard
+  type: output
+  question: Two files, equal except for the line "replicas". Both are applied, scaled to 5 by hand and applied again without a change. How many copies does each Deployment have at the end?
+  code: |
+    cat > web.yaml <<'EOF'
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata: { name: web }
+    spec:
+      replicas: 2
+      selector: { matchLabels: { app: web } }
+      template:
+        metadata: { labels: { app: web } }
+        spec: { containers: [{ name: web, image: "nginx:alpine" }] }
+    EOF
+    grep -v replicas web.yaml | sed 's/web/api/' > api.yaml      # the same without the line
+
+    for name in web api; do
+      kubectl apply -f $name.yaml
+      kubectl scale deployment/$name --replicas=5 > /dev/null
+      kubectl apply -f $name.yaml
+      echo "$name: $(kubectl get deployment $name -o jsonpath='{.spec.replicas}')"
+    done
+  codeLang: bash
+  short: >-
+    web has 2 again, api still has 5. apply sets the fields that are in the file and leaves the others alone. In web.yaml, replicas is in the file, so the scaling is undone. In api.yaml, it isn't, so apply has nothing to say about it.
+  answer: |
+    ```text
+    deployment.apps/web created
+    deployment.apps/web configured
+    web: 2
+    deployment.apps/api created
+    deployment.apps/api unchanged
+    api: 5
+    ```
+
+    `kubectl apply` compares three things:
+
+    1. the file
+    2. the object in the cluster
+    3. what was applied last time. That's stored in an annotation of the object
+
+    | The field is | Result |
+    |---|---|
+    | in the file | the value of the file wins |
+    | not in the file, but it was last time | is removed |
+    | never in a file | stays as it is |
+
+    This matters as soon as an **autoscaler** changes the number. At noon there are 12 copies. Somebody deploys, the file says 2, and in the middle of the rush, ten copies are taken away. So with an autoscaler, `replicas` doesn't belong in the file.
+
+    But be careful when you take the line out of a file that has been applied before. By the second rule, the field is removed, and the default is 1. The documentation of the autoscaler describes how to do it without that dip.
+
+    Before you apply, look at what would change:
+
+    ```bash
+    kubectl diff -f web.yaml
+    ```
+  followUps:
+    - What does kubectl apply do with an object that is no longer in the folder?
+    - What's the difference to kubectl replace?
+  mistakes:
+    - Changing something with kubectl edit and not in the file. The next apply may take it back.
+    - Setting replicas in the file and using an autoscaler too.
+  docs: https://kubernetes.io/docs/tasks/manage-kubernetes-objects/declarative-config/#how-apply-calculates-differences-and-merges-changes
+  tags: [apply, scaling, declarative]
+
+- id: k8s-job-gives-up
+  level: hard
+  type: output
+  question: The program in this Job always ends with 3. What do the last lines print, and how many pods are left?
+  code: |
+    cat > job.yaml <<'EOF'
+    apiVersion: batch/v1
+    kind: Job
+    metadata: { name: report }
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: report
+              image: busybox:1.37
+              command: [sh, -c, "echo starting; exit 3"]
+    EOF
+    kubectl apply -f job.yaml
+    kubectl wait --for=condition=Failed job/report --timeout=60s
+
+    kubectl get job report -o jsonpath='{.status.conditions[?(@.type=="Failed")].reason}{"\n"}'
+    kubectl get pods -l job-name=report -o jsonpath='{range .items[*]}{.status.phase} {.status.containerStatuses[0].state.terminated.exitCode}{"\n"}{end}'
+  codeLang: bash
+  short: >-
+    The reason is BackoffLimitExceeded, and there are two failed pods with exit code 3. backoffLimit 1 means one retry after the first try. With restartPolicy Never, each try is a new pod, and the failed ones stay, so you can read their logs.
+  answer: |
+    ```text
+    job.batch/report created
+    job.batch/report condition met
+    BackoffLimitExceeded
+    Failed 3
+    Failed 3
+    ```
+
+    `backoffLimit` counts the **retries**. The default is 6. The pause between them doubles: 10 seconds, 20, 40, up to 10 minutes.
+
+    | `restartPolicy` | A retry is | The log of a failed try |
+    |---|---|---|
+    | `Never` | a new pod | stays, one pod for each try |
+    | `OnFailure` | the same pod, a new container | lost when the Job gives up, since the pod is deleted |
+
+    `Always` isn't allowed in a Job.
+
+    More settings that a Job needs in real life:
+
+    ```yaml
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 900        # stop everything after 15 minutes
+      ttlSecondsAfterFinished: 86400    # delete the Job and its pods after a day
+    ```
+
+    A Job promises that the work succeeds **at least once**, not exactly once. After the loss of a node, the same program can even run twice for a moment. So write it in such a way that a second run does no harm.
+
+    In a pipeline, `kubectl wait --for=condition=Complete` is a trap: with a failed Job, it waits until the time is up. Look for both conditions.
+  followUps:
+    - How do you stop at once for an error that no retry can fix?
+    - Why can't you just apply a changed Job again?
+  mistakes:
+    - Reading backoffLimit as the number of tries.
+    - Using OnFailure and then looking for the logs.
+  docs: https://kubernetes.io/docs/concepts/workloads/controllers/job/#pod-backoff-failure-policy
+  tags: [job, retry, exit-codes]
+
+- id: k8s-crash-loop
+  level: hard
+  type: debug
+  question: This pod shows CrashLoopBackOff. What is the reason here, how do you find it without knowing the file, when do you need logs --previous, and what does the word BackOff tell you?
+  code: |
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: shop
+    spec:
+      containers:
+        - name: shop
+          image: busybox:1.37
+          command:
+            - sh
+            - -c
+            - |
+              if [ -z "$DATABASE_URL" ]; then
+                echo "DATABASE_URL is missing"
+                exit 1
+              fi
+              httpd -f -p 8080
+  codeLang: yaml
+  short: >-
+    The variable DATABASE_URL is missing, so the program ends with 1. The log and the exit code show it. While Kubernetes waits, kubectl logs still shows the last try. As soon as the container runs again, you need --previous for the one before. BackOff means that the pause gets longer each time, up to five minutes.
+  answer: |
+    ```bash
+    kubectl logs shop
+    kubectl get pod shop -o jsonpath='{.status.containerStatuses[0].lastState.terminated.exitCode}'
+    ```
+
+    ```text
+    DATABASE_URL is missing
+    1
+    ```
+
+    Which log do you see?
+
+    | The container is | `kubectl logs` | `kubectl logs --previous` |
+    |---|---|---|
+    | waiting for the next try | the last try | the one before, often already deleted |
+    | running again | the new one, still without the error | **the one that crashed** |
+
+    A Java program that crashes after 40 seconds is nearly always in the second row when you look.
+
+    CrashLoopBackOff isn't an error of its own. It means: the container started, ended, started, ended, and now there's a pause of 10, 20, 40 … up to 300 seconds. After 10 minutes without a crash, the count begins again.
+
+    The exit code gives a direction:
+
+    | Code | Usually |
+    |---|---|
+    | 0 | the program was simply done. It isn't a server |
+    | 1 | an error of the application. Read the log |
+    | 126, 127 | the command can't be executed or wasn't found |
+    | 137 | killed: `OOMKilled` (memory), or a liveness probe and no reaction to `TERM` |
+    | 143 | ended by `TERM`, often a liveness probe |
+
+    For 137 and 143, the log looks innocent. Then the events help: `Liveness probe failed`, or the reason `OOMKilled` in `kubectl describe pod`.
+
+    If the container ends too fast to look inside, start the same image with another command:
+
+    ```bash
+    kubectl debug pod/shop -it --copy-to=shop-debug --container=shop -- sh
+    ```
+  followUps:
+    - The log is fine and the code is 0. What's wrong?
+    - How do you make a retry happen at once?
+  mistakes:
+    - Making the memory bigger without having looked at the exit code.
+    - Reading the log of the container that has just started again, and concluding that there's no error.
+  docs: https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#container-restarts
+  tags: [debugging, crashloop, exit-codes]
+
+- id: k8s-probes-for-spring-boot
+  level: hard
+  type: code
+  question: A Spring Boot application needs 15 to 70 seconds to start. Write the probes and the settings for a clean end. Which paths does Spring offer, and what do you leave out of them?
+  short: >-
+    The Actuator offers /actuator/health/liveness and /actuator/health/readiness. The startup probe uses the liveness path with enough tries for the slowest start. Liveness contains no database. A preStop sleep and a grace period that's longer than the sleep plus Spring's own timeout make a clean end.
+  answer: |
+    ```yaml
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: shop
+    spec:
+      replicas: 3
+      selector:
+        matchLabels: { app: shop }
+      template:
+        metadata:
+          labels: { app: shop }
+        spec:
+          terminationGracePeriodSeconds: 45      # more than 10 + 25
+          containers:
+            - name: shop
+              image: ghcr.io/acme/shop:1.4.2
+              env:
+                - name: SPRING_LIFECYCLE_TIMEOUT_PER_SHUTDOWN_PHASE
+                  value: 25s
+              ports:
+                - { name: http, containerPort: 8080 }
+              startupProbe:
+                httpGet: { path: /actuator/health/liveness, port: http }
+                periodSeconds: 3
+                failureThreshold: 40             # 120 seconds, the slowest start plus some air
+              livenessProbe:
+                httpGet: { path: /actuator/health/liveness, port: http }
+                periodSeconds: 10
+                timeoutSeconds: 3
+                failureThreshold: 3
+              readinessProbe:
+                httpGet: { path: /actuator/health/readiness, port: http }
+                periodSeconds: 5
+                timeoutSeconds: 3
+              lifecycle:
+                preStop:
+                  sleep: { seconds: 10 }
+    ```
+
+    Spring notices by itself that it runs in Kubernetes and offers both paths. They show two states inside the application, and nothing else: no database, no other service. That's on purpose.
+
+    - **Startup** with 40 tries doesn't make a fast start slower. As soon as one succeeds, the others take over.
+    - **Management port:** if the Actuator runs on a port of its own, it can be healthy while the real port hangs. `management.endpoint.health.probes.add-additional-paths=true` offers `/livez` and `/readyz` on the main port.
+    - **End:** Spring finishes running requests by default. The sleep before it covers the seconds in which some nodes still send new ones.
+
+    The manifest was applied to a cluster to check it. The paths and the behaviour of Spring come from its documentation.
+  followUps:
+    - Why isn't initialDelaySeconds a good replacement for the startup probe?
+    - What would you add to the readiness group, and what never?
+  mistakes:
+    - Setting liveness to /actuator/health. That contains the database.
+    - Leaving the grace period at 30 seconds and raising the timeout in Spring.
+  docs: https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.kubernetes-probes
+  tags: [probes, spring-boot, graceful-shutdown]
+
+- id: k8s-database-out-all-pods-restart
+  level: hard
+  type: scenario
+  question: The database was away for two minutes. The application was down for twelve. All pods had been restarted several times. The liveness probe calls /actuator/health. Explain the ten minutes in between, and repair it.
+  short: >-
+    That path includes the database. So liveness failed in all copies at the same time, and Kubernetes restarted healthy programs. Afterwards they all started at once, some with a growing pause because of the crash loop. Liveness must check only the program itself.
+  answer: |
+    What happened, step by step:
+
+    1. The database is away. `/actuator/health` answers 503, since it includes the health of the database.
+    2. After three failures, each kubelet restarts its container. All copies have the same problem, so **all** restart.
+    3. The new processes can't connect either. Many programs end if there's no database at the start. Now the pause begins to grow: 10, 20, 40, 80 seconds and more.
+    4. The database is back. But some pods are still in a pause of several minutes, and all the others start at the same time, with cold caches and full connection pools.
+
+    A restart helps against a problem **in** the process. It never helps against one outside.
+
+    ```yaml
+    livenessProbe:
+      httpGet: { path: /actuator/health/liveness, port: 8080 }
+    readinessProbe:
+      httpGet: { path: /actuator/health/readiness, port: 8080 }
+    ```
+
+    And the database in **readiness**? Then all copies would go out of the Service together, and callers would get a refused connection instead of a clear error message. Usually it's better to stay ready, to answer 503 quickly, and still to show the pages that work without the database.
+
+    It's different if the dependency belongs to this one copy, such as a local cache that is being filled. Then readiness is the right place.
+
+    Further help: short timeouts for the connection pool, retries with a pause, and an alert on the database itself and not only on the pods.
+  followUps:
+    - When does a restart loop end after the reason has gone?
+    - What should the application do if the database is missing at its start?
+  mistakes:
+    - Raising failureThreshold until it no longer happens.
+    - Moving the same check from liveness to readiness without thinking about it.
+  docs: https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.kubernetes-probes.external-state
+  tags: [probes, liveness, outage]
+
+- id: k8s-errors-at-every-deploy
+  level: hard
+  type: scenario
+  question: At every deployment, a few users see 502 or a refused connection for some seconds. The rollout is always green. Name the two moments when this can happen, and what you change for each.
+  short: >-
+    When a new pod gets requests before it can answer, and when an old pod stops while requests still arrive. Against the first, a readiness probe. Against the second, a short sleep in preStop, a program that finishes its work after TERM, and a grace period that's long enough.
+  answer: |
+    **Moment 1: too early.** Without a readiness probe, a pod is ready as soon as its process runs. Java needs some more seconds. The rollout believes in the new pod, takes an old one away and goes on.
+
+    **Moment 2: too late.** When a pod is deleted, two things happen **at the same time**:
+
+    | On the node | In the rest of the cluster |
+    |---|---|
+    | the kubelet runs `preStop` and then sends `TERM` | the address becomes "not ready" in the EndpointSlice |
+    | the program stops accepting connections | every kube-proxy and the entrance change their rules |
+
+    Nobody waits for anybody. If the program is faster, requests still go to an address where nobody listens.
+
+    ```yaml
+    spec:
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: shop
+          image: ghcr.io/acme/shop:1.4.2
+          readinessProbe:
+            httpGet: { path: /actuator/health/readiness, port: 8080 }
+          lifecycle:
+            preStop:
+              sleep: { seconds: 10 }     # still answers, while the others learn about it
+    ```
+
+    The sleep looks strange, but it's the documented way. The program goes on working normally during that time. After it, `TERM` arrives, Spring finishes the open requests and ends.
+
+    Three more suspects:
+
+    - The process never gets `TERM`, as a shell script is process 1. Start Java with `exec`.
+    - `maxUnavailable` with two copies and much traffic: the remaining one is overloaded. Set `maxUnavailable: 0`.
+    - Old and new version don't agree on the database. That's not a problem of Kubernetes, see [CI/CD and delivery](/devops/ci-cd-and-delivery).
+
+    To prove it, send requests all the time during a deployment and count the errors, before and after.
+  followUps:
+    - Why does a longer grace period alone not help?
+    - Which part of this does a blue-green deployment avoid?
+  mistakes:
+    - Adding only the readiness probe. That repairs half of it.
+    - Making the sleep longer than the grace period.
+  docs: https://docs.spring.io/spring-boot/how-to/deployment/cloud.html#howto.deployment.cloud.kubernetes.container-lifecycle
+  tags: [graceful-shutdown, rolling-update, zero-downtime]
+
+- id: k8s-pending-for-ever
+  level: hard
+  type: debug
+  question: After a small change, the new pod of the Deployment stays Pending, and the three old ones run on. kubectl logs shows nothing. What does the event say, where is the mistake, and what else can Pending mean?
+  code: |
+    kubectl get pods
+    # NAME     READY   STATUS    RESTARTS   AGE
+    # shop-…   0/1     Pending   0          …
+    # shop-…   1/1     Running   0          …
+    # shop-…   1/1     Running   0          …
+    # shop-…   1/1     Running   0          …
+
+    kubectl get deployment shop -o jsonpath='{.spec.template.spec.containers[0].resources}'
+    # {"requests":{"memory":"64Gi"}}
+
+    kubectl describe pod POD
+    # FailedScheduling   0/1 nodes are available: 1 Insufficient memory.
+    #                    preemption: 0/1 nodes are available:
+    #                    1 Preemption is not helpful for scheduling.
+  codeLang: bash
+  short: >-
+    No node has enough free memory for what the pod requests. The scheduler counts requests and not real use, so a node can look idle and still be full. Ask for less, take something else away, or add a node. There's no container yet, so there's no log.
+  answer: |
+    `Pending` with the event `FailedScheduling` means: accepted, but no node fits. The message counts for each reason how many nodes were ruled out.
+
+    | Text | Meaning |
+    |---|---|
+    | `Insufficient memory`, `Insufficient cpu` | the sum of the **requests** is too high |
+    | `untolerated taint` | the node refuses pods without a permission, for example the control plane |
+    | `didn't match Pod's node affinity/selector` | the pod wants a label that no node has |
+    | `unbound immediate PersistentVolumeClaims` | the disk isn't there yet |
+
+    Look at what the nodes have given away:
+
+    ```bash
+    kubectl describe node NODE | grep -A8 'Allocated resources'
+    kubectl get pod POD -o jsonpath='{.spec.containers[*].resources.requests}'
+    ```
+
+    Here, the request is simply a typing mistake: `64Gi` and not `64Mi`. The three old pods run on, since the rollout waits for the new one.
+
+    `Pending` has a second meaning. If a node **is** assigned, the pod is waiting for its image or for a volume. The column `NODE` in `kubectl get pods -o wide` tells the two apart.
+
+    A pod that waits isn't lost. As soon as a node has room, it's placed there. With an autoscaler for nodes, the pod in `Pending` is the very signal to add a machine.
+
+    How to find good values for requests and limits is a topic of its own. The basic rule: every container gets a request, or the scheduler is blind.
+  followUps:
+    - Why does the scheduler ignore the real use?
+    - What does a Deployment with three copies do if only two find a place?
+  mistakes:
+    - Looking for logs. Nothing has started.
+    - Deleting the pod. The new one has the same problem.
+  docs: https://kubernetes.io/docs/tasks/debug/debug-application/debug-pods/#my-pod-stays-pending
+  tags: [debugging, scheduler, resources]
+
+- id: k8s-works-with-port-forward
+  level: hard
+  type: debug
+  question: With kubectl port-forward, the application answers to /hostname. Through the Service, "Connection refused". The pod is ready, and the endpoint is in the list. What's wrong?
+  code: |
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: shop
+      labels: { app: shop }
+    spec:
+      containers:
+        - name: shop
+          image: busybox:1.37
+          command: [httpd, -f, -p, "127.0.0.1:8080", -h, /etc]
+    ---
+    apiVersion: v1
+    kind: Service
+    metadata:
+      name: shop
+    spec:
+      selector: { app: shop }
+      ports: [{ port: 80, targetPort: 8080 }]
+  codeLang: yaml
+  short: >-
+    The program listens only on 127.0.0.1. port-forward ends inside the pod and connects to localhost there, so it works. The Service sends requests to the address of the pod, where nobody listens. The program must listen on 0.0.0.0.
+  answer: |
+    ```yaml
+    command: [httpd, -f, -p, "8080", -h, /etc]
+    ```
+
+    | Way | Goes to | Works? |
+    |---|---|---|
+    | `kubectl port-forward pod/shop` | `localhost` **inside** the pod | yes |
+    | `kubectl exec … wget localhost:8080` | the same | yes |
+    | Service, other pods, HTTP probes | the **IP address** of the pod | no |
+
+    So port-forward proves only that the program runs. It also goes past the Service, even in the form `service/shop`, where it just picks one pod.
+
+    To test the real way, call it from another pod:
+
+    ```bash
+    kubectl run probe --rm -it --restart=Never --image=busybox:1.37 -- wget -qO- -T 3 http://shop/hostname
+    ```
+
+    Where this setting hides: `server.address=127.0.0.1` in Spring, `host: 'localhost'` in many development servers for Node, `listen 127.0.0.1:80` in nginx. On a laptop, that's a sensible protection.
+
+    With an HTTP readiness probe, the mistake would have been visible at once, since the kubelet asks the address of the pod too. Then the pod would never have become ready. That's one more reason to have one.
+  followUps:
+    - What would you see if the targetPort were wrong?
+    - Which ports does port-forward need from your firewall?
+  mistakes:
+    - Blaming the network plugin.
+    - Changing the type of the Service.
+  docs: https://kubernetes.io/docs/tasks/access-application-cluster/port-forward-access-application-cluster/
+  tags: [debugging, networking, port-forward]
+
+- id: k8s-short-name-long-name
+  level: hard
+  type: output
+  question: Both namespaces have a Service with the name web. A pod in k8s-ops calls four addresses. What does each call print?
+  code: |
+    kubectl create namespace k8s-shop
+    kubectl create namespace k8s-ops
+    for ns in k8s-shop k8s-ops; do
+      kubectl -n $ns run web --image=nginx:alpine --port=80 --expose > /dev/null
+      kubectl -n $ns wait --for=condition=Ready pod/web > /dev/null
+      kubectl -n $ns exec web -- sh -c "echo 'hello from $ns' > /usr/share/nginx/html/index.html"
+    done
+    sleep 2
+
+    call() { echo "$1: $(kubectl -n k8s-ops exec web -- wget -qO- -T 5 "http://$1" 2>&1 | head -1)"; }
+    call web
+    call web.k8s-shop
+    call web.k8s-shop.svc.cluster.local
+    call shop-db.k8s-shop
+  codeLang: bash
+  short: >-
+    web leads to the own namespace, so to k8s-ops. web.k8s-shop and the long name lead to k8s-shop. The last name doesn't exist, so the lookup fails. A short name always means the namespace of the caller.
+  answer: |
+    ```text
+    namespace/k8s-shop created
+    namespace/k8s-ops created
+    web: hello from k8s-ops
+    web.k8s-shop: hello from k8s-shop
+    web.k8s-shop.svc.cluster.local: hello from k8s-shop
+    shop-db.k8s-shop: wget: bad address 'shop-db.k8s-shop'
+    ```
+
+    A Service gets the DNS name `<service>.<namespace>.svc.cluster.local`. The pod has a list of endings that are tried for short names:
+
+    ```text
+    search k8s-ops.svc.cluster.local svc.cluster.local cluster.local
+    options ndots:5
+    ```
+
+    - `web` + first ending = `web.k8s-ops.svc.cluster.local`: the own one
+    - `web.k8s-shop` + second ending = `web.k8s-shop.svc.cluster.local`: the other one
+
+    This is useful: the same manifests work in `test` and `production`, since `http://web` always means the neighbour in the same namespace.
+
+    It's also a trap. If a manifest is applied to the wrong namespace, `web` leads to another application, and there's no error.
+
+    The two kinds of failure have different reasons:
+
+    | Message | Reason |
+    |---|---|
+    | `bad address`, `Name or service not known`, `UnknownHostException` | the name is wrong, or the Service isn't in that namespace |
+    | `Connection refused` | the name is right, but nobody is behind it |
+  followUps:
+    - Can a namespace stop others from calling its Services?
+    - Why shouldn't a namespace have the name of a top-level domain, such as "com"?
+  mistakes:
+    - Writing the IP address of a pod into the configuration.
+    - Putting the name of the namespace first.
+  docs: https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/#namespaces-of-services
+  tags: [dns, service, namespaces]
+
+- id: k8s-ingress-or-gateway
+  level: hard
+  type: concept
+  question: What do Ingress and Gateway API do that a Service can't? You start a new cluster today. Which one do you take, and what else do you need before anything works?
+  short: >-
+    Both look at the host name and the path and send requests to different Services, with TLS in one place. Neither does anything without a controller, which you install. For something new, take the Gateway API. The Ingress API stays, but it's frozen, and the project itself recommends Gateway.
+  answer: |
+    A Service knows only addresses and ports. "`/api` goes here, `/` goes there, and the certificate is this one" needs something that understands HTTP.
+
+    | | Ingress | Gateway API |
+    |---|---|---|
+    | State | stable, **frozen** | under development, the main kinds are stable |
+    | Part of Kubernetes | yes | an add-on, installed as custom resources |
+    | Objects | one: `Ingress` | `GatewayClass`, `Gateway`, `HTTPRoute`, `GRPCRoute` |
+    | Extras such as weights or headers | annotations, different for each controller | normal fields |
+    | Who owns what | all in one object | the platform team the Gateway, each team its routes |
+
+    ```yaml
+    apiVersion: gateway.networking.k8s.io/v1
+    kind: HTTPRoute
+    metadata:
+      name: shop
+    spec:
+      parentRefs:
+        - name: public              # the Gateway of the platform team
+      hostnames: ["shop.example.org"]
+      rules:
+        - matches:
+            - path: { type: PathPrefix, value: /api }
+          backendRefs:
+            - { name: shop-api, port: 80 }
+        - backendRefs:
+            - { name: shop-web, port: 80 }
+    ```
+
+    **The trap for both:** the object is only a wish. Without a controller, such as Traefik, Envoy Gateway or that of a cloud, `kubectl apply` says "created", and nothing happens.
+
+    For an existing Ingress, there's no hurry because of the API: there are no plans to remove it. But look at the **controller**. *Ingress NGINX*, for years the most common one, gets no more updates since March 2026, not even for security holes. Don't mix it up with the controller of the company behind NGINX, which is another product.
+
+    The route above follows the documentation. It wasn't run, since the test cluster has no Gateway API.
+  followUps:
+    - Where does the certificate for HTTPS come from?
+    - How would you send 5 percent of the requests to a new version?
+  mistakes:
+    - Creating an Ingress and wondering why there's no address.
+    - Giving each application its own load balancer.
+  docs: https://kubernetes.io/docs/concepts/services-networking/gateway/
+  tags: [ingress, gateway-api, http]
+
+- id: k8s-selector-is-fixed
+  level: hard
+  type: debug
+  question: The label app has been renamed from shop to shop-api, in all places of the file. apply fails with the message below. Why is this forbidden, and how do you make the change without a gap?
+  code: |
+    kubectl apply -f shop.yaml
+
+    # The Deployment "shop" is invalid: spec.selector: Invalid value:
+    # {"matchLabels":{"app":"shop-api"}}: field is immutable
+  codeLang: bash
+  short: >-
+    The selector of a Deployment can't be changed. With a new selector, the Deployment would lose sight of its old pods, which would run on without an owner. For a change without a gap, create a second Deployment with a new name, move the Service over, and then delete the old one.
+  answer: |
+    The Deployment finds its ReplicaSets and pods through the selector. If it could change, the old pods would be orphans: they'd run on, and nobody would update or remove them.
+
+    **With a gap,** fine for a test:
+
+    ```bash
+    kubectl delete deployment shop
+    kubectl apply -f shop.yaml
+    ```
+
+    **Without a gap:**
+
+    1. Create a second Deployment, `shop-api`, with the new label. The old one goes on.
+    2. Wait until it's ready: `kubectl rollout status deployment/shop-api`.
+    3. Change the selector of the **Service** to the new label. That's allowed, at any time.
+    4. Test, wait a moment, then delete the old Deployment.
+
+    Steps 1 to 4 are a small blue-green deployment. If something is wrong, turn the Service back.
+
+    Don't take `--cascade=orphan` without a reason. It deletes only the Deployment and leaves the pods. They still get requests, but a later change won't reach them.
+
+    So the selector should contain only what **never** changes: the name of the application. The version, the team or the environment belong into the labels of the pod template, not into the selector. Additional labels there are allowed at any time.
+  followUps:
+    - Why may the selector of a Service change, but not that of a Deployment?
+    - Which other fields of a Deployment or a StatefulSet are fixed?
+  mistakes:
+    - Putting the version number into the selector.
+    - Using "kubectl replace --force" in production. It deletes and creates.
+  docs: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#label-selector-updates
+  tags: [deployment, selectors, blue-green]
+
+- id: k8s-one-disk-three-copies
+  level: hard
+  type: scenario
+  question: The application saves uploads in a folder. Somebody has added a PersistentVolumeClaim with ReadWriteOnce to the Deployment. With one copy it worked. With three copies on several nodes, some hang in ContainerCreating. Why, and what are the ways out?
+  short: >-
+    ReadWriteOnce means that one node may mount the volume. Pods on other nodes can't get it. All copies of a Deployment share the same claim. Files that everybody needs belong in an object storage. A StatefulSet would give each copy its own disk, which is wrong for shared uploads.
+  answer: |
+    | Access mode | Who may write |
+    |---|---|
+    | `ReadWriteOnce` | all pods on **one node** |
+    | `ReadWriteOncePod` | exactly one pod |
+    | `ReadWriteMany` | pods on many nodes. Needs a network file system |
+    | `ReadOnlyMany` | nobody writes, many read |
+
+    A disk in a cloud can usually be attached to only one machine. The event says so: `Multi-Attach error for volume`.
+
+    It gets worse. Even a rolling update with a **single** copy can hang: the new pod starts on another node and waits for the disk, and the old one is only stopped once the new one is ready. For this case, there's `strategy: { type: Recreate }`, with a short gap.
+
+    | Way out | Good when |
+    |---|---|
+    | **Object storage** such as S3 | uploads, pictures, exports. The usual answer |
+    | `ReadWriteMany` with NFS or a service of the cloud | old software that needs a folder. Slower, and has its own traps with locks |
+    | **StatefulSet** | each copy has data **of its own**, as in a database |
+    | One copy and `Recreate` | an internal tool, where a gap is fine |
+
+    A StatefulSet would even hide the mistake here: each copy gets a disk, all start, and a picture that was uploaded to copy 0 isn't found by copy 1. Users see it now and then.
+
+    The better question is therefore not "which volume?" but "why does this program have a state at all?". Without one, scaling, updates and the loss of a node are easy.
+  followUps:
+    - What happens to the disk when you delete the claim?
+    - Why does it work on a cluster with only one node?
+  mistakes:
+    - Reading ReadWriteOnce as "one pod".
+    - Changing to a StatefulSet because the word "state" is in it.
+  docs: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#access-modes
+  tags: [storage, pvc, statefulset]
+
+- id: k8s-report-sent-twice
+  level: hard
+  type: scenario
+  question: A CronJob sends invoices at 2 in the morning. Last night, some customers got theirs twice. In summer, it also runs at the wrong hour. Which settings do you check, and why don't settings alone solve it?
+  short: >-
+    concurrencyPolicy is Allow by default, so a long run and the next one overlap. A failed Job is tried again from the beginning. Without timeZone, the clock of the control plane counts. But a Job can always run twice, so the program itself must remember which invoice it has sent.
+  answer: |
+    ```yaml
+    apiVersion: batch/v1
+    kind: CronJob
+    metadata:
+      name: invoices
+    spec:
+      schedule: "0 2 * * *"
+      timeZone: Asia/Kolkata
+      concurrencyPolicy: Forbid          # skip if the last one is still running
+      startingDeadlineSeconds: 3600      # better not at all than hours too late
+      jobTemplate:
+        spec:
+          backoffLimit: 2
+          template:
+            spec:
+              restartPolicy: Never
+              containers:
+                - name: invoices
+                  image: ghcr.io/acme/invoices:3.1.0
+    ```
+
+    Ways to a double run:
+
+    | Reason | Setting |
+    |---|---|
+    | Two runs overlap | `concurrencyPolicy: Forbid`, or `Replace` |
+    | The program fails after 300 of 500 mails and is tried again | none. `backoffLimit: 0` only avoids the second try, and then 200 are missing |
+    | The controller creates two Jobs for one time | none. The documentation says that this can happen in rare cases |
+    | Somebody starts it by hand | none |
+
+    So the program must be **idempotent**: a second run changes nothing. Here, one row for each invoice with a unique key, written before the mail and marked after it:
+
+    ```sql
+    INSERT INTO sent_invoice (invoice_id, state) VALUES (4711, 'SENDING')
+    ON CONFLICT (invoice_id) DO NOTHING;
+    ```
+
+    Only the run that has inserted the row sends the mail. If a row stays in `SENDING`, a person or a second check has to look: was it sent or not?
+
+    To test it without waiting for the night:
+
+    ```bash
+    kubectl create job invoices-test --from=cronjob/invoices
+    ```
+  followUps:
+    - What happens at 2:30 on the night when the clock changes?
+    - When is Replace the better choice?
+  mistakes:
+    - Trusting Forbid as a guarantee of "exactly once".
+    - Writing the time zone into the schedule. That's refused.
+  docs: https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/#job-creation
+  tags: [cronjob, idempotency, time-zones]
+
+- id: k8s-latest-does-nothing
+  level: hard
+  type: debug
+  question: The pipeline builds the image shop:latest, pushes it and runs kubectl apply. It's green, but the old version is still running. The answer of apply is below. What's the reason, and why is "rollout restart" not the real repair?
+  code: |
+    # the file says:  image: ghcr.io/acme/shop:latest
+
+    kubectl apply -f shop.yaml
+    # deployment.apps/shop unchanged
+
+    kubectl rollout status deployment/shop
+    # deployment "shop" successfully rolled out
+  codeLang: bash
+  short: >-
+    Kubernetes compares the text of the file, and the text is the same. So there's no rollout. That the tag now points to another image is something nobody looks at. A restart would load the new one, but then you no longer know which version is running, and undo doesn't work.
+  answer: |
+    A rollout begins **only** when the pod template changes. `shop:latest` is the same text as yesterday.
+
+    `kubectl rollout restart` writes a time into the template, so new pods are made. With the tag `latest`, the default for `imagePullPolicy` is `Always`, so they get the new image. It works, but:
+
+    | Problem | Reason |
+    |---|---|
+    | Two versions at once | a pod that restarts on Tuesday gets another image than its neighbours |
+    | No way back | `undo` brings back the text `latest`, so the same image |
+    | Nobody knows what's running | all pods say `latest` |
+
+    The repair is a name that never moves, for example the commit:
+
+    ```bash
+    kubectl set image deployment/shop shop="ghcr.io/acme/shop:$GIT_SHA"
+    kubectl rollout status deployment/shop --timeout=5m
+    ```
+
+    Even better, the pipeline writes the tag into the file in Git and applies that. Then Git and the cluster say the same. The strictest form is the digest, `shop@sha256:…`.
+
+    The same trap exists with a fixed tag that's overwritten, such as `1.4.2` pushed twice. It's even worse there: for such tags, the default is `IfNotPresent`. A node that already has `1.4.2` never looks again.
+  followUps:
+    - What does "successfully rolled out" really mean here?
+    - How do you find out which image a pod is really running?
+  mistakes:
+    - Setting imagePullPolicy to Always and considering it solved.
+    - Deleting the pods in the pipeline.
+  docs: https://kubernetes.io/docs/concepts/containers/images/#updating-images
+  tags: [images, tags, deployment]
+
+- id: k8s-lost-message
+  level: advanced
+  type: output
+  question: Two ways to keep three pods alive. One reacts to messages, the other compares what is with what should be. Two pods die, one message is lost, and later one arrives twice. What does the program print, and which way does Kubernetes use?
+  code: |
+    import java.util.*;
+
+    public class LostEvent {
+        static final int WANTED = 3;
+        static final Set<String> pods = new TreeSet<>();
+        static int nextId;
+
+        static void create() { pods.add("pod-" + nextId++); }
+
+        // trusts each message and doesn't look around
+        static void onDied() { create(); }
+
+        // ignores the message and compares the whole picture
+        static void reconcile() {
+            while (pods.size() < WANTED) create();
+            while (pods.size() > WANTED) pods.remove(pods.iterator().next());
+        }
+
+        static void run(String title, Runnable reaction) {
+            pods.clear();
+            nextId = 1;
+            for (int i = 0; i < WANTED; i++) create();
+
+            pods.remove("pod-1");
+            pods.remove("pod-2");
+            reaction.run();                         // two pods died, one message got lost
+            System.out.println(title + " one lost:  " + pods);
+
+            reaction.run();
+            reaction.run();                         // and now one message arrives twice
+            System.out.println(title + " one twice: " + pods);
+        }
+
+        public static void main(String[] args) {
+            run("events,   ", LostEvent::onDied);
+            run("reconcile,", LostEvent::reconcile);
+        }
+    }
+  codeLang: java
+  short: >-
+    With messages, there are 2 pods after the loss and 4 after the double one. The comparison has 3 both times. Kubernetes works in the second way. A message is only a reason to look, and never the truth. So a controller may crash, miss something or do its work twice.
+  answer: |
+    ```text
+    events,    one lost:  [pod-3, pod-4]
+    events,    one twice: [pod-3, pod-4, pod-5, pod-6]
+    reconcile, one lost:  [pod-3, pod-4, pod-5]
+    reconcile, one twice: [pod-3, pod-4, pod-5]
+    ```
+
+    The first way is called **edge-triggered**: it reacts to the change. Each mistake stays for ever. The second is **level-triggered**: it reacts to the state. Each run repairs whatever is wrong, no matter why.
+
+    What this means for Kubernetes:
+
+    - A controller can be restarted at any time. It keeps nothing important in its memory. It reads all objects and goes on.
+    - It gets changes by a **watch**, an open connection to the API server. If that breaks, it reads the list again and continues from there.
+    - `reconcile` must be **idempotent**. Three calls in a row do the same as one.
+    - There's no order of steps, no "first A, then B". If something is missing, the controller tries again later, with a growing pause. That's why you can apply a Deployment before its ConfigMap. It will work in the end.
+
+    The same idea helps in your own programs. A job that compares every five minutes which orders have no invoice is more robust than one that depends on each event arriving exactly once. Often you take both: the event for speed, the comparison for safety.
+
+    An **operator** is just this loop for a kind of object of your own, for example "a PostgreSQL with two replicas".
+  followUps:
+    - Why does the loop stop when there's nothing left to do, and doesn't burn CPU?
+    - What happens if two controllers want different things for the same field?
+  mistakes:
+    - Writing an operator that remembers its progress in memory.
+    - Describing Kubernetes as a workflow that runs once.
+  docs: https://kubernetes.io/docs/concepts/architecture/controller/#controller-pattern
+  tags: [controllers, reconciliation, internals]
+
+- id: k8s-rounding-in-a-rollout
+  level: advanced
+  type: output
+  question: The default strategy is 25 percent for maxSurge and for maxUnavailable. One is rounded up, the other down. What does the table show, and what follows for a Deployment with one copy and for the connections to the database?
+  code: |
+    public class Surge {
+        public static void main(String[] args) {
+            System.out.println("replicas  surge  unavailable  at most  ready at least");
+            for (int replicas : new int[] {1, 2, 3, 4, 10}) {
+                int surge = (int) Math.ceil(replicas * 0.25);
+                int unavailable = (int) Math.floor(replicas * 0.25);
+                System.out.printf("%8d %6d %12d %8d %15d%n",
+                        replicas, surge, unavailable, replicas + surge, replicas - unavailable);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    maxSurge is rounded up and maxUnavailable down. With 1 to 3 copies, no pod may be missing, and there's one more for a while. With 10, there may be 13 at the same time, and 8 must be available. So even a single copy is replaced without a gap, and the database sees up to 30 percent more connections.
+  answer: |
+    ```text
+    replicas  surge  unavailable  at most  ready at least
+           1      1            0        2               1
+           2      1            0        3               2
+           3      1            0        4               3
+           4      1            1        5               3
+          10      3            2       13               8
+    ```
+
+    Rounding in this direction is careful. `maxUnavailable` could be 0, so `maxSurge` must be at least 1, or nothing could ever move. If you set both to 0, the API server refuses it.
+
+    What follows from the table:
+
+    - **One copy:** the new pod starts first, then the old one goes. There's no gap, if the readiness probe is honest. But for a moment, **two** versions run. For a program that must exist only once, for example a scheduler without a lock, take `strategy: { type: Recreate }`.
+    - **Connections:** 10 copies with a pool of 10 need 100 connections, and 130 during a rollout. PostgreSQL allows 100 by default. Then the new pods fail at the start, only during deployments.
+    - **Room:** the additional pods need free memory on the nodes. If there's none, they stay `Pending`, and the rollout stands still.
+
+    | Aim | Setting |
+    |---|---|
+    | never fewer than wanted | `maxSurge: 1`, `maxUnavailable: 0` |
+    | no additional pods possible | `maxSurge: 0`, `maxUnavailable: 1` |
+    | fast, with many copies | `maxSurge: 50%` |
+
+    Pods that are being stopped aren't counted here. With a long grace period, there can be even more than `replicas + maxSurge` for a while.
+
+    `minReadySeconds` makes it more careful still: a new pod counts only after it has been ready for that long.
+  followUps:
+    - How long does a rollout of 10 copies take, if each needs 40 seconds to get ready?
+    - What does maxUnavailable mean outside of a rollout?
+  mistakes:
+    - Planning the connection pool only for the normal number of copies.
+    - Believing that a single copy always means a gap.
+  docs: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#rolling-update-deployment
+  tags: [rolling-update, strategy, connections]
+
+- id: k8s-goodbye-in-order
+  level: advanced
+  type: output
+  question: The pod is deleted while its log is being followed. What does the line with ready, serving and terminating show, and in which order do the four lines of the log come?
+  code: |
+    cat > web.yaml <<'EOF'
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: web
+      labels: { app: web }
+    spec:
+      containers:
+        - name: web
+          image: busybox:1.37
+          command:
+            - sh
+            - -c
+            - |
+              trap 'echo "3 TERM arrived"; sleep 1; echo "4 finished"; exit 0' TERM
+              echo "1 started"
+              while true; do sleep 0.2; done
+          lifecycle:
+            preStop:
+              exec: { command: [sh, -c, 'echo "2 preStop runs" > /proc/1/fd/1; sleep 6'] }
+    EOF
+    kubectl apply -f web.yaml > /dev/null
+    kubectl expose pod web --port=80 > /dev/null
+    kubectl wait --for=condition=Ready pod/web > /dev/null
+    kubectl logs -f web > log.txt &
+
+    kubectl delete pod web --wait=false > /dev/null
+    sleep 2
+    kubectl get endpointslices -l kubernetes.io/service-name=web \
+      -o jsonpath='ready={.items[0].endpoints[0].conditions.ready} serving={.items[0].endpoints[0].conditions.serving} terminating={.items[0].endpoints[0].conditions.terminating}{"\n"}'
+    wait
+    cat log.txt
+  codeLang: bash
+  short: >-
+    ready is false, serving and terminating are true. The log shows started, preStop, TERM and finished. During preStop, the program still works, but the pod already counts as not ready. TERM comes only after the hook has ended.
+  answer: |
+    ```text
+    ready=false serving=true terminating=true
+    1 started
+    2 preStop runs
+    3 TERM arrived
+    4 finished
+    ```
+
+    `kubectl delete` doesn't stop anything itself. It writes a time into the object: `deletionTimestamp`. Two sides react to it, independently of each other:
+
+    | Time | Node | Cluster |
+    |---|---|---|
+    | 0 s | kubelet starts `preStop` | the endpoint becomes `ready: false`, `terminating: true` |
+    | shortly after | the program still answers | the nodes and the load balancers take the address out |
+    | 6 s | `TERM` to process 1 | |
+    | 7 s | the process ends | the pod is removed |
+    | 30 s at the latest | `KILL` for everything that still runs | |
+
+    The three conditions of an endpoint:
+
+    - `terminating`: the pod is being deleted.
+    - `serving`: does the readiness probe still succeed?
+    - `ready`: for normal traffic. For a pod that is ending, it's always false.
+
+    So a load balancer that understands it can finish open sessions on a pod with `serving: true`, and send new ones elsewhere.
+
+    The grace period covers **everything** together: hook, plus the time after `TERM`. With 30 seconds and a hook of 25, only 5 remain for the program.
+
+    Process 1 is special in Linux: without a handler of its own, it ignores `TERM`. A shell script as process 1 without `trap` or `exec` therefore always waits the full 30 seconds and is then killed. In the list of pods, you notice it by many entries that stay `Terminating` for exactly half a minute.
+  followUps:
+    - What does kubectl delete with --force --grace-period=0 skip?
+    - What happens to preStop if the program crashes by itself?
+  mistakes:
+    - Expecting that the pod is taken out of the Service first and only then gets TERM.
+    - Not counting the hook in the grace period.
+  docs: https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/#pod-termination-flow
+  tags: [graceful-shutdown, signals, endpointslice]
+
+- id: k8s-adopted-pod
+  level: advanced
+  type: output
+  question: A pod that was started by hand has the label that a new ReplicaSet looks for. How many pods are there, and whose is loner? What changes after its label is removed?
+  code: |
+    kubectl run loner --image=nginx:alpine --labels=app=web
+    cat > web.yaml <<'EOF'
+    apiVersion: apps/v1
+    kind: ReplicaSet
+    metadata: { name: web }
+    spec:
+      replicas: 2
+      selector: { matchLabels: { app: web } }
+      template:
+        metadata: { labels: { app: web } }
+        spec: { containers: [{ name: web, image: "nginx:alpine" }] }
+    EOF
+    kubectl apply -f web.yaml
+    kubectl wait --for=jsonpath='{.status.readyReplicas}'=2 replicaset/web > /dev/null
+
+    show() {
+      echo "pods: $(kubectl get pods -o name | grep -c .)"
+      echo "loner belongs to: $(kubectl get pod loner -o jsonpath='{.metadata.ownerReferences[0].name}')"
+    }
+    show
+    kubectl label pod loner app-
+    sleep 2
+    show
+  codeLang: bash
+  short: >-
+    First two pods. The ReplicaSet has adopted loner and has only made one more. After the label is gone, loner is free again, and the ReplicaSet makes a replacement, so there are three.
+  answer: |
+    ```text
+    pod/loner created
+    replicaset.apps/web created
+    pods: 2
+    loner belongs to: web
+    pod/loner unlabeled
+    pods: 3
+    loner belongs to:
+    ```
+
+    A ReplicaSet doesn't ask who made a pod. It looks for pods that fit its selector and have no owner, and writes itself into their `ownerReferences`. From then on, they count.
+
+    That's dangerous and useful:
+
+    **Dangerous:** a pod for a test with the label `app=web` becomes a part of production. It gets requests from the Service, although its image is another one. And when the ReplicaSet scales down, it may delete your pod.
+
+    With a **Deployment**, adoption can't happen this way. It adds a label with a hash, `pod-template-hash`, to its ReplicaSets and pods. A foreign pod doesn't have it. The Service has no such protection, it takes everything that fits.
+
+    **Useful:** quarantine. A pod behaves strangely, and you want to examine it without users noticing:
+
+    ```bash
+    kubectl label pod shop-7c9f app-
+    ```
+
+    The pod runs on, with its memory and its files. The Service no longer sends anything to it, and the ReplicaSet makes a new one. You can take a thread dump in peace. Don't forget to delete the pod afterwards. Nobody else will.
+
+    The owner also decides what gets deleted together: Deployment → ReplicaSet → pod. If the owner is gone, the garbage collector removes what belonged to it.
+  followUps:
+    - What does "kubectl delete deployment web --cascade=orphan" leave behind?
+    - Why must the selectors of two ReplicaSets not overlap?
+  mistakes:
+    - Giving a test pod the labels of production.
+    - Believing that the name of a pod decides where it belongs.
+  docs: https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/#non-template-pod-acquisitions
+  tags: [replicaset, labels, owner-references]
+
+- id: k8s-disk-outlives-the-set
+  level: advanced
+  type: output
+  question: A StatefulSet with two copies is deleted and created again from the same file. What does the list of claims show in between, and what does the last command print?
+  code: |
+    cat > db.yaml <<'EOF'
+    apiVersion: apps/v1
+    kind: StatefulSet
+    metadata: { name: db }
+    spec:
+      serviceName: db
+      replicas: 2
+      selector: { matchLabels: { app: db } }
+      template:
+        metadata: { labels: { app: db } }
+        spec:
+          containers:
+            - name: db
+              image: nginx:alpine
+              volumeMounts: [{ name: data, mountPath: /data }]
+      volumeClaimTemplates:
+        - metadata: { name: data }
+          spec:
+            accessModes: [ReadWriteOnce]
+            resources: { requests: { storage: 10Mi } }
+    EOF
+    kubectl apply -f db.yaml
+    kubectl rollout status statefulset/db > /dev/null
+    kubectl exec db-1 -- sh -c 'echo "written by $(hostname)" > /data/note'
+
+    kubectl delete statefulset db > /dev/null
+    kubectl wait --for=delete pod/db-0 pod/db-1 > /dev/null
+    kubectl get pvc -o name
+
+    kubectl apply -f db.yaml
+    kubectl rollout status statefulset/db > /dev/null
+    kubectl exec db-1 -- cat /data/note
+  codeLang: bash
+  short: >-
+    Both claims are still there, data-db-0 and data-db-1. The new pod db-1 gets the old disk back and finds the note. The names are fixed, so the pod with number 1 always finds the claim with number 1. Kubernetes doesn't delete data by itself.
+  answer: |
+    ```text
+    statefulset.apps/db created
+    persistentvolumeclaim/data-db-0
+    persistentvolumeclaim/data-db-1
+    statefulset.apps/db created
+    written by db-1
+    ```
+
+    The template `data` and the pod `db-1` make the claim `data-db-1`. This name is the whole trick. There's no other connection.
+
+    What a StatefulSet guarantees:
+
+    | | |
+    |---|---|
+    | Name | `db-0`, `db-1`. The same after a restart, also on another node |
+    | DNS | `db-1.db.<namespace>.svc.cluster.local`, through a headless Service |
+    | Disk | one claim for each number |
+    | Order | starts 0, 1, 2, and stops 2, 1, 0. The next one waits until the one before is ready |
+
+    The other side of it:
+
+    - The disks **cost money** after the StatefulSet is gone, until somebody deletes the claims. That can be changed with `persistentVolumeClaimRetentionPolicy`.
+    - Scaling from 3 to 1 and back to 3 brings **old** data back in copies 1 and 2. A database must be able to deal with that.
+    - If you delete the **claim**, the disk is usually deleted too. Volumes made on demand have the policy `Delete` by default. For important data, set `Retain`.
+    - A volume isn't a backup. A `DROP TABLE` reaches it just the same.
+
+    The Service `db` is missing in this example, so the pods have no DNS name of their own. For a real one, you'd add it, with `clusterIP: None`.
+  followUps:
+    - Why does a StatefulSet not start a replacement if the node of db-1 doesn't answer?
+    - Can you make the disks in the template bigger later?
+  mistakes:
+    - Deleting the namespace "to clean up". That deletes the claims too.
+    - Taking the order of the start for a replication. That's up to the database.
+  docs: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#stable-storage
+  tags: [statefulset, pvc, storage]
+
+- id: k8s-two-people-one-object
+  level: advanced
+  type: output
+  question: Anna and Ben load the same object, change it on their computers and send it back. Ben is second. What does he see, and which price is stored? How does the API server notice it?
+  code: |
+    kubectl create configmap prices --from-literal=book=10
+    kubectl get configmap prices -o yaml > anna.yaml
+    kubectl get configmap prices -o yaml > ben.yaml
+
+    sed -i.bak 's/book: "10"/book: "12"/' anna.yaml
+    kubectl replace -f anna.yaml
+
+    sed -i.bak 's/book: "10"/book: "15"/' ben.yaml
+    kubectl replace -f ben.yaml 2>&1 | sed 's/.*": //'
+    kubectl get configmap prices -o jsonpath='{.data.book}{"\n"}'
+  codeLang: bash
+  short: >-
+    Ben gets an error, since the object has been modified, and 12 is stored. Each object has a resourceVersion that changes with each write. Ben sends the old one. The server compares it and refuses. This is optimistic locking, as with @Version in JPA.
+  answer: |
+    ```text
+    configmap/prices created
+    configmap/prices replaced
+    the object has been modified; please apply your changes to the latest version and try again
+    12
+    ```
+
+    The answer has the HTTP status 409, *Conflict*. Nothing is locked while the two are thinking. The check happens only at the write.
+
+    ```bash
+    kubectl get configmap prices -o jsonpath='{.metadata.resourceVersion}'
+    ```
+
+    Inside, etcd makes this possible. It writes only if the version is still the expected one, in one single step. All safety in the cluster is built on it. Two schedulers could never give one pod to two nodes, as the second write would fail.
+
+    What a controller does with 409: load the object again, look again, try again. Since `reconcile` compares the state and doesn't remember steps, that's harmless.
+
+    The ways to change something differ here:
+
+    | Way | On a conflict |
+    |---|---|
+    | `kubectl replace` with a version in the file | 409 |
+    | `kubectl edit` | 409, and your text is kept in a file |
+    | `kubectl patch`, `kubectl apply` | sends only the difference, usually without a version. Two changes of **different** fields both survive |
+    | `kubectl apply --server-side` | compares the **owner** of each field, not the version |
+
+    Send the number back as it is. Since version 1.35, Kubernetes promises that a higher one is newer, but only among objects of the same kind.
+  followUps:
+    - What happens if Ben removes the line with resourceVersion?
+    - How does a watch use the same number?
+  mistakes:
+    - Thinking that the last one always wins.
+    - Keeping manifests with resourceVersion and status in Git, because they came from "get -o yaml".
+  docs: https://kubernetes.io/docs/reference/using-api/api-concepts/#resource-versions
+  tags: [optimistic-locking, etcd, api]
+
+- id: k8s-five-dots
+  level: advanced
+  type: output
+  question: This program does what a resolver does with the settings of a pod, three endings and ndots 5. How many names does it ask for in each case? When does this become a problem?
+  code: |
+    SEARCH = ["shop.svc.cluster.local", "svc.cluster.local", "cluster.local"]
+    NDOTS = 5
+    EXISTS = {"db.shop.svc.cluster.local", "mail.ops.svc.cluster.local", "api.example.com"}
+
+    def lookups(name):
+        """the names that a resolver asks for, in this order, until one exists"""
+        if name.endswith("."):
+            order = [name[:-1]]
+        else:
+            expanded = [name + "." + s for s in SEARCH]
+            order = expanded + [name] if name.count(".") < NDOTS else [name] + expanded
+        asked = []
+        for candidate in order:
+            asked.append(candidate)
+            if candidate in EXISTS:
+                break
+        return asked
+
+    for name in ["db", "mail.ops", "api.example.com", "api.example.com."]:
+        asked = lookups(name)
+        print(f"{name:17} {len(asked)}  {asked[-1]}")
+  codeLang: python
+  short: >-
+    1, 2, 4 and 1. A name with fewer than five dots is first tried with each ending. So an address on the internet needs three useless questions before the right one. The dot at the end says that the name is complete.
+  answer: |
+    ```text
+    db                1  db.shop.svc.cluster.local
+    mail.ops          2  mail.ops.svc.cluster.local
+    api.example.com   4  api.example.com
+    api.example.com.  1  api.example.com
+    ```
+
+    In each pod, `/etc/resolv.conf` contains lines like these:
+
+    ```text
+    search shop.svc.cluster.local svc.cluster.local cluster.local
+    options ndots:5
+    ```
+
+    `ndots:5` means: with fewer than five dots, try the endings first. That's why `db` and `mail.ops` work. The price is paid by names outside: `api.example.com` has only two dots.
+
+    In reality, it's twice as many, since most programs ask for IPv4 and IPv6 separately. So one call to a payment service can cause eight questions, at least when the answer isn't cached.
+
+    You notice it as:
+
+    - a high load on CoreDNS, with many answers `NXDOMAIN`
+    - calls to the outside that sometimes take exactly 5 seconds longer. Then a DNS packet was lost and was sent again after the timeout
+
+    What helps:
+
+    | Measure | Effect |
+    |---|---|
+    | Reuse connections | the best one. No new connection, no question |
+    | Dot at the end: `api.example.com.` | one question. But some TLS clients and proxies don't like the dot |
+    | `dnsConfig` with `ndots: 2` in the pod | outside names go first, `mail.ops` still works |
+    | A DNS cache on each node | less load, shorter ways |
+
+    Java keeps answers in a cache of its own, 30 seconds by default. A program that is called rarely doesn't profit from it.
+  followUps:
+    - Why did Kubernetes choose 5 and not 1?
+    - What would happen with a namespace named com?
+  mistakes:
+    - Blaming the network for slow calls without having looked at DNS.
+    - Setting ndots to 1. Then mail.ops is asked outside first.
+  docs: https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/#namespaces-of-services
+  tags: [dns, networking, performance]
+
+- id: k8s-who-owns-the-field
+  level: advanced
+  type: output
+  question: The Deployment is applied with --server-side. Somebody scales it, and then the same file is applied again. What are the messages and the numbers? What does this do better than the normal apply?
+  code: |
+    cat > web.yaml <<'EOF'
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata: { name: web }
+    spec:
+      replicas: 2
+      selector: { matchLabels: { app: web } }
+      template:
+        metadata: { labels: { app: web } }
+        spec: { containers: [{ name: web, image: "nginx:alpine" }] }
+    EOF
+    kubectl apply --server-side -f web.yaml
+    kubectl scale deployment/web --replicas=5
+    kubectl apply --server-side -f web.yaml 2>&1 | head -1
+    echo "replicas: $(kubectl get deployment web -o jsonpath='{.spec.replicas}')"
+
+    sed -i.bak '/replicas/d' web.yaml
+    kubectl apply --server-side -f web.yaml
+    echo "replicas: $(kubectl get deployment web -o jsonpath='{.spec.replicas}')"
+  codeLang: bash
+  short: >-
+    The second apply stops with a conflict, since the field replicas now belongs to somebody else. The number stays at 5. After the line is removed from the file, apply works and the 5 stays. The normal apply would have set it back to 2 without a word.
+  answer: |
+    ```text
+    deployment.apps/web serverside-applied
+    deployment.apps/web scaled
+    error: Apply failed with 1 conflict: conflict with "kubectl" with subresource "scale" using apps/v1: .spec.replicas
+    replicas: 5
+    deployment.apps/web serverside-applied
+    replicas: 5
+    ```
+
+    The server notes for each field who has set it, in `metadata.managedFields`:
+
+    ```bash
+    kubectl get deployment web -o yaml --show-managed-fields
+    ```
+
+    `kubectl scale` took over `replicas`. Whoever applies another value then has to decide:
+
+    | You want | Do |
+    |---|---|
+    | your value | `--force-conflicts`. The field is yours again |
+    | leave it to the other | take the line out of the file |
+    | the same as the other | write the same value. Then it belongs to both |
+
+    | | Normal `apply` | `--server-side` |
+    |---|---|---|
+    | Who compares | kubectl | the API server |
+    | Memory of the last state | an annotation with the whole file | `managedFields`, one owner for each field |
+    | Somebody else has changed it | overwritten without a message | conflict |
+    | Very large objects | fail, as the annotation gets too long | work |
+
+    This is made for several writers: your pipeline sets the image, the autoscaler the number, and a security tool adds a label. No one destroys the work of the others.
+
+    For a controller, the other choice is usual: always with `force`, since it's sure that these fields are its own.
+  followUps:
+    - What happens to a field if its only owner no longer sends it?
+    - Why did the last apply not set the number to 1?
+  mistakes:
+    - Writing --force-conflicts into the pipeline from the start. Then all of this is lost.
+    - Editing managedFields by hand.
+  docs: https://kubernetes.io/docs/reference/using-api/server-side-apply/#conflicts
+  tags: [server-side-apply, field-ownership, api]
+
+- id: k8s-helper-keeps-the-job-alive
+  level: advanced
+  type: output
+  question: Two Jobs with the same work and the same helper that never ends. In one, the helper is a normal container, in the other an init container with restartPolicy Always. What do the last two lines show, and why?
+  code: |
+    job() {   # $1 = name, $2 = where the helper is, $3 = its restart policy
+    cat <<EOF
+    apiVersion: batch/v1
+    kind: Job
+    metadata: { name: $1 }
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          $2:
+            - name: helper
+              image: busybox:1.37
+              command: [sh, -c, "trap 'exit 0' TERM; while true; do sleep 0.2; done"]
+              $3
+    EOF
+    }
+    work='        - { name: work, image: "busybox:1.37", command: [sh, -c, "echo done"] }'
+
+    { job plain containers ""; echo "$work"; } | kubectl apply -f -
+    { job sidecar initContainers "restartPolicy: Always"; echo "      containers:"; echo "$work"; } | kubectl apply -f -
+    kubectl wait --for=condition=Complete job/sidecar --timeout=30s
+
+    for name in plain sidecar; do
+      echo "$name: succeeded=$(kubectl get job $name -o jsonpath='{.status.succeeded}') active=$(kubectl get job $name -o jsonpath='{.status.active}')"
+    done
+  codeLang: bash
+  short: >-
+    The first Job is still active, as its pod waits for the helper, which never ends. The second has succeeded. A real sidecar doesn't count for the end of a pod. When the last main container is done, Kubernetes stops the sidecars.
+  answer: |
+    ```text
+    job.batch/plain created
+    job.batch/sidecar created
+    job.batch/sidecar condition met
+    plain: succeeded= active=1
+    sidecar: succeeded=1 active=
+    ```
+
+    A pod is done when all containers in `containers` have ended. A log shipper or a proxy never ends by itself. So the Job runs for ever, although the work is long finished.
+
+    The form with `initContainers` looks wrong at first, but it's the official one:
+
+    ```yaml
+    initContainers:
+      - name: helper
+        image: busybox:1.37
+        restartPolicy: Always        # this makes it a sidecar
+    ```
+
+    | | Normal second container | Sidecar |
+    |---|---|---|
+    | Start | at the same time, in no order | **before** the app. With a startup probe, the app waits for it |
+    | End | gets `TERM` at the same time | **after** the app, in reverse order |
+    | Ends a Job | prevents it | doesn't count |
+    | Crashes | is restarted by the policy of the pod | is always restarted |
+
+    The order also solves an old problem outside of Jobs. With a proxy for the network as a normal container, the application was sometimes up first and had no connection, and at the end the proxy was gone while the last requests were still running.
+
+    Before you add a sidecar, ask whether something for the whole node would do. A log collector as a **DaemonSet** runs once on each node and not once in each pod. That's much cheaper with 200 pods.
+  followUps:
+    - What would restartPolicy OnFailure change for the first Job?
+    - How can the application know that the sidecar is ready?
+  mistakes:
+    - Ending the helper with a shared file or a kill, as in old instructions.
+    - Forgetting restartPolicy. Then it's a normal init container, and the app never starts.
+  docs: https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/#jobs-with-sidecar-containers
+  tags: [sidecar, job, pods]
+
+- id: k8s-control-plane-away
+  level: advanced
+  type: scenario
+  question: For twenty minutes, the API server doesn't answer. What still works for the customers, what doesn't work, and what becomes dangerous? What does this mean for the design of your application?
+  short: >-
+    Running pods go on, and Services and DNS still work with the last known state. Nothing new can be scheduled, scaled or deployed, and changes in the endpoints don't arrive. If a pod or a node dies during this time, requests still go to dead addresses.
+  answer: |
+    The nodes don't need the control plane to go on. They need it for **changes**.
+
+    | Works on | Doesn't |
+    |---|---|
+    | running containers | `kubectl`, every deployment |
+    | the kubelet restarts a crashed container **on its node** | new pods, also as a replacement for a lost node |
+    | the network rules for Services, as they were last | taking a dead or unready pod out of the Service |
+    | DNS for known names | new Services, changed ConfigMaps |
+    | | CronJobs, autoscaling |
+
+    So for a stable system, the first minutes are harmless. It becomes dangerous if something else happens at the same time: a node fails, or many users come and nothing scales.
+
+    What follows for your application:
+
+    - **Don't make requests depend on the API server.** An application that asks for a ConfigMap or a leader through the API at each request goes down with it.
+    - Callers need a **timeout and a retry**, since for a while an address may lead nowhere.
+    - Run enough copies that the loss of one is bearable without a replacement.
+
+    With your own cluster, two more things: three control plane nodes, and **backups of etcd**. Everything is in there: all objects, all Secrets. A cluster without etcd and without a backup has to be built again from the files in Git. If they're really all in Git, that's possible. That's a good thing to test once.
+
+    A managed control plane takes over this part. But it can be away too, for example during an update.
+  followUps:
+    - What happens to pods whose node only loses the connection to the control plane?
+    - Why three or five etcd members, and not two or four?
+  mistakes:
+    - Believing that all requests go through the API server.
+    - Restarting nodes in this situation. Their pods then won't come back.
+  docs: https://kubernetes.io/docs/concepts/architecture/#control-plane-components
+  tags: [control-plane, availability, etcd]
+
+- id: k8s-node-goes-dark
+  level: advanced
+  type: scenario
+  question: A node loses power. How long does it take until the pods run elsewhere, and why so long? What's different for a pod of a StatefulSet?
+  short: >-
+    The node must first count as unreachable, which takes less than a minute, and then its pods are tolerated there for another 300 seconds. So a replacement starts after more than five minutes. The Service stops sending requests much earlier. A StatefulSet waits longer still, as nobody can say whether the old pod is really dead.
+  answer: |
+    | Time | What happens |
+    |---|---|
+    | 0 | the node is gone. Requests to its pods fail |
+    | below a minute | no heartbeat for a while: `Ready` becomes `Unknown`. The pods count as not ready and leave the Service |
+    | + 300 s | the toleration ends. The pods are marked for deletion |
+    | right after | the ReplicaSet makes new ones, on other nodes |
+
+    Five minutes seem long. But a node that's only cut off for a moment would otherwise cause a move of all its pods, and that costs more than waiting. If it's too long for you, set it for each pod:
+
+    ```yaml
+    tolerations:
+      - key: node.kubernetes.io/unreachable
+        operator: Exists
+        effect: NoExecute
+        tolerationSeconds: 30
+      - key: node.kubernetes.io/not-ready
+        operator: Exists
+        effect: NoExecute
+        tolerationSeconds: 30
+    ```
+
+    So what really protects the users isn't the replacement, but **several copies on different nodes**. The other copies go on at once. `topologySpreadConstraints` make sure that they're really on different ones.
+
+    **StatefulSet:** the control plane can't tell "no power" from "network cable pulled out". In the second case, `db-0` is still running and writing. A second `db-0` could destroy the data. So the old pod stays in `Terminating` until its node comes back or somebody removes it, and there's no replacement before. If you **know** that the machine is off, there's the taint `node.kubernetes.io/out-of-service`, or a forced deletion.
+
+    Deleting by force without knowing it is the way to two writers on one set of data.
+  followUps:
+    - Why can the pods on such a node run on for hours?
+    - What does a planned shutdown with kubectl drain do differently?
+  mistakes:
+    - Promising "Kubernetes restarts it at once". That's true for a container, not for a node.
+    - Running two copies and letting both land on the same node.
+  docs: https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/#taint-based-evictions
+  tags: [nodes, availability, statefulset]
+
+- id: k8s-way-of-a-packet
+  level: advanced
+  type: internals
+  question: Which machine has the address of a ClusterIP Service? Follow a connection to it, and use that to explain why one of three gRPC servers gets all the work.
+  short: >-
+    None. The address exists only in the network rules of each node. When a connection is opened, the kernel replaces it with the address of one pod, picked at random. The choice is made for the connection and not for each request. gRPC keeps one connection open, so everything goes to the same pod.
+  answer: |
+    1. The program asks DNS for `shop` and gets, for example, `10.96.14.7`.
+    2. It opens a TCP connection to that address. The packet goes into the kernel of **its own** node.
+    3. There, kube-proxy has written rules: "for `10.96.14.7:80`, pick one of these three". The target address is replaced by that of a pod, for example `10.244.2.5:8080`.
+    4. The kernel remembers the choice for this connection. All further packets go the same way.
+    5. The network plugin brings the packet to the node of the pod.
+
+    There's no process in the middle that could be overloaded. kube-proxy isn't a proxy here, despite its name. It only writes the rules. With some network plugins, eBPF programs do the same without kube-proxy.
+
+    What follows:
+
+    | Observation | Reason |
+    |---|---|
+    | `ping` on the Service says nothing useful | the rules are for certain ports |
+    | One pod does all the work | long connections: gRPC, HTTP/2, database pools |
+    | A new copy gets nothing | nobody opens a new connection |
+    | No retry and no timeout | the kernel knows nothing about HTTP |
+
+    Ways to distribute requests and not connections:
+
+    - A **headless** Service (`clusterIP: None`). DNS returns all pods, and the gRPC client distributes them itself with `round_robin`.
+    - A proxy that understands HTTP/2, as a Gateway or in a service mesh.
+    - Close connections after some minutes, on the server with a maximum age.
+
+    HTTP/1.1 with keep-alive has the same effect, only weaker: a pool of 10 connections to 3 pods is rarely spread evenly.
+  followUps:
+    - What does externalTrafficPolicy Local change?
+    - Why does the server sometimes see the address of a node and not that of the client?
+  mistakes:
+    - Looking for the load balancer as a process.
+    - Adding more copies because one is overloaded, without looking at the connections.
+  docs: https://kubernetes.io/docs/reference/networking/virtual-ips/#proxy-mode-iptables
+  tags: [service, kube-proxy, grpc]
+
+- id: k8s-migration-with-many-copies
+  level: advanced
+  type: scenario
+  question: The application runs its Flyway migrations at the start. With one copy, that was fine. Now there are six, and a migration takes four minutes. What goes wrong, and where do you put the migration? Compare three places.
+  short: >-
+    Five copies wait for the lock of the first, and the startup or liveness probe kills the one that works, in the middle of the migration. Take the migration out of the start. The best place is a Job that the pipeline runs before the rollout, and each migration must fit the old version, too.
+  answer: |
+    What goes wrong now:
+
+    1. The first new pod begins the migration, and others wait for Flyway's lock.
+    2. The port isn't open yet. After its limit, the startup probe fails, and the kubelet **kills the process that is migrating**.
+    3. It's started again and begins again. With bad luck, it's never done.
+
+    | Place | Good | Bad |
+    |---|---|---|
+    | At the start of the application | simple | the time counts against the probe, each pod checks again |
+    | **Init container** | separate from the probes | runs in **every** pod, again with each replacement, months later too |
+    | **Job before the rollout** | once, with its own log and its own time limit | the pipeline must wait for it |
+
+    ```yaml
+    apiVersion: batch/v1
+    kind: Job
+    metadata:
+      name: shop-migrate-42          # a new name for each release
+    spec:
+      backoffLimit: 0                # don't repeat, a person looks at it
+      activeDeadlineSeconds: 1800
+      ttlSecondsAfterFinished: 604800
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: migrate
+              image: ghcr.io/acme/shop:1.5.0
+              args: ["--spring.main.web-application-type=none", "--app.migrate-only=true"]
+    ```
+
+    `app.migrate-only` stands for a switch of your own that ends the program after the migration. In the normal Deployment, set `SPRING_FLYWAY_ENABLED=false`.
+
+    ```bash
+    kubectl apply -f migrate.yaml
+    until kubectl wait --for=condition=Complete job/shop-migrate-42 --timeout=5s 2>/dev/null; do
+      kubectl wait --for=condition=Failed job/shop-migrate-42 --timeout=1s 2>/dev/null && exit 1
+    done
+    kubectl apply -f shop.yaml
+    ```
+
+    The Job doesn't solve one thing. After it, the **old** version still runs on the **new** schema. So a column may not simply be renamed. Extend first, clean up in a later release. How that works is in [CI/CD and delivery](/devops/ci-cd-and-delivery).
+
+    The Job can also use its own database user, which may change tables. The application then needs only the right to read and write.
+  followUps:
+    - What does the pipeline do if the Job fails?
+    - Why a new name for each release?
+  mistakes:
+    - Raising the limit of the probe to ten minutes. Then a pod that hangs isn't noticed for ten minutes.
+    - Scaling to one copy for each migration.
+  docs: https://kubernetes.io/docs/concepts/workloads/controllers/job/
+  tags: [job, migrations, flyway]
+
+- id: k8s-how-secret-is-a-secret
+  level: advanced
+  type: scenario
+  question: An auditor asks "who can read the password of the production database?". It's in a Secret. Name all the ways to it, and what you do about each.
+  short: >-
+    Everybody who may read Secrets, but also everybody who may create or change pods in the namespace, everybody with access to etcd or its backups, administrators of a node, and everybody who sees the Git repository or the logs. Permissions, encryption in etcd and short-lived credentials each help against a part.
+  answer: |
+    | Way | Against it |
+    |---|---|
+    | `kubectl get secret` | RBAC: `get`, `list` and `watch` on Secrets only for those who need it. `list` alone also shows the content |
+    | **Create a pod** that mounts it | few people may create pods in production. The pipeline does it |
+    | `kubectl exec` into the pod, then `env` | don't allow `exec` in production in general |
+    | etcd or its **backup** | encryption at rest. Off by default in Kubernetes itself |
+    | Root on a node | sees the Secrets of the pods there. Few logins, and no strangers' pods beside them |
+    | Git | no `kind: Secret` with a value in the repository |
+    | Log, error page, heap dump | the application. Mask, and prefer files to environment variables |
+
+    The second line is the one that's forgotten. "May deploy, but may not read Secrets" isn't possible within a namespace. So the border runs between namespaces.
+
+    Where does the value come from, if not from Git? Three usual ways:
+
+    - A controller copies it from a safe store, such as a cloud's secret manager or Vault, into a Secret. Git contains only the reference.
+    - The Secret is encrypted in Git, and a controller in the cluster decrypts it.
+    - A driver mounts it directly into the pod as a file. Then there's no Secret object at all.
+
+    The best one is no password. With the identity of its **ServiceAccount**, a pod can log in to many cloud services and gets a credential for a short time. It's the same idea as OIDC in [GitHub Actions](/devops/github-actions).
+
+    The honest answer to the auditor is therefore a list of roles, and not "it's encrypted". You can check a part of it:
+
+    ```bash
+    kubectl auth can-i list secrets --namespace=production --as=jane
+    kubectl auth can-i create pods --namespace=production --as=jane
+    ```
+  followUps:
+    - How do you change the password without a gap?
+    - Who can read the Secrets of all namespaces?
+  mistakes:
+    - Answering "nobody, it's a Secret".
+    - Encrypting etcd and leaving everybody with the role of an administrator.
+  docs: https://kubernetes.io/docs/concepts/security/secrets-good-practices/
+  tags: [secret, rbac, security]
+
+- id: k8s-do-we-need-it
+  level: advanced
+  type: scenario
+  question: Four developers, one Spring Boot application, one Next.js site, PostgreSQL, 300 users in one country, and a server that works. The new colleague suggests Kubernetes. Which questions do you ask, and what would you recommend?
+  short: >-
+    Ask which problem of today it solves, how long a failure may last, and who's on call for the cluster. Here, nothing needs it. Keep the server, move the database to a managed service, and make the way back easy. Decide on facts that would change this, such as many services or many machines.
+  answer: |
+    The questions:
+
+    1. **What hurts today?** If deployments cause a gap, that's solved with two containers and a proxy.
+    2. **How long may it be down?** If an hour once a year is fine, one server and a tested backup are enough.
+    3. **How does the load change?** 300 users fit on one machine, with much room.
+    4. **Who runs the cluster?** A new version comes about three times a year, and each gets updates for about a year. So somebody has to do upgrades all the time.
+    5. **How many things have to run?** Two programs aren't many.
+
+    | | Server with Compose | Managed containers | Kubernetes, managed |
+    |---|---|---|---|
+    | Knowledge | little | little | much |
+    | Server dies | rebuild by hand | solved | solved, with several nodes |
+    | Rollout without a gap | some work | included | included |
+    | Bound to a provider | no | yes | partly |
+    | Makes sense from | today | today | many services and teams |
+
+    **Recommendation:** stay with containers, since that's the part that keeps the way open. Take a managed database, as the data is the only thing that can't be rebuilt. If the server is a worry, take a managed container service.
+
+    What would change the answer:
+
+    - ten or more services, by several teams
+    - load that differs by a factor of ten during the day
+    - customers who want to run it on their own premises
+    - a platform team that offers a cluster anyway. Then using it is much cheaper than building it
+
+    Kubernetes solves the problems of **many** programs on **many** machines. With few, you only get its own problems.
+
+    And learning? That's a good reason for a local cluster with kind, but not for the shop of a customer.
+  followUps:
+    - What would you prepare today, so that a later change is easy?
+    - What does it cost to be wrong, in each of the two directions?
+  mistakes:
+    - Answering with a list of features.
+    - Ruling it out for ever. Say what would change the decision.
+  docs: https://kubernetes.io/docs/concepts/overview/#what-kubernetes-is-not
+  tags: [decisions, trade-offs, architecture]

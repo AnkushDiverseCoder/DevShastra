@@ -1,0 +1,363 @@
+## TL;DR
+
+- You write down **what should be**: "three copies of this image". Controllers compare it with what is, all the time, and repair the difference.
+- The smallest unit is the **pod**. It's never repaired or moved, only replaced. A **Deployment** takes care of that.
+- Pods come and go, so nobody calls them directly. A **Service** gives them a fixed name.
+- **Labels** hold everything together. A typing mistake there gives no error.
+- **Liveness** restarts, **readiness** takes out of the traffic. Never check the database in liveness.
+- An old pod still gets requests for a moment. A short `preStop` sleep and a clean shutdown prevent errors.
+- A **Secret** is Base64 and not encrypted.
+- If something doesn't start: `get pods`, `describe`, `logs`, in this order.
+- With one server and two programs, you probably don't need it.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["You<br/>3 copies, please"] --> B["API server<br/>stores the wish"]
+  B --> C["Controllers<br/>find 2, want 3"]
+  C --> D["Nodes<br/>start one more"]
+```
+
+A script says **what to do**: start this, then that. If it stops in the middle, nobody knows the state. Kubernetes gets the **result** in a file, and gets there by itself, today and after each failure.
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels: { app: web }
+  template:
+    metadata:
+      labels: { app: web }
+    spec:
+      containers:
+        - name: web
+          image: nginx:alpine
+```
+
+```bash
+kubectl apply -f web.yaml
+kubectl delete pod -l app=web     # a moment later, there are three again
+```
+
+Every object looks like this: `apiVersion`, `kind`, `metadata`, and a `spec` with the wish. Kubernetes adds a `status` with the reality.
+
+**What it's good for:** many programs on many machines. It finds a place for each, replaces what dies, rolls out new versions step by step, and connects them by name.
+
+**When it's too much:** one or two programs, one server, a small team. The cluster itself needs updates, knowledge and people on call. Then Compose or a managed container service is better. How images and containers work is in [Images and Containers](/docker/images-and-containers).
+
+The commands on this page were run on a small local cluster made with [kind](https://kind.sigs.k8s.io/docs/user/quick-start/). The parts about Spring Boot, clouds and the Gateway API come from the documentation, read in December 2026.
+
+## Under the hood
+
+### 1. Control plane and nodes
+
+| Part | Job |
+|---|---|
+| **API server** | the only door. Checks, stores and hands out all objects |
+| **etcd** | the database behind it |
+| **Scheduler** | picks a node for each new pod |
+| **Controller manager** | runs the loops: Deployment, ReplicaSet, Job, node … |
+| **kubelet**, on each node | starts and watches the containers of its node |
+| **Container runtime**, on each node | pulls images, runs containers |
+| **kube-proxy**, on each node | network rules for Services |
+
+What happens after `kubectl apply`:
+
+1. The API server checks the object and stores it. **Here, kubectl is done.**
+2. The Deployment controller creates a ReplicaSet.
+3. The ReplicaSet controller creates three pods, without a node.
+4. The scheduler writes the name of a node into each.
+5. The kubelet there sees "a pod for me" and starts it.
+6. When the pod is ready, its address is added to the Service.
+
+Nobody gives orders to anybody. Each part watches the API server and does its share. So "created" doesn't mean "running". Wait with `kubectl rollout status`.
+
+### 2. Pods
+
+A pod is one or more containers that share a network and volumes. They reach each other on `localhost`, live on the same node and end together. Usually there's one container.
+
+- **Init containers** run before it, one after the other, to the end.
+- **Sidecars** are init containers with `restartPolicy: Always`. They run beside it and end after it.
+
+| Phase | Meaning |
+|---|---|
+| `Pending` | waits for a node, an image or a volume |
+| `Running` | at least one container runs. **Not** the same as "works" |
+| `Succeeded`, `Failed` | all containers have ended |
+
+If a process ends, the kubelet starts the **container** again, in the same pod. The pause between tries grows: 10, 20, 40 … 300 seconds. If the **pod** is gone, a controller makes a new one, with a new name and a new address. A pod that you start by hand has no controller.
+
+### 3. Labels and selectors
+
+A label is a name with a value: `app: shop`. A selector picks objects by it.
+
+- A ReplicaSet **counts** the pods that fit.
+- A Service **sends** to the pods that fit.
+- You **look** at them: `kubectl get pods -l app=shop,tier!=web`.
+
+A comma means "and". `tier!=web` also takes pods without any `tier`.
+
+### 4. Deployment, rollout, rollback
+
+A Deployment manages ReplicaSets, one for each version of the pod template. During a rollout, the new one grows and the old one shrinks:
+
+- `maxSurge`: how many pods **more** than wanted (25 %, rounded up)
+- `maxUnavailable`: how many **fewer** (25 %, rounded down)
+
+With four copies and an image that doesn't exist, it looks like this after a few seconds:
+
+```text
+IMAGE                    WANTED   READY
+nginx:alpine             3        3
+registry.invalid/web:2   2        <none>
+```
+
+The rollout is stuck, but three good copies go on. Kubernetes doesn't go back by itself. It only reports it, after 10 minutes by default. That's the job of your pipeline:
+
+```bash
+kubectl rollout status deployment/web --timeout=5m || kubectl rollout undo deployment/web
+```
+
+- Only a change of the **pod template** starts a rollout. A new `replicas` doesn't, nor does a new image behind the same tag `latest`.
+- `undo` brings back the template, not a ConfigMap and not the database.
+- With `strategy: { type: Recreate }`, all old pods stop first. For programs that must never run twice.
+
+### 5. Service and DNS
+
+A Service has a fixed address and a name. Behind it is a list, the **EndpointSlice**, with the addresses of all pods that fit its selector, each marked as ready or not.
+
+| Type | Reachable from |
+|---|---|
+| `ClusterIP`, the default | inside the cluster |
+| `NodePort` | a port (30000 to 32767) on every node |
+| `LoadBalancer` | outside, if a cloud or an add-on provides one |
+| `ExternalName` | only a DNS alias for a name outside |
+
+With `clusterIP: None`, the Service is **headless**: DNS returns the addresses of the pods.
+
+Names: `shop` in the same namespace, `shop.payments` from another one, in full `shop.payments.svc.cluster.local`.
+
+The address belongs to no machine. Each node has rules that replace it with the address of a pod, picked when a **connection** is opened. So with long connections, such as gRPC, one pod can get all the work.
+
+### 6. The way in from outside
+
+For HTTP, you want one entrance that looks at the host name and the path, and holds the certificates.
+
+- **Ingress** is the older API. It's stable but **frozen**: no new features.
+- **Gateway API** is the successor, and the one that the Kubernetes project recommends. The platform team owns the `Gateway`, each team its own `HTTPRoute`.
+
+Both are only wishes. Without a **controller** that you install, nothing happens. *Ingress NGINX*, for years the usual one, was [retired in March 2026](https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/) and gets no more security updates.
+
+### 7. ConfigMap and Secret
+
+The image stays the same everywhere. What differs comes from outside, as an environment variable or as a file.
+
+| After a change | Environment variable | Mounted file |
+|---|---|---|
+| In the running container | old | new, within a minute or so |
+| What to do | `kubectl rollout restart` | the program must read it again |
+
+A **Secret** is a ConfigMap with better manners. Its value is only written in Base64:
+
+```bash
+kubectl get secret db -o jsonpath='{.data.password}' | base64 -d
+```
+
+What it does **not** do:
+
+- It isn't encrypted in etcd, unless somebody has switched that on.
+- Whoever may create a pod in the namespace can read every Secret there.
+- A Secret as a file in Git is a password in Git.
+
+### 8. Three probes
+
+| Probe | Asks | If it fails |
+|---|---|---|
+| **Startup** | are you up yet? | restart. Until it succeeds, the others wait |
+| **Liveness** | would a restart help? | restart |
+| **Readiness** | may I send requests? | no requests, **no** restart |
+
+Spring Boot offers `/actuator/health/liveness` and `/actuator/health/readiness`. Both leave the database out, on purpose. If it's in liveness, a short outage of the database restarts all copies at once. If it's in readiness, all copies leave the Service together.
+
+Without a readiness probe, a pod counts as ready as soon as its process runs. For Java, that's several seconds too early.
+
+### 9. A clean end
+
+When a pod is deleted, two things start **at the same time**: the node stops it, and the cluster takes its address out of the lists. If the program is faster, requests go nowhere.
+
+```mermaid
+flowchart LR
+  A["preStop<br/>sleep 10 s"] --> B["TERM<br/>to process 1"]
+  B --> C["Finish work<br/>and exit"]
+  C --> D["KILL<br/>if time is up"]
+```
+
+- The **sleep** gives the others time to learn about it. The program still answers.
+- On `TERM`, Spring Boot takes no new requests and finishes the open ones. That's the default.
+- All of it together must fit into `terminationGracePeriodSeconds`, 30 by default.
+- `TERM` goes to process 1. If that's a shell script, start Java with `exec`.
+
+### 10. Data
+
+| | Lives as long as |
+|---|---|
+| Files in the container | the container |
+| `emptyDir` | the pod |
+| **PersistentVolumeClaim** (PVC) | until you delete the claim |
+
+A PVC is a wish again: "10 GB, please". A **StorageClass** makes the real disk, the PersistentVolume. `ReadWriteOnce` means one **node**, so it doesn't suit a Deployment with copies on several nodes. When the claim is deleted, a disk made this way is usually deleted too.
+
+A **StatefulSet** gives each copy a number, a fixed name and its own claim: `db-0` always gets `data-db-0`. It starts them in order. It knows nothing about replication or backups. For a database, a managed service or an operator is usually the better way.
+
+### 11. Work that ends, and work for each node
+
+- A **Job** runs a pod until it has succeeded. `backoffLimit` is the number of **retries**, 6 by default.
+- A **CronJob** makes Jobs by the clock. Set `timeZone` and `concurrencyPolicy: Forbid`. A run can still happen twice in rare cases, so the program must bear it.
+- A **DaemonSet** runs one pod on each node, for logs or monitoring.
+
+### 12. Namespaces
+
+A namespace separates names, and it's the unit for permissions and quotas. It doesn't separate the network or the machines: a pod in `test` can call `shop.production`, unless a network policy forbids it. For test and production, two clusters are safer.
+
+### 13. Requests and limits, in short
+
+- **Request:** what the scheduler reserves. Without it, the scheduler is blind.
+- **Limit:** the maximum. More memory than that, and the container is killed (`OOMKilled`). With CPU, it's only slowed down.
+
+## Code
+
+A Spring Boot application, with everything from above:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shop
+data:
+  SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/shop
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop
+spec:
+  replicas: 3
+  selector:
+    matchLabels: { app: shop }
+  strategy:
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  template:
+    metadata:
+      labels: { app: shop }
+    spec:
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: shop
+          image: ghcr.io/acme/shop:1.4.2
+          ports:
+            - { name: http, containerPort: 8080 }
+          envFrom:
+            - configMapRef: { name: shop }
+          env:
+            - name: SPRING_DATASOURCE_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: shop-db, key: password }
+          resources:
+            requests: { cpu: 250m, memory: 512Mi }
+            limits: { memory: 512Mi }
+          startupProbe:
+            httpGet: { path: /actuator/health/liveness, port: http }
+            periodSeconds: 3
+            failureThreshold: 40
+          livenessProbe:
+            httpGet: { path: /actuator/health/liveness, port: http }
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet: { path: /actuator/health/readiness, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 3
+          lifecycle:
+            preStop:
+              sleep: { seconds: 10 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shop
+spec:
+  selector: { app: shop }
+  ports:
+    - { port: 80, targetPort: http }
+```
+
+The Secret isn't in the file, because the file is in Git. For a test, make it by hand:
+
+```bash
+kubectl create namespace shop
+kubectl config set-context --current --namespace=shop
+kubectl create secret generic shop-db --from-literal=password=only-for-tests
+
+kubectl diff -f shop.yaml                 # what would change?
+kubectl apply -f shop.yaml
+kubectl rollout status deployment/shop
+kubectl port-forward service/shop 9090:80 # http://localhost:9090
+```
+
+### When it doesn't start
+
+```bash
+kubectl get pods -o wide                  # status, restarts, node
+kubectl describe pod POD                  # the events are at the end
+kubectl logs POD                          # --previous: the container before the last restart
+kubectl exec -it POD -- sh                # look around inside
+kubectl debug -it POD --image=busybox:1.37 --target=shop   # if there is no shell
+```
+
+| You see | It means | Look at |
+|---|---|---|
+| `Pending` | no node fits | events: memory, taints, volume |
+| `ImagePullBackOff` | the image can't be loaded | name, tag, login for the registry |
+| `CreateContainerConfigError` | a ConfigMap or Secret is missing | events |
+| `CrashLoopBackOff` | the program starts and ends | `logs`, exit code |
+| `Running`, `0/1` | readiness fails | events, path and port of the probe |
+| All fine, but no answer | the Service leads nowhere | see below |
+
+A Service without an answer:
+
+```bash
+kubectl get endpointslices -l kubernetes.io/service-name=shop
+kubectl get pods -l app=shop              # the selector of the Service
+```
+
+No address in the list: the selector is wrong, or no pod is ready. Addresses are there, but "connection refused": `targetPort` is wrong, or the program listens only on `127.0.0.1`.
+
+## Gotchas
+
+- **`localhost` in a pod** is the pod itself, and not your database.
+- **Scaling by hand** is undone by the next `apply`, if `replicas` is in the file. With an autoscaler, leave the line out.
+- **The selector of a Deployment** can't be changed. Never put a version into it.
+- **`command` replaces the ENTRYPOINT** of the image, and `args` the CMD. The names are different from Docker's.
+- **`kubectl port-forward` proves little.** It goes past the Service.
+- **Numbers in `env`** need quotes: `value: "8080"`.
+- **More copies during a rollout** need more database connections.
+- **`kubectl delete namespace`** deletes everything in it, the claims too.
+- **A finished Job can't be changed.** Give each one a new name, or delete the old one.
+- **`latest`** makes it impossible to say what's running, and `undo` useless.
+
+## What changed
+
+Kubernetes gets about three new versions a year, and each one gets updates for about a year. In December 2026, [1.38 is the newest](https://kubernetes.io/releases/).
+
+- **Sidecars** as init containers with `restartPolicy: Always` are stable since 1.33.
+- **`preStop` with `sleep`** works without a shell in the image. Spring's documentation names it from 1.32 on.
+- **`Endpoints`** is deprecated since 1.33. Use EndpointSlices.
+- **CPU and memory** of a running pod can be changed without a new pod, stable since 1.35.
+- **A stop signal** other than `TERM` can be set in the pod, still beta in 1.38.
+- **kube-proxy** still uses iptables by default. nftables is planned as the next default.
+
+How a pipeline builds, tests and delivers the image is in [CI/CD and delivery](/devops/ci-cd-and-delivery).
