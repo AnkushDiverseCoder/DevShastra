@@ -1,0 +1,561 @@
+## TL;DR
+
+- Spring AI is a **client library**. It talks to a model for you. It contains no model and makes no answer better.
+- `ChatClient` is the entry. It reads like `RestClient`: prompt, call, content.
+- **Everything around the call is an advisor**: memory, search, the tool loop, checks, logs. Their **order** decides what runs once and what runs in each round.
+- `.entity(MyRecord.class)` gives a Java object. The form is checked, the truth isn't.
+- A **tool** is a method with `@Tool`. The user comes from the session through `ToolContext`, never from the model.
+- The conversation id comes from the server too. Otherwise one user reads the chat of another.
+- `VectorStore` hides pgvector. Build filters with the builder, not by gluing strings.
+- Much changed between **1.x and 2.x**. Check the version of each example you find.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["Your service<br/>ChatClient"] --> B["Advisors<br/>memory, tools, search"]
+  B --> C["ChatModel<br/>one per provider"]
+  C --> D["Provider<br/>or local model"]
+```
+
+You know this pattern. `JdbcClient` hides the differences between databases, but the database does the work. You still need to know SQL. Spring AI does the same for models. The request, the history and the limits from [Prompts and LLM APIs](/ai/prompts-and-llm-apis) are all still there. You just don't write the JSON.
+
+It's a team at a reception desk. A guest asks one question. One person looks up the last visit, one finds the right folder, one calls the workshop, one writes it all down. Only the last one talks to the expert. The advisors are this team.
+
+This page describes version **2.1.1**, read in December 2026. All Spring AI code here follows its documentation. It wasn't compiled or run. The Java program in the section *Code* was run, and it's a small model of the idea.
+
+## Under the hood
+
+### 1. Version and starter
+
+Spring AI 2.1 needs [Java 17 and Spring Boot 4.2](https://docs.spring.io/spring-ai/reference/get-started/project-setup.html). A BOM keeps all modules on one version, and a starter brings one provider:
+
+```xml
+<dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>org.springframework.ai</groupId>
+      <artifactId>spring-ai-bom</artifactId>
+      <version>2.1.1</version>
+      <type>pom</type>
+      <scope>import</scope>
+    </dependency>
+  </dependencies>
+</dependencyManagement>
+
+<dependency>
+  <groupId>org.springframework.ai</groupId>
+  <artifactId>spring-ai-starter-model-openai</artifactId>
+</dependency>
+```
+
+```properties
+spring.ai.openai.api-key=${OPENAI_API_KEY}
+spring.ai.openai.chat.model=<name of a model>
+spring.ai.openai.timeout=20s
+```
+
+Set the model yourself. The default can change with a release. The key comes from the environment, never from git.
+
+For Ollama on your own machine, take `spring-ai-starter-model-ollama` and `spring.ai.ollama.chat.model`. The Java code [stays the same](https://docs.spring.io/spring-ai/reference/get-started/quickstart.html#_run_against_a_local_model), as long as it uses no options of one provider. The answers don't stay the same. So a new model needs a new [evaluation](/ai/testing-ai-features).
+
+### 2. ChatClient
+
+```java
+@Service
+class SupportService {
+    private final ChatClient chatClient;
+
+    SupportService(ChatClient.Builder builder) {
+        this.chatClient = builder
+            .defaultSystem("You help customers of a lamp shop. Answer in {language}.")
+            .build();
+    }
+
+    String answer(String question, String language) {
+        return chatClient.prompt()
+            .system(s -> s.param("language", language))
+            .user(question)
+            .call()
+            .content();
+    }
+}
+```
+
+- Boot gives you the **builder**, not the client. It's a [prototype](https://docs.spring.io/spring-ai/reference/chatclient/multiple-models.html#_multiple_chatclients_with_a_single_model_type): each class that asks for it gets a new one.
+- `call()` sends nothing yet. The last method does: `content()` for the text, `chatResponse()` for text, tokens and the stop reason, `entity()` for an object.
+- A `ChatModel` lies below it. It knows no memory, no advisors and, since 2.0, no tool loop.
+
+**Options have layers.** The options in `application.properties` lie at the bottom. `.options(…)` in a call goes over them, but it [replaces](https://docs.spring.io/spring-ai/reference/chatclient/defaults.html#_other_defaults) what you set with `.defaultOptions(…)`. So a call that only sets the length can lose the model that you chose for this client.
+
+**Check the stop reason.** A cut-off answer looks like a normal String. [getFinishReasonCategory()](https://docs.spring.io/spring-ai/reference/chatclient/responses.html#finish-reason-categories) says `COMPLETED`, `TRUNCATED`, `FILTERED` or `TOOL_CALL`, the same for all providers.
+
+### 3. Templates and roles
+
+A template has holes with names:
+
+```java
+chatClient.prompt()
+    .user(u -> u
+        .text("Summarise this ticket in {count} sentences: {ticket}")
+        .param("count", 2)
+        .param("ticket", ticketText))
+    .call()
+    .content();
+```
+
+- A missing value throws an [IllegalStateException](https://docs.spring.io/spring-ai/reference/prompts/index.html#_missing_template_variables). That's good, because a hole in a prompt is a bug.
+- JSON in a template is a problem, since `{` starts a variable. Choose [other delimiters](https://docs.spring.io/spring-ai/reference/chatclient/basics.html#_prompt_templates), for example `<` and `>`.
+- Long prompts belong in a file: `@Value("classpath:/prompts/support.st") Resource`.
+- Never build the template itself from user text. User text is a **value**.
+
+Messages have the roles `SYSTEM`, `USER`, `ASSISTANT` and `TOOL`. Your rules go into the system message. Foreign text goes into the user message. This helps the model, but it's [no wall](/ai/ai-security).
+
+### 4. A record as the answer
+
+```java
+record Ticket(String topic, int priority, List<String> tags) { }
+
+Ticket t = chatClient.prompt()
+    .user(text)
+    .call()
+    .entity(Ticket.class, spec -> spec
+        .useProviderStructuredOutput()
+        .validateSchema());
+```
+
+| | What happens | When it fails |
+|---|---|---|
+| **default** | the schema is written into the prompt, the answer is parsed | exception |
+| **`validateSchema()`** | the question goes out again with the error, [at most 4 calls](https://docs.spring.io/spring-ai/reference/structured-output/validation.html#_how_the_self_correcting_loop_works) in total | you get the last answer, wrong as it is |
+| **`useProviderStructuredOutput()`** | the provider enforces the schema | [silently ignored](https://docs.spring.io/spring-ai/reference/structured-output/native.html#_how_spring_ai_detects_support) if the model has no support |
+
+Four traps:
+
+- After the last try, a wrong answer isn't always an exception. A missing field can simply be `null`.
+- A valid object can be **wrong**. `priority: 1` has the right type and may still be nonsense. Check ranges and ids in code, as with a form.
+- Each repeat costs tokens again.
+- When a filter stops the answer, `entity()` throws a [ContentFilteredException](https://docs.spring.io/spring-ai/reference/chatclient/responses.html#_when_a_safety_filter_stops_the_response). Catch it.
+
+### 5. Streaming to the browser
+
+```java
+record Piece(String text) { }
+
+@PostMapping(path = "/chat", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+Flux<Piece> chat(@RequestBody Question q) {
+    return chatClient.prompt()
+        .user(q.text())
+        .stream()
+        .content()
+        .map(Piece::new);
+}
+```
+
+A `Flux` works in Spring MVC as well. Spring [adapts it](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-ann-async.html#mvc-ann-async-reactive-types) to server-sent events and writes on another thread.
+
+- An object per piece is better than bare text. Spaces and line breaks survive, and you can add a field for the end or an error.
+- `EventSource` in the browser can only send GET. For a POST, read the body with `fetch`.
+- `stream()` has no `entity()`. Collect the text and convert it at the end.
+- After the first piece, the status 200 is gone. An error must be sent as a piece.
+- The servlet API [doesn't report](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-ann-async.html#mvc-ann-async-disconnects) that a user left. Only the next write fails.
+
+Proxies, time limits and cancelling are in [AI in production](/ai/ai-in-production).
+
+### 6. Advisors
+
+An advisor wraps the rest of the chain, like a servlet filter. The documentation gives [four rules](https://docs.spring.io/spring-ai/reference/advisors/index.html#advisor-model). In short:
+
+1. The chain is **sorted** by order. The lowest number is first on the way in and last on the way out.
+2. Each advisor runs **around** all that comes after it.
+3. It decides whether the rest runs once, several times or not at all.
+4. An advisor that repeats **multiplies** everything behind it.
+
+These are the [default places](https://docs.spring.io/spring-ai/reference/advisors/built-in.html):
+
+| Order | Advisor | Runs |
+|---|---|---|
+| `HIGHEST_PRECEDENCE` + 200 | session turn, semantic cache | once per question |
+| + 300 | **tool loop**, added automatically | repeats the rest |
+| + 1000 | session memory | each round |
+| 0 | search for RAG, word filter, logger | **each round** |
+| `LOWEST_PRECEDENCE` − 2000 | schema check | each round, repeats the model |
+| `LOWEST_PRECEDENCE` | the model call | each round |
+
+So a question with three tool rounds searches your documents four times by default. That may be what you want. If not, set `.order(ToolCallingAdvisor.DEFAULT_ORDER - 50)`.
+
+Your own advisor is small:
+
+```java
+class AuditAdvisor implements BaseAdvisor {
+    @Override
+    public ChatClientRequest before(ChatClientRequest request, AdvisorChain chain) {
+        return request.mutate().context("audit.start", System.nanoTime()).build();
+    }
+    @Override
+    public ChatClientResponse after(ChatClientResponse response, AdvisorChain chain) {
+        long start = (Long) response.context().get("audit.start");
+        // log the duration, the tokens and the tenant, but not the text
+        return response;
+    }
+    @Override
+    public int getOrder() { return ToolCallingAdvisor.DEFAULT_ORDER - 200; }
+}
+```
+
+One object serves all users at the same time. So keep nothing in fields. Put it into the **context**, which travels with the request. And expect to be [called more than once](https://docs.spring.io/spring-ai/reference/advisors/custom.html#repeatable-advisors).
+
+### 7. Memory
+
+A model remembers nothing. Memory means that old messages are sent again. Spring AI has two systems:
+
+- **Session memory**, new in 2.1. A session is a log of events. The prompt gets a *view* of it, and *compaction* makes the view shorter. Nothing is deleted from the log.
+- **ChatMemory**, the older one. It's [deprecated since 2.1.0](https://docs.spring.io/spring-ai/reference/memory/chat-memory.html) and will be removed in 3.0.0. Many older examples show it.
+
+```java
+@Bean
+ChatClient chatClient(ChatClient.Builder builder, SessionService sessions) {
+    return builder
+        .defaultAdvisors(SessionAdvisors.builder(sessions)
+            .compaction(new TurnCountTrigger(20),
+                WindowCompactionStrategy.builder().lastTurns(10).build())
+            .build())
+        .build();
+}
+
+String answer = chatClient.prompt()
+    .user(question)
+    .advisors(SessionAdvisors.session(sessionId))
+    .call()
+    .content();
+```
+
+The starter `spring-ai-starter-model-session-jdbc` stores sessions in [PostgreSQL and others](https://docs.spring.io/spring-ai/reference/integrations/stores/session-jdbc.html).
+
+**The id is a key to private text.** If it comes from the browser, anybody can send another one. Build it on the server from the logged-in user, or check that the session belongs to this user. There's [no default id](https://docs.spring.io/spring-ai/reference/upgrading/spring-ai-2-0.html#_chat_memory_advisors_conversation_id_is_now_required) any more, because a shared one mixed users.
+
+More to decide:
+
+- **What a window keeps.** Session memory cuts between whole turns. A tool result without its call would make the provider refuse the request.
+- **How long.** Sessions expire after [60 days](https://docs.spring.io/spring-ai/reference/memory/session/concepts.html#session-concepts-service) by default, but nothing deletes them by itself. Call `deleteExpiredSessions` from a scheduled job.
+- **One call at a time.** Two calls in the same session mix their messages.
+
+### 8. Tools
+
+```java
+class OrderTools {
+    private final OrderService orders;
+    OrderTools(OrderService orders) { this.orders = orders; }
+
+    @Tool(description = "Status of one order of the current customer")
+    String orderStatus(@ToolParam(description = "Order number, for example 17") long orderId,
+                       ToolContext context) {
+        String customer = (String) context.getContext().get("customer");
+        return orders.statusFor(customer, orderId);
+    }
+
+    @Tool(description = "Cancel an order of the current customer", requiresConfirmation = true)
+    String cancelOrder(long orderId, ToolContext context) {
+        return orders.cancelFor((String) context.getContext().get("customer"), orderId);
+    }
+}
+
+chatClient.prompt()
+    .user(question)
+    .tools(new OrderTools(orders))
+    .toolContext(Map.of("customer", principal.getName()))
+    .call()
+    .chatResponse();
+```
+
+The loop from [Tools and agents](/ai/tools-and-agents) runs inside `ToolCallingAdvisor`. What to know:
+
+- **Context.** `ToolContext` isn't in the schema, and [the model never sees it](https://docs.spring.io/spring-ai/reference/tools/reference.html#tool-context). The right place for user and tenant.
+- **Required.** All parameters are required by default. If the model doesn't know a value, it invents one. Use `@ToolParam(required = false)`.
+- **Errors.** The message of a `RuntimeException` [goes to the model](https://docs.spring.io/spring-ai/reference/tools/reference.html#exception-handling). A message with a host name or SQL goes with it. Catch such errors in the tool.
+- **Limits.** At most [40 calls per tool and 150 in total](https://docs.spring.io/spring-ai/reference/tools/reference.html#tool-call-limits) for one question. For a shop, that's far too many. Set your own.
+- **More tools.** `.tools(…)` adds to `.defaultTools(…)`. So dangerous tools don't belong in the defaults.
+
+**Confirmation** exists since 2.1. When the model calls a marked tool, the whole reply pauses and [nothing of it runs](https://docs.spring.io/spring-ai/reference/tools/confirmation.html#how-it-works). `ToolCallDecisions.awaitingDecision(response)` names the open calls. Store the reply on the server, show the real arguments, and continue with `toolCallingManager.executeToolCalls(prompt, reply, decisions)`. Who may approve, and whether twice, is your code. Never take the reply back from the browser.
+
+### 9. Embeddings, pgvector and RAG
+
+`EmbeddingModel` turns text into numbers. `VectorStore` stores and searches them. [Embeddings](/ai/embeddings-and-vector-search) and [RAG](/ai/rag) explain the ideas.
+
+```properties
+spring.ai.vectorstore.pgvector.dimensions=1536
+spring.ai.vectorstore.pgvector.index-type=HNSW
+spring.ai.vectorstore.pgvector.distance-type=COSINE_DISTANCE
+spring.ai.vectorstore.pgvector.initialize-schema=false
+```
+
+`initialize-schema` is [off by default](https://docs.spring.io/spring-ai/reference/integrations/vector-stores/pgvector.html#pgvector-properties). Leave it off and create the table `vector_store` with Flyway. The width must fit the embedding model. Another model means a new table and all texts again.
+
+**Filling it** is called ETL. Three small interfaces, each a normal Java function:
+
+```java
+TokenTextSplitter splitter = TokenTextSplitter.builder()
+    .withChunkSize(800)
+    .withChunkOverlap(100)      // 0 by default
+    .build();
+
+vectorStore.write(splitter.split(reader.read()));
+```
+
+Give your documents fixed ids and delete the old chunks of a document. Otherwise a second run stores everything twice.
+
+**Asking:**
+
+```java
+FilterExpressionBuilder b = new FilterExpressionBuilder();
+
+var search = QuestionAnswerAdvisor.builder(vectorStore)
+    .searchRequest(SearchRequest.builder()
+        .topK(6)
+        .similarityThreshold(0.5)
+        .filterExpression(b.eq("tenant", tenantId).build())
+        .build())
+    .order(ToolCallingAdvisor.DEFAULT_ORDER - 50)
+    .build();
+
+ChatResponse r = chatClient.prompt().advisors(search).user(question).call().chatResponse();
+List<Document> sources = r.getMetadata().get(QuestionAnswerAdvisor.RETRIEVED_DOCUMENTS);
+```
+
+- Without settings you get 4 hits and no lower limit, so also bad hits. The number 0.5 is only an example. Measure it for your model.
+- A filter can be a String such as `"tenant == 'acme'"`. Even the reference [glues an id into it](https://docs.spring.io/spring-ai/reference/rag/vector-store/filters.html#_partitioning_a_shared_index). If a quote can get into that id, the filter can be changed. The builder is safer.
+- `RetrievalAugmentationAdvisor` is the bigger one: rewrite the question, ask in several ways, join, rerank. If nothing is found, it tells the model [not to answer](https://docs.spring.io/spring-ai/reference/rag/index.html#_naive_rag).
+
+### 10. MCP
+
+[MCP](/ai/mcp) connects tools of other programs. As a **client**, add `spring-ai-starter-mcp-client`:
+
+```properties
+spring.ai.mcp.client.streamable-http.connections.orders.url=https://orders.example
+```
+
+Inject `SyncMcpToolCallbackProvider` and pass it to `.tools(…)`. A `McpToolFilter` bean chooses which tools you accept. Be careful: all entries of the tool context are [sent to the server](https://docs.spring.io/spring-ai/reference/mcp/client/tools.html#_tool_context_to_mcp_meta_converter) as metadata. A bean with `ToolContextToMcpMetaConverter.noOp()` stops that.
+
+As a **server**, add `spring-ai-starter-mcp-server-webmvc`, set `spring.ai.mcp.server.protocol=STREAMABLE` and annotate methods with `@McpTool`. Without that property, you get the old SSE protocol. And there's [no login](https://docs.spring.io/spring-ai/reference/mcp/server/index.html#securing-the-mcp-server): whoever reaches `/mcp` can call your tools. Put Spring Security in front, on localhost too.
+
+### 11. Several models
+
+One provider with two settings: inject the builder twice. Two providers: there are two `ChatModel` beans now, and Boot can't choose. Define a `ChatClient` bean for each, mark one `@Primary`, and use `@Qualifier`.
+
+Don't build them with a plain `ChatClient.create(model)`. Then your metrics and customizers [are missing](https://docs.spring.io/spring-ai/reference/chatclient/multiple-models.html#_chatclients_for_different_model_types). `ChatClientBuilderConfigurer` adds them. A fallback from one model to the other isn't built in. You write it, or you leave it to a gateway.
+
+### 12. Metrics and traces
+
+Add Actuator, and Spring AI records [observations](https://docs.spring.io/spring-ai/reference/observability/index.html) for the client, each advisor, each model call, each tool and each search. The most useful ones:
+
+- `gen_ai.client.operation`: how long the model takes, and how often it fails.
+- `gen_ai.client.token.usage`: tokens by type `input`, `output` and `total`. Don't add up all three.
+- `spring.ai.tool`: which tool is slow.
+
+**Prompts and answers aren't recorded** by default. Settings such as `spring.ai.chat.observations.log-prompt` turn that on. Then names and addresses land in your logs. One text is there anyway: a trace of a vector search has the search text as an attribute.
+
+### 13. Failures
+
+| Provider | Who repeats a failed call | Setting |
+|---|---|---|
+| Ollama, Mistral AI, DeepSeek | Spring AI | `spring.ai.retry.*` |
+| OpenAI | its SDK, 3 times | `spring.ai.openai.max-retries` |
+| Anthropic | its SDK, 2 times | `spring.ai.anthropic.max-retries` |
+| Amazon Bedrock | the AWS SDK | see its page |
+
+The [defaults](https://docs.spring.io/spring-ai/reference/resilience/retry.html#_configuration_properties) of `spring.ai.retry` are made for batch jobs: 10 repeats, with pauses of 2, 10, 50 and then 180 seconds. A web request would wait more than 20 minutes. Set 1 or 2 repeats and a short timeout. The OpenAI and Anthropic clients wait 60 seconds per try.
+
+### 14. Tests
+
+`ChatModel` has only [one method](https://docs.spring.io/spring-ai/docs/current/api/org/springframework/ai/chat/model/ChatModel.html) that you must write. So a fake is short:
+
+```java
+class FakeChatModel implements ChatModel {
+    final List<Prompt> seen = new ArrayList<>();
+    private final Deque<String> answers;
+    FakeChatModel(String... answers) { this.answers = new ArrayDeque<>(List.of(answers)); }
+
+    @Override
+    public ChatResponse call(Prompt prompt) {
+        seen.add(prompt);
+        return new ChatResponse(List.of(new Generation(new AssistantMessage(answers.removeFirst()))));
+    }
+}
+
+ChatClient client = ChatClient.builder(new FakeChatModel("{\"topic\":\"refund\"}")).build();
+```
+
+With it you test your code: the prompt that was built, broken JSON, an empty answer. Test tools like normal methods.
+
+For quality there are [evaluators](https://docs.spring.io/spring-ai/reference/evaluation/evaluators.html). `RelevancyEvaluator` asks a model whether the answer fits question and context. `FactCheckingEvaluator` asks whether the context supports it. Both judge with a model, so they make mistakes too. See [Testing AI features](/ai/testing-ai-features).
+
+### 15. Security
+
+- User, tenant and conversation id come from the login.
+- Tools check the rights again. A read-only part of the program gets `VectorStoreRetriever`, which can't write.
+- `SafeGuardAdvisor` is a [search for words](https://docs.spring.io/spring-ai/reference/resilience/guardrails.html#_safeguardadvisor) in all messages, history included. It's no protection against injection.
+- An answer is foreign text. Escape it on the page, and never run it as SQL.
+- A semantic cache needs a scope per tenant. Otherwise one customer gets the answer of another.
+
+### 16. Spring AI or something else?
+
+| | Good when | Price |
+|---|---|---|
+| **HTTP yourself** | one call, few features, you want to learn | you write retries, streams and types |
+| **SDK of the provider** | one provider, its newest features at once | your code depends on it |
+| **Spring AI** | a Spring Boot app with memory, tools, RAG, metrics | fast changes, one more layer to understand |
+| **LangChain4j** | Quarkus, Micronaut or [plain Java](https://docs.langchain4j.dev/intro/) too | not made by the Spring team |
+
+LangChain4j starts from an **interface**. You write `interface Assistant { String chat(String message); }`, and it [creates the object](https://docs.langchain4j.dev/tutorials/ai-services), like Spring Data does with a repository. Spring AI starts from a chain of calls. Both offer memory, tools, RAG and MCP. In December 2026, the Spring Boot starters of LangChain4j [have a beta version](https://docs.langchain4j.dev/tutorials/spring-boot-integration).
+
+Whatever you choose, hide it behind your own interface, for example `TicketSorter`. Then your other code doesn't know the library.
+
+## Code
+
+This program is a **small model of the idea in plain Java, not Spring AI itself**. It has a chain of advisors, a memory, a tool loop and a user from the session. The model is a stand-in with fixed rules.
+
+```java
+import java.util.*;
+import java.util.function.*;
+
+public class SmallClient {
+    // ---------- messages, like a prompt ----------
+    record Message(String role, String text) { }
+    record ToolCall(String name, String argument) { }
+    record Reply(String text, ToolCall call) { }
+    interface Model { Reply call(List<Message> prompt); }
+
+    // ---------- an advisor runs around everything that comes after it ----------
+    interface Advisor {
+        int order();
+        Reply around(List<Message> prompt, Function<List<Message>, Reply> rest);
+    }
+
+    static Advisor advisor(int order, BiFunction<List<Message>, Function<List<Message>, Reply>, Reply> body) {
+        return new Advisor() {
+            public int order() { return order; }
+            public Reply around(List<Message> p, Function<List<Message>, Reply> rest) { return body.apply(p, rest); }
+        };
+    }
+
+    static List<Message> plus(List<Message> a, Message... more) {
+        List<Message> all = new ArrayList<>(a);
+        all.addAll(List.of(more));
+        return all;
+    }
+
+    // ---------- 200: memory, once per question ----------
+    static Advisor memory(List<Message> store) {
+        return advisor(200, (prompt, rest) -> {
+            Message question = prompt.get(prompt.size() - 1);
+            List<Message> full = plus(prompt.subList(0, prompt.size() - 1), store.toArray(new Message[0]));
+            Reply reply = rest.apply(plus(full, question));
+            store.addAll(List.of(question, new Message("assistant", reply.text())));
+            return reply;
+        });
+    }
+
+    // ---------- 300: the tool loop, calls the rest once per round ----------
+    static Advisor toolLoop(Map<String, BiFunction<String, String, String>> tools, String user, int maxRounds) {
+        return advisor(300, (prompt, rest) -> {
+            List<Message> now = prompt;
+            for (int round = 0; round < maxRounds; round++) {
+                Reply reply = rest.apply(now);
+                if (reply.call() == null) return reply;
+                var tool = tools.get(reply.call().name());
+                if (tool == null) throw new IllegalStateException("no tool " + reply.call().name());
+                String result = tool.apply(reply.call().argument(), user);        // the user is not from the model
+                now = plus(now, new Message("assistant", "call " + reply.call().name()), new Message("tool", result));
+            }
+            throw new IllegalStateException("more than " + maxRounds + " rounds");
+        });
+    }
+
+    // ---------- 1000: a log, once per model call ----------
+    static final Advisor LOG = advisor(1000, (prompt, rest) -> {
+        System.out.println("  model gets " + prompt.stream().map(Message::role).toList());
+        return rest.apply(prompt);
+    });
+
+    static String ask(String system, String question, Model model, List<Advisor> advisors) {
+        List<Advisor> sorted = advisors.stream().sorted(Comparator.comparingInt(Advisor::order)).toList();
+        Function<List<Message>, Reply> chain = model::call;
+        for (int i = sorted.size() - 1; i >= 0; i--) {
+            Advisor a = sorted.get(i);
+            Function<List<Message>, Reply> rest = chain;
+            chain = p -> a.around(p, rest);
+        }
+        return chain.apply(List.of(new Message("system", system), new Message("user", question))).text();
+    }
+
+    // ---------- NOT A MODEL: fixed rules, so that the program always prints the same ----------
+    static final Model FAKE = prompt -> {
+        Message last = prompt.get(prompt.size() - 1);
+        if (last.role().equals("tool")) return new Reply("Your order is " + last.text() + ".", null);
+        if (last.text().contains("order 17")) return new Reply("", new ToolCall("orderStatus", "17"));
+        long questions = prompt.stream().filter(m -> m.role().equals("user")).count();
+        return new Reply("This is question " + questions + " of this chat.", null);
+    };
+
+    public static void main(String[] args) {
+        Map<String, String> owner = Map.of("17", "asha");
+        Map<String, BiFunction<String, String, String>> tools = Map.of("orderStatus",
+            (id, user) -> user.equals(owner.get(id)) ? "on its way" : "not found");
+
+        for (String user : List.of("asha", "ben")) {
+            List<Message> store = new ArrayList<>();                              // one memory per user
+            List<Advisor> advisors = List.of(LOG, toolLoop(tools, user, 5), memory(store));
+            for (String question : List.of("Where is order 17?", "And how many questions was that?")) {
+                System.out.println(user + ": " + question);
+                System.out.println("  -> " + ask("You help customers.", question, FAKE, advisors));
+            }
+        }
+    }
+}
+```
+
+This is what it prints on JDK 21:
+
+```text
+asha: Where is order 17?
+  model gets [system, user]
+  model gets [system, user, assistant, tool]
+  -> Your order is on its way.
+asha: And how many questions was that?
+  model gets [system, user, assistant, user]
+  -> This is question 2 of this chat.
+ben: Where is order 17?
+  model gets [system, user]
+  model gets [system, user, assistant, tool]
+  -> Your order is not found.
+ben: And how many questions was that?
+  model gets [system, user, assistant, user]
+  -> This is question 2 of this chat.
+```
+
+- The log advisor was **first** in the list, but it has the highest order. So it stands behind the tool loop and prints **twice** for the first question.
+- For the second question the prompt has four messages: the rules, the old question, the old answer and the new question. The memory stands before the loop, so it stored only question and answer. The tool call isn't there.
+- Ben asks for the same order and gets *not found*. The model asked for the same tool both times. The user came from the program.
+- Ben's memory starts empty, because each user has a separate store.
+
+## Gotchas
+
+- **An example from 2025.** `ToolCallAdvisor`, `toolNames()` or `.options.` in a property mean 1.x.
+- **A tool on `ChatModel`.** Since 2.0 you get the call back, and nobody runs it. Use `ChatClient`.
+- **`content()` with a paused tool.** The text is empty, and nothing says why. Use `chatResponse()`.
+- **`defaultTools(…)` for everything.** Each request pays for the descriptions, and each one can cancel orders.
+- **A filter in the request.** For `RetrievalAugmentationAdvisor` it [replaces](https://docs.spring.io/spring-ai/reference/rag/modules.html) the fixed one. The tenant is gone.
+- **`initialize-schema=true` in production.** The application changes the database at startup.
+- **`spring.ai.retry` with OpenAI.** It has no effect there.
+- **A new embedding model on the old table.** Same width, no error, useless hits.
+- **The session id in the URL**, as in many small examples. Fine for a demo, not for real users.
+
+## What changed
+
+- **May 2025:** [Spring AI 1.0](https://spring.io/blog/2025/05/20/spring-ai-1-0-GA-released), the first stable version.
+- **June 2026: 2.0.** Spring Boot 4. The tool loop moves from `ChatModel` into an advisor of `ChatClient`. The conversation id becomes required, `.options.` leaves the property names, options need a builder. OpenAI runs on the official SDK, and the separate Azure module is gone.
+- **2.0.1:** limits for tool calls. Tools that aren't part of the request no longer run by name.
+- **November 2026: 2.1.** Spring Boot 4.2, session memory, confirmation for tools, `upsert` for vectors, MCP 2026-07-28. `ChatMemory` is deprecated.
+- **3.0** will remove `ChatMemory`. Write new code with sessions.
+
+The [upgrade notes](https://docs.spring.io/spring-ai/reference/upgrading/index.html) list each change with old and new code. Go from 1.1 to 2.0 first, then to 2.1.
