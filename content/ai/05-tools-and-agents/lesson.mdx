@@ -1,0 +1,407 @@
+## TL;DR
+
+- An **agent** is a model that uses tools in a loop and picks the next step itself. In a **workflow**, your code picks the steps.
+- If you can draw the steps before the start, build the workflow. It's cheaper, faster and easier to test.
+- The model only **asks** for a tool. Your code checks, runs, and answers. Every rule that matters lives there, not in the prompt.
+- A good tool has one clear job, a description with *when* and *when not*, a small result, and errors that say what to do next.
+- Every run needs limits for steps, tokens, money and time, and a clean end when one is reached.
+- A step can run twice. Actions with an effect need an **idempotency key**. Actions that can't be undone need a person's yes.
+- The whole history is sent again at each step. Keep results short, clear old ones, and write important facts down outside.
+- Save the run after each step, then a restart goes on instead of starting over.
+- The loop is normal code. Test it with a scripted model, without network and without cost.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["Model<br/>picks a step"] --> B["Your code<br/>checks it"]
+  B --> C["Tool<br/>runs"]
+  C --> D["Result goes<br/>into the history"]
+  D --> A
+```
+
+Think of a new colleague on the phone. They can't touch any system. They say "please look up order A-17", you decide if that's allowed, do it, and read out the result. Then they say what comes next. When they have enough, they tell you the answer.
+
+The colleague is the model. You are the **loop**, also called the harness. One tool call is explained in [Prompts and LLM APIs](/ai/prompts-and-llm-apis). An agent repeats it until the work is done.
+
+No real model was called for this topic. In every program, a **scripted fake model** plays back prepared replies. What providers and frameworks do comes from their documentation, read in December 2026.
+
+## Under the hood
+
+### 1. Agent or workflow?
+
+| | Who picks the next step | Good for |
+|---|---|---|
+| Plain code | code | fixed rules |
+| One model call | nobody, there's only one | sorting, summaries, extraction |
+| Workflow | your code | steps you know in advance |
+| Agent | the model | steps that depend on what is found |
+
+*Read an invoice, check the sum, book it* is a workflow. *Find out why the nightly export fails* is a job for an agent, because the second step depends on the first result.
+
+Don't build an agent when:
+
+- the steps are known,
+- a mistake is expensive and nobody would notice it,
+- the answer must come within a second,
+- there's no way to check the result.
+
+The last point is the most important one. Agents work well for code, because tests say whether the result is right.
+
+Errors also add up. If each step is right in 95 of 100 cases, and nothing catches a mistake, 20 steps in a row are right in only **36** of 100.
+
+### 2. Tools the model can use
+
+The model sees the name, the description and the schema, never your code. So the description is the manual:
+
+```json
+{
+  "name": "search_orders",
+  "description": "Finds orders of the current customer by product name. Use it when the customer mentions a product but no order number. Returns at most 5 orders with number, product, date and status, newest first. Does not return prices: use get_order for those.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "product": { "type": "string", "description": "One or two words, e.g. desk lamp" }
+    },
+    "required": ["product"],
+    "additionalProperties": false
+  }
+}
+```
+
+- **One tool for one task of a person**, not one for each endpoint of your REST API. `find_free_slot` is better than `list_users`, `list_events` and a long calculation by the model.
+- **No choice where there is none.** The customer's id comes from the login. Don't let the model fill it in.
+- **Make wrong calls impossible.** Use an `enum` instead of free text, and one field instead of two that contradict each other.
+- **Few tools.** OpenAI suggests fewer than 20 at the start of a turn, and Google 10 to 20 as a maximum. With more, load them on demand. That's called **tool search**.
+- **Clear prefixes** when several systems are involved: `github_search`, `jira_search`.
+
+Where tools from other programs come from, and how they are connected, is the subject of [MCP](/ai/mcp).
+
+### 3. Results and errors
+
+A result is text the model has to read, and you pay for it again in each later step.
+
+- Return what the next step needs. Leave out HTML, internal ids and empty fields.
+- Set a limit, and say so: *3 of 240. Use a longer search word.*
+- Return a short text for "nothing found", not an empty string.
+
+An error is a result too, not the end of the run. Write it for the reader who can repair it:
+
+| Bad | Good |
+|---|---|
+| `400` | `order_id is missing. Example: A-17` |
+| a stack trace | `get_invoice is not available now. Do not try it again.` |
+| `invalid date` | `from must be before to. from=2026-05-09, to=2026-05-01` |
+
+The details of a crash belong in your log. Host names and SQL have no place in a prompt.
+
+### 4. The loop
+
+1. Send the task, the history and the tools.
+2. Is there no tool call in the reply? Then this is the end, but read the stop reason first. A cut-off reply isn't an answer.
+3. Check each call and run it.
+4. Add the reply **and** all results to the history.
+5. Go to 1, if the limits allow it.
+
+That's all. SDKs bring this loop with them: the *Tool Runner* in the Claude SDKs, the *Runner* in the OpenAI Agents SDK, the `ToolCallingAdvisor` in Spring AI. Write it once by hand anyway. Otherwise you won't know what to look for when it goes wrong.
+
+### 5. Several calls at once
+
+A reply may contain several calls. Your code decides how they run:
+
+- **Reads** can run at the same time. With three calls of 600, 200 and 400 ms, you wait 600 ms instead of 1,200.
+- **Writes** run one after the other. When one fails, don't run the ones behind it.
+
+Each call needs a result, matched by its id, also when it failed or didn't run. For Claude, all of them go into the next user message together. A missing one makes the next request fail with 400.
+
+If your tools can't deal with this, switch it off: `disable_parallel_tool_use` for Claude, `parallel_tool_calls: false` for OpenAI.
+
+### 6. Limits
+
+A model can go on forever, politely and at your cost. So count, in code:
+
+| Limit | Stops |
+|---|---|
+| steps | endless small steps |
+| tokens | a history that grows too fast |
+| money | an expensive model or expensive tools |
+| time | slow tools and waiting |
+
+Check **before** the next step whether it still fits. Keep one step for the end: call the model once more **without tools** and let it report what is done and what is open. And tell the caller that the run is incomplete. "Stopped at the limit" must never look like "finished".
+
+### 7. Permissions in code
+
+*Never refund more than 50 euros* in a prompt is a wish. The same rule in the tool is a rule. For each call, ask:
+
+1. Does this tool exist, and is it offered in this run?
+2. Do the arguments fit the schema **and** the business rules?
+3. May **this user** do this to **this object**? Use the rights of the user, not of a powerful service account.
+4. Allow, ask or refuse?
+
+OWASP describes the usual causes of damage in three groups: too many functions, too many rights, too much freedom. Remove tools that aren't needed. The mail tool of an assistant that only reads mails should have no `send`.
+
+Count sums over the whole case, not for each call. Otherwise, 180 euros become 50 + 50 + 50 + 30.
+
+Text in a web page, a ticket or a file can contain orders for the model. That can't be prevented by a prompt. What an attacker can do with it, and how to build against it, is in [AI Security](/ai/ai-security).
+
+### 8. A person says yes
+
+| Action | Rule |
+|---|---|
+| read, search, calculate | just run |
+| write a draft, change something you can undo | run, and show it |
+| pay, send, delete, publish | ask first |
+
+- Show the **exact** action: *Refund 20 euros for order A-17*, not *The assistant wants to use a tool*.
+- The yes is good for this call with these arguments, once, and for a limited time.
+- The check is in your code. If the model says that the user agreed, that's only text.
+- A no is a normal result: *error: the user said no*. The model can offer something else.
+- Don't ask for everything. After the twentieth question, people click yes without reading.
+
+The answer may come tomorrow. So don't let a thread wait. Save the run, end the request, and continue when the decision arrives.
+
+### 9. The same action twice
+
+A request to the payment service runs into a timeout. Was the money sent? Nobody knows. The model, or your retry, tries again.
+
+The solution is an **idempotency key**: a name for the *action*, stored by the receiver. The second request with the same key gets the first answer, and nothing happens again.
+
+- Good key: something from the business case, such as the number of the return.
+- Bad key: the id of the tool call. When the model repeats the call, it has a new id.
+- Same key with other arguments is an error. Stripe, for example, checks this too.
+
+A receiver without such keys needs a question first: *is there already a refund for this return?* If you can't find out, stop and ask a person.
+
+### 10. Long runs: the context
+
+Every step sends everything again. In a run with 3,000 tokens of rules and 1,000 for each step, 10 steps send 75,000 tokens and 20 steps send 250,000. Twice the steps cost **3.3 times** as much. A cache makes the repeated part cheaper, as long as you only append. And a long history also makes answers worse, because the important sentence is lost in the noise.
+
+| Method | What it does | What you lose |
+|---|---|---|
+| **Small results** | less goes in | nothing |
+| **Clear old results** | replaces the text of old results by a short note | the text, but the tool can be called again |
+| **Compaction** | a summary replaces the old part | details, without a warning |
+| **Notes** | the agent writes facts to a file or table | nothing, if it writes and reads them |
+
+Cut only between complete steps: a result without its call is an invalid history. Put rules that must always hold, such as *never touch the production database*, into the system prompt, which isn't summarised. Better still, into the code. Each change to the old part empties the cache from there on, so clear rarely and much at once. Where the API can clear or compact by itself, prefer that. Some newer models refuse a history that was edited from outside.
+
+### 11. Memory and plans
+
+- **History**: this run. Ends with it.
+- **Notes**: a list of steps with *done* and *open*, decisions with their reason, things that didn't work. A new run starts by reading them.
+- **Long-term memory**: facts about the user or the project for later runs. Give them a source, a date and an owner. Let people see and delete them.
+
+For a long task, let the agent write a **plan** first and keep it in the notes. Mark a step as done only after a check, not because the model says so. The plan may change, that's what the agent is for.
+
+### 12. Patterns with fixed steps
+
+| Pattern | How it works | Example |
+|---|---|---|
+| **Chain** | one call after the other, with checks between them | outline, check, text |
+| **Router** | sort first, then a special prompt | refund, technical, other |
+| **Parallel** | split the work, or ask several times and vote | three reviews of one change |
+| **Orchestrator and workers** | a model splits the work, others do the parts | research in many sources |
+| **Evaluator** | one writes, one checks, repeat | translation with a list of terms |
+
+The first three have a fixed form. In the fourth, the model decides on the parts at runtime. Between two calls, use plain code wherever it can check something. It's free and always gives the same answer.
+
+### 13. Several agents
+
+A worker is a tool whose body is another agent. It starts with an **empty context**, reads a lot and returns a short report. That's the real gain: the lead agent stays small. The second gain is time, when the parts are independent.
+
+The price: Anthropic reported in 2025 that its agents used about 4 times as many tokens as a chat, and systems with several agents about 15 times. And a worker knows only what it was told. So the brief needs a goal, the limits of the part, the form of the answer, and what is already known.
+
+- **Good:** reading and searching in parts that don't depend on each other.
+- **Bad:** several agents changing the same files. They decide things that don't fit together.
+
+Start with one agent. Add another when you can name the reason, and not because a team on paper has a planner, a coder and a tester.
+
+### 14. Stuck
+
+An agent is stuck when it works without getting further. Your code can see that:
+
+- **The same call with the same result** for the third time.
+- **Ping-pong:** two edits that undo each other. Each call differs from the one before. So count the steps without anything **new**, not only equal neighbours.
+- **The same error** again and again.
+
+First give a hint in the result: *Same call, same result. Try something else.* If that doesn't help, stop and hand over to a person, with the history.
+
+The opposite is an agent that says "done" too early. Check the end in code: is the refund in the database, are the tests green?
+
+### 15. Crash and restart
+
+A run of twenty minutes will meet a deployment some day. **Durable execution** means:
+
+- After each model call and each tool call, the result is written to a **journal** in the database.
+- After a crash, the program starts from the beginning, but takes finished steps from the journal.
+- So it goes on at the first step without an entry.
+
+Two rules follow. First, everything that can differ between two runs is a step of its own: the clock, random numbers, model calls. Second, between the effect and the entry in the journal, a crash is still possible. Then the step runs **again**. So the journal doesn't replace the idempotency key.
+
+Temporal calls such steps *Activities*, LangGraph saves *checkpoints*. For a small service, one table with a version column is enough. It also makes sure that only one server works on a run.
+
+### 16. See what happened
+
+Write down a **trace** for each run: one span for the run, and below it one for each model call and each tool call. Useful fields are the model, the version of the prompt, tokens, duration, tool name, error and stop reason. OpenTelemetry has names for them, such as `invoke_agent` and `execute_tool`, still marked as in development. Arguments and results can contain personal data, so record them only on purpose.
+
+Watch the number of steps per task, the share of tool errors, runs that ended at a limit, and the cost of a **solved** task.
+
+### 17. Test without a model
+
+The loop, the checks and the limits are ordinary code. Give the loop an interface `Model`, and pass a script in the test. Then you can test in milliseconds:
+
+- the result of each call is in the next request,
+- a tool that throws doesn't end the run,
+- the limit stops the run, and a no from the user is respected.
+
+How well the real model picks tools is another question. For that, you need a set of tasks with known results and several runs of each.
+
+## Code
+
+A complete loop with one result for each call, errors as results, limits, ownership check and approval. The model is a **scripted fake**: it plays back three replies.
+
+```java
+import java.util.*;
+import java.util.function.*;
+
+class TinyAgent {
+    record Call(String id, String tool, Map<String, String> input) { }
+    record Reply(String text, List<Call> calls, int tokens) { }
+    record Message(String role, Object content) { }
+    record Tool(boolean needsApproval, Function<Map<String, String>, String> body) { }
+    interface Model { Reply next(List<Message> history); }
+
+    sealed interface End { }
+    record Done(String text) implements End { }
+    record Stopped(String why) implements End { }
+
+    final List<Message> history = new ArrayList<>();
+    private final Model model;
+    private final Map<String, Tool> tools;
+    private final Predicate<Call> person;
+    TinyAgent(Model model, Map<String, Tool> tools, Predicate<Call> person) {
+        this.model = model; this.tools = tools; this.person = person;
+    }
+
+    End run(String task, int maxSteps, int maxTokens) {
+        history.add(new Message("user", task));
+        int tokens = 0;
+        for (int step = 1; step <= maxSteps; step++) {
+            if (tokens >= maxTokens) return new Stopped("tokens");
+            Reply reply = model.next(List.copyOf(history));
+            tokens += reply.tokens();
+            history.add(new Message("assistant", reply.calls().isEmpty() ? reply.text() : reply.calls()));
+            if (reply.calls().isEmpty()) return new Done(reply.text());
+            List<String> results = new ArrayList<>();            // one result for each call, in one message
+            for (Call c : reply.calls()) results.add(c.id() + ": " + execute(c));
+            history.add(new Message("results", results));
+        }
+        return new Stopped("steps");
+    }
+
+    private String execute(Call c) {
+        Tool tool = tools.get(c.tool());
+        if (tool == null) return "error: no such tool. Tools: " + new TreeSet<>(tools.keySet());
+        if (tool.needsApproval() && !person.test(c)) return "error: the user said no";
+        try {
+            return tool.body().apply(c.input());
+        } catch (IllegalArgumentException e) {                   // the model can repair this
+            return "error: " + e.getMessage();
+        } catch (RuntimeException e) {                           // the details belong in the log
+            return "error: " + c.tool() + " is not available now";
+        }
+    }
+
+    public static void main(String[] args) {
+        String user = "ada";                                     // from the login, never from the model
+        Map<String, String> owner = new HashMap<>(Map.of("A-17", "ada", "Z-99", "bob"));
+        UnaryOperator<String> own = id -> {
+            if (!user.equals(owner.get(id))) throw new IllegalArgumentException("no order " + id);
+            return id;
+        };
+        Map<String, Tool> tools = Map.of(
+                "get_order", new Tool(false, in -> own.apply(in.get("order_id")) + " is not shipped yet"),
+                "cancel_order", new Tool(true, in -> own.apply(in.get("order_id")) + " cancelled"));
+
+        // A SCRIPTED FAKE MODEL: it plays back these replies, whatever the history says.
+        Iterator<Reply> script = List.of(
+                new Reply(null, List.of(new Call("c1", "get_order", Map.of("order_id", "A-17")),
+                        new Call("c2", "get_order", Map.of("order_id", "Z-99"))), 900),
+                new Reply(null, List.of(new Call("c3", "cancel_order", Map.of("order_id", "A-17"))), 1100),
+                new Reply("Order A-17 is cancelled. I can't find Z-99.", List.of(), 1250)).iterator();
+
+        var agent = new TinyAgent(h -> script.next(), tools, call -> {
+            System.out.println("[ask the user] " + call.tool() + " " + call.input() + " -> yes");
+            return true;
+        });
+        End end = agent.run("Cancel my orders A-17 and Z-99", 8, 20_000);
+        for (Message m : agent.history) {
+            if (m.content() instanceof List<?> parts) parts.forEach(p -> System.out.println(m.role() + " " + p));
+            else System.out.println(m.role() + " " + m.content());
+        }
+        System.out.println(end);
+    }
+}
+```
+
+```text
+[ask the user] cancel_order {order_id=A-17} -> yes
+user Cancel my orders A-17 and Z-99
+assistant Call[id=c1, tool=get_order, input={order_id=A-17}]
+assistant Call[id=c2, tool=get_order, input={order_id=Z-99}]
+results c1: A-17 is not shipped yet
+results c2: error: no order Z-99
+assistant Call[id=c3, tool=cancel_order, input={order_id=A-17}]
+results c3: A-17 cancelled
+assistant Order A-17 is cancelled. I can't find Z-99.
+Done[text=Order A-17 is cancelled. I can't find Z-99.]
+```
+
+Things to notice:
+
+- `user` never appears in the arguments. The tool `get_order` answers *no order Z-99*, the same as for an order that doesn't exist.
+- The approval is asked in `execute`, on the way to the tool. The model can't get around it.
+- An unknown tool, a wrong argument and a crash all become a result.
+- With `maxSteps` 2, the same script would end as `Stopped[why=steps]`, with the order cancelled. That's why the caller also needs the history.
+
+To use it for real, replace the lambda `h -> script.next()` by a call to your provider, and the approval by a saved state. In Spring AI, the loop is part of `ChatClient`:
+
+```java
+class OrderTools {
+    @Tool(description = "Status of one order of the current customer. Use it when an order number is known.")
+    String getOrder(String orderId) { return orders.statusFor(currentUser(), orderId); }
+
+    @Tool(description = "Cancels one order of the current customer.", requiresConfirmation = true)
+    String cancelOrder(String orderId) { return orders.cancel(currentUser(), orderId); }
+}
+
+String answer = ChatClient.create(chatModel)
+        .prompt("Cancel my order A-17")
+        .tools(new OrderTools())
+        .call()
+        .content();
+```
+
+This part follows the documentation and wasn't run. `requiresConfirmation` exists since Spring AI 2.1. The loop then pauses and hands the open calls to your application.
+
+## Gotchas
+
+- **A rule only in the prompt.** Works in the demo, fails on the day it counts.
+- **The customer's id as an argument.** The model fills in what the text says, also someone else's number.
+- **An exception ends the run,** although two of three actions were done. Nobody tells the user.
+- **A step limit without a status.** Half a job looks like a whole one.
+- **The call id as idempotency key.** A repeated call has a new one.
+- **A timeout read as "didn't happen".** The mail may have been sent.
+- **A summary that forgets the ban.** Rules belong in the system prompt and in the code.
+- **A clock in the system prompt, or tools that change during a run.** Both empty the cache.
+- **An approval for a tool instead of an action.** The amount changed after the yes.
+- **Retries everywhere.** The SDK, the tool and the model each try again, and it multiplies.
+
+## What changed
+
+- **2022:** the ReAct paper lets a model alternate between thinking and acting. Then, the calls were parsed from plain text. Today, APIs have fields for them.
+- **2024:** *Building effective agents* separates workflows and agents, and names the patterns used here.
+- **Tools on demand:** Claude, OpenAI and Spring AI can search for tools instead of sending all of them.
+- **Compaction and clearing old results** moved from your code into the APIs.
+- **Spring AI 2.0** moved the loop into `ChatClient`. A plain `ChatModel` no longer runs tools by itself.
+- **OpenTelemetry** keeps its names for AI spans in a repository of their own.
