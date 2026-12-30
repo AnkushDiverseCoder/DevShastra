@@ -17,7 +17,7 @@ Counted from `content/` on 30 Dec 2026 (library) and 14 Dec 2026 (portal). Rerun
 
 | Area | Complete | Partly done | Not started |
 |---|---|---|---|
-| Library sections (14) | Java Core: 31 of 31 pages | Full-Stack Java: 4 of 18 planned topics, AI Engineering: 7 of 12, DevOps: 4 of 9, Docker: 1 of 4 | the other 9 sections |
+| Library sections (14) | Java Core: 31 of 31 pages | Full-Stack Java: 4 of 18 planned topics, AI Engineering: 10 of 12, DevOps: 7 of 9, Docker: 1 of 4 | the other 9 sections |
 | Portal tracks (16) | Cloud, Linux, English, Database (all 4 levels) | Aptitude, DSA, Backend | Foundations, OOP & LLD, Languages, Frontend, Tools & Ops, CS Fundamentals, System Design, Banking pack, Interview skills |
 | Mock tests | 2 mocks | — | — |
 | Library extras | — | 1 entry each in breakdowns, compare, errors, internals; 4 projects | — |
@@ -28,8 +28,8 @@ Counted from `content/` on 30 Dec 2026 (library) and 14 Dec 2026 (portal). Rerun
 |---|---|---|
 | Java Core | **31 of 31 done** | each has lesson, cheat sheet and 50 questions (15 medium / 20 hard / 15 advanced) |
 | Full-Stack Java | **4 of 18 done** | same format; programs run on Spring Boot 4.2 and Framework 7.1 |
-| AI Engineering | **7 of 12 done** | same format; no real model was called, facts about providers come from their docs (December 2026) |
-| DevOps | **4 of 9 done** | same format; workflows checked with actionlint, not run on GitHub; Kubernetes run on a local kind cluster, Terraform with OpenTofu and no cloud |
+| AI Engineering | **10 of 12 done** | same format; no real model was called, facts about providers come from their docs (December 2026) |
+| DevOps | **7 of 9 done** | same format; workflows checked with actionlint, not run on GitHub; Kubernetes run on a local kind cluster, Terraform with OpenTofu and no cloud, Helm on the same cluster, PromQL and alert rules with promtool; Argo CD, Flux, Alertmanager and Grafana from their docs |
 | OOP: The 4 Pillars | not started | — |
 | DSA in Java | not started | — |
 | System Design | not started | — |
@@ -47,10 +47,10 @@ Then the two extra pages: 30 *What Changed: Java 8 → 25* · 31 *Java Cookbook*
 Full-Stack Java topics done: 1 Spring Core · 2 Spring AOP · 3 Spring Boot internals · 4 REST APIs.
 Later: 5 *SQL and PostgreSQL*, 6 *Spring Data JPA and Hibernate*, 7 *Transactions*, 8 *Flyway migrations*, 9 *Spring Security*, 10 *Testing*.
 
-AI Engineering topics done: 1 How LLMs work · 2 Prompts and LLM APIs · 3 Embeddings and vector search · 4 RAG · 5 Tools and agents · 6 MCP · 8 AI security.
-Next: 7 *Testing AI features*, 9 *AI in production*, 10 *Spring AI*, 11 *ML basics*, 12 *Fine-tuning and open models*.
+AI Engineering topics done: 1 How LLMs work · 2 Prompts and LLM APIs · 3 Embeddings and vector search · 4 RAG · 5 Tools and agents · 6 MCP · 7 Testing AI features · 8 AI security · 9 AI in production · 11 Machine learning basics.
+Next: 10 *Spring AI* (from its documentation only; the libraries aren't downloaded), 12 *Fine-tuning and open models*.
 
-DevOps topics done: 1 CI/CD and delivery · 2 GitHub Actions · 3 Kubernetes core · 6 Terraform.
+DevOps topics done: 1 CI/CD and delivery · 2 GitHub Actions · 3 Kubernetes core · 4 Kubernetes in production · 5 Helm and GitOps · 6 Terraform · 7 Monitoring.
 Next: 4 *Kubernetes in production*, 5 *Helm and GitOps*, 7 *Monitoring*, 8 *Logs and traces*, 9 *Reliability*.
 
 Docker topics done: 1 Images and containers.
