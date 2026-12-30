@@ -1,0 +1,2790 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Commands were run on a small local cluster made with kind: one node, version 1.37, with the Metrics Server.
+# Each script starts in an empty namespace. Programs were run with JDK 21, Python 3.9 and PostgreSQL 17.
+# What needs several nodes, a cloud or an extra program comes from the documentation, read in December 2026.
+
+- id: kprod-request-and-limit
+  level: medium
+  type: concept
+  question: A container has a request and a limit, each for CPU and memory. Who uses each of the four numbers, and what happens when the program needs more?
+  short: >-
+    The scheduler uses the requests to find a node with enough room. The kernel enforces the limits. More CPU than the limit means waiting, more memory than the limit means that the container is killed. Above the request but below the limit is allowed, as long as the node has something left.
+  answer: |
+    | | Used by | If the program needs more |
+    |---|---|---|
+    | **CPU request** | scheduler, and the kernel as a share | it gets more if the node has some free |
+    | **CPU limit** | kernel | it's slowed down, never killed |
+    | **Memory request** | scheduler, and the kubelet when the node gets tight | it gets more, but is among the first to be evicted |
+    | **Memory limit** | kernel | the container is killed, `OOMKilled` |
+
+    The reason for the difference: CPU time can be given later. Memory that's in use can only be taken away together with the program.
+
+    The scheduler adds up the **requests** of all pods on a node. It doesn't look at the real use. Two mistakes follow from that:
+
+    - **Requests far too high:** the node is "full" and idle. You pay for machines that do nothing.
+    - **No requests:** the scheduler thinks that everything fits, and puts too much on one node.
+
+    A good start for a web service:
+
+    ```yaml
+    resources:
+      requests: { cpu: 250m, memory: 512Mi }
+      limits: { memory: 512Mi }
+    ```
+
+    `250m` is a quarter of a CPU. `512Mi` is 512 × 1024 × 1024 bytes, and `512M` is a little less. A lower-case `m` for memory would be a thousandth of a byte, and that's a real mistake that people make.
+  followUps:
+    - What does the scheduler do if no node has enough room?
+    - What happens if you set a limit and no request?
+  mistakes:
+    - Saying that a pod is killed for using too much CPU.
+    - Taking the request for a maximum.
+  docs: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/#requests-and-limits
+  tags: [requests, limits, scheduler]
+
+- id: kprod-three-classes
+  level: medium
+  type: output
+  question: Four pods with different settings for resources. Which class does each one get, and why does d have a CPU request that nobody wrote?
+  code: |
+    run() { kubectl run "$1" --image=busybox:1.37 --overrides='{"spec":{"containers":[{"name":"c",
+      "image":"busybox:1.37","command":["sleep","600"],"resources":'"$2"'}]}}' > /dev/null; }
+
+    run a '{}'
+    run b '{"requests":{"cpu":"50m","memory":"32Mi"}}'
+    run c '{"requests":{"cpu":"50m","memory":"32Mi"},"limits":{"memory":"32Mi"}}'
+    run d '{"limits":{"cpu":"50m","memory":"32Mi"}}'
+
+    kubectl get pods -o custom-columns='POD:.metadata.name,CLASS:.status.qosClass,CPU REQUEST:.spec.containers[0].resources.requests.cpu'
+  codeLang: bash
+  short: >-
+    BestEffort, Burstable, Burstable and Guaranteed. For Guaranteed, CPU and memory must both have a limit that equals the request. Pod d has only limits, and then Kubernetes takes the limit as the request too.
+  answer: |
+    ```text
+    POD   CLASS        CPU REQUEST
+    a     BestEffort   <none>
+    b     Burstable    50m
+    c     Burstable    50m
+    d     Guaranteed   50m
+    ```
+
+    | Class | Rule |
+    |---|---|
+    | `BestEffort` | no container has any request or limit for CPU or memory |
+    | `Guaranteed` | every container has limits for CPU **and** memory, and the requests are equal to them |
+    | `Burstable` | everything in between |
+
+    Pod `c` is the usual setting for a service: memory fixed, CPU without a limit. It's `Burstable`, and that's fine.
+
+    Nobody writes the class. It follows from the numbers. It's an estimate for what happens when the memory of a node runs out:
+
+    - The kernel gets a hint for each container about whom to kill first. `BestEffort` is at the top of that list, `Guaranteed` at the bottom.
+    - When the kubelet evicts pods, it compares the **use with the request**. A pod without a request is always above it.
+
+    So `BestEffort` is for work that may disappear at any moment. For anything that a user waits for, set at least the requests.
+  followUps:
+    - Which class does a pod get if a sidecar has no settings?
+    - Does a Guaranteed pod ever get killed?
+  mistakes:
+    - Setting only the memory equal and expecting Guaranteed.
+    - Believing that Guaranteed also protects against the pod's own memory limit.
+  docs: https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/#quality-of-service-classes
+  tags: [qos, requests, limits]
+
+- id: kprod-defaults-for-everyone
+  level: medium
+  type: output
+  question: A namespace has a LimitRange. The first pod says nothing about resources, the second wants 1 GiB. What do the four parts of the output show?
+  code: |
+    cat > rules.yaml <<'EOF'
+    apiVersion: v1
+    kind: LimitRange
+    metadata: { name: rules }
+    spec:
+      limits:
+        - type: Container
+          defaultRequest: { cpu: 50m, memory: 32Mi }
+          default: { memory: 64Mi }
+          max: { memory: 128Mi }
+    EOF
+    kubectl apply -f rules.yaml
+    kubectl run plain --image=nginx:alpine
+    kubectl get pod plain -o jsonpath='{.spec.containers[0].resources}{"\n"}'
+
+    kubectl run greedy --image=nginx:alpine --overrides='{"spec":{"containers":[{"name":"greedy",
+      "image":"nginx:alpine","resources":{"limits":{"memory":"1Gi"}}}]}}' 2>&1 | sed 's/.*is forbidden: //'
+    kubectl get pods -o name
+  codeLang: bash
+  short: >-
+    The pod plain gets the default values, as if somebody had written them. The pod greedy is refused, since it wants more than the maximum. So only plain exists.
+  answer: |
+    ```text
+    limitrange/rules created
+    pod/plain created
+    {"limits":{"memory":"64Mi"},"requests":{"cpu":"50m","memory":"32Mi"}}
+    maximum memory usage per Container is 128Mi, but limit is 1Gi
+    pod/plain
+    ```
+
+    A **LimitRange** works at the moment when a pod is created, in two steps:
+
+    1. It fills in what's missing: `defaultRequest` for the requests, `default` for the limits.
+    2. It checks the result against `min` and `max`.
+
+    You can see the values in the pod itself, but not in your YAML file. That's confusing if you don't know about the LimitRange. `kubectl describe namespace` shows it.
+
+    | | LimitRange | ResourceQuota |
+    |---|---|---|
+    | Counts | **one** container or pod | **everything** in the namespace |
+    | Gives default values | yes | no |
+    | Typical use | "no container above 4 GiB" | "this team gets 20 GiB" |
+
+    The two belong together. With a quota for memory, a pod that says nothing about memory is refused. The LimitRange helps it.
+
+    Pods that are already running aren't touched when you change the rules. They only apply to new ones.
+  followUps:
+    - What happens if a container asks for more than the default limit, but sets no limit?
+    - Where would you put different limits for test and production?
+  mistakes:
+    - Expecting the rule to change running pods.
+    - Choosing a default that kills Java programs, such as 128 MiB.
+  docs: https://kubernetes.io/docs/concepts/policy/limit-range/#constraints-on-resource-limits-and-requests
+  tags: [limitrange, namespace, defaults]
+
+- id: kprod-killed-at-the-limit
+  level: medium
+  type: output
+  question: The shell starts a program that eats memory without end. Will the shell go on afterwards and print the second line? What do the reason and the exit code say?
+  code: |
+    cat > eater.yaml <<'EOF'
+    apiVersion: v1
+    kind: Pod
+    metadata: { name: eater }
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: eater
+          image: busybox:1.37
+          command: [sh, -c, 'echo "1 start"; tail /dev/zero; echo "2 going on"; sleep 600']
+          resources: { limits: { memory: 32Mi } }
+    EOF
+    kubectl apply -f eater.yaml > /dev/null
+    kubectl wait --for=jsonpath='{.status.phase}'=Failed pod/eater > /dev/null
+    kubectl logs eater
+    kubectl get pod eater -o jsonpath='{.status.containerStatuses[0].state.terminated.reason}{"\n"}'
+    kubectl get pod eater -o jsonpath='{.status.containerStatuses[0].state.terminated.exitCode}{"\n"}'
+  codeLang: bash
+  short: >-
+    No, the second line is missing. The kernel kills all processes of the container together, the shell too. The reason is OOMKilled, and the code is 137, which is 128 plus 9 for the signal KILL.
+  answer: |
+    ```text
+    1 start
+    OOMKilled
+    137
+    ```
+
+    `KILL` can't be caught. The program can't write a last line, and Java can't write a heap dump. So the log simply stops in the middle, and that's typical.
+
+    You find the reason in the pod and not in the log:
+
+    ```bash
+    kubectl describe pod eater          # State or Last State: Reason, Exit Code
+    ```
+
+    After a restart, the information is under `lastState`, and it's about the container **before**.
+
+    That everything dies together is the behavior with cgroup v2, the usual one today. In older systems, only one process was killed, and a container could live on half broken.
+
+    137 doesn't always mean memory. The same code appears when the grace period is over and the kubelet kills the container. So look at the reason: `OOMKilled` or only `Error`.
+
+    What to do:
+
+    1. Is the limit just too small? Compare with `kubectl top pod` over some days.
+    2. For Java: does the heap fit into the limit, with room for the rest?
+    3. If the use grows without end, it's a leak. A higher limit only moves the moment.
+  followUps:
+    - What's the difference between OOMKilled and an OutOfMemoryError in Java?
+    - What does Kubernetes do afterwards if the restartPolicy is Always?
+  mistakes:
+    - Looking for the error in the log of the program.
+    - Doubling the limit each time without measuring.
+  docs: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/#my-container-is-terminated
+  tags: [oom, memory, exit-codes]
+
+- id: kprod-hpa-formula
+  level: medium
+  type: output
+  question: This is the core of the HorizontalPodAutoscaler. The target is 60 percent CPU, with 2 to 10 copies. How many copies does it want in each of the five cases?
+  code: |
+    public class Hpa {
+        static int wanted(int now, double value, double target, int min, int max) {
+            double ratio = value / target;
+            if (Math.abs(ratio - 1) <= 0.1) return now;
+            return Math.clamp((int) Math.ceil(now * ratio), min, max);
+        }
+
+        public static void main(String[] args) {
+            double[][] cases = {{4, 90}, {4, 65}, {4, 61}, {4, 20}, {8, 150}};
+            for (double[] c : cases) {
+                System.out.printf("%d copies at %3d %% -> %d%n", (int) c[0], (int) c[1],
+                        wanted((int) c[0], c[1], 60, 2, 10));
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    6, 4, 4, 2 and 10. The number of copies is multiplied by current through target and rounded up. A difference of up to ten percent is ignored, so 65 and 61 change nothing. In the last case the result would be 20, but the maximum is 10.
+  answer: |
+    ```text
+    4 copies at  90 % -> 6
+    4 copies at  65 % -> 4
+    4 copies at  61 % -> 4
+    4 copies at  20 % -> 2
+    8 copies at 150 % -> 10
+    ```
+
+    | Case | Calculation | Result |
+    |---|---|---|
+    | 90 % | 4 × 90 / 60 = 6 | 6 |
+    | 65 % | ratio 1.08, less than 10 % away | stays 4 |
+    | 61 % | ratio 1.02 | stays 4 |
+    | 20 % | 4 × 20 / 60 = 1.33, rounded up | 2 |
+    | 150 % | 8 × 150 / 60 = 20 | 10, the maximum |
+
+    The idea behind it: if the work is spread evenly, then twice as many pods each have half as much to do.
+
+    What does "percent" mean here? The use compared with the **request** of the pod. So 150 % is possible, if there's no CPU limit or a higher one. And if you change the request, you change the autoscaling too, without touching the HPA.
+
+    The last case is a warning sign. The HPA wants 20 and may not have them. In `kubectl describe hpa`, you then see `ScalingLimited True TooManyReplicas`. An alarm on that is useful.
+
+    The program leaves out some things: pods that aren't ready yet, missing values, and the waiting time before scaling down.
+  followUps:
+    - Why is the result rounded up and not to the nearest number?
+    - What happens with a target of 95 percent?
+  mistakes:
+    - Reading the percentage as a part of the whole machine.
+    - Forgetting the tolerance and wondering why nothing happens at 65 percent.
+  docs: https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/#algorithm-details
+  tags: [hpa, autoscaling, formula]
+
+- id: kprod-three-autoscalers
+  level: medium
+  type: concept
+  question: What do the horizontal, the vertical and the node autoscaler change? Which one reacts to what, and where does event-based scaling fit in?
+  short: >-
+    The horizontal one changes the number of pods, the vertical one their requests, the node autoscaler the number of machines. The first two look at the use, the third at pods that find no place. KEDA extends the horizontal one, so that it can follow a queue or a schedule and go down to zero.
+  answer: |
+    | | Changes | Reacts to | Comes with Kubernetes |
+    |---|---|---|---|
+    | **HPA** | number of pods | CPU, memory, own metrics | yes, but needs the Metrics Server or an adapter |
+    | **VPA** | requests of the pods | use over a longer time, `OOMKilled` | no, an add-on |
+    | **Node autoscaler** | number of nodes | pods that are `Pending`, and nodes that are nearly empty | no, Cluster Autoscaler or Karpenter |
+    | **KEDA** | number of pods, through an HPA | length of a queue, a topic, a schedule | no, an add-on |
+
+    They work one after the other. The HPA wants ten pods, eight fit, two stay `Pending`. That's the signal for the node autoscaler to order a machine.
+
+    The node autoscaler looks only at **requests**. If they're wrong, the number of machines is wrong too.
+
+    When to use which:
+
+    - A web service with many short requests: HPA.
+    - A program that can't be copied, such as many databases: a larger pod, and VPA for the recommendation.
+    - A worker that reads from a queue: KEDA, by the length of the queue.
+
+    VPA is useful even if you don't let it change anything. In the mode `Off`, it only writes its recommendation, and you put it into your files.
+  followUps:
+    - Why shouldn't HPA and VPA both work with CPU?
+    - Why can't the HPA scale down to zero with CPU?
+  mistakes:
+    - Switching on the HPA and forgetting that the cluster has a fixed number of nodes.
+    - Expecting the node autoscaler to look at the CPU load.
+  docs: https://kubernetes.io/docs/concepts/workloads/autoscaling/
+  tags: [hpa, vpa, keda, node-autoscaling]
+
+- id: kprod-one-copy-per-node
+  level: medium
+  type: output
+  question: The cluster has one node. The Deployment wants three copies, with a hard rule that two of them never share a node. What are the states of the pods, and what does the scheduler say?
+  code: |
+    cat > shop.yaml <<'EOF'
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata: { name: shop }
+    spec:
+      replicas: 3
+      selector: { matchLabels: { app: shop } }
+      template:
+        metadata: { labels: { app: shop } }
+        spec:
+          affinity:
+            podAntiAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector: { matchLabels: { app: shop } }
+          containers:
+            - name: shop
+              image: nginx:alpine
+    EOF
+    kubectl apply -f shop.yaml > /dev/null
+    kubectl wait --for=jsonpath='{.status.readyReplicas}'=1 deployment/shop > /dev/null
+    sleep 2
+    kubectl get pods --sort-by=.status.phase -o custom-columns='STATUS:.status.phase'
+    kubectl get pods --field-selector status.phase=Pending \
+      -o jsonpath='{.items[0].status.conditions[?(@.type=="PodScheduled")].message}' | sed 's/\. .*/./'; echo
+  codeLang: bash
+  short: >-
+    One is running, two are pending. The rule is required, so the scheduler doesn't break it. There's no second node, and the message says that one node was looked at and didn't fit the anti-affinity rule.
+  answer: |
+    ```text
+    STATUS
+    Pending
+    Pending
+    Running
+    0/1 nodes are available: 1 node(s) didn't match pod anti-affinity rules.
+    ```
+
+    How to read the rule: "don't put this pod into a place where there's already a pod with `app=shop`". What a **place** is, is up to `topologyKey`:
+
+    | `topologyKey` | A place is |
+    |---|---|
+    | `kubernetes.io/hostname` | a node |
+    | `topology.kubernetes.io/zone` | a zone of the cloud |
+
+    There are two strengths:
+
+    - `requiredDuringScheduling…`: better no pod than one in the wrong place
+    - `preferredDuringScheduling…`: try it, but start in any case
+
+    For a web service, the second one is usually right. With the hard rule, you always need more nodes than copies, for a rollout too: with `maxSurge: 1`, the new pod must find a free node before an old one goes.
+
+    `…IgnoredDuringExecution` in the long name means that it only counts when a pod is placed. Later changes don't move anything.
+
+    To spread many copies evenly, `topologySpreadConstraints` is the better tool. It says "a difference of at most one" and not "only one".
+  followUps:
+    - What would happen during a rolling update with three nodes and three copies?
+    - What does podAffinity, without "anti", do?
+  mistakes:
+    - Using the hard rule in a cluster with fewer nodes than copies.
+    - Confusing anti-affinity with a taint, which belongs to the node.
+  docs: https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#inter-pod-affinity-and-anti-affinity
+  tags: [affinity, scheduling, pending]
+
+- id: kprod-planned-or-not
+  level: medium
+  type: concept
+  question: What's the difference between a voluntary and an involuntary disruption? Give examples, and say which of them a PodDisruptionBudget can stop.
+  short: >-
+    Voluntary means that somebody wants it, such as draining a node for an update. Involuntary means that it happens, such as a machine that dies. A budget only counts for evictions through the API, so it slows down a drain, but it can't stop a crash or somebody who deletes the pods directly.
+  answer: |
+    | Event | Kind | Does the budget help? |
+    |---|---|---|
+    | `kubectl drain` for an update | voluntary | **yes** |
+    | Node autoscaler removes a machine | voluntary | **yes** |
+    | `kubectl delete pod`, deleting the Deployment | voluntary | no |
+    | Rollout of a new version | voluntary | no, that's what `maxUnavailable` in the Deployment is for |
+    | Machine dies, kernel crashes | involuntary | no |
+    | Node has no memory left, kubelet evicts | involuntary | no |
+
+    A budget says how many pods may be missing:
+
+    ```yaml
+    apiVersion: policy/v1
+    kind: PodDisruptionBudget
+    metadata: { name: shop }
+    spec:
+      maxUnavailable: 1
+      selector: { matchLabels: { app: shop } }
+    ```
+
+    It doesn't start anything and doesn't protect anything by itself. It only answers the question "may this pod go now?" with yes or no. Pods that are missing for another reason count too: if one has just crashed, the answer is no.
+
+    Against involuntary disruptions, other things help: several copies, spread over nodes and zones, and honest requests.
+  followUps:
+    - What does a budget for an application with a single copy do?
+    - Who in the team decides about the numbers, the developers or the operators?
+  mistakes:
+    - Thinking that the budget keeps two pods running whatever happens.
+    - Expecting it to slow down a rolling update.
+  docs: https://kubernetes.io/docs/concepts/workloads/pods/disruptions/#voluntary-and-involuntary-disruptions
+  tags: [pdb, disruption, availability]
+
+- id: kprod-who-may-what
+  level: medium
+  type: output
+  question: A pipeline gets a ServiceAccount, a Role and a RoleBinding. Which of the five questions are answered with yes? Look closely at the third.
+  code: |
+    kubectl create serviceaccount ci
+    kubectl create role deployer --verb=get,list,patch --resource=deployments
+    kubectl create rolebinding ci --role=deployer --serviceaccount="$(kubectl get sa ci -o jsonpath='{.metadata.namespace}')":ci
+
+    can() { echo "$*: $(kubectl auth can-i "$@" --as="$WHO" 2> /dev/null)"; }
+    WHO=system:serviceaccount:$(kubectl get sa ci -o jsonpath='{.metadata.namespace}'):ci
+    can patch deployments
+    can delete deployments
+    can patch deployments/scale
+    can list pods
+    can list deployments -n kube-system
+  codeLang: bash
+  short: >-
+    Only the first. The role allows get, list and patch for deployments. Delete isn't in it, the scale of a deployment is a resource of its own, pods aren't mentioned, and the binding counts only in its own namespace.
+  answer: |
+    ```text
+    serviceaccount/ci created
+    role.rbac.authorization.k8s.io/deployer created
+    rolebinding.rbac.authorization.k8s.io/ci created
+    patch deployments: yes
+    delete deployments: no
+    patch deployments/scale: yes
+    list pods: no
+    list deployments -n kube-system: no
+    ```
+
+    The parts:
+
+    | Object | Says |
+    |---|---|
+    | `Role` | these verbs on these resources, in this namespace |
+    | `ServiceAccount` | who |
+    | `RoleBinding` | this one gets that role |
+
+    Everything that isn't allowed is forbidden. There's no rule for "forbid". If somebody has too many rights, find the binding that gives them.
+
+    `deployments/scale` is a **subresource**. In a role, it must be named separately, just like `pods/log` for reading logs and `pods/exec` for a shell in the container. That's useful: somebody can get the logs without being able to get in.
+
+    For more than one namespace, there are two ways:
+
+    - `ClusterRole` with a `RoleBinding` in each namespace: the same list of rights, but only there
+    - `ClusterRole` with a `ClusterRoleBinding`: everywhere. Use it rarely
+
+    `kubectl auth can-i --list --as=…` shows everything that an account may do. It's a good test for a pipeline, before it fails in the night.
+  followUps:
+    - Which rights does a pipeline need for "helm upgrade" or "kubectl apply"?
+    - What does the built-in ClusterRole "view" leave out on purpose?
+  mistakes:
+    - Giving the pipeline cluster-admin, since an error message was annoying.
+    - Expecting that patch on deployments includes the scale.
+  docs: https://kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources
+  tags: [rbac, service-account, least-privilege]
+
+- id: kprod-hardened-container
+  level: medium
+  type: output
+  question: This pod has the usual settings for a safe container. What do the four commands print, and why is there a volume for /tmp?
+  code: |
+    cat > app.yaml <<'EOF'
+    apiVersion: v1
+    kind: Pod
+    metadata: { name: app }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: app
+          image: busybox:1.37
+          command: [sleep, "600"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts: [{ name: tmp, mountPath: /tmp }]
+      volumes: [{ name: tmp, emptyDir: {} }]
+    EOF
+    kubectl apply -f app.yaml > /dev/null
+    kubectl wait --for=condition=Ready pod/app > /dev/null
+
+    kubectl exec app -- id -u
+    kubectl exec app -- sh -c 'echo x > /app.log' 2>&1 | head -1
+    kubectl exec app -- sh -c 'echo x > /tmp/app.log && echo "written to /tmp"'
+    kubectl exec app -- grep CapEff /proc/1/status
+  codeLang: bash
+  short: >-
+    The user is 10001 and not root. Writing next to the program fails, since the file system is read-only. Writing to /tmp works, as a volume is mounted there. The last line consists of zeros, so the process has no special rights of the kernel.
+  answer: |
+    ```text
+    10001
+    sh: can't create /app.log: Read-only file system
+    written to /tmp
+    CapEff:	0000000000000000
+    ```
+
+    | Setting | Stops |
+    |---|---|
+    | `runAsNonRoot`, `runAsUser` | a program that runs as root, and would be root on the node too after breaking out |
+    | `allowPrivilegeEscalation: false` | getting more rights later, for example with `sudo` |
+    | `capabilities: drop: [ALL]` | parts of the power of root, such as changing the network |
+    | `readOnlyRootFilesystem` | an attacker who puts a program into the container |
+    | `seccompProfile: RuntimeDefault` | rare and dangerous calls into the kernel |
+
+    Together they turn "somebody can run commands in the container" from a disaster into a problem.
+
+    Java needs a place to write: `/tmp` for uploads and for its own files. An `emptyDir` is enough. It's empty at the start and disappears with the pod. A `sizeLimit` prevents it from filling the node.
+
+    Without the setting `runAsUser`, the user of the image counts. If that's root, `runAsNonRoot: true` prevents the start. So write `USER 10001` into the Dockerfile too.
+
+    A program that wants port 80 doesn't need root for that. Let it listen on 8080, and let the Service translate.
+  followUps:
+    - What do you do with an image from outside that only runs as root?
+    - Which of these settings does the standard "restricted" demand?
+  mistakes:
+    - Thinking that a container is a wall that needs no more protection.
+    - Switching off the read-only file system because of one single folder.
+  docs: https://kubernetes.io/docs/tasks/configure-pod-container/security-context/
+  tags: [security-context, hardening, least-privilege]
+
+- id: kprod-first-network-policy
+  level: medium
+  type: output
+  question: Two pods call a database, before and after a NetworkPolicy is applied. What are the four results? Would they be the same in every cluster?
+  code: |
+    kubectl run db --image=nginx:alpine --labels=app=db --port=80 --expose > /dev/null
+    kubectl run shop --image=busybox:1.37 --labels=app=shop -- sleep 600 > /dev/null
+    kubectl run other --image=busybox:1.37 --labels=app=other -- sleep 600 > /dev/null
+    kubectl wait --for=condition=Ready pod --all > /dev/null
+    call() { for p in shop other; do
+      kubectl exec $p -- wget -qO /dev/null -T 3 http://db 2> /dev/null && echo "$p: ok" || echo "$p: blocked"; done; }
+    call
+
+    cat > policy.yaml <<'EOF'
+    apiVersion: networking.k8s.io/v1
+    kind: NetworkPolicy
+    metadata: { name: db }
+    spec:
+      podSelector: { matchLabels: { app: db } }
+      policyTypes: [Ingress]
+      ingress:
+        - from: [{ podSelector: { matchLabels: { app: shop } } }]
+          ports: [{ port: 80 }]
+    EOF
+    kubectl apply -f policy.yaml
+    sleep 3
+    call
+  codeLang: bash
+  short: >-
+    Before it, both get through, since the network is open by default. After it, only shop does. In a cluster whose network plugin doesn't support policies, both would still get through, and there would be no error message.
+  answer: |
+    ```text
+    shop: ok
+    other: ok
+    networkpolicy.networking.k8s.io/db created
+    shop: ok
+    other: blocked
+    ```
+
+    The policy says nothing about `other`. It selects the pods with `app=db`, and from that moment, everything that isn't allowed is closed for them.
+
+    | Part | Meaning |
+    |---|---|
+    | `podSelector` | whom this policy protects |
+    | `policyTypes: [Ingress]` | only for incoming calls. Outgoing ones stay open |
+    | `from` | who may come in |
+    | `ports` | to which port of the **pod**, not of the Service |
+
+    If a pod is blocked, nobody answers. The caller waits until its own timeout, here three seconds. So a forgotten policy looks like a slow network, and not like a missing permission.
+
+    The rules are only a wish again. The **network plugin** carries them out. If it can't, the object is stored, and the network stays open. So every policy needs a test with a call that must fail.
+
+    A good first step for each namespace: a policy that closes everything coming in, with `podSelector: {}`, and then one for each allowed way.
+  followUps:
+    - How do you allow calls from another namespace?
+    - What happens to a second policy that also selects the database?
+  mistakes:
+    - Trusting the policy without testing a forbidden call.
+    - Writing the port of the Service into the policy, if it's another one.
+  docs: https://kubernetes.io/docs/concepts/services-networking/network-policies/#prerequisites
+  tags: [network-policy, security, networking]
+
+- id: kprod-exit-codes
+  level: medium
+  type: output
+  question: Four pods end in different ways. Which exit code and reason does each show? Which other codes do you meet often?
+  code: |
+    run() { name=$1; shift; kubectl run "$name" --image=busybox:1.37 --restart=Never --command -- "$@" > /dev/null; }
+    run done    sh -c 'exit 0'
+    run error   sh -c 'exit 3'
+    run missing sh -c 'start-app'
+    run nofile  start-app
+    kubectl wait --for=jsonpath='{.status.phase}'=Failed pod/error pod/missing pod/nofile > /dev/null
+    sleep 1
+    kubectl get pods -o custom-columns='POD:.metadata.name,PHASE:.status.phase,CODE:.status.containerStatuses[0].state.terminated.exitCode,REASON:.status.containerStatuses[0].state.terminated.reason'
+  codeLang: bash
+  short: >-
+    0 for done, 3 for the program that ends itself with 3, 127 when the shell doesn't find the command, and 128 with StartError when the runtime can't even start the container. Often there's also 137 for killed and 143 for stopped by TERM.
+  answer: |
+    ```text
+    POD       PHASE       CODE   REASON
+    done      Succeeded   0      Completed
+    error     Failed      3      Error
+    missing   Failed      127    Error
+    nofile    Failed      128    StartError
+    ```
+
+    | Code | Who says it | Meaning |
+    |---|---|---|
+    | 0 | the program | finished. For a server that should run for ever, that's wrong too |
+    | 1 to about 125 | the program | its own error. The log tells more |
+    | 127 | the shell | command not found |
+    | 128 with `StartError` | the container runtime | the program in `command` doesn't exist |
+    | 137 = 128 + 9 | the kernel | `KILL`: out of memory, or the grace period was over |
+    | 139 = 128 + 11 | the kernel | a crash in native code |
+    | 143 = 128 + 15 | the program | ended after `TERM`. Normal for a stop |
+
+    A Java program that ends because of an exception in `main` returns 1. Spring Boot does the same when it can't start.
+
+    Between `missing` and `nofile`, there's a small difference with a large effect. In the first case, the container has run and there's a log. In the second, it never ran. `kubectl logs` shows nothing, and the reason is in the events.
+
+    ```bash
+    kubectl get pod POD -o jsonpath='{.status.containerStatuses[0].lastState.terminated}'
+    ```
+
+    `lastState` is the container before the last restart. In a crash loop, that's the one you want to know about.
+  followUps:
+    - A Deployment has a program that ends with 0. What do you see in the list of pods?
+    - How can you tell the two reasons for 137 apart?
+  mistakes:
+    - Taking 143 for an error in the program.
+    - Reading only the word CrashLoopBackOff and not the code behind it.
+  docs: https://kubernetes.io/docs/tasks/debug/debug-application/determine-reason-pod-failure/
+  tags: [exit-codes, debugging, pods]
+
+- id: kprod-old-api-version
+  level: medium
+  type: output
+  question: A manifest from an old blog is applied to a new cluster. What does the first apply say, what does the second one, and what's the line at the end?
+  code: |
+    cat > job.yaml <<'EOF'
+    apiVersion: batch/v1beta1
+    kind: CronJob
+    metadata: { name: report }
+    spec:
+      schedule: "0 2 * * *"
+      jobTemplate:
+        spec:
+          template:
+            spec:
+              restartPolicy: Never
+              containers: [{ name: report, image: "busybox:1.37" }]
+    EOF
+    kubectl apply -f job.yaml 2>&1 | sed 's/.*job.yaml": //'
+    sed -i.bak 's#batch/v1beta1#batch/v1#' job.yaml
+    kubectl apply -f job.yaml
+    kubectl get endpoints 2>&1 | head -1
+  codeLang: bash
+  short: >-
+    The first apply fails, since the version batch/v1beta1 no longer exists. With batch/v1 it works. The last line is a warning about Endpoints, an object that's deprecated but still there.
+  answer: |
+    ```text
+    no matches for kind "CronJob" in version "batch/v1beta1"
+    ensure CRDs are installed first
+    cronjob.batch/report created
+    Warning: v1 Endpoints is deprecated in v1.33+; use discovery.k8s.io/v1 EndpointSlice
+    ```
+
+    Two different stages:
+
+    | | Deprecated | Removed |
+    |---|---|---|
+    | Example here | `v1 Endpoints` | `batch/v1beta1` |
+    | Works? | yes, with a warning | no |
+    | You have to | plan the change | change it now |
+
+    What you can rely on:
+
+    - A stable version such as `v1` stays. It isn't removed within Kubernetes 1.x.
+    - A **beta** version is served for at least nine months or three releases after it's been marked as deprecated. Then it's gone.
+    - **Alpha** can disappear at any time.
+
+    The objects in the cluster don't get lost. The API server can show the same CronJob in every version that it knows. What breaks are the **files** in Git, Helm charts, operators and scripts that still use the old name.
+
+    So before an upgrade: read the [migration guide](https://kubernetes.io/docs/reference/using-api/deprecation-guide/), search the repository for old versions, and look at the warnings of kubectl in the pipeline. `kubectl convert`, a plugin, can rewrite a file.
+  followUps:
+    - How do you find out whether a program in the cluster still uses an old version?
+    - Why is the second message about CRDs misleading here?
+  mistakes:
+    - Installing CRDs because the error message mentions them.
+    - Ignoring the warnings, since everything still works.
+  docs: https://kubernetes.io/docs/reference/using-api/deprecation-guide/
+  tags: [api-versions, upgrade, deprecation]
+
+- id: kprod-where-should-it-run
+  level: medium
+  type: scenario
+  question: Four wishes. The web service should survive the loss of a zone. Machines with a GPU should be kept free for machine learning. A cache should run next to the API. A report needs a node with a fast disk. Which tool do you use for each?
+  short: >-
+    Topology spread constraints for the zones, a taint on the GPU nodes plus a toleration and a node label for machine learning, pod affinity for the cache, and a node selector for the disk.
+  answer: |
+    | Wish | Tool | Set on |
+    |---|---|---|
+    | Survive a zone | `topologySpreadConstraints` with `topology.kubernetes.io/zone` | the pod |
+    | Keep others off the GPU nodes | **taint** `gpu=true:NoSchedule` | the node |
+    | … and get machine learning in | **toleration**, and a node selector | the pod |
+    | Cache next to the API | `podAffinity`, preferred | the pod |
+    | Fast disk | label on the node, `nodeSelector` in the pod | both |
+
+    The difference that's asked for most often:
+
+    - **Affinity** and `nodeSelector` **attract**. The pod says where it wants to go.
+    - A **taint** **repels**. The node says whom it doesn't want.
+
+    A toleration alone isn't enough for machine learning. It only means "the taint doesn't disturb me". The pod may still land on a normal node. The label brings it to the right one.
+
+    Kubernetes uses taints itself. A node that doesn't answer gets `node.kubernetes.io/unreachable:NoExecute`. Pods get a toleration for that with 300 seconds, and so they're only replaced after five minutes.
+
+    Don't write down more rules than you need. Each hard rule makes it more likely that a pod finds no place at all.
+  followUps:
+    - What's the difference between NoSchedule and NoExecute?
+    - Who sets the labels for the zones?
+  mistakes:
+    - Setting a toleration and expecting that the pod goes to that node.
+    - Fixing the name of a node in the pod.
+  docs: https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/
+  tags: [taints, affinity, topology-spread]
+
+- id: kprod-managed-cluster
+  level: medium
+  type: concept
+  question: Your company takes a managed cluster from a cloud. What does the provider do now, and what's still your work? Name at least five things that a new team wrongly expects from the provider.
+  short: >-
+    The provider runs the control plane, with the API server and etcd, and offers new versions. Your work is everything that runs on it, such as sizes, probes, permissions, network rules, add-ons, manifests for new API versions, monitoring and backups of your data. The nodes are in between, depending on the offer.
+  answer: |
+    | Part | Provider | You |
+    |---|---|---|
+    | API server, etcd, their copies and backups | yes | |
+    | New versions of the control plane | offers and carries out | choose the day, test before |
+    | Nodes: size, number, system updates | with "serverless" nodes | with your own node groups |
+    | Network plugin, DNS, storage driver | often as an add-on | keep the versions up to date |
+    | Permissions, namespaces, quotas | | yes |
+    | Your images, manifests, probes, budgets | | yes |
+    | Your data and its backup | | yes |
+
+    What's often expected wrongly:
+
+    1. "They update everything." The control plane, yes. Old API versions in your files stay old.
+    2. "It's safe from the start." The network between pods is open, and many images run as root.
+    3. "They have a backup." Of etcd, for their own purposes. Not of your database on a volume.
+    4. "They call when the application is down." They watch the control plane, and nothing else.
+    5. "It scales by itself." Only with an autoscaler that you set up, or with a special kind of cluster.
+    6. "We can stay on the version." After the support ends, the provider upgrades by itself or charges more.
+
+    It's still the right choice for most teams. Running etcd and the control plane yourself, with upgrades and certificates, needs people who know it well and are on call.
+
+    How long a version is supported differs. In December 2026, for example, EKS gives 14 months of normal support and 12 more for an additional price.
+  followUps:
+    - What would be a reason to run the control plane yourself?
+    - How do you restore a managed cluster that somebody has deleted by mistake?
+  mistakes:
+    - Taking "managed" for "somebody else is responsible".
+    - Leaving the time of the upgrade to the provider.
+  docs: https://docs.aws.amazon.com/eks/latest/userguide/kubernetes-versions.html
+  tags: [managed-cluster, responsibility, upgrade]
+
+- id: kprod-size-a-jvm
+  level: hard
+  type: output
+  question: A container has a memory limit of 512 MiB. How large is the heap that Java 21 chooses without options, with a percentage, and with -Xmx1g? Which of the three is right for a service, and which one is a trap?
+  code: |
+    cat > jvm.yaml <<'EOF'
+    apiVersion: v1
+    kind: Pod
+    metadata: { name: jvm }
+    spec:
+      containers:
+        - name: jvm
+          image: eclipse-temurin:21-jre
+          command: [sleep, "600"]
+          resources:
+            requests: { cpu: 100m, memory: 512Mi }
+            limits: { memory: 512Mi }
+    EOF
+    kubectl apply -f jvm.yaml > /dev/null
+    kubectl wait --for=condition=Ready pod/jvm > /dev/null
+
+    heap() { kubectl exec jvm -- java "$@" -Xlog:gc+init -version 2>/dev/null \
+      | sed -n 's/.*Heap Max Capacity: //p'; }
+
+    heap
+    heap -XX:MaxRAMPercentage=75
+    heap -Xmx1g
+    kubectl exec jvm -- java -Xlog:gc -version 2>/dev/null | sed 's/.*\] //'
+  codeLang: bash
+  short: >-
+    128 MiB, 384 MiB and 1 GiB. By default, Java takes only a quarter of the limit, which wastes most of it. A percentage of 60 to 75 is a good start. With -Xmx1g, Java believes you, and the container is killed as soon as the heap really grows.
+  answer: |
+    ```text
+    128M
+    384M
+    1G
+    Using Serial
+    ```
+
+    Java reads the limit of the container, and not the memory of the node. It takes 25 % of it for the heap, a value from times when several programs shared a computer. In a container, there's only one.
+
+    Why not 100 %? Because Java needs memory **outside** the heap:
+
+    | Part | Grows with |
+    |---|---|
+    | Metaspace | number of classes. Spring and Hibernate have many |
+    | Thread stacks | number of threads |
+    | Compiled code | running time |
+    | Direct buffers | network, for example Netty |
+    | The garbage collector itself | size of the heap |
+
+    For a Spring service, 150 to 250 MB outside the heap are normal. So with a limit of 512 MiB, 75 % is already tight, and with 256 MiB, it's too much. Measure it: `kubectl top pod` for the container, and the metrics of the JVM for the parts.
+
+    ```yaml
+    env:
+      - { name: JAVA_TOOL_OPTIONS, value: "-XX:MaxRAMPercentage=70" }
+    ```
+
+    The advantage over a fixed `-Xmx`: when somebody changes the limit, the heap changes too.
+
+    The last line shows a side effect. In this small container, Java has chosen the **Serial** garbage collector. It takes G1 only if it sees at least two CPUs and about 2 GB. If you want another one, name it, such as `-XX:+UseG1GC`.
+  followUps:
+    - How do you find out what fills the memory outside the heap?
+    - Why should the memory request be equal to the limit for Java?
+  mistakes:
+    - Setting Xmx to the same value as the limit.
+    - Raising the limit without looking at how large the heap really is.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html
+  tags: [jvm, memory, heap]
+
+- id: kprod-too-much-heap
+  level: hard
+  type: output
+  question: Three Java containers with a limit of 256 MiB each touch their whole heap at the start. How does each one end? What would you see in the log of the first two?
+  code: |
+    run() { name=$1; shift; kubectl run "$name" --image=eclipse-temurin:21-jre --restart=Never --overrides='{"spec":{"containers":[
+      {"name":"java","image":"eclipse-temurin:21-jre","command":["java","'"$1"'","'"$2"'","-XX:+AlwaysPreTouch","-Xlog:disable","-version"],
+       "resources":{"requests":{"memory":"256Mi"},"limits":{"memory":"256Mi"}}}]}}' > /dev/null; }
+
+    run fixed   -Xms512m -Xmx512m
+    run all     -XX:InitialRAMPercentage=100 -XX:MaxRAMPercentage=100
+    run percent -XX:InitialRAMPercentage=60 -XX:MaxRAMPercentage=60
+    for p in fixed all percent; do
+      kubectl wait --for=jsonpath='{.status.containerStatuses[0].state.terminated}' pod/$p > /dev/null
+      kubectl get pod $p -o jsonpath='{.metadata.name}: {.status.containerStatuses[0].state.terminated.reason} {.status.containerStatuses[0].state.terminated.exitCode}{"\n"}'
+    done
+  codeLang: bash
+  short: >-
+    The first two are killed with 137, the third ends normally. A fixed heap of 512 MiB doesn't fit into 256, and a heap of 100 percent doesn't either, as Java needs memory beside it. In the log there's nothing, because the kernel ends the process without asking.
+  answer: |
+    ```text
+    fixed: OOMKilled 137
+    all: OOMKilled 137
+    percent: Completed 0
+    ```
+
+    `AlwaysPreTouch` makes Java use the whole heap at once. Without it, the same error comes later: after hours or days, when the heap has grown for the first time. That makes it so hard to find. "It ran well for three days" is typical.
+
+    Two errors that sound alike:
+
+    | | `OutOfMemoryError: Java heap space` | `OOMKilled` |
+    |---|---|---|
+    | Who | the JVM | the kernel |
+    | What's full | the heap, up to its maximum | the container, up to its limit |
+    | Log | a stack trace | nothing |
+    | Heap dump | yes, with `-XX:+HeapDumpOnOutOfMemoryError` | no |
+    | Usual reason | a leak, or too much data at once | heap too large for the limit, or a lot outside it |
+
+    You want the **first** one, since it tells you what's wrong. So the heap must be small enough that it's full before the container is.
+
+    After an `OutOfMemoryError`, a program often goes on in a strange state. With `-XX:+ExitOnOutOfMemoryError`, it ends, and Kubernetes starts it again. A heap dump needs a volume, or it's gone with the container.
+
+    `-XX:+AlwaysPreTouch` isn't a bad idea in production either. The start takes a little longer, but a wrong size shows itself at once, and not on the third day.
+  followUps:
+    - The heap is only half full, but the container is killed. Where do you look?
+    - Why does a higher limit without a change of the heap sometimes help?
+  mistakes:
+    - Searching for a leak in the code when the heap simply doesn't fit.
+    - Expecting a heap dump after an OOMKilled.
+  docs: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/#how-pods-with-resource-limits-are-run
+  tags: [jvm, oom, memory]
+
+- id: kprod-cpu-limit-in-the-kernel
+  level: hard
+  type: output
+  question: Two containers have the same request, but only one has a CPU limit. Both calculate without a pause for three seconds. What does the file cpu.max show, and what's different at the end?
+  code: |
+    run() { kubectl run "$1" --image=busybox:1.37 --overrides='{"spec":{"containers":[{"name":"c",
+      "image":"busybox:1.37","command":["sleep","600"],"resources":'"$2"'}]}}' > /dev/null; }
+    run open    '{"requests":{"cpu":"100m"}}'
+    run limited '{"requests":{"cpu":"100m"},"limits":{"cpu":"200m"}}'
+    kubectl wait --for=condition=Ready pod --all > /dev/null
+
+    for p in open limited; do
+      echo "$p: $(kubectl exec $p -- cat /sys/fs/cgroup/cpu.max)"
+      kubectl exec $p -- sh -c 'timeout 3 sh -c "while :; do :; done"; grep nr_throttled /sys/fs/cgroup/cpu.stat' 2> /dev/null \
+        | awk '{ print "  slowed down: " ($2 > 10 ? "yes" : "no") }'
+    done
+  codeLang: bash
+  short: >-
+    Without a limit, the file says max, and the container is never slowed down. With 200m, it says 20000 of 100000 microseconds. The container may work for 20 of every 100 milliseconds and then has to wait.
+  answer: |
+    ```text
+    open: max 100000
+      slowed down: no
+    limited: 20000 100000
+      slowed down: yes
+    ```
+
+    The limit is a budget for each period of 100 ms. If it's used up, the kernel doesn't let the container run until the next period. That's called **throttling**. It happens even if all other CPUs of the machine are free.
+
+    You can look at it in each container:
+
+    ```bash
+    kubectl exec POD -- cat /sys/fs/cgroup/cpu.stat
+    ```
+
+    | Line | Meaning |
+    |---|---|
+    | `nr_periods` | how many periods there were |
+    | `nr_throttled` | in how many of them the container had to wait |
+    | `throttled_usec` | how long in total |
+
+    In Prometheus, the same numbers are called `container_cpu_cfs_throttled_periods_total` and so on.
+
+    The **request** is something else. It's a weight. If everybody wants CPU at the same time, a container with 500m gets five times as much as one with 100m. If nobody else wants it, it doesn't matter.
+
+    So is a limit useful?
+
+    | For it | Against it |
+    |---|---|
+    | the same speed on every day, no surprise when neighbors arrive | free CPU isn't used |
+    | strangers in the same cluster | slow answers while the average is low |
+    | required for the class `Guaranteed` | Java's start becomes much slower |
+
+    A common choice: always a request, a limit only where there's a reason.
+  followUps:
+    - Why does a Java program suffer more from this than a program with one thread?
+    - What happens to a container without a request when the node is busy?
+  mistakes:
+    - Judging by the average CPU use and overlooking the throttling.
+    - Believing that a request makes a program slower.
+  docs: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/#how-pods-with-resource-limits-are-run
+  tags: [cpu, throttling, cgroups]
+
+- id: kprod-quota-and-silence
+  level: hard
+  type: output
+  question: The namespace may request 100 MiB in total. A Deployment wants three pods with 40 MiB each. kubectl apply reports success. What do the numbers show, and where is the reason?
+  code: |
+    kubectl create quota team --hard=requests.memory=100Mi
+    cat > shop.yaml <<'EOF'
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata: { name: shop }
+    spec:
+      replicas: 3
+      selector: { matchLabels: { app: shop } }
+      template:
+        metadata: { labels: { app: shop } }
+        spec:
+          containers:
+            - name: shop
+              image: nginx:alpine
+              resources: { requests: { memory: 40Mi } }
+    EOF
+    kubectl apply -f shop.yaml
+    kubectl wait --for=jsonpath='{.status.readyReplicas}'=2 deployment/shop > /dev/null
+
+    kubectl get deployment shop -o jsonpath='wanted {.spec.replicas}, ready {.status.readyReplicas}{"\n"}'
+    kubectl get pods --field-selector status.phase=Pending -o name | grep -c .
+    kubectl get deployment shop -o jsonpath='{.status.conditions[?(@.type=="ReplicaFailure")].message}' \
+      | sed 's/.*forbidden: //'
+  codeLang: bash
+  short: >-
+    Two of three pods exist. The third isn't pending, it doesn't exist at all, since the API server refused to create it. The reason is in a condition of the Deployment with the name ReplicaFailure.
+  answer: |
+    ```text
+    resourcequota/team created
+    deployment.apps/shop created
+    wanted 3, ready 2
+    0
+    exceeded quota: team, requested: requests.memory=40Mi, used: requests.memory=80Mi, limited: requests.memory=100Mi
+    ```
+
+    `kubectl apply` creates only the Deployment, and that fits. The pods are created later by the ReplicaSet controller. **It** gets the refusal, and you're not there to see it.
+
+    So there are three kinds of "a pod is missing":
+
+    | You see | Reason |
+    |---|---|
+    | the pod doesn't exist | refused at creation: quota, Pod Security, a webhook |
+    | the pod is `Pending` | no node fits |
+    | the pod exists and isn't ready | the program or its image |
+
+    For the first kind, `kubectl get pods` is of no use. Look here:
+
+    ```bash
+    kubectl describe deployment shop              # Conditions: ReplicaFailure
+    kubectl get events --field-selector reason=FailedCreate
+    kubectl describe quota                        # used and hard, side by side
+    ```
+
+    The trap in daily work is the rollout. In normal operation, three pods fit exactly into the quota. With `maxSurge: 1`, a fourth is needed for a moment, and it's refused. The rollout is stuck, although nobody has changed the numbers. So leave room for the surge.
+
+    In the pipeline, `kubectl rollout status --timeout=5m` finds it. `apply` alone doesn't.
+  followUps:
+    - What does the quota do with a pod that has no request at all?
+    - What else can you limit with a quota besides CPU and memory?
+  mistakes:
+    - Waiting for a pending pod that will never appear.
+    - Setting the quota to exactly the sum of all requests.
+  docs: https://kubernetes.io/docs/concepts/policy/resource-quotas/#how-kubernetes-resourcequotas-work
+  tags: [quota, deployment, debugging]
+
+- id: kprod-hpa-shows-unknown
+  level: hard
+  type: debug
+  question: The autoscaler has existed for ten minutes, and the load is high. But the number of copies stays at 1. What does the message say, what's the repair, and which other reasons are there for unknown?
+  code: |
+    kubectl get hpa web
+
+    # NAME   REFERENCE        TARGETS              MINPODS   MAXPODS   REPLICAS
+    # web    Deployment/web   cpu: <unknown>/50%   1         3         1
+
+    kubectl describe hpa web
+
+    # ScalingActive  False  FailedGetResourceMetric
+    #   the HPA was unable to compute the replica count: failed to get cpu
+    #   utilization: missing request for cpu in container nginx of Pod web-…
+  codeLang: bash
+  short: >-
+    The container has no CPU request. The target is a percentage of the request, and a percentage of nothing can't be calculated. Add a request to the Deployment. Other reasons are a missing Metrics Server, or pods that have only just started.
+  answer: |
+    ```yaml
+    resources:
+      requests: { cpu: 250m, memory: 512Mi }
+    ```
+
+    `Utilization` means: used CPU divided by requested CPU. It isn't about the machine, and not about the limit. With `50%` and a request of `250m`, the HPA wants 125m for each pod on average.
+
+    **Every** container of the pod needs the request, a sidecar too. One without it is enough for `<unknown>`.
+
+    The messages and their reasons:
+
+    | Text | Reason |
+    |---|---|
+    | `missing request for cpu` | see above |
+    | `no metrics returned from resource metrics API` | normal in the first half minute after the start. Later, the pods don't deliver anything |
+    | `the server could not find the requested resource` | the Metrics Server isn't installed |
+
+    The quick test, whether the values are there at all:
+
+    ```bash
+    kubectl top pod
+    ```
+
+    If this works and the HPA doesn't, it's the request. If it doesn't work either, it's the Metrics Server.
+
+    There's a way without a request: `type: AverageValue` with a fixed number, such as `125m`. That's rarely a good idea, since the scheduler needs the request anyway.
+
+    In a cluster with a LimitRange that sets a default, the error doesn't appear. The HPA then works with a number that nobody has chosen on purpose.
+  followUps:
+    - Why does the HPA do nothing instead of assuming a value?
+    - A sidecar uses little CPU and the program a lot. What does the average show?
+  mistakes:
+    - Installing the Metrics Server a second time without having read the message.
+    - Setting a limit of 1 CPU just to silence the message, and with it a request of 1 CPU.
+  docs: https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/#how-does-a-horizontalpodautoscaler-work
+  tags: [hpa, debugging, metrics-server]
+
+- id: kprod-write-the-hpa
+  level: hard
+  type: code
+  question: Write a HorizontalPodAutoscaler for a web service. It should have 3 to 12 copies at 60 percent CPU, grow quickly and shrink slowly, at most one pod per minute. What do you have to change in the Deployment?
+  short: >-
+    An autoscaling/v2 object with a resource metric and a behavior block. For scaling down, a window of five minutes and a policy of one pod in 60 seconds. In the Deployment, the CPU request must be there, and the line with replicas must go.
+  answer: |
+    ```yaml
+    apiVersion: autoscaling/v2
+    kind: HorizontalPodAutoscaler
+    metadata:
+      name: shop
+    spec:
+      scaleTargetRef:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: shop
+      minReplicas: 3
+      maxReplicas: 12
+      metrics:
+        - type: Resource
+          resource:
+            name: cpu
+            target:
+              type: Utilization
+              averageUtilization: 60
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: 300
+          policies:
+            - { type: Pods, value: 1, periodSeconds: 60 }
+    ```
+
+    For growing, the default is already quick: no waiting, and up to double or four more pods every 15 seconds, whichever is more.
+
+    Choosing the numbers:
+
+    - **Minimum 3:** one for each zone. It also has to carry the load until new pods are ready.
+    - **Maximum 12:** not a matter of taste. It's the number that your database, the quota and your purse can bear.
+    - **60 %:** the rest is the reserve for the time until the new pods work. The slower the start, the lower the target.
+
+    In the Deployment:
+
+    1. The CPU request must be there.
+    2. **Take out `replicas`.** Otherwise each `kubectl apply` sets the number back, in the middle of the rush. Be careful at the change: if you just delete the line and apply, the default 1 is used once. The documentation shows how to avoid that.
+    3. The readiness probe must be honest. A pod that says "ready" too early gets requests and makes everything slower.
+
+    Keep an eye on `ScalingLimited`. If the HPA stands at the maximum for a long time, it's no longer an autoscaler.
+  followUps:
+    - Which metric would you take for a service that mostly waits for a database?
+    - Why does Java's warm-up disturb scaling by CPU?
+  mistakes:
+    - Setting the maximum to 100 to be on the safe side.
+    - Scaling by memory for a Java service. The heap doesn't shrink by itself, so the number never goes down.
+  docs: https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/#configurable-scaling-behavior
+  tags: [hpa, autoscaling, yaml]
+
+- id: kprod-drain-never-ends
+  level: hard
+  type: debug
+  question: The nodes are to be replaced. kubectl drain has been repeating the same message for an hour. What's the reason, how do you get on now, and how do you prevent it for the next time?
+  code: |
+    # kubectl drain node-2 --ignore-daemonsets
+    #   error when evicting pods/"shop-…" (will retry after 5s):
+    #   Cannot evict pod as it would violate the pod's disruption budget.
+
+    apiVersion: policy/v1
+    kind: PodDisruptionBudget
+    metadata: { name: shop }
+    spec:
+      minAvailable: 2
+      selector: { matchLabels: { app: shop } }
+    ---
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata: { name: shop }
+    spec:
+      replicas: 2
+      selector: { matchLabels: { app: shop } }
+      template:
+        metadata: { labels: { app: shop } }
+        spec: { containers: [{ name: shop, image: "nginx:alpine" }] }
+  codeLang: yaml
+  short: >-
+    Two copies exist, and two must always be available. So no pod may ever go, and the drain can never finish. For now, scale to three. For the future, use maxUnavailable 1, which fits any number of copies.
+  answer: |
+    ```bash
+    kubectl get pdb -A                          # ALLOWED DISRUPTIONS: 0
+    kubectl scale deployment shop --replicas=3  # now one may go
+    ```
+
+    An eviction doesn't start a replacement first. It asks "are there enough without this one?", removes the pod, and only then the Deployment makes a new one. So a budget needs at least one pod more than its minimum.
+
+    For the future:
+
+    ```yaml
+    spec:
+      maxUnavailable: 1
+      unhealthyPodEvictionPolicy: AlwaysAllow
+      selector: { matchLabels: { app: shop } }
+    ```
+
+    | Reason for a hanging drain | Repair |
+    |---|---|
+    | `minAvailable` equal to the copies, or `100%` | `maxUnavailable: 1` |
+    | A budget for a single copy | two copies, or no budget and a short outage |
+    | Pods that are broken and never get ready | `unhealthyPodEvictionPolicy: AlwaysAllow` |
+    | Two budgets for the same pod | delete one. The API then answers with an error |
+    | The replacement stays `Pending` | more room on the other nodes |
+
+    Why this matters: the updates of managed clusters work with a drain too. Some give up after a while, and some go on by force. In both cases, the budget has done the opposite of what it was for.
+
+    A check in the pipeline or an alarm for budgets with 0 allowed disruptions finds the mistake before the upgrade does.
+  followUps:
+    - What do you do if the application can really have only one copy?
+    - What's the difference between --force and --disable-eviction of kubectl drain?
+  mistakes:
+    - Deleting the pods by hand. That works, but goes past the protection.
+    - Leaving out the budget from now on, because it was a nuisance.
+  docs: https://kubernetes.io/docs/tasks/run-application/configure-pdb/#think-about-how-your-application-reacts-to-disruptions
+  tags: [pdb, drain, upgrade]
+
+- id: kprod-budget-says-no
+  level: hard
+  type: output
+  question: This script does what kubectl drain does for a pod. It asks the API for an eviction. What's the answer with two copies, what with three, and does the budget stop the last command?
+  code: |
+    kubectl create deployment shop --image=nginx:alpine --replicas=2 > /dev/null
+    kubectl create poddisruptionbudget shop --selector=app=shop --min-available=2
+    kubectl rollout status deployment/shop > /dev/null
+    kubectl wait --for=jsonpath='{.status.currentHealthy}'=2 pdb/shop > /dev/null
+
+    NS=$(kubectl get pdb shop -o jsonpath='{.metadata.namespace}')
+    evict() {          # this is what "kubectl drain" does for each pod
+      POD=$(kubectl get pods -l app=shop -o jsonpath='{.items[0].metadata.name}')
+      echo '{"apiVersion":"policy/v1","kind":"Eviction","metadata":{"name":"'$POD'"}}' \
+        | kubectl create -f - --raw "/api/v1/namespaces/$NS/pods/$POD/eviction" 2>&1 \
+        | sed 's/.*"status":"Success".*/evicted/'
+    }
+    kubectl get pdb shop -o jsonpath='may go: {.status.disruptionsAllowed}{"\n"}'
+    evict
+
+    kubectl scale deployment shop --replicas=3 > /dev/null
+    kubectl wait --for=jsonpath='{.status.disruptionsAllowed}'=1 pdb/shop > /dev/null
+    evict
+
+    kubectl wait --for=jsonpath='{.status.currentHealthy}'=3 pdb/shop > /dev/null
+    sleep 2
+    echo "deleted directly: $(kubectl delete pod -l app=shop | grep -c deleted)"
+  codeLang: bash
+  short: >-
+    With two copies, none may go, and the eviction is refused with "too many requests". With three, one is evicted. The last command deletes all three pods at once, since kubectl delete doesn't ask the budget.
+  answer: |
+    ```text
+    poddisruptionbudget.policy/shop created
+    may go: 0
+    Error from server (TooManyRequests): Cannot evict pod as it would violate the pod's disruption budget.
+    evicted
+    deleted directly: 3
+    ```
+
+    An **eviction** is a polite deletion. The API server looks for a budget that fits the pod, and calculates:
+
+    ```text
+    allowed = healthy pods − pods that must stay
+    2 − 2 = 0        3 − 2 = 1
+    ```
+
+    With 0, it answers with the HTTP status 429, *Too Many Requests*. It means "try again later", and that's what a drain does, every five seconds.
+
+    Who uses evictions:
+
+    - `kubectl drain`
+    - node autoscalers, when they remove a machine
+    - the upgrade of a managed cluster
+    - VPA, when it replaces pods
+
+    Who **doesn't** ask:
+
+    - `kubectl delete pod`, and deleting the Deployment
+    - the rolling update. It has its own rule, `maxUnavailable` in the strategy
+    - the kubelet, when the node has no memory or disk left
+    - reality, when a machine dies
+
+    A healthy pod is one that's ready. So a budget without a readiness probe knows little: every pod that runs counts as healthy, even if the program is still starting.
+  followUps:
+    - What happens if the evicted pod needs three minutes to end?
+    - How does a budget with a percentage calculate with three copies?
+  mistakes:
+    - Testing a budget with kubectl delete pod.
+    - Reading 429 as a sign that the API server is overloaded.
+  docs: https://kubernetes.io/docs/concepts/scheduling-eviction/api-eviction/#how-api-initiated-eviction-works
+  tags: [pdb, eviction, api]
+
+- id: kprod-idle-but-full
+  level: hard
+  type: debug
+  question: A new pod stays Pending, but the CPU load of the nodes is around 11 percent. The numbers below are an example. How can the cluster be full, what do you check, and what are the ways out?
+  code: |
+    kubectl get events --field-selector reason=FailedScheduling
+
+    # 0/3 nodes are available: 3 Insufficient cpu.
+
+    kubectl top nodes
+
+    # NAME     CPU(cores)   CPU(%)   MEMORY(bytes)   MEMORY(%)
+    # node-1   412m         10%      5120Mi          33%
+    # node-2   455m         11%      4870Mi          31%
+    # node-3   430m         11%      5301Mi          34%
+  codeLang: bash
+  short: >-
+    The scheduler counts requests, not use. Somebody has requested far more CPU than is needed, so on paper the nodes are full. Compare the sum of the requests with the use, and lower those that are much too high. A new node would only hide the mistake.
+  answer: |
+    ```bash
+    kubectl describe node node-1 | sed -n '/Allocated resources/,/Events/p'
+    #   cpu   3850m (96%)       ← the sum of the requests
+
+    kubectl top pod -A --sort-by=cpu
+    ```
+
+    `kubectl top` shows the **use**, `describe node` the **promises**. The scheduler keeps promises: if everybody wanted what they've requested at the same moment, it would have to be there.
+
+    How such numbers come about: at the start, nobody knows what the program needs. Somebody writes `1` for safety, and all the others copy the file.
+
+    The ways out, best first:
+
+    1. **Correct the requests.** Take the use over one or two weeks, including the busy hours, and add a reserve. VPA in the mode `Off` gives a recommendation.
+    2. **Remove** what nobody needs: old test environments, forgotten Deployments.
+    3. **A higher priority** for what's important. Then something else has to go.
+    4. **More nodes.** Right if the requests are honest.
+
+    With CPU, you can be brave. If it gets tight, everything becomes slower, in proportion to the requests. With **memory**, you can't: there, pods are killed.
+
+    The opposite exists too: the requests are far too low, everything fits on one node, and it breaks down under real load. Both have the same reason. Nobody has compared the numbers with reality.
+  followUps:
+    - Why does the scheduler not simply use the measured values?
+    - What does "Insufficient memory" with only one of three nodes tell you?
+  mistakes:
+    - Adding a node at once, because the message says "insufficient".
+    - Deleting all requests. Then the scheduler is blind.
+  docs: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/#how-pods-with-resource-requests-are-scheduled
+  tags: [scheduling, requests, cost]
+
+- id: kprod-token-in-the-pod
+  level: hard
+  type: output
+  question: Nobody has given these pods any permission. What does a program in them find, what does the API answer, and what changes with one single RoleBinding for "default"?
+  code: |
+    pod() { kubectl run "$1" --image=nginx:alpine --overrides='{"spec":{"automountServiceAccountToken":'"$2"'}}' > /dev/null; }
+    pod normal  true
+    pod without false
+    kubectl wait --for=condition=Ready pod --all > /dev/null
+
+    ask() { kubectl exec "$1" -- sh -c '
+      D=/var/run/secrets/kubernetes.io/serviceaccount
+      [ -f $D/token ] || { echo "no token"; exit; }
+      curl -s -o /dev/null -w "%{http_code}" --cacert $D/ca.crt -H "Authorization: Bearer $(cat $D/token)" \
+        https://kubernetes.default.svc/api/v1/namespaces/$(cat $D/namespace)/secrets'; }
+    echo "normal:  $(ask normal)"
+    echo "without: $(ask without)"
+
+    NS=$(kubectl get pod normal -o jsonpath='{.metadata.namespace}')
+    kubectl create rolebinding all --clusterrole=edit --serviceaccount="$NS:default" > /dev/null
+    echo "normal, with the role edit: $(ask normal)"
+  codeLang: bash
+  short: >-
+    The first pod has a token and gets 403, since the token is valid but has no rights. The second has no token at all. After the binding, the first can read all Secrets of the namespace, and so can every other pod that uses the account default.
+  answer: |
+    ```text
+    normal:  403
+    without: no token
+    normal, with the role edit: 200
+    ```
+
+    Every pod runs under a ServiceAccount. If none is named, it's `default`. A token for it is put into the container, under `/var/run/secrets/kubernetes.io/serviceaccount`.
+
+    | Status | Meaning |
+    |---|---|
+    | 401 | who are you? No token, or a wrong one |
+    | 403 | the API knows who you are, but you may not |
+    | 200 | allowed |
+
+    The token is short-lived and renewed by the kubelet. But whoever gets into the container can use it as long as it's valid. With 403, that's harmless. After the last step, it isn't.
+
+    Such bindings come about innocently: an operator or a Helm chart needs a right, somebody gives it to `default`, and it works. From then on, **all** pods in the namespace that name no account have it.
+
+    The rules:
+
+    1. Each application gets its **own** ServiceAccount.
+    2. `default` never gets any rights.
+    3. Programs that don't need the API get no token: `automountServiceAccountToken: false`.
+    4. Those that need it get a role with exact verbs and, if possible, exact names.
+
+    `edit` sounds harmless, but includes reading Secrets. `view` leaves them out on purpose.
+  followUps:
+    - How does a pod get rights in a cloud, without a password?
+    - What could an attacker do with the right to create pods?
+  mistakes:
+    - Giving rights to the account default.
+    - Thinking that a pod without rights is the same as a pod without a token.
+  docs: https://kubernetes.io/docs/concepts/security/service-accounts/
+  tags: [service-account, rbac, token]
+
+- id: kprod-restricted-namespace
+  level: hard
+  type: output
+  question: A namespace gets a label for the level "restricted". A plain nginx is started twice, once as a pod and once as a Deployment. What are the answers, and why is there no pod at the end although the Deployment was created?
+  code: |
+    kubectl create namespace kprod-strict > /dev/null
+    kubectl label namespace kprod-strict pod-security.kubernetes.io/enforce=restricted > /dev/null
+
+    kubectl run web --image=nginx:alpine -n kprod-strict 2>&1 | sed 's/.*violates/violates/; s/, /\n  /g'
+    echo "---"
+    kubectl create deployment web --image=nginx:alpine -n kprod-strict 2>&1 | cut -c1-54
+    sleep 2
+    echo "pods: $(kubectl get pods -n kprod-strict -o name | grep -c .)"
+  codeLang: bash
+  short: >-
+    The pod is refused, with a list of four settings that are missing. The Deployment is accepted with a warning, since enforce checks only pods. The ReplicaSet then tries to create the pod, is refused too, and nobody sees it.
+  answer: |
+    ```text
+    violates PodSecurity "restricted:latest": allowPrivilegeEscalation != false (container "web" must set securityContext.allowPrivilegeEscalation=false)
+      unrestricted capabilities (container "web" must set securityContext.capabilities.drop=["ALL"])
+      runAsNonRoot != true (pod or container "web" must set securityContext.runAsNonRoot=true)
+      seccompProfile (pod or container "web" must set securityContext.seccompProfile.type to "RuntimeDefault" or "Localhost")
+    ---
+    Warning: would violate PodSecurity "restricted:latest"
+    deployment.apps/web created
+    pods: 0
+    ```
+
+    The list is a manual for the repair. These settings are enough for most programs:
+
+    ```yaml
+    securityContext:
+      runAsNonRoot: true
+      seccompProfile: { type: RuntimeDefault }
+    containers:
+      - name: web
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities: { drop: [ALL] }
+    ```
+
+    The normal nginx image would still not start with that, as it wants to run as root. There's a variant for normal users.
+
+    Three modes, each with its own label:
+
+    | Mode | Effect |
+    |---|---|
+    | `warn` | a message for whoever runs kubectl |
+    | `audit` | an entry in the audit log |
+    | `enforce` | the pod is refused |
+
+    The safe way for an existing namespace:
+
+    1. `warn` and `audit` with `restricted`, and look for a week at what would break.
+    2. Repair the programs.
+    3. `enforce`. For those that can't be repaired, a namespace of their own with `baseline`.
+
+    You can also try it without any risk: `kubectl label --dry-run=server --overwrite ns shop pod-security.kubernetes.io/enforce=restricted` lists the pods that would violate it.
+
+    Pods that already run stay. They only fail at the next restart, often weeks later and in the night.
+  followUps:
+    - Why does a monitoring agent often need the level "privileged"?
+    - What can this check not do, compared with Kyverno or Gatekeeper?
+  mistakes:
+    - Switching on enforce in production on a Friday, since "everything is still running".
+    - Watching only the exit code of kubectl apply.
+  docs: https://kubernetes.io/docs/concepts/security/pod-security-admission/#workload-resources-and-pod-templates
+  tags: [pod-security, admission, hardening]
+
+- id: kprod-root-image-refused
+  level: hard
+  type: debug
+  question: After the security team's review, a pod shows CreateContainerConfigError. There's no log. The error text is below. What does it mean, and what are the three ways to repair it?
+  code: |
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: web
+    spec:
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: web
+          image: nginx:alpine
+
+    # kubectl events --types=Warning
+    #   Failed   Pod/web   Error: container has runAsNonRoot and image will run as root
+  codeLang: yaml
+  short: >-
+    The setting only checks, it doesn't change the user. The image wants to start as root, so the kubelet refuses. Set a user in the pod, set one in the Dockerfile, or take an image that's made for a normal user.
+  answer: |
+    `runAsNonRoot` is a promise that the kubelet checks right before the start. The scheduler and the API server know nothing about the user in the image. That's why the pod is accepted, gets a node, and fails only there.
+
+    | Way | How | When |
+    |---|---|---|
+    | In the image | `USER 10001` in the Dockerfile | your own images. The best way |
+    | In the pod | `runAsUser: 10001` | the program can live with any user |
+    | Another image | for nginx, the variant for normal users | images from outside |
+
+    Use the **number** in the Dockerfile. With a name such as `USER app`, the kubelet can't tell whether it's root, and refuses too.
+
+    What comes next, after the user has changed:
+
+    - **Permission denied** when writing: the folder in the image belongs to root. Use `COPY --chown` in the Dockerfile, or a volume.
+    - **A mounted disk** belongs to root: `fsGroup: 10001` in the pod gives the group access.
+    - **Port 80**: today, most systems allow it for normal users in a container too. Port 8080 avoids the question.
+
+    This error shows well why the order "look at the log first" doesn't always help. The container never ran. For the words `CreateContainerConfigError`, `ErrImagePull` and `Pending`, the answer is always in the events.
+  followUps:
+    - What's the difference between runAsUser on the pod and on the container?
+    - Which other mistake leads to the same status?
+  mistakes:
+    - Removing runAsNonRoot again, since "it doesn't work with it".
+    - Setting runAsUser to 0.
+  docs: https://kubernetes.io/docs/tasks/configure-pod-container/security-context/#set-the-security-context-for-a-pod
+  tags: [security-context, debugging, images]
+
+- id: kprod-policy-breaks-names
+  level: hard
+  type: output
+  question: The shop may now only call the database, as the policy says. Somebody tests it with the name and with the address of the Service. What are the results, and which rule is missing?
+  code: |
+    kubectl run db --image=nginx:alpine --labels=app=db --port=80 --expose > /dev/null
+    kubectl run shop --image=busybox:1.37 --labels=app=shop -- sleep 600 > /dev/null
+    kubectl wait --for=condition=Ready pod --all > /dev/null
+    IP=$(kubectl get service db -o jsonpath='{.spec.clusterIP}')
+
+    cat > policy.yaml <<'EOF'
+    apiVersion: networking.k8s.io/v1
+    kind: NetworkPolicy
+    metadata: { name: shop }
+    spec:
+      podSelector: { matchLabels: { app: shop } }
+      policyTypes: [Egress]
+      egress:
+        - to: [{ podSelector: { matchLabels: { app: db } } }]
+    EOF
+    kubectl apply -f policy.yaml
+    sleep 3
+    kubectl exec shop -- wget -qO /dev/null -T 3 http://db   2> /dev/null && echo "by name: ok" || echo "by name: fails"
+    kubectl exec shop -- wget -qO /dev/null -T 3 "http://$IP" 2> /dev/null && echo "by address: ok" || echo "by address: fails"
+  codeLang: bash
+  short: >-
+    The address works, the name doesn't. To turn the name into an address, the pod has to ask the DNS server, and that's an outgoing call too. The policy needs a second rule for port 53.
+  answer: |
+    ```text
+    networkpolicy.networking.k8s.io/shop created
+    by name: fails
+    by address: ok
+    ```
+
+    As soon as a policy with `Egress` selects a pod, everything outgoing that isn't named is closed. The question to CoreDNS, in the namespace `kube-system`, isn't named.
+
+    ```yaml
+    egress:
+      - to: [{ podSelector: { matchLabels: { app: db } } }]
+        ports: [{ port: 80 }]
+      - to:
+          - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+            podSelector: { matchLabels: { k8s-app: kube-dns } }
+        ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+    ```
+
+    Look at the second rule: `namespaceSelector` and `podSelector` are in **one** entry of the list. That means "and". With a dash in front of each, it would mean "or", and then all pods of `kube-system` could be reached. One character makes the difference.
+
+    In the program, the error doesn't look like a forbidden call, but like `UnknownHostException`, often after several seconds. Many people then look for the reason in CoreDNS.
+
+    What else is easily forgotten when closing the outgoing direction:
+
+    - the calls for metrics, traces and logs
+    - external services. The policy knows only addresses and no names such as `api.stripe.com`
+    - the API server, for programs that need it
+
+    Closing the outgoing direction is more work than the incoming one, and it's worth it: an attacker in the container can't load any tools or send data away.
+  followUps:
+    - How do you allow calls to an external service whose addresses change?
+    - Why does the call to the ClusterIP work, although the policy names only pods?
+  mistakes:
+    - Forgetting DNS, or allowing only UDP.
+    - Setting a dash too many and opening more than intended.
+  docs: https://kubernetes.io/docs/concepts/services-networking/network-policies/#default-deny-all-egress-traffic
+  tags: [network-policy, dns, egress]
+
+- id: kprod-secrets-from-outside
+  level: hard
+  type: scenario
+  question: The passwords are Kubernetes Secrets that somebody once created by hand. Nobody knows who has changed what. You're to bring them from a central store. Compare three ways, and say what happens when a password changes.
+  short: >-
+    An operator that copies them into normal Secrets, a driver that puts them into the pod as files, or no password at all with an identity of the cloud. The operator is the easiest for existing programs. With all of them, the program has to notice a change, usually by a restart.
+  answer: |
+    | | External Secrets Operator | Secrets Store CSI Driver | Identity of the cloud |
+    |---|---|---|---|
+    | Where is it in the cluster? | in a normal Secret | only in the pod, as a file | nowhere |
+    | Changes to the program | none | read from a file | an SDK that supports it |
+    | Works with environment variables | yes | only with a copy as a Secret | not needed |
+    | If the store is down | running and new pods go on | new pods don't start | tokens end after a while |
+
+    In Git, there's then only a **reference**:
+
+    ```yaml
+    apiVersion: external-secrets.io/v1
+    kind: ExternalSecret
+    metadata: { name: shop-db }
+    spec:
+      refreshInterval: 1h0m0s
+      secretStoreRef: { kind: SecretStore, name: company-store }
+      target: { name: shop-db }
+      data:
+        - secretKey: password
+          remoteRef: { key: shop/production/db, property: password }
+    ```
+
+    When a password changes:
+
+    1. The store has the new one, and the operator copies it at the next refresh.
+    2. A mounted file changes after a while. An environment variable **doesn't**.
+    3. The connection pool still uses the old one. So plan a `rollout restart`, or a program that reads the file again.
+    4. During this time, **both** passwords must be valid. Otherwise there's an outage. Two database users in turn are a simple way.
+
+    A recommendation for a small team: the operator for passwords, and the identity of the cloud for everything that belongs to the cloud itself, such as storage. The best password is the one that doesn't exist.
+
+    What still has to be done with the first way: restrict who may read Secrets, and encrypt them in etcd. The copy in the cluster is as weak as before.
+  followUps:
+    - How does the operator itself log in to the store?
+    - What about Secrets in Git, encrypted with SOPS or Sealed Secrets?
+  mistakes:
+    - Believing that the store alone protects the copy in the cluster.
+    - Changing a password without a time in which both are valid.
+  docs: https://external-secrets.io/latest/introduction/overview/
+  tags: [secrets, external-secrets, rotation]
+
+- id: kprod-no-shell-inside
+  level: hard
+  type: output
+  question: The image contains only one program and no shell. exec fails. What does the debug container see, and what does the list at the end say about the pod?
+  code: |
+    kubectl run app --image=registry.k8s.io/pause:3.10 > /dev/null
+    kubectl wait --for=condition=Ready pod/app > /dev/null
+    kubectl exec app -- sh 2>&1 | grep -o 'executable file not found'
+
+    kubectl debug app --image=busybox:1.37 --target=app -c look --profile=general -- sleep 600 > /dev/null 2>&1
+    kubectl wait --for=jsonpath='{.status.ephemeralContainerStatuses[0].state.running}' pod/app > /dev/null
+
+    kubectl exec app -c look -- ps -o args | grep -v 'ps '
+    kubectl get pod app -o jsonpath='restarts {.status.containerStatuses[0].restartCount}, containers {.spec.containers[*].name}, ephemeral {.spec.ephemeralContainers[*].name}{"\n"}'
+  codeLang: bash
+  short: >-
+    The debug container sees the process of the application, since it was started with the target app. The pod wasn't restarted, and the normal list of containers is unchanged. The helper is in a list of its own, the ephemeral containers.
+  answer: |
+    ```text
+    executable file not found
+    COMMAND
+    /pause
+    sleep 600
+    restarts 0, containers app, ephemeral look
+    ```
+
+    An **ephemeral container** is added to a pod that's already running. You bring your tools with you, and the image of the application stays small.
+
+    | It shares | How |
+    |---|---|
+    | network | always. `wget localhost:8080` reaches the program |
+    | processes | with `--target` |
+    | files of the application | through `/proc/1/root/`, if the user has the right |
+
+    ```bash
+    kubectl debug -it shop-7c9f --image=busybox:1.37 --target=shop
+    ```
+
+    What to know:
+
+    - It can't be removed. It ends when its program ends, and disappears with the pod.
+    - It has no probes and no guaranteed resources. It uses the memory of the pod.
+    - In a namespace with `restricted`, it needs the right settings too: `--profile=restricted`.
+    - It needs its own permission in RBAC, `pods/ephemeralcontainers`. In production, few people should have it.
+
+    For a Java program, `jcmd` in a debug container needs a JDK of the same version and the same user. Often it's simpler to ask Actuator for a thread dump.
+
+    If the program crashes at once, there's nothing to attach to. Then a **copy** helps, with another command:
+
+    ```bash
+    kubectl debug shop-7c9f -it --copy-to=shop-debug --container=shop -- sh
+    ```
+
+    That needs a shell in the image, or `--set-image` for another one.
+  followUps:
+    - How do you look at the node itself when you have no SSH?
+    - Why are images without a shell popular in production?
+  mistakes:
+    - Installing tools into the running container.
+    - Forgetting the copy afterwards. It has the labels removed, but it goes on running.
+  docs: https://kubernetes.io/docs/tasks/debug/debug-application/debug-running-pod/#ephemeral-container
+  tags: [debugging, ephemeral-containers, kubectl]
+
+- id: kprod-deleted-but-still-there
+  level: hard
+  type: output
+  question: An object gets a finalizer and is then deleted. kubectl says "deleted". What's the state after three seconds, and what finally makes it disappear?
+  code: |
+    kubectl create configmap keep > /dev/null
+    kubectl patch configmap keep -p '{"metadata":{"finalizers":["example.com/cleanup"]}}'
+
+    kubectl delete configmap keep --wait=false | sed 's/ from .*//'
+    state() { kubectl get configmap keep -o jsonpath='{.metadata.deletionTimestamp}' 2> /dev/null | grep -q . \
+      && echo "still there, being deleted" || echo "gone"; }
+    sleep 3; state
+
+    kubectl patch configmap keep --type=merge -p '{"metadata":{"finalizers":null}}'
+    state
+  codeLang: bash
+  short: >-
+    It's still there and marked as being deleted. A finalizer means that somebody has to do something first and will then remove the entry. Nobody does it here. Only when the entry is taken out by hand does the object disappear, at once.
+  answer: |
+    ```text
+    configmap/keep patched
+    configmap "keep" deleted
+    still there, being deleted
+    configmap/keep patched
+    gone
+    ```
+
+    `kubectl delete` with a finalizer only writes `deletionTimestamp` into the object. The real deletion happens when the list `finalizers` is empty.
+
+    What it's for: some objects stand for something **outside** the cluster. If a Service of the type `LoadBalancer` disappeared at once, nobody would know any more that a load balancer in the cloud has to be deleted. So its controller puts in a finalizer:
+
+    1. The object is marked.
+    2. The controller sees it and deletes the load balancer.
+    3. It removes its finalizer.
+    4. The API server deletes the object.
+
+    You also meet them with disks (`kubernetes.io/pvc-protection` keeps a claim as long as a pod uses it) and with nearly every operator.
+
+    **It hangs** when the controller no longer exists or gets an error. The typical case: first the operator was uninstalled, then its objects were deleted. The other way round would have been right.
+
+    ```bash
+    kubectl get TYPE NAME -o jsonpath='{.metadata.finalizers}'      # who are we waiting for?
+    ```
+
+    1. Is the controller running? What does its log say?
+    2. If not, install it again and let it work.
+    3. Only then remove the finalizer by hand. And look for what's left outside, such as disks and load balancers. They go on costing money.
+  followUps:
+    - Can you add a finalizer to an object that's already being deleted?
+    - Why does "kubectl delete --force" not help here?
+  mistakes:
+    - Removing the finalizer first and asking later what it was for.
+    - Uninstalling an operator before its objects.
+  docs: https://kubernetes.io/docs/concepts/overview/working-with-objects/finalizers/#how-finalizers-work
+  tags: [finalizers, deletion, operators]
+
+- id: kprod-connections-in-a-rollout
+  level: hard
+  type: output
+  question: Each copy of the application opens 10 connections to PostgreSQL. The server allows 100, and 3 of them are reserved. In which of the three cases is there trouble, and why did nobody notice it with 8 copies on a normal day?
+  code: |
+    public class Connections {
+        static int pods(int replicas, double surge) {
+            return replicas + (int) Math.ceil(replicas * surge);
+        }
+
+        public static void main(String[] args) {
+            int max = 100, reserved = 3, pool = 10;
+            for (int replicas : new int[]{4, 8, 10}) {
+                int normal = replicas * pool, rollout = pods(replicas, 0.25) * pool;
+                System.out.printf("%2d copies: %3d, in a rollout %3d of %d  %s%n", replicas, normal, rollout,
+                        max - reserved, rollout <= max - reserved ? "ok" : "too many");
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    With 8 and with 10 copies. Eight need 80 connections, and that's fine. But during a rollout, the default allows a quarter more pods, so ten pods want 100, and only 97 are free. The error comes only while deploying.
+  answer: |
+    ```text
+     4 copies:  40, in a rollout  50 of 97  ok
+     8 copies:  80, in a rollout 100 of 97  too many
+    10 copies: 100, in a rollout 130 of 97  too many
+    ```
+
+    The new pod can't get a connection, so it doesn't start or doesn't get ready. The rollout is stuck. In the worst case, the running ones lose out too, when their pool wants to renew connections. The message is `FATAL: sorry, too many clients already`, or it's about reserved connections.
+
+    The calculation for every service:
+
+    ```text
+    (largest number of copies + surge + those that are just ending) × pool size
+    + other programs + migration + people with a client
+    ≤ max_connections − reserved
+    ```
+
+    With an autoscaler, the largest number is `maxReplicas`, and not the usual one.
+
+    The ways out:
+
+    | Way | Note |
+    |---|---|
+    | A smaller pool | often the best. 10 per pod is the default of HikariCP and is rarely needed |
+    | `maxSurge: 1` | fewer additional pods, a slower rollout |
+    | A lower `maxReplicas` | honest: more copies wouldn't help the database |
+    | A pooler such as PgBouncer | many clients share few real connections. Mind the features of a session |
+    | A higher `max_connections` | needs memory and a restart, and doesn't make the database faster |
+
+    The question behind it: what is the scaling for? If the database is the bottleneck, ten more copies of the application only make the queue in front of it longer.
+  followUps:
+    - Why can a smaller pool even be faster?
+    - Which other limited things does a rollout use twice for a short time?
+  mistakes:
+    - Setting max_connections to 1000 and thinking that's all.
+    - Setting maxReplicas without asking what's behind the service.
+  docs: https://www.postgresql.org/docs/17/runtime-config-connection.html#GUC-MAX-CONNECTIONS
+  tags: [rolling-update, connections, postgresql]
+
+- id: kprod-column-in-a-rollout
+  level: hard
+  type: output
+  question: A new version uses the column full_name and no longer name. During the rollout, the old version still writes. The function does what the old version does. After which step does it still work, and what's the safe order?
+  code: |
+    BEGIN;
+    CREATE TABLE customer (id int PRIMARY KEY, name text NOT NULL);
+    INSERT INTO customer VALUES (1, 'Ann Lee');
+
+    CREATE FUNCTION old_version() RETURNS text LANGUAGE plpgsql AS $$
+    BEGIN
+      INSERT INTO customer (id, name) VALUES ((SELECT max(id) + 1 FROM customer), 'Bo Ray');
+      RETURN 'old version: ok';
+    EXCEPTION WHEN OTHERS THEN RETURN 'old version: ' || SQLERRM;
+    END $$;
+
+    ALTER TABLE customer ADD COLUMN full_name text;
+    SELECT old_version();
+
+    ALTER TABLE customer RENAME COLUMN name TO name_old;
+    SELECT old_version();
+    ALTER TABLE customer RENAME COLUMN name_old TO name;
+
+    UPDATE customer SET full_name = name;
+    ALTER TABLE customer ALTER COLUMN full_name SET NOT NULL;
+    SELECT old_version();
+    ROLLBACK;
+  codeLang: sql
+  short: >-
+    Only after the first step. A new column that may be empty doesn't disturb the old version. After a rename, it looks for a column that's gone. And with NOT NULL on the new column, its inserts fail, as it doesn't know the column.
+  answer: |
+    ```text
+    old version: ok
+    old version: column "name" of relation "customer" does not exist
+    old version: null value in column "full_name" of relation "customer" violates not-null constraint
+    ```
+
+    A rolling update means: for some minutes, both versions work with **one** database. After a rollback, the old one works with the **new** database. So each step must fit the version before.
+
+    | Step | Database | Application |
+    |---|---|---|
+    | 1 | add `full_name`, may be empty | old |
+    | 2 | | writes both, reads `name` |
+    | 3 | fill the old rows, in small parts | |
+    | 4 | | reads `full_name`, still writes both |
+    | 5 | | uses only `full_name` |
+    | 6 | drop `name` | |
+
+    Between the steps, there's one rollout each. `NOT NULL` comes after all running versions write the column, so after step 4 at the earliest.
+
+    Two more traps with a large table:
+
+    - `ALTER TABLE` needs a lock on the whole table. If it has to wait for a long query, all others queue up behind it. So set `lock_timeout` to a few seconds and try again.
+    - `SET NOT NULL` reads the whole table under that lock. With a `CHECK` constraint that's been added as `NOT VALID` and validated before, PostgreSQL can skip it.
+
+    In Kubernetes, the migration runs in a **Job** before the rollout, once. If it fails, the old version just goes on, and nothing has happened.
+
+    `maxUnavailable: 0` and good probes don't help against any of that. A rollout without a gap is a matter of the database too.
+  followUps:
+    - How would you test in the pipeline that the old version works with the new schema?
+    - When would you rather accept a short outage?
+  mistakes:
+    - Renaming a column in the same release as the code.
+    - Counting on the rollback of Kubernetes to bring back the schema.
+  docs: https://www.postgresql.org/docs/17/sql-altertable.html
+  tags: [migrations, rolling-update, postgresql]
+
+- id: kprod-upgrade-plan
+  level: hard
+  type: scenario
+  question: Your managed cluster runs version 1.35, and its support ends soon. The newest is 1.38. Plan the upgrade. What do you check before, in which order do you go, and what can't be undone?
+  short: >-
+    Three steps, one minor version at a time, first in a test cluster. Before each, look for removed API versions, check add-ons and budgets. The control plane first, then the nodes. Going back is usually impossible for the control plane, so have a second way ready.
+  answer: |
+    **Before**
+
+    1. Read the release notes and the [migration guide](https://kubernetes.io/docs/reference/using-api/deprecation-guide/) for 1.36, 1.37 and 1.38.
+    2. Look for old API versions in Git, in Helm charts and in what the cluster reports. EKS shows them as *cluster insights*, others have something like it.
+    3. Check the add-ons: network plugin, ingress controller, cert-manager, metrics, operators. Each has a table with the versions it supports. That's where most of the work is.
+    4. `kubectl get pdb -A`: any budget with 0 allowed disruptions blocks the nodes.
+    5. A backup, and the proof that it can be restored.
+
+    **The order**, once for each version:
+
+    | Step | Note |
+    |---|---|
+    | Control plane 1.35 → 1.36 | running programs don't notice it |
+    | Add-ons | the versions that fit |
+    | Nodes | new nodes, drain the old ones, a few at a time |
+    | Look at it for some days | errors, latency, `Pending` |
+
+    The API server must not skip a minor version. The kubelet may be up to three versions behind. So the control plane could go from 1.35 to 1.38 step by step, and the nodes are replaced only once at the end. That saves two rounds.
+
+    **What can't be undone:** the control plane, in general. Some providers allow a way back for a few days. If that's too risky, build a **second cluster** with the new version, bring everything there from Git, and move the traffic over slowly. That's only easy if everything is really in Git.
+
+    **After that:** a date in the calendar, every four months. Small steps are boring, and that's the goal. Whoever waits is upgraded by the provider at some point, or pays extra for long support.
+  followUps:
+    - Why do the nodes come after the control plane and not before?
+    - How do you find a program in the cluster that uses an old API?
+  mistakes:
+    - Doing the test cluster and production on the same day.
+    - Thinking that a managed cluster also updates the add-ons and the manifests.
+  docs: https://kubernetes.io/releases/version-skew-policy/#supported-component-upgrade-order
+  tags: [upgrade, version-skew, managed-cluster]
+
+- id: kprod-half-the-bill
+  level: hard
+  type: scenario
+  question: The bill for the cluster has doubled in a year, but the number of users hasn't. You're to find out why and to save a third without more outages. How do you go about it?
+  short: >-
+    First show who uses what, then compare requests with real use, and lower them. Only then let a node autoscaler remove machines. After that come spot machines, switching off test environments, and leftovers such as disks and load balancers.
+  answer: |
+    **1. Make it visible.** You pay for nodes, but nobody orders nodes. Teams order requests. A tool such as OpenCost, or a simple table, shows the requests per namespace next to the use.
+
+    **2. Correct the requests.** Usually, that's the largest part.
+
+    | | Requested | Used at the busiest time | Suggestion |
+    |---|---|---|---|
+    | shop | 8 × 1000m | 8 × 180m | 8 × 250m |
+    | report | 4 GiB | 900 MiB | 1.2 GiB |
+
+    CPU can be brave, memory must be careful. Go service by service, and watch latency and restarts for some days after each.
+
+    **3. Fewer nodes.** Lower requests alone save nothing. Only when machines disappear does the bill get smaller. A node autoscaler moves pods together and removes what's empty. For that, the budgets must allow evictions.
+
+    **4. Cheaper nodes.** Spot machines cost much less and can disappear at any time with a short notice. Good for tests, batch work and a part of the stateless copies. Not for a database. For the part that always runs, a contract over one or three years is cheaper.
+
+    **5. The leftovers.**
+
+    - disks of deleted StatefulSets
+    - a load balancer for each small service, where one entrance would do
+    - test environments at night and on weekends: two thirds of the week
+    - traffic between zones, and logs that nobody reads
+
+    **Where not to save:** the second and third copy, the budgets, the backup, and monitoring.
+
+    Set a rule at the end, or it will be the same again in a year: a quota per team, a default size that's small, and the numbers in a meeting each month.
+  followUps:
+    - When is a cluster itself the most expensive part?
+    - Why is one large node cheaper to fill than ten small ones, and what speaks against it?
+  mistakes:
+    - Starting with spot machines while the requests are four times too high.
+    - Setting the requests to the average, and not to the busy hour.
+  docs: https://kubernetes.io/docs/concepts/cluster-administration/node-autoscaling/#consolidation
+  tags: [cost, requests, node-autoscaling]
+
+- id: kprod-slow-with-idle-cpu
+  level: advanced
+  type: output
+  question: A request needs 200 ms of CPU time and shares it among 4 threads. The program calculates how long the user waits with different CPU limits. What does it print, and why does a limit of 1 CPU cost so much more than a limit of 2?
+  code: |
+    public class Throttle {
+        /** Linux gives a container limit * 100 ms of CPU time in each period of 100 ms. */
+        static double finished(double work, int threads, double limit) {
+            double quota = limit * 100, time = 0;
+            while (true) {
+                double inThisPeriod = Math.min(quota, threads * 100);   // CPU time it can get
+                if (work <= inThisPeriod) return time + work / threads;
+                work -= inThisPeriod;
+                time += 100;                                            // wait for the next period
+            }
+        }
+
+        public static void main(String[] args) {
+            // one request: 200 ms of CPU time, shared by 4 threads
+            for (double limit : new double[]{4, 2, 1, 0.5}) {
+                System.out.printf("limit %.1f: %5.1f ms%n", limit, finished(200, 4, limit));
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    50, 50, 125 and 312.5 ms. With a limit of 1, the container may use 100 ms of CPU time per period. Four threads use that up in 25 ms and then stand still for 75 ms. The average use looks low, but each such request is much slower.
+  answer: |
+    ```text
+    limit 4.0:  50.0 ms
+    limit 2.0:  50.0 ms
+    limit 1.0: 125.0 ms
+    limit 0.5: 312.5 ms
+    ```
+
+    The case with the limit 1, step by step:
+
+    | Time | What happens |
+    |---|---|
+    | 0 to 25 ms | 4 threads work. 4 × 25 = 100 ms, the budget is empty |
+    | 25 to 100 ms | all four wait, even if the machine is idle |
+    | 100 to 125 ms | the other 100 ms of work |
+
+    A program with **one** thread would never notice the limit 1. It needs 100 ms per period at most. So the number of threads matters, and Java has many: request threads, the garbage collector, the compiler.
+
+    Without a limit, Java also counts all CPUs of the node. On a machine with 64 CPUs, it makes thread pools for 64. If you then share the machine with many others, that's too much. `-XX:ActiveProcessorCount=4` helps.
+
+    How you recognize it:
+
+    - The 99th percentile is bad, the average is fine.
+    - The CPU use is far below the limit, as an average over a minute.
+    - `nr_throttled` in `cpu.stat` grows, or the metric `container_cpu_cfs_throttled_periods_total`.
+    - The start of the application takes minutes instead of seconds.
+
+    The ways out: no CPU limit, a higher one, or fewer threads. If you need the class `Guaranteed`, take a limit that's at least as high as the number of threads that really work at the same time.
+
+    The model is simple. The real kernel gives the budget out in small slices, and the threads don't start together. The effect is the same.
+  followUps:
+    - Why does the garbage collector make this worse?
+    - How would the picture change with virtual threads?
+  mistakes:
+    - Looking only at the average use of a minute.
+    - Adding more copies. Each one is throttled just the same.
+  docs: https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html#cpu-interface-files
+  tags: [throttling, latency, jvm]
+
+- id: kprod-slowly-down
+  level: advanced
+  type: output
+  question: The program shows how the autoscaler deals with a value that jumps. The first line is what the formula wants each minute. What do the other two lines print, and what's the price of the third?
+  code: |
+    WINDOW = 5          # minutes. The default for scaling down
+
+    def run(wanted, window):
+        copies, seen, out = wanted[0], [], []
+        for w in wanted:
+            seen.append(w)
+            if w > copies:
+                copies = w                             # up: at once
+            else:
+                copies = min(copies, max(seen[-window:]))   # down: the highest of the window
+            out.append(copies)
+        return out
+
+    wanted = [3, 8, 3, 3, 7, 3, 3, 3, 3, 3, 3]          # one value per minute
+    print("wanted ", *wanted)
+    print("without", *run(wanted, 1))
+    print("with   ", *run(wanted, WINDOW))
+  codeLang: python
+  short: >-
+    Without a window, the number follows every jump. With a window of five minutes, it goes up at once, but down only when no higher wish has been seen for five minutes. The price is that more pods run for longer than needed.
+  answer: |
+    ```text
+    wanted  3 8 3 3 7 3 3 3 3 3 3
+    without 3 8 3 3 7 3 3 3 3 3 3
+    with    3 8 8 8 8 8 7 7 7 3 3
+    ```
+
+    Going up is urgent: users are waiting. Going down only saves money. That's why the two are treated differently.
+
+    The rule for going down: take the **highest** wish of the last five minutes. The 8 from the second minute therefore holds the number up to the sixth. Then it leaves the window, and the 7 from the fifth minute counts up to the ninth.
+
+    Without a window, there would be **flapping**:
+
+    1. Eight pods share the work, the load per pod sinks, the formula wants three.
+    2. Five pods are stopped, the others get everything, the load rises.
+    3. The formula wants eight again. Meanwhile, Java starts for 30 seconds.
+
+    Each change costs something: empty caches, cold JVMs, new connections, requests that are interrupted.
+
+    ```yaml
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 600
+        policies: [{ type: Percent, value: 20, periodSeconds: 60 }]
+      scaleUp:
+        stabilizationWindowSeconds: 0
+    ```
+
+    The window says **when** to go down, the policy **how fast**. If your traffic comes in waves of ten minutes, a window of 15 keeps the pods over the valley.
+
+    A window for going up can be useful too, against short peaks that are over before a new pod is ready. For user requests, it's usually wrong.
+
+    The real controller calculates every 15 seconds and not every minute, and looks at pods that aren't ready. The program leaves that out.
+  followUps:
+    - What does a window of 0 for scaling down do in combination with a slow start?
+    - Why does the autoscaler ignore the CPU of pods that have just started?
+  mistakes:
+    - Reducing the window in order to save money, and paying with errors.
+    - Thinking that the window takes the average of the wishes.
+  docs: https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/#stabilization-window
+  tags: [hpa, stabilization, flapping]
+
+- id: kprod-how-even-is-even
+  level: advanced
+  type: output
+  question: The program places six pods in zones, as the rule maxSkew 1 demands. In the second and third case, zone c has room for only one. What are the four results, and which danger does the last one show?
+  code: |
+    def place(pods, zones, max_skew=1, hard=True):
+        """put pods into zones, one after the other. zones: name -> free places"""
+        count = dict.fromkeys(zones, 0)
+        waiting = 0
+        for _ in range(pods):
+            lowest = min(count.values())
+            fits = [z for z in zones if count[z] < zones[z]
+                    and (not hard or count[z] + 1 - lowest <= max_skew)]
+            if fits:
+                count[min(fits, key=lambda z: (count[z], z))] += 1
+            else:
+                waiting += 1
+        return count, waiting
+
+    print(*place(6, {"a": 9, "b": 9, "c": 9}))
+    print(*place(6, {"a": 9, "b": 9, "c": 1}))
+    print(*place(6, {"a": 9, "b": 9, "c": 1}, hard=False))
+    print(*place(6, {"a": 9, "b": 9}))
+  codeLang: python
+  short: >-
+    2-2-2, then 2-2-1 with one waiting pod, then 3-2-1 with the soft rule, and 3-3 if there are only two zones. The hard rule prefers a missing pod to an uneven one. And a zone that has no nodes isn't counted at all.
+  answer: |
+    ```text
+    {'a': 2, 'b': 2, 'c': 2} 0
+    {'a': 2, 'b': 2, 'c': 1} 1
+    {'a': 3, 'b': 2, 'c': 1} 0
+    {'a': 3, 'b': 3} 0
+    ```
+
+    The rule: after placing the pod, its zone may have at most `maxSkew` more than the zone with the **fewest**.
+
+    In case 2, zone `c` is full and stays at 1. So `a` and `b` may have at most 2. For the sixth pod, there's no permitted place, although there's a lot of room in `a` and `b`. That's surprising if you only look at the free CPU.
+
+    | `whenUnsatisfiable` | Means | For |
+    |---|---|---|
+    | `DoNotSchedule` | rather no pod | systems with a majority, such as three etcd |
+    | `ScheduleAnyway` | try it, but start | nearly every web service |
+
+    Case 4 is the quiet trap. If zone `c` has no node at all, the scheduler doesn't know it. "Even" then means 3 and 3. If you insist on three zones, add `minDomains: 3`. It works only with the hard rule.
+
+    What people also stumble over:
+
+    - The rule counts only when **placing**. After a scale-down or a drain, it can be uneven, and nobody repairs it. A *descheduler* can do that, or a restart.
+    - During a rollout, the old pods count too. With `matchLabelKeys: [pod-template-hash]`, each version is spread for itself.
+    - `labelSelector` must fit the labels of the pod itself. A typing mistake makes the rule useless, without an error.
+    - Three zones and three copies: when one zone fails, a third of the power is gone, exactly when more is needed. So plan for two thirds being enough.
+  followUps:
+    - Two rules at once, one for zones and one for nodes. How do they work together?
+    - What does spreading over zones cost, apart from more machines?
+  mistakes:
+    - Using the hard rule everywhere, and then wondering about Pending in a failure.
+    - Believing that Kubernetes moves pods when a new zone is added.
+  docs: https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/#spread-constraint-definition
+  tags: [topology-spread, zones, scheduling]
+
+- id: kprod-thrown-out-for-disk
+  level: advanced
+  type: output
+  question: A container writes 20 MB into /tmp and then sleeps. It may use 10 MiB of disk. What happens to it, how often was the container started, and how does that differ from too much memory?
+  code: |
+    cat > writer.yaml <<'EOF'
+    apiVersion: v1
+    kind: Pod
+    metadata: { name: writer }
+    spec:
+      containers:
+        - name: writer
+          image: busybox:1.37
+          command: [sh, -c, 'dd if=/dev/zero of=/tmp/log bs=1M count=20 2> /dev/null; sleep 600']
+          resources: { limits: { ephemeral-storage: 10Mi } }
+    EOF
+    kubectl apply -f writer.yaml > /dev/null
+    kubectl wait --for=jsonpath='{.status.phase}'=Failed pod/writer --timeout=100s > /dev/null
+
+    kubectl get pod writer -o jsonpath='{.status.reason}: {.status.message}{"\n"}' | sed 's/ *$//'
+    kubectl get pod writer -o jsonpath='{.status.phase}{"\n"}'
+    echo "containers started: $(kubectl get events --field-selector reason=Started -o name | grep -c .)"
+  codeLang: bash
+  short: >-
+    The whole pod is evicted, not just the container. Its phase is Failed for good, and the container was started only once, since the kubelet doesn't start it again in place. The reason is in the status of the pod. With too much memory, only the container would be started again.
+  answer: |
+    ```text
+    Evicted: Pod ephemeral local storage usage exceeds the total limit of containers 10Mi.
+    Failed
+    containers started: 1
+    ```
+
+    | | Too much memory | Too much disk |
+    |---|---|---|
+    | Who acts | the kernel, at once | the kubelet, which measures from time to time |
+    | What ends | the container | the **pod** |
+    | Reason | `OOMKilled` | `Evicted` |
+    | Afterwards | the same pod starts the container again | the controller makes a new pod |
+
+    What counts as `ephemeral-storage`:
+
+    - files that the program writes into the container
+    - its log, which the node keeps
+    - `emptyDir` volumes that aren't in memory
+
+    The usual culprits: a program that writes its log into a file as well, uploads in `/tmp` that nobody deletes, heap dumps, a cache without a maximum.
+
+    A pod by itself, as here, is gone for good after the eviction. With a Deployment, a new one comes, possibly on another node, and the old ones stay in the list as `Failed` for some time. Ten entries with `Error` or `Evicted` are therefore a history, and not ten current problems. The list may show only `Error`, so look at the reason with `describe`.
+
+    Without a limit, the same happens later and hits others: the disk of the **node** gets full, the kubelet sets `DiskPressure`, deletes images, and then evicts pods. That may also be an innocent one.
+
+    So: a limit, `readOnlyRootFilesystem`, `emptyDir` with a `sizeLimit`, and the log only to the console.
+  followUps:
+    - Why does the eviction not happen at the moment of writing?
+    - Where do you see the pressure of a node?
+  mistakes:
+    - Looking for the reason with kubectl logs --previous. There is no previous container.
+    - Sizing the memory because "Evicted" sounds like it.
+  docs: https://kubernetes.io/docs/concepts/scheduling-eviction/node-pressure-eviction/#self-healing-behavior
+  tags: [eviction, ephemeral-storage, kubelet]
+
+- id: kprod-who-goes-first
+  level: advanced
+  type: output
+  question: A node runs out of memory. The program sorts five pods the way the kubelet does it for memory. In which order do they have to go, and why is the cache with its high priority not safe?
+  code: |
+    # name, priority, request and usage of memory in MiB
+    pods = [("shop", 1000, 512, 480), ("report", 0, 256, 700), ("cache", 1000, 256, 900),
+            ("mail", 0, 128, 60), ("batch", 0, 0, 300)]
+
+    def rank(pod):
+        name, priority, request, usage = pod
+        return (usage <= request, priority, request - usage)
+
+    for name, priority, request, usage in sorted(pods, key=rank):
+        print(f"{name:7} over its request: {str(usage > request):5}  priority {priority}")
+  codeLang: python
+  short: >-
+    report, batch, cache, mail, shop. First come all those that use more than they requested, by priority and then by the size of the excess. The cache has a high priority, but it uses far more than it requested, so it's in the first group.
+  answer: |
+    ```text
+    report  over its request: True   priority 0
+    batch   over its request: True   priority 0
+    cache   over its request: True   priority 1000
+    mail    over its request: False  priority 0
+    shop    over its request: False  priority 1000
+    ```
+
+    Three questions, in this order:
+
+    1. Does it use more than it **requested**? If so, first group.
+    2. How low is its **priority**?
+    3. How large is the excess?
+
+    `report` and `batch` have the same priority. `report` is 444 MiB over, `batch` 300 MiB, so `report` goes first.
+
+    `mail` has the lowest priority of all and stays nearly to the end. It keeps to its promise. That's the lesson: an **honest request** protects better than a high priority.
+
+    The QoS class isn't used here directly. It's only a good guess: `BestEffort` has a request of 0 and is always over it. `Guaranteed` can't be over it, as the limit is equal.
+
+    What makes this eviction so rough: with the default thresholds, there's no time for a clean end, and the budget isn't asked.
+
+    Often it isn't the kubelet at all. If memory disappears too fast, the **kernel** is quicker. It chooses by a number for each container, `oom_score_adj`, in which the class and the request count. The result is `OOMKilled`, although the container is below its own limit.
+
+    ```bash
+    kubectl describe node NODE | grep -A8 Conditions     # MemoryPressure
+    kubectl get events -A --field-selector reason=Evicted
+    ```
+
+    For disk and process ids, the order is different, since there are no requests for them in the same way.
+  followUps:
+    - The limits on a node add up to 180 percent of its memory. Is that a mistake?
+    - Why does the node keep some memory for itself?
+  mistakes:
+    - Giving everything a high priority. Then it says nothing any more.
+    - Setting small requests to fit more on a node, and being evicted for it.
+  docs: https://kubernetes.io/docs/concepts/scheduling-eviction/node-pressure-eviction/#pod-selection-for-kubelet-eviction
+  tags: [eviction, priority, qos]
+
+- id: kprod-namespace-that-stays
+  level: advanced
+  type: output
+  question: A namespace is deleted, but it stays in Terminating. What do its conditions say, can something new be created in it, and what's the right way out? Why is the trick with "finalize" from the internet dangerous?
+  code: |
+    kubectl create namespace kprod-stuck
+    kubectl create configmap keep -n kprod-stuck > /dev/null
+    kubectl patch configmap keep -n kprod-stuck -p '{"metadata":{"finalizers":["example.com/cleanup"]}}' > /dev/null
+
+    kubectl delete namespace kprod-stuck --wait=false 2> /dev/null
+    kubectl wait --for=condition=NamespaceFinalizersRemaining namespace/kprod-stuck > /dev/null
+
+    kubectl get namespace kprod-stuck -o jsonpath='{.status.phase}{"\n"}'
+    kubectl get namespace kprod-stuck -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.message}{"\n"}{end}'
+    kubectl create configmap new -n kprod-stuck 2>&1 | sed 's/.*forbidden: //'
+
+    kubectl patch configmap keep -n kprod-stuck --type=merge -p '{"metadata":{"finalizers":null}}' > /dev/null
+    kubectl wait --for=delete namespace/kprod-stuck > /dev/null && echo "gone"
+  codeLang: bash
+  short: >-
+    The conditions name the reason exactly. One ConfigMap is left, and it has a finalizer. New objects are refused. When the finalizer is gone, the namespace disappears by itself. The trick removes only the namespace and leaves its content behind.
+  answer: |
+    ```text
+    namespace/kprod-stuck created
+    namespace "kprod-stuck" deleted
+    Terminating
+    Some resources are remaining: configmaps. has 1 resource instances
+    Some content in the namespace has finalizers remaining: example.com/cleanup in 1 resource instances
+    unable to create new content in namespace kprod-stuck because it is being terminated
+    gone
+    ```
+
+    A namespace has a finalizer of its own. The controller deletes all objects in it first, kind by kind, and lets the namespace go at the end. If one object doesn't disappear, it waits.
+
+    Read the conditions first. They're better than any guess:
+
+    | Condition | Means |
+    |---|---|
+    | `NamespaceContentRemaining` | which kinds of objects are left |
+    | `NamespaceFinalizersRemaining` | whose finalizer is in the way |
+    | `NamespaceDeletionDiscoveryFailure` | a part of the API doesn't answer |
+
+    The third is a surprise. If an extension of the API is dead, such as an old Metrics Server, the controller can't ask whether it has objects in the namespace. Then **no** namespace in the cluster can be deleted. `kubectl get apiservices` shows `False` in the column `AVAILABLE`.
+
+    To find what's left:
+
+    ```bash
+    kubectl api-resources --verbs=list --namespaced -o name \
+      | xargs -n 1 kubectl get -n NAME --ignore-not-found --show-kind
+    ```
+
+    `kubectl get all` isn't enough. It leaves out most kinds.
+
+    Then, for each object: why does its controller not finish? Repair it, or remove the finalizer of **this object** and clean up outside yourself.
+
+    The trick from the internet empties the finalizer of the **namespace**. It then disappears from the list, but the object stays in etcd, without a namespace. If somebody creates one with the same name, it's there again. And the disk in the cloud goes on costing money.
+  followUps:
+    - In which order do you uninstall an operator with its CRDs?
+    - Why is a separate namespace for each application still a good idea?
+  mistakes:
+    - Reaching for the trick before reading the conditions.
+    - Trusting "kubectl get all" to show everything.
+  docs: https://kubernetes.io/docs/concepts/overview/working-with-objects/finalizers/
+  tags: [namespace, finalizers, debugging]
+
+- id: kprod-bigger-while-running
+  level: advanced
+  type: output
+  question: A running pod gets a higher CPU limit, without a new pod. What do the two lines with the values show, and what does the last command do wrong? For which case is that useful in Java, and for which not?
+  code: |
+    cat > app.yaml <<'EOF'
+    apiVersion: v1
+    kind: Pod
+    metadata: { name: app }
+    spec:
+      containers:
+        - name: app
+          image: busybox:1.37
+          command: [sleep, "600"]
+          resources:
+            requests: { cpu: 100m, memory: 32Mi }
+            limits: { cpu: 200m, memory: 64Mi }
+    EOF
+    kubectl apply -f app.yaml > /dev/null
+    kubectl wait --for=condition=Ready pod/app > /dev/null
+    show() { echo "$(kubectl exec app -- cat /sys/fs/cgroup/cpu.max), $(kubectl get pod app \
+      -o jsonpath='restarts {.status.containerStatuses[0].restartCount}, class {.status.qosClass}')"; }
+    show
+    kubectl patch pod app --subresource resize -p \
+      '{"spec":{"containers":[{"name":"app","resources":{"limits":{"cpu":"500m"}}}]}}'
+    sleep 4
+    show
+    kubectl patch pod app -p '{"spec":{"containers":[{"name":"app","resources":{"limits":{"cpu":"1"}}}]}}' 2>&1 | head -1 | cut -c1-90
+  codeLang: bash
+  short: >-
+    The limit in the container goes from 20 to 50 ms per period, and there's no restart. The last command tries the same without the subresource resize and is refused. For CPU, that's useful. The heap of Java doesn't grow with a higher memory limit.
+  answer: |
+    ```text
+    20000 100000, restarts 0, class Burstable
+    pod/app patched
+    50000 100000, restarts 0, class Burstable
+    The Pod "app" is invalid: spec: Forbidden: pod updates may not change fields other than `s
+    ```
+
+    Usually, a pod can hardly be changed. For CPU and memory, there's a door of its own, `--subresource resize`, stable since Kubernetes 1.35. The kubelet writes the new values into the cgroup of the running container.
+
+    What it can't do:
+
+    - change the class. This pod stays `Burstable`. A `Guaranteed` one must keep its requests equal to its limits
+    - remove a limit
+    - change the **Deployment**. The next new pod has the old values. So correct the file too
+
+    For each resource, `resizePolicy` in the container says whether a restart is needed:
+
+    ```yaml
+    resizePolicy:
+      - { resourceName: cpu, restartPolicy: NotRequired }
+      - { resourceName: memory, restartPolicy: RestartContainer }
+    ```
+
+    For Java, exactly this setting makes sense. The JVM calculates the largest heap **once**, at the start. If the memory limit goes from 1 to 2 GiB later, the heap stays the same. Only the room outside it grows.
+
+    CPU works better: more budget is there at once. The number of threads that Java chose at the start may stay as it was.
+
+    Good uses:
+
+    - a pod is throttled, and you can't restart it just now
+    - much CPU for the start and less later
+    - VPA in the mode `InPlaceOrRecreate`
+
+    If the node has no room for the higher request, the change is postponed, and the status says so (`PodResizePending`).
+  followUps:
+    - What happens if you lower the memory limit below what's in use?
+    - Why is a restart still the better way in most cases?
+  mistakes:
+    - Doubling the memory of a running Java program and expecting a larger heap.
+    - Repairing the pod and forgetting the file in Git.
+  docs: https://kubernetes.io/docs/tasks/configure-pod-container/resize-container-resources/
+  tags: [resize, cgroups, jvm]
+
+- id: kprod-important-and-less-important
+  level: advanced
+  type: concept
+  question: What do priority and preemption do? A team proposes three classes, "high", "higher" and "highest", for its own services. What goes wrong with that, and what would you suggest?
+  short: >-
+    A pod with a higher priority is placed first and may push out less important ones if there's no room. If everybody chooses the highest, it has no effect, or teams push each other out. A few classes that belong to the platform, limited by quota, work better.
+  answer: |
+    ```yaml
+    apiVersion: scheduling.k8s.io/v1
+    kind: PriorityClass
+    metadata: { name: customer-facing }
+    value: 100000
+    description: Services that a customer waits for
+    ```
+
+    Three effects:
+
+    1. **Order.** Among the waiting pods, the scheduler takes the most important one first.
+    2. **Preemption.** If there's no room for it, less important pods on a node are ended, with their grace period. The scheduler tries to respect budgets, but it doesn't promise to.
+    3. **Eviction.** When a node runs out of memory, the priority counts too, among those that use more than they requested.
+
+    What goes wrong with the proposal: classes belong to the whole **cluster**. "Highest" of one team pushes out the pods of all the others. And if everything is important, nothing is.
+
+    A useful set:
+
+    | Class | Value | For |
+    |---|---|---|
+    | `system-…` | built in | network, DNS. Not for applications |
+    | `customer-facing` | 100000 | services for users |
+    | none | 0 | everything internal |
+    | `can-wait` | −100, `preemptionPolicy: Never` | reports, batch work |
+
+    With a `ResourceQuota` and a `scopeSelector`, you limit who may use which class.
+
+    A nice use of negative values: **placeholders**. A few pods that do nothing reserve room, with priority −1000. When real ones come, they push the placeholders out at once and start immediately. The placeholders are then `Pending`, and the node autoscaler orders a new machine in the background.
+  followUps:
+    - What's the difference between preemption and node-pressure eviction?
+    - What does preemptionPolicy Never do for the order?
+  mistakes:
+    - Using system-cluster-critical for one's own application.
+    - Setting globalDefault to true with a high value.
+  docs: https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/#priorityclass
+  tags: [priority, preemption, scheduling]
+
+- id: kprod-through-the-gate
+  level: advanced
+  type: internals
+  question: You run kubectl apply with a Deployment. Through which stages does the request go in the API server before it's stored? Where do LimitRange, quota, Pod Security and your own rules act? What happens if a webhook is down?
+  short: >-
+    Authentication, authorization, admission that changes, a check against the schema, admission that only checks, then etcd. LimitRange changes, quota and Pod Security check. If a webhook with failurePolicy Fail doesn't answer, every matching write is refused.
+  answer: |
+    | Stage | Question | Answer if not |
+    |---|---|---|
+    | 1 Authentication | who are you? | 401 |
+    | 2 Authorization (RBAC) | may you do that? | 403 |
+    | 3 **Mutating** admission | what has to be added? | |
+    | 4 Schema | is it a valid object? | 422 |
+    | 5 **Validating** admission | is it acceptable here? | usually 403 |
+    | 6 etcd | | |
+
+    Who acts where:
+
+    - **changing:** `LimitRanger` with default values, `ServiceAccount` with the token, webhooks that add a sidecar
+    - **checking:** `PodSecurity`, `ResourceQuota`, `ValidatingAdmissionPolicy`, webhooks that check
+
+    Changing comes first, so that the check sees the final object, with the sidecar.
+
+    **Reading** doesn't go through admission. With it, you can't prevent anybody from seeing a Secret.
+
+    Stage 5 happens for the Deployment **and** later for each pod, with other callers. A rule for pods doesn't stop the Deployment.
+
+    **A webhook that's down:** it's a normal HTTPS service, often in the same cluster. With `failurePolicy: Fail`, all writes that it's responsible for are refused. In the bad case, its own pod can't start again, since it's responsible for pods too. Then the cluster repairs nothing any more.
+
+    So: leave out `kube-system` and its own namespace, several copies, a short timeout, and `Ignore` for everything that isn't about security.
+
+    A `ValidatingAdmissionPolicy` runs **inside** the API server. It can't be down. It only sees the object, though, and can't ask anybody else, for example whether an image is signed.
+  followUps:
+    - How do you repair a cluster in which such a webhook blocks everything?
+    - Why does a dry run with --dry-run=server show more than one with client?
+  mistakes:
+    - Protecting reading with a webhook.
+    - Setting Fail for a webhook that only adds a label.
+  docs: https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/#admission-control-phases
+  tags: [admission, webhooks, api-server]
+
+- id: kprod-only-our-images
+  level: advanced
+  type: code
+  question: In production, only images from the company's own registry may run, and only with a digest. Write a rule without an additional program in the cluster. What does it not check, and what do you need for that?
+  short: >-
+    A ValidatingAdmissionPolicy with a CEL expression, and a binding for the namespaces of production. It compares only the text of the image name. Whether the image is signed and by whom needs an add-on that asks the registry, such as Sigstore's policy-controller or Kyverno.
+  answer: |
+    ```yaml
+    apiVersion: admissionregistration.k8s.io/v1
+    kind: ValidatingAdmissionPolicy
+    metadata: { name: own-images }
+    spec:
+      failurePolicy: Fail
+      matchConstraints:
+        resourceRules:
+          - apiGroups: [""]
+            apiVersions: [v1]
+            operations: [CREATE, UPDATE]
+            resources: [pods, pods/ephemeralcontainers]
+      variables:
+        - name: all
+          expression: >-
+            object.spec.containers
+            + object.spec.?initContainers.orValue([])
+            + object.spec.?ephemeralContainers.orValue([])
+      validations:
+        - expression: >-
+            variables.all.all(c, c.image.startsWith('ghcr.io/acme/') && c.image.contains('@sha256:'))
+          message: images must come from ghcr.io/acme and have a digest
+    ---
+    apiVersion: admissionregistration.k8s.io/v1
+    kind: ValidatingAdmissionPolicyBinding
+    metadata: { name: own-images }
+    spec:
+      policyName: own-images
+      validationActions: [Deny]
+      matchResources:
+        namespaceSelector: { matchLabels: { stage: production } }
+    ```
+
+    - Three lists, not one. Who checks only `containers` leaves the door open for init containers and `kubectl debug`.
+    - The slash at the end of `ghcr.io/acme/` is important. Without it, `ghcr.io/acme-evil/x` would be allowed.
+    - `variables` keeps the expression readable.
+    - For a start, `validationActions: [Warn, Audit]`, and look at what would be hit.
+    - Without the **binding**, the policy does nothing.
+
+    Why a digest? A tag can be moved. `shop:1.4.2` today and tomorrow may be two different images. `@sha256:…` is the content itself.
+
+    What the rule can't know: who built the image, whether it was scanned, and whether it's signed. The pipeline can write a **signature**, and an add-on checks it before the pod is created. That needs a call to the registry, and so it's a webhook, with all that belongs to it.
+
+    A rule for pods also hits those that a Deployment creates. The developer then sees only "0 of 3". So have the same rule for Deployments too, or check it in the pipeline already.
+  followUps:
+    - How does the pipeline put the digest into the manifest?
+    - What about images from outside, such as the one for the monitoring agent?
+  mistakes:
+    - Checking only the first container.
+    - Relying on imagePullPolicy Always as a protection.
+  docs: https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/
+  tags: [admission, images, supply-chain]
+
+- id: kprod-from-pods-to-admin
+  level: advanced
+  type: scenario
+  question: A developer has only one right, creating pods in the namespace "shop". Show how that could turn into much more. Which barriers do you set up against each way?
+  short: >-
+    A pod can mount every Secret of the namespace and use every ServiceAccount there. If privileged pods are allowed, it can reach the node, and with it everything that runs there. Against that help Pod Security, a namespace per trust level, weak ServiceAccounts and few rights on pods.
+  answer: |
+    | Way | What it needs | Barrier |
+    |---|---|---|
+    | Mount a Secret and print it | its name, or a guess | no Secrets with a higher value in this namespace |
+    | `serviceAccountName: operator` | an account with more rights in the same namespace | operators in a namespace of their own |
+    | `hostPath: /`, `privileged`, `hostPID` | no check of the pods | Pod Security, at least `baseline` |
+    | From the node: the tokens of all its pods | the way above | separate nodes for what's sensitive |
+    | The metadata service of the cloud | a network that's open to it | block the address, identity per pod |
+
+    For the first two, there's no setting in RBAC. The right to create pods **contains** them. The documentation says so: borders inside a namespace are weak.
+
+    So the namespace is the border. Everything in it should have the same level of trust. Not "shop" and "the operator that manages all databases" together.
+
+    Other rights that are stronger than they sound:
+
+    - `list` on Secrets: shows the contents
+    - `create` on `pods/exec`: a shell in each pod
+    - `create` on `serviceaccounts/token`: a token for any account
+    - `get` on `nodes/proxy`: goes past admission and the audit log, down to running commands
+    - `bind` and `escalate` on roles: gives oneself more rights
+    - `*`: also everything that will come in the future
+
+    A better way for deployments in production: nobody creates pods by hand. A pipeline or a GitOps tool does it from Git, with a review. People get `view`, logs, and for an emergency an account that's recorded.
+
+    How to look at it from outside: `kubectl auth can-i --list --as=…` for each account, and once a quarter a look at all `ClusterRoleBinding`s.
+  followUps:
+    - Why can a role normally not give more rights than its author has?
+    - What does the audit log show, and what doesn't it?
+  mistakes:
+    - Thinking that "no right on Secrets" protects the Secrets.
+    - Running the operator and the application in one namespace, as it's convenient.
+  docs: https://kubernetes.io/docs/concepts/security/rbac-good-practices/#privilege-escalation-risks
+  tags: [rbac, privilege-escalation, security]
+
+- id: kprod-scale-the-worker
+  level: advanced
+  type: scenario
+  question: Workers take orders from a queue. At night there are none, at noon 50000 arrive at once. An HPA by CPU reacts badly, as the workers mostly wait for another service. How do you scale instead, and what limits the number?
+  short: >-
+    By the length of the queue, with KEDA or an external metric, down to zero at night. The target per pod comes from the time that's acceptable. The upper limit is set by what's behind it, the number of partitions, database connections and the other service.
+  answer: |
+    CPU says how busy a **processor** is. A worker that waits for an answer uses almost none, and 50000 orders are waiting all the same. The right question is: how much work lies there?
+
+    ```yaml
+    apiVersion: keda.sh/v1alpha1
+    kind: ScaledObject
+    metadata: { name: orders }
+    spec:
+      scaleTargetRef: { name: order-worker }
+      minReplicaCount: 0
+      maxReplicaCount: 20
+      cooldownPeriod: 300
+      triggers:
+        - type: rabbitmq
+          metadata: { queueName: orders, mode: QueueLength, value: "500" }
+          authenticationRef: { name: rabbitmq }
+    ```
+
+    **The number for the target:** a worker does 10 orders per second. Two minutes of waiting are fine. So one pod may have 1200 in front of it. Take a part of that as a reserve, here 500.
+
+    **How it works:** KEDA switches between 0 and 1 by itself and makes an HPA for everything above it.
+
+    **What limits the number:**
+
+    | Limit | Effect of more pods |
+    |---|---|
+    | the partitions of a Kafka topic | they get nothing to do |
+    | connections of the database | errors |
+    | the other service allows 100 calls per second | errors, and more load through retries |
+
+    With 20 workers at 10 per second, 50000 orders take a bit more than four minutes. If the other service can only do 100 per second, it takes eight, whatever you scale.
+
+    **Going down is dangerous.** A pod is stopped in the middle of an order. So: on `TERM`, take no new ones, finish the current one, and confirm it only **after** the work. The grace period must be longer than the longest order. And as one can be delivered twice, the work must bear that.
+
+    For very long tasks, take a `ScaledJob`: one Job for each piece of work, and nothing is interrupted by scaling.
+  followUps:
+    - Why is the age of the oldest message sometimes better than the length?
+    - What happens at noon if starting from zero takes 40 seconds?
+  mistakes:
+    - Scaling the workers until the service behind them breaks down.
+    - Confirming the message before the work is done.
+  docs: https://keda.sh/docs/latest/concepts/
+  tags: [keda, queues, autoscaling]
+
+- id: kprod-ten-times-in-one-minute
+  level: advanced
+  type: scenario
+  question: On Friday at 6 pm, a TV advertisement brings ten times as many visitors within one minute. The autoscaler is switched on. Add up how long it takes until a new pod helps, and say what you prepare.
+  short: >-
+    Measuring, deciding, a new machine, the image, the start of Java and the warm-up add up to several minutes. The rush is there after one. So autoscaling is too late, and you scale before it, by a schedule or by hand, and protect the system with limits, a cache and a simple page.
+  answer: |
+    A rough calculation. The seconds are examples, so measure your own:
+
+    | Step | About |
+    |---|---|
+    | The metric is measured | 15 s |
+    | The HPA decides | 15 s |
+    | No room: the node autoscaler orders a machine | 60 to 120 s |
+    | Load the image | 10 to 40 s |
+    | Spring Boot starts, startup probe | 15 to 40 s |
+    | The JVM is warm | 30 s and more |
+
+    That's two to four minutes. In that time, the few old pods get ten times as much. They get slow, the liveness probe fails, they're restarted, and the rest gets even more. That's how a rush becomes an outage.
+
+    **For a known date:**
+
+    1. Raise `minReplicas` an hour before, by hand or with a schedule in KEDA. Afterwards back again.
+    2. Order the nodes too, for example with placeholder pods of low priority.
+    3. Try it out before: a load test with ten times the traffic. The first bottleneck is rarely the pod, but the database, a pool, or a service of somebody else.
+
+    **For the unknown date:**
+
+    - a target of 50 % and not 80 %, so there's a reserve
+    - a fast start: a small image, on the node already, `AppCDS` or a native image
+    - a cache in front, best a CDN for the page that's being advertised
+    - **load shedding**: better answer 20 % with "please wait a moment" than 100 % with a timeout
+    - a liveness probe that doesn't fail under load
+
+    And keep the maximum of the HPA in mind. Ten times the pods means ten times the connections.
+
+    The honest sentence for the meeting: autoscaling is made for the curve of a day, and not for a wall.
+  followUps:
+    - Why does a slow service get worse through retries?
+    - How do you find out what one pod can really do?
+  mistakes:
+    - Relying on the autoscaler, since it's switched on.
+    - Testing only the application and not the database behind it.
+  docs: https://kubernetes.io/docs/concepts/cluster-administration/node-autoscaling/#provisioning
+  tags: [autoscaling, capacity, load]
+
+- id: kprod-what-to-watch
+  level: advanced
+  type: concept
+  question: A cluster with 20 services has no alarms yet. Which signals do you collect, where do they come from, and which five alarms do you set up first? Why isn't kubectl top enough?
+  short: >-
+    Start with what users notice, errors and slow answers per service. Then the few causes that lead there, such as restarts, pending pods, nodes that aren't ready, and disks that fill up. kubectl top shows only this moment, without a history and without a reason.
+  answer: |
+    | Source | Answers | Example |
+    |---|---|---|
+    | The application, the entrance | are users fine? | errors, latency, number of requests |
+    | **kube-state-metrics** | does the wish match reality? | `kube_deployment_status_replicas_unavailable` |
+    | **kubelet**, cAdvisor | what does a container use? | memory against the limit, throttling |
+    | node exporter | how is the machine? | disk, network |
+    | API server, etcd, CoreDNS | how is the cluster itself? | latency, errors |
+    | Events and logs | what happened? | `FailedScheduling`, `OOMKilled` |
+
+    The Metrics Server is made for the autoscaler. It keeps only the latest values, and its authors advise against using it for monitoring.
+
+    The first five alarms:
+
+    1. The share of errors of a service is above the agreed value for some minutes.
+    2. The 99th percentile of the answer time is too high.
+    3. A Deployment has had fewer ready pods than wanted for 15 minutes. That finds crash loops, `Pending`, missing images and quotas in one go.
+    4. A node isn't ready, or a disk is full in less than a day.
+    5. A certificate or a backup: expires in 14 days, or the last good one is older than a day.
+
+    What **not** to wake anybody for: a single restart, a high CPU load, a pod that was evicted once. Kubernetes repairs that. It belongs on a dashboard.
+
+    Three things that are often missing when it matters:
+
+    - **Events are kept for an hour by default.** Send them somewhere, or the reason is gone in the morning.
+    - The log of a deleted pod is gone with the node's copy.
+    - Monitoring that runs only in the cluster is silent when the cluster is down. One check must come from outside.
+
+    How to measure and alert in detail is in [Monitoring](/devops/monitoring).
+  followUps:
+    - Why is "CPU above 80 percent" a bad alarm?
+    - Which labels must a metric have so that you can find the version that's to blame?
+  mistakes:
+    - Setting an alarm on everything that can be measured.
+    - Keeping logs and metrics only inside the cluster they're about.
+  docs: https://kubernetes.io/docs/concepts/cluster-administration/observability/
+  tags: [monitoring, alerts, metrics]
+
+- id: kprod-ready-for-production
+  level: advanced
+  type: debug
+  question: Tomorrow, this service goes live, with money flowing through it. The file works. Find at least eight weaknesses, say what each one can lead to, and which three you'd repair first.
+  code: |
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata: { name: pay }
+    spec:
+      replicas: 1
+      selector: { matchLabels: { app: pay } }
+      template:
+        metadata: { labels: { app: pay } }
+        spec:
+          containers:
+            - name: pay
+              image: ghcr.io/acme/pay:latest
+              env:
+                - { name: DB_PASSWORD, value: "s3cret" }
+                - { name: JAVA_TOOL_OPTIONS, value: "-Xmx1g" }
+              resources:
+                limits: { cpu: 500m, memory: 1Gi }
+              livenessProbe:
+                httpGet: { path: /actuator/health, port: 8080 }
+                timeoutSeconds: 1
+  codeLang: yaml
+  short: >-
+    One copy, latest, a password in the file, a heap as large as the limit, a tight CPU limit, a liveness probe that checks the database, no readiness probe, no security settings, and no budget. First the password, then the heap, then the copies with a readiness probe.
+  answer: |
+    | Weakness | Leads to | Repair |
+    |---|---|---|
+    | password in the file | everybody with access to Git has it | Secret from a store, and **change** the password |
+    | `-Xmx1g` with a limit of `1Gi` | `OOMKilled` under load | `MaxRAMPercentage=70` |
+    | `replicas: 1` | an outage at every drain and every crash | at least 3, spread over zones |
+    | no readiness probe | requests before Java is up | `/actuator/health/readiness` |
+    | liveness on `/actuator/health` | the database is away, all restart | `/actuator/health/liveness` |
+    | no startup probe | restarts while starting, as the start takes long with 500m | `startupProbe` |
+    | `cpu: 500m` as a limit | a slow start, slow answers | a request, a higher limit or none |
+    | `latest` | nobody knows what's running, no way back | a fixed version or a digest |
+    | no `securityContext` | root in the container | `restricted` |
+    | no budget | a drain takes all at once | `maxUnavailable: 1` |
+    | no `preStop` | errors at every rollout | `sleep`, and a clean shutdown |
+    | default ServiceAccount with token | more for an attacker | an account of its own, no token |
+
+    The order goes by **damage**, and not by effort:
+
+    1. **The password.** It's already out, in the history of Git too. Taking it out of the file isn't enough.
+    2. **The heap.** The container dies exactly when there's much to do, and with one copy, everything stands still.
+    3. **Three copies and an honest readiness probe.** Together, they make rollouts and drains harmless.
+
+    And what isn't in the file at all, but belongs to the question: are payments safe if a request arrives twice? Is there a backup that somebody has restored? Who gets the alarm tonight?
+
+    If the date can't be moved, go live with these three, and with a list and a date for the rest.
+  followUps:
+    - Which of these points could a rule in the cluster find by itself?
+    - Why is a second copy a problem for some applications?
+  mistakes:
+    - Moving the password into a Secret, but not changing it.
+    - Raising the limit to 2Gi and leaving everything else.
+  docs: https://kubernetes.io/docs/concepts/security/application-security-checklist/
+  tags: [checklist, review, reliability]

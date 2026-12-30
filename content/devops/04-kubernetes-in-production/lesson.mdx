@@ -1,0 +1,437 @@
+## TL;DR
+
+- A **request** reserves room. A **limit** is a wall: too much memory kills, too much CPU slows down.
+- Give a JVM a memory limit, and tell it with `MaxRAMPercentage` how much of it is heap. The default is only a quarter.
+- **HPA** changes the number of pods, **VPA** their size, a **node autoscaler** the number of machines. All of them look at requests.
+- **Three copies on one node** are one copy. Spread them, and allow a drain to take one at a time with a **PodDisruptionBudget**.
+- **RBAC** is closed by default. The **network** is open by default, and rules only work if the network plugin supports them.
+- Run as a normal user, with no extra rights, with a read-only file system.
+- During a rollout, two versions run, with more connections, on one database.
+- Upgrade the cluster about three times a year. Old API versions disappear.
+- When something is wrong: events, exit code, then the node.
+
+## The idea
+
+A cluster that works on the first day is easy. In production, three things happen that a demo never shows:
+
+```mermaid
+flowchart LR
+  A["Things grow<br/>sizes, scaling"] --> B["Things move<br/>spread, drain"]
+  B --> C["Things get attacked<br/>rights, network"]
+  C --> D["Things age<br/>upgrades, cost"]
+```
+
+Kubernetes has an answer for each. But nearly all of them are **off** until you write them down. A pod without settings may use the whole machine, runs as the user that the image says, talks to everybody, and can be moved at any time.
+
+This page needs the basics from [Kubernetes Core](/devops/kubernetes-core): pods, Deployments, Services, probes.
+
+The output on this page comes from a small local cluster with **one** node, version 1.37. What needs several nodes, a cloud or an extra program is taken from the documentation, read in December 2026: spreading over zones, drains, node autoscaling, VPA, KEDA, secret stores, signed images and managed clusters.
+
+## Under the hood
+
+### 1. Requests and limits
+
+| | Used by | Too much |
+|---|---|---|
+| **CPU request** | the scheduler, and as a share when CPU is short | – |
+| **CPU limit** | the kernel, every 100 ms | the container has to wait |
+| **Memory request** | the scheduler, and when a node runs out | first in line for eviction |
+| **Memory limit** | the kernel | `OOMKilled`, exit code 137 |
+
+The scheduler adds up **requests**. It never looks at what is really used. So a node can be "full" at 10 % load, and another one can be overloaded with room on paper.
+
+**CPU:** a limit of `200m` is 20 ms in each 100 ms. In the container, it looks like this:
+
+```text
+$ cat /sys/fs/cgroup/cpu.max
+20000 100000
+```
+
+A Java program with many threads uses that up at once and stands still for the rest of the time. The average looks harmless, the slow requests don't. Many teams therefore set a CPU **request** and no CPU limit. Both are defensible. In a cluster that you share with strangers, set the limit.
+
+**Memory** can't be slowed down, only taken away. Set the limit, and for most services the request to the same value.
+
+**QoS classes** follow from the numbers:
+
+| Class | When |
+|---|---|
+| `Guaranteed` | CPU and memory: request = limit, in all containers |
+| `Burstable` | something is set, but not all of that |
+| `BestEffort` | nothing is set |
+
+### 2. Sizes for a JVM
+
+Java sees the limit of the container, and not the machine. In a container with 512 MiB, JDK 21 says:
+
+| Option | Largest heap |
+|---|---|
+| none | 128 MiB |
+| `-XX:MaxRAMPercentage=75` | 384 MiB |
+| `-Xmx1g` | 1 GiB. The container is killed long before |
+
+The rest isn't waste. Classes, thread stacks, compiled code and network buffers live **outside** the heap. 60 to 75 % is a good start for a service with 512 MiB or more. Then measure.
+
+- `java.lang.OutOfMemoryError`: the **heap** is full. The program sees it.
+- `OOMKilled`: the **container** is full. The program sees nothing, and there's no line in the log.
+
+For CPU, Java looks at the **limit** and ignores the request. Without a limit, it counts all CPUs of the node and makes its thread pools for them. `-XX:ActiveProcessorCount` sets the number by hand.
+
+### 3. Rules for a namespace
+
+- **LimitRange** is for **one** container: default values, and the largest size allowed.
+- **ResourceQuota** is for **all** together: "this team gets 20 GiB".
+
+With a quota for memory, a pod without a request or a limit is refused. A LimitRange fills in the gap. A Deployment that hits the quota looks fine when you apply it. Only its pods are missing, and the reason is in `kubectl describe`.
+
+### 4. Autoscaling
+
+The **HorizontalPodAutoscaler** (HPA) looks every 15 seconds:
+
+```text
+wanted = round up ( copies × current / target )
+
+4 copies at 90 %, target 60 %   →   4 × 90 / 60 = 6
+```
+
+- The percentage is of the **request**, not of the limit or the machine. Without a CPU request, it shows `<unknown>` and does nothing.
+- Within 10 % of the target, nothing happens.
+- **Up** goes at once, at most to the double or four more in 15 seconds. **Down** waits: the highest wish of the last 5 minutes counts.
+- With several metrics, the largest result wins.
+- It needs the **Metrics Server**. Many clusters don't have it from the start.
+- Take `replicas` out of your Deployment file, or each `apply` sets the number back.
+
+CPU is a good metric for calculations and a bad one for a program that waits for others. Then take requests per second or the length of a queue.
+
+| Tool | Changes | Note |
+|---|---|---|
+| **HPA** | number of pods | built in |
+| **VPA** | requests of the pods | an add-on. Start with `Off`: it only recommends |
+| **KEDA** | number of pods, by events | an add-on. A queue, a schedule. Also down to zero |
+| **Node autoscaler** | number of machines | Cluster Autoscaler, Karpenter. Reacts to pods that are `Pending` |
+
+Don't let HPA and VPA work on the same metric. And count the time: measure, decide, start a machine, load the image, start Java. That's minutes. A rush of seconds must fit into what's running.
+
+### 5. Where pods run
+
+| You want | Use |
+|---|---|
+| copies in different zones | `topologySpreadConstraints` |
+| never two on one node | `podAntiAffinity`, required |
+| only on nodes with a GPU | `nodeSelector` or node affinity |
+| keep others **away** from a node | a **taint** on the node, a **toleration** in the pod |
+
+A toleration only opens the door. To get there for sure, the pod needs the node label too.
+
+Hard rules (`DoNotSchedule`, `required…`) leave a pod `Pending` when no place fits. On the test cluster, three copies with a hard "one per node" rule gave one `Running` and two `Pending`. Soft rules (`ScheduleAnyway`, `preferred…`) are the better default. All of them count only when a pod is **placed**. Nobody moves pods later to make it even again.
+
+### 6. Drains and budgets
+
+Nodes get replaced: new version, new kernel, a cheaper machine. For that, somebody **drains** them:
+
+```mermaid
+flowchart LR
+  A["Cordon<br/>no new pods"] --> B["Evict<br/>one by one"]
+  B --> C["Budget<br/>is it allowed?"]
+  C --> D["Pod starts<br/>elsewhere"]
+```
+
+A **PodDisruptionBudget** (PDB) answers the question in the third box. With `maxUnavailable: 1`, the drain waits until the replacement is ready.
+
+- It protects against **planned** disruptions only. Not against a crash, and not against `kubectl delete pod`.
+- `minAvailable: 2` with two copies allows nothing. The drain hangs, and so does the upgrade of the cluster.
+- Set `unhealthyPodEvictionPolicy: AlwaysAllow`. Otherwise a broken program can block a drain for ever.
+
+### 7. When it gets tight
+
+Two different things are easily mixed up:
+
+- **Preemption**: a pod with a higher **priority** finds no place. The scheduler removes less important ones. A `PriorityClass` sets the number.
+- **Node-pressure eviction**: a node runs out of memory, disk or process ids. The kubelet ends pods, and it doesn't ask the budget.
+
+For memory, the kubelet takes first those that use more than they **requested**, among them the lowest priority, then the largest excess. That's why an honest request is the best protection.
+
+An evicted pod has the status `Failed` with the reason `Evicted`. A controller makes a new one.
+
+### 8. Who may do what
+
+**RBAC** connects three things:
+
+| | |
+|---|---|
+| **Role** | what: `get`, `list`, `patch` on `deployments` |
+| **Subject** | who: a user, a group, a ServiceAccount |
+| **RoleBinding** | connects them, in one namespace |
+
+`ClusterRole` and `ClusterRoleBinding` are the same for the whole cluster. There are only permissions and no prohibitions.
+
+```bash
+kubectl auth can-i delete deployments --as=system:serviceaccount:shop:ci
+```
+
+- Every pod gets a **token** for a ServiceAccount. Most programs never call the API. Switch it off with `automountServiceAccountToken: false`.
+- Whoever may **create pods** may read every Secret in the namespace and use every ServiceAccount there. So "only deploy" is a strong right.
+- `list` on Secrets shows their contents too.
+- A pipeline gets its own ServiceAccount in its own namespace, and never `cluster-admin`.
+
+### 9. What a container may do
+
+```yaml
+securityContext:
+  runAsNonRoot: true
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: { drop: [ALL] }
+  seccompProfile: { type: RuntimeDefault }
+```
+
+Kubernetes describes three levels, the **Pod Security Standards**: `privileged` (everything), `baseline` (no known ways out), `restricted` (as above, but the read-only file system isn't part of it). A label on the namespace switches the check on:
+
+```bash
+kubectl label namespace shop pod-security.kubernetes.io/warn=restricted     # look first
+kubectl label namespace shop pod-security.kubernetes.io/enforce=restricted  # then forbid
+```
+
+### 10. The network
+
+Without rules, every pod reaches every other one, in all namespaces. A **NetworkPolicy** selects pods. As soon as one selects a pod, everything that isn't allowed in that direction is closed for it.
+
+- The **network plugin** does the work. If it doesn't support policies, the object is stored, and **nothing happens**. No error. Always test with a call that must fail.
+- Policies only add permissions. The order doesn't matter.
+- If you close the **outgoing** direction, allow DNS (port 53), or no name works any more.
+- They know addresses and ports, no paths and no users.
+
+### 11. Secrets and images
+
+A Secret in the cluster is only Base64. For production, the original lives in a **store outside**, such as Vault or the secret manager of your cloud:
+
+| Way | How |
+|---|---|
+| **External Secrets Operator** | copies it into a normal Secret and keeps it fresh |
+| **Secrets Store CSI Driver** | puts it into the pod as a file |
+| **Workload identity** of the cloud | no password at all: the ServiceAccount gets rights in the cloud |
+
+Also switch on the encryption of Secrets in etcd. Managed clusters differ here, so read what yours does.
+
+For images: your own registry, a fixed version or a digest, a scan in the pipeline, and a rule in the cluster that lets in nothing else.
+
+### 12. The gate: admission
+
+Every write goes through the API server: **who are you → may you → is it acceptable → store**. The third step is admission. First, some change the object (LimitRange fills in defaults), then others check it (quota, Pod Security).
+
+Your own rules go there too. `ValidatingAdmissionPolicy` is built in and uses short expressions, without a server of your own. Kyverno, Gatekeeper and Sigstore's policy-controller are add-ons that can do more, for example check signatures. They're called over the network. If such a **webhook** is down and set to `Fail`, nobody can deploy.
+
+### 13. A rollout without a gap
+
+The settings in the pod are from the basics: readiness, `preStop`, a clean shutdown, `maxUnavailable: 0`. In production, two more things count:
+
+**Connections.** With 8 copies, 10 connections each and `maxSurge: 25%`, the database sees not 80 but 100. PostgreSQL allows 100 by default, and three of them are reserved. Count the largest number of the autoscaler plus the surge, or put a pooler such as PgBouncer in between.
+
+**The database.** Old and new versions run side by side, and the old one may come back. So a change must fit both: first add, then use, and remove weeks later. The steps are in [CI/CD and delivery](/devops/ci-cd-and-delivery). Run the migration once, in a Job before the rollout, and not in every pod.
+
+### 14. Versions and upgrades
+
+A new version comes about every four months. Each gets patches for about a year. In December 2026, that's [1.36, 1.37 and 1.38](https://kubernetes.io/releases/).
+
+- Control plane first, then the nodes. **One** minor version at a time.
+- The kubelet may be up to three minor versions older than the API server, never newer.
+- Nodes are usually replaced and not repaired: new node, drain, delete the old one.
+
+**Old API versions** are the usual reason for a broken upgrade. A stable `v1` stays. A `beta` version disappears some versions later:
+
+```text
+no matches for kind "CronJob" in version "batch/v1beta1"
+```
+
+kubectl prints a warning for a deprecated version, and the API server counts them in `apiserver_requested_deprecated_apis`.
+
+**A managed cluster** (EKS, GKE, AKS) runs the control plane for you: API server, etcd, backups of it. Yours are still the add-ons, permissions, sizes, budgets, manifests, and in part the nodes. The provider also upgrades for you when a version gets too old. Better do it yourself, on a day of your choice.
+
+### 15. Cost
+
+You pay for **nodes**, and requests decide how many. So:
+
+1. Compare requests with real use, and lower them. That's usually the biggest step.
+2. Then let a node autoscaler remove what's empty.
+3. Use spot machines for work that may be interrupted.
+4. Turn off test environments at night.
+5. Look for disks and load balancers that nobody uses, and for traffic between zones.
+
+A tool such as OpenCost shows the cost per namespace.
+
+### 16. What to watch
+
+| Source | Tells you |
+|---|---|
+| Metrics Server | CPU and memory now: `kubectl top`. No history |
+| kubelet, cAdvisor | use of each container, throttling |
+| kube-state-metrics | wish and reality: replicas, restarts, `Pending` |
+| Events | what the cluster did. Gone after an hour by default |
+| Logs | must leave the node, or they die with the pod |
+
+Alert on what users notice, such as errors and slow answers. Then on a few causes: pods that restart, pods that stay `Pending`, nodes that aren't ready, disks and certificates that run out. How to collect all of that is in [Monitoring](/devops/monitoring).
+
+## Code
+
+A service with everything from above. `shop` is a namespace with the label `enforce=restricted`:
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: shop }
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: shop }
+spec:                                   # no "replicas": the autoscaler decides
+  selector: { matchLabels: { app: shop } }
+  strategy:
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  template:
+    metadata: { labels: { app: shop } }
+    spec:
+      serviceAccountName: shop
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: { type: RuntimeDefault }
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: { matchLabels: { app: shop } }
+      containers:
+        - name: shop
+          image: ghcr.io/acme/shop:1.4.2
+          ports: [{ name: http, containerPort: 8080 }]
+          env:
+            - { name: JAVA_TOOL_OPTIONS, value: "-XX:MaxRAMPercentage=70" }
+          resources:
+            requests: { cpu: 500m, memory: 768Mi }
+            limits: { memory: 768Mi }
+          startupProbe:
+            httpGet: { path: /actuator/health/liveness, port: http }
+            periodSeconds: 3
+            failureThreshold: 40
+          livenessProbe:
+            httpGet: { path: /actuator/health/liveness, port: http }
+          readinessProbe:
+            httpGet: { path: /actuator/health/readiness, port: http }
+          lifecycle: { preStop: { sleep: { seconds: 10 } } }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts: [{ name: tmp, mountPath: /tmp }]
+      volumes: [{ name: tmp, emptyDir: { sizeLimit: 200Mi } }]
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: { name: shop }
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: shop }
+  minReplicas: 3
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: 60 }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: shop }
+spec:
+  maxUnavailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector: { matchLabels: { app: shop } }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: shop }
+spec:
+  podSelector: { matchLabels: { app: shop } }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: gateway } }
+      ports: [{ port: http }]
+```
+
+### Finding the reason
+
+```bash
+kubectl events --types=Warning                          # what the cluster complains about
+kubectl describe pod POD                                # "Last State" has reason and exit code
+kubectl logs POD --previous                             # the container that died
+kubectl top pod --containers                            # use, compare with the request
+kubectl describe node NODE                              # conditions, and the sum of all requests
+kubectl debug POD -it --image=busybox:1.37 --target=shop   # an image without a shell
+kubectl debug node/NODE -it --image=busybox:1.37        # the node, its files are in /host
+```
+
+| Exit code | Meaning |
+|---|---|
+| 0 | done. Wrong for a server |
+| 1, or another small number | the program gave up. Read the log |
+| 127, 128 | the command doesn't exist |
+| 137 | killed: out of memory, or the grace period was over |
+| 143 | ended by `TERM`, normal for a stop |
+
+| You see | Look at |
+|---|---|
+| Restarts, 137, nothing in the log | `OOMKilled`? Limit, heap and what's outside it |
+| Slow, but CPU is low on average | throttling: `cat /sys/fs/cgroup/cpu.stat` |
+| Calls sometimes take 5 s longer | DNS: CoreDNS, lost packets |
+| `Evicted` | the node: memory, disk. Requests of the pod |
+| A pod stays `Terminating` | the program ignores `TERM`, or the node is gone |
+| An object or namespace stays `Terminating` | a **finalizer** |
+
+A **finalizer** is a note in the object: "somebody has to clean up first". If that somebody no longer exists, the object stays for ever:
+
+```text
+Some content in the namespace has finalizers remaining: example.com/cleanup in 1 resource instances
+```
+
+Bring the controller back, so that it can do its work. Only if that's impossible, remove the finalizer by hand, and clean up yourself what it would have deleted, for example a disk in the cloud.
+
+### Checklist
+
+- Requests from measured values, memory limit, `MaxRAMPercentage`
+- Three copies or more, spread over zones
+- Three probes, `preStop`, clean shutdown
+- A budget that allows at least one eviction
+- HPA with a sensible maximum, and a database that can bear it
+- Own ServiceAccount, no token, no `cluster-admin`
+- `restricted`, read-only file system
+- Network closed, and tested
+- Secrets from outside, images with a fixed version
+- Alerts, logs and metrics outside the cluster
+- A backup that somebody has restored
+- A date for the next upgrade
+
+## Gotchas
+
+- **`kubectl top` shows nothing:** the Metrics Server is missing.
+- **A limit without a request** sets the request to the same value.
+- **A quota doesn't stop a Deployment**, only its pods. Look for `ReplicaFailure`.
+- **The HPA counts all containers** of the pod. A busy sidecar can hide a busy program. There's a metric for a single container.
+- **A PDB for one copy** either blocks each drain or allows the outage. Use two copies.
+- **Two PDBs for one pod**: the eviction fails with an error.
+- **`enforce` checks pods, not Deployments.** The Deployment is created, and no pod appears.
+- **A second policy doesn't restrict more**, it allows more.
+- **`emptyDir` and logs count as disk.** A program that writes too much gets evicted.
+- **`kubectl delete --force`** only removes the entry. On a dead node, the program may still run.
+
+## What changed
+
+- **In-place resize**: CPU and memory of a running pod can be changed, stable since 1.35. With `kubectl patch --subresource resize`.
+- **HPA**: an own tolerance per HPA is stable since 1.37. `minReplicas: 0` for external metrics is beta and on by default since 1.37.
+- **Resources for a whole pod**, and not for each container, are stable since 1.38.
+- **cgroup v1** is deprecated since 1.35. By default, the kubelet no longer starts on such old systems.
+- **`metrics.k8s.io/v1`** is stable since 1.37. The HPA still uses `v1beta1`.
+- **EvictionRequest**, a drain that can ask the program first, is alpha in 1.38.
+- **PodSecurityPolicy** and `policy/v1beta1` are gone since 1.25. Old articles still show them.
+
+How to pack all these files and bring them into the cluster from Git is in [Helm and GitOps](/devops/helm-and-gitops).
