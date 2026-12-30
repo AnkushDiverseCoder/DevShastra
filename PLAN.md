@@ -151,6 +151,13 @@ IAM · EC2 · VPC · S3 · RDS · ECR + ECS/Fargate · ALB · Route 53 · CloudF
 
 ### 11 — Deployment: Ubuntu VPS from zero to production
 SSH hardening → `ufw` → fail2ban → Java, Node, Docker, PostgreSQL → Spring Boot as a systemd service → Nginx reverse proxy → domain and DNS → HTTPS with Certbot → Docker Compose deployment → backups → GitHub Actions CI/CD → monitoring.
+Five topics:
+1. A server from zero: SSH keys, users, firewall, updates
+2. nginx, domain, DNS and HTTPS
+3. Java and Node as systemd services
+4. Deploying with Docker Compose and GitHub Actions, without a gap
+5. Running it: backups and restore, logs, monitoring, upgrades, incidents
+
 **Capstone:** deploy this website itself this way.
 
 ### 12 — First Job / Enterprise Guide
