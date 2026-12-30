@@ -1,0 +1,3319 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Programs were run with OpenTofu 1.13.11 and the built-in resource terraform_data, without a cloud.
+# Configurations with aws_ resources follow the provider's documentation and were not run.
+# Facts come from opentofu.org, developer.hashicorp.com and docs.github.com, read in December 2026.
+
+- id: tf-why-as-code
+  level: medium
+  type: concept
+  question: What is infrastructure as code? What do you gain over clicking in the web console, and over a shell script with cloud commands?
+  short: >-
+    Text files in Git describe which servers, networks and databases should exist, and a tool makes reality match. Against clicking, you gain review, history and copies. Against a script, you gain a preview, repeatability and a tool that knows what it has built and can change or delete it.
+  answer: |
+    | | Console | Script | Terraform, OpenTofu |
+    |---|---|---|---|
+    | Who changed what, and why? | a log at best | Git | Git |
+    | A second environment | click again | run again, with changes | same module, other values |
+    | Run it twice | – | error or duplicates | nothing happens |
+    | See the change before | no | no | `plan` |
+    | Change one setting later | click | write a new script | change one line |
+    | Remove everything | search for it | write a second script | `destroy` |
+
+    The difference to a script is the word **declarative**. A script lists steps. The configuration lists the **result**, and the tool finds the steps by comparing it with what's there.
+
+    What it costs:
+
+    - a **state** that has to be stored, locked and protected;
+    - discipline: whoever still changes things by hand creates drift;
+    - some learning, as an innocent change can mean "delete and create again".
+
+    For one small server that lives for a week, the console is fine. As soon as there are two environments or two people, code pays off.
+  followUps:
+    - How do you bring something under control that was created by hand?
+    - What is the difference to a tool such as Ansible?
+  mistakes:
+    - Saying "it's automation" only. The preview, the review and the state are the point.
+    - Mixing both worlds for the same resource.
+  docs: https://opentofu.org/docs/intro/#why-opentofu
+  tags: [basics, declarative, iac]
+
+- id: tf-script-or-apply
+  level: medium
+  type: output
+  question: The script and the configuration both want two buckets. Each one is run twice. What is printed?
+  code: |
+    cat > create.sh <<'EOF'
+    echo "bucket: reports" >> cloud.txt
+    echo "bucket: backups" >> cloud.txt
+    EOF
+    bash create.sh
+    bash create.sh
+    echo "script: $(wc -l < cloud.txt | tr -d ' ') buckets"
+
+    cat > main.tf <<'EOF'
+    resource "terraform_data" "bucket" {
+      for_each = toset(["reports", "backups"])
+      input    = each.key
+    }
+    EOF
+    tofu init > /dev/null
+    tofu apply -auto-approve | grep "Apply complete"
+    tofu apply -auto-approve | grep "Apply complete"
+    echo "tofu: $(tofu state list | wc -l | tr -d ' ') buckets"
+  codeLang: bash
+  short: >-
+    The script makes four buckets, as it adds two at each run. The first apply adds two, the second adds none, and two are there. A configuration describes the result and not the steps, so running it again changes nothing.
+  answer: |
+    ```text
+    script: 4 buckets
+    Apply complete! Resources: 2 added, 0 changed, 0 destroyed.
+    Apply complete! Resources: 0 added, 0 changed, 0 destroyed.
+    tofu: 2 buckets
+    ```
+
+    The script says "create". The configuration says "these exist". At the second run, the tool finds both in its **state**, compares them with the code, and has nothing to do. This property is called **idempotent**.
+
+    You can write a script like that too:
+
+    ```bash
+    grep -q "bucket: reports" cloud.txt || echo "bucket: reports" >> cloud.txt
+    ```
+
+    But then each kind of object needs its own check, and also a part for changing and one for deleting. That's what a provider does for you.
+
+    Remove `"backups"` from the set, and the next `apply` deletes this bucket. A script would need a new command for that. That's the strength and also the danger: **a deleted line deletes something real**.
+  followUps:
+    - How does the tool know that the two buckets are its own?
+    - What happens if somebody deletes a bucket by hand?
+  mistakes:
+    - Expecting an error at the second apply.
+    - Thinking that the tool searches the cloud for buckets with this name.
+  docs: https://opentofu.org/docs/language/resources/behavior/#how-opentofu-applies-a-configuration
+  tags: [declarative, idempotent, apply]
+
+- id: tf-read-the-plan
+  level: medium
+  type: concept
+  question: A colleague shows you this plan and asks for a quick approval. Read it aloud. What do you ask before you say yes?
+  code: |2
+      # aws_instance.api will be updated in-place
+      ~ resource "aws_instance" "api" {
+            id   = "i-0a1b2c"
+          ~ tags = {
+              ~ "Team" = "shop" -> "orders"
+            }
+        }
+
+      # aws_db_instance.orders must be replaced
+    -/+ resource "aws_db_instance" "orders" {
+          ~ id                = "db-7F3K" -> (known after apply)
+          ~ availability_zone = "ap-south-1a" -> "ap-south-1b" # forces replacement
+        }
+
+    Plan: 1 to add, 1 to change, 1 to destroy.
+  codeLang: text
+  short: >-
+    The server only gets a new tag. But the database is destroyed and then created again, because its availability zone changes. The new one is empty. The answer is no, until it's clear whether the zone really has to change and how the data moves.
+  answer: |
+    | Sign | Meaning |
+    |---|---|
+    | `+` | create |
+    | `~` | change in place |
+    | `-` | destroy |
+    | `-/+` | destroy, then create |
+    | `+/-` | create, then destroy |
+    | `<=` | read a data source during the apply |
+
+    How to read a plan:
+
+    1. **The last line first.** Anything but `0 to destroy` needs a reason.
+    2. **Search for `must be replaced`** and then for `# forces replacement`. This line is the cause. Here it's the zone.
+    3. **`(known after apply)`** means that the value doesn't exist yet. If an id is known only later, everything that uses it may change too.
+
+    "1 to add, 1 to destroy" sounds balanced, but it's a lost database. Before a yes:
+
+    - Is the new zone on purpose, or did somebody clean up a variable?
+    - If on purpose, there has to be a snapshot and a plan for the data.
+    - Can the tag go alone, in its own pull request? Then nobody waits.
+
+    The text above is an example of the format. It doesn't come from a real account.
+  followUps:
+    - Who decides whether a change is done in place?
+    - Which settings protect the database from such a plan?
+  mistakes:
+    - Reading only the summary line.
+    - Believing that "replace" moves the data.
+  docs: https://opentofu.org/docs/intro/core-workflow/#plan
+  tags: [plan, review, replace]
+
+- id: tf-blocks-by-name
+  level: medium
+  type: concept
+  question: Name each block in this file and say what it does. Which of them creates something in the cloud?
+  code: |
+    terraform {
+      required_providers {
+        aws = {
+          source  = "hashicorp/aws"
+          version = "~> 6.0"
+        }
+      }
+    }
+
+    provider "aws" {
+      region = var.region
+    }
+
+    variable "region" {
+      type    = string
+      default = "ap-south-1"
+    }
+
+    data "aws_caller_identity" "me" {}
+
+    resource "aws_s3_bucket" "files" {
+      bucket = "files-${data.aws_caller_identity.me.account_id}"
+    }
+
+    output "bucket" {
+      value = aws_s3_bucket.files.bucket
+    }
+  codeLang: hcl
+  short: >-
+    terraform names the plugins and their versions. provider configures one. variable is an input, output a result. data only reads something that exists. Only the resource creates something, here a bucket. Its address in the code is aws_s3_bucket.files.
+  answer: |
+    | Block | Task | Creates something? |
+    |---|---|---|
+    | `terraform` | settings of the tool: providers, versions, backend | no |
+    | `provider` | region and login for a plugin | no |
+    | `variable` | input, read with `var.region` | no |
+    | `data` | reads, here the number of the account | no |
+    | `resource` | creates, changes, deletes | **yes** |
+    | `output` | shows a result, or passes it to the caller of a module | no |
+
+    The two labels of a resource mean different things. `aws_s3_bucket` is the **type** and comes from the provider. `files` is a **name in your code**, and nobody in the cloud sees it. The real name of the bucket is the argument `bucket`.
+
+    - The address of a resource is `aws_s3_bucket.files`, the one of a data source is `data.aws_caller_identity.me`.
+    - The order of the blocks has no meaning. `var.region` is used above its definition.
+    - All `.tf` files in the folder count as one. The names `main.tf`, `variables.tf` and `outputs.tf` are only a custom.
+
+    The provider doesn't contain a login. It finds one like the AWS command line does, for example in environment variables. Keys never belong in the file.
+  followUps:
+    - What happens if you rename "files" to "uploads"?
+    - Where does the tool get the plugin from?
+  mistakes:
+    - Thinking that data creates a copy.
+    - Mixing up the name in the code with the name in the cloud.
+  docs: https://opentofu.org/docs/language/resources/syntax/#resource-syntax
+  tags: [provider, resource, data-source]
+
+- id: tf-init-to-destroy
+  level: medium
+  type: concept
+  question: What do init, plan, apply and destroy each read and write? Which of them can you run on production without fear?
+  short: >-
+    init loads providers and modules and connects the backend. plan reads the code, the state and the real objects and only shows the difference. apply carries it out and writes the state. destroy is an apply that removes everything. init and plan change nothing real, but a plan does need access and briefly locks the state.
+  answer: |
+    | Command | Reads | Writes |
+    |---|---|---|
+    | `init` | code, lock file, registry | `.terraform/`, the lock file |
+    | `validate` | code | nothing. Works without a login |
+    | `plan` | code, state, **real objects** | nothing, or a file with `-out` |
+    | `apply` | the same, or the saved plan | **real objects and the state** |
+    | `destroy` | state | the same. Deletes everything in it |
+
+    When you need `init` again: after a new provider, a new module, a changed version or a changed backend. The tool tells you.
+
+    `plan` and then `apply` without a file makes **two** plans. If somebody else was faster in between, the second differs from what you've read. So on production:
+
+    ```bash
+    tofu plan -out=tf.plan
+    tofu apply tf.plan
+    ```
+
+    "Without fear" needs two remarks about `plan`:
+
+    - It runs the providers and the data sources of this code. For code of strangers, that's already too much.
+    - Its output and its file can contain secrets.
+
+    With Terraform, the commands are the same: `terraform init`, `terraform plan`.
+  followUps:
+    - Why does apply not ask any more if you give it a file?
+    - What does plan -refresh=false leave out?
+  mistakes:
+    - Thinking that plan compares only the code with the state.
+    - Running apply -auto-approve by hand to save a second.
+  docs: https://opentofu.org/docs/intro/core-workflow/
+  tags: [commands, plan, apply]
+
+- id: tf-state-is-gone
+  level: medium
+  type: output
+  question: The configuration doesn't change. But in the end, the state file is moved away. What is printed, and what would happen in a real cloud?
+  code: |
+    cat > main.tf <<'EOF'
+    resource "terraform_data" "network" {
+      input = "10.0.0.0/16"
+    }
+
+    resource "terraform_data" "database" {
+      input = "orders, in ${terraform_data.network.output}"
+    }
+    EOF
+    tofu init > /dev/null
+    tofu apply -auto-approve > /dev/null
+    tofu state list
+    tofu plan | grep -E "Plan:|No changes"
+
+    mv terraform.tfstate elsewhere.json
+    tofu plan | grep -E "Plan:|No changes"
+  codeLang: bash
+  short: >-
+    The state lists both resources, and the plan says no changes. Without the file, the plan wants to add both again. The real objects still exist, but the tool no longer knows them. In a cloud you'd get duplicates, or errors because names are taken.
+  answer: |
+    ```text
+    terraform_data.database
+    terraform_data.network
+    No changes. Your infrastructure matches the configuration.
+    Plan: 2 to add, 0 to change, 0 to destroy.
+    ```
+
+    The state answers the question "which real object belongs to `terraform_data.database`?" The code can't, because an id such as `sg-0a1b` appears only after creating. The tool also doesn't search the cloud for something similar.
+
+    What's in the file, for each resource:
+
+    - address, provider and id;
+    - all attributes, as they were last seen;
+    - what it depends on. So the tool can delete in the right order, even when the code is already gone.
+
+    In a cloud, after such a loss:
+
+    | Object | At the next apply |
+    |---|---|
+    | server without a unique name | a second one is created, and both cost money |
+    | bucket, database with a fixed name | error, "already exists" |
+
+    So the state has to be stored remotely, with versions. Then this accident is repaired in a minute, by restoring the last version.
+  followUps:
+    - How do you repair it without a backup?
+    - Why is the state not simply stored in the cloud's tags?
+  mistakes:
+    - Expecting "No changes" because the objects still exist.
+    - Pressing yes, because "to add" sounds harmless.
+  docs: https://opentofu.org/docs/language/state/purpose/#mapping-to-the-real-world
+  tags: [state, mapping, recovery]
+
+- id: tf-state-in-git
+  level: medium
+  type: scenario
+  question: You join a project, and terraform.tfstate lies in the Git repository. "It works, and we have versions for free", says the team. What are the problems, and in which order do you repair it?
+  short: >-
+    The state contains secrets as plain text, two people can apply at the same time without a lock, and whoever forgets to pull works with an old state. Move it to a remote backend with locking, versions and encryption, remove it from Git, and replace all secrets that were in it.
+  answer: |
+    | Problem | What happens |
+    |---|---|
+    | secrets in plain text | everybody with access to the repository has the database password, also in old commits |
+    | no lock | two people apply at once, and one of them overwrites the other's result |
+    | forgotten `pull` or `push` | the tool believes an old state and creates things twice |
+    | merge conflicts | nobody can merge a state by hand |
+
+    The repair:
+
+    1. Tell everybody to stop. Get the newest state, and check with `plan` that nothing is open.
+    2. Create a bucket with **versioning**, encryption and few readers.
+    3. Add the backend and move the state:
+
+    ```hcl
+    terraform {
+      backend "s3" {
+        bucket       = "acme-tf-state"
+        key          = "shop/terraform.tfstate"
+        region       = "ap-south-1"
+        encrypt      = true
+        use_lockfile = true
+      }
+    }
+    ```
+
+    ```bash
+    tofu init -migrate-state
+    tofu plan                      # must say "No changes"
+    git rm --cached terraform.tfstate terraform.tfstate.backup
+    echo '*.tfstate*' >> .gitignore
+    ```
+
+    4. **Replace every secret** that was in the file. It stays in the history of Git, and rewriting the history doesn't reach the copies on the laptops.
+
+    `.terraform.lock.hcl` has a similar name, but it belongs in Git.
+  followUps:
+    - Who creates the bucket for the state?
+    - How can you see which secrets are in the state?
+  mistakes:
+    - Deleting the file from Git and leaving the passwords as they are.
+    - Moving the state while somebody else is applying.
+  docs: https://opentofu.org/docs/language/state/sensitive-data/
+  tags: [state, git, secrets, backend]
+
+- id: tf-which-value-wins
+  level: medium
+  type: output
+  question: The same variable gets a value from more and more places. What does each line print?
+  code: |
+    cat > main.tf <<'EOF'
+    variable "size" {
+      type    = string
+      default = "default"
+    }
+
+    output "size" {
+      value = var.size
+    }
+    EOF
+    show() { tofu apply -auto-approve "$@" > /dev/null; tofu output -raw size; echo; }
+
+    tofu init > /dev/null
+    show
+    export TF_VAR_size="environment"
+    show
+    echo 'size = "terraform.tfvars"' > terraform.tfvars
+    show
+    echo 'size = "prod.tfvars"' > prod.tfvars
+    show
+    echo 'size = "team.auto.tfvars"' > team.auto.tfvars
+    show
+    show -var size=option
+  codeLang: bash
+  short: >-
+    default, environment, terraform.tfvars, and then terraform.tfvars again, because prod.tfvars isn't loaded by itself. Then team.auto.tfvars, and in the end option. The later source wins, and the command line is the last one.
+  answer: |
+    ```text
+    default
+    environment
+    terraform.tfvars
+    terraform.tfvars
+    team.auto.tfvars
+    option
+    ```
+
+    From weak to strong:
+
+    1. `default` in the `variable` block
+    2. the environment, `TF_VAR_size`
+    3. `terraform.tfvars`
+    4. `*.auto.tfvars`, in the order of their names
+    5. `-var` and `-var-file`, in the order in which you write them
+
+    The fourth line is the trap. A file with any other name, such as `prod.tfvars`, is **ignored** without a warning. You have to name it:
+
+    ```bash
+    tofu plan -var-file=prod.tfvars
+    ```
+
+    If you forget it, the plan takes the defaults or `terraform.tfvars`, so perhaps the values of another environment. One more reason for one folder per environment, where `terraform.tfvars` is always the right one.
+
+    Environment variables are weaker than files. Many people expect the opposite, because it's that way in Spring Boot. In a pipeline, a forgotten `terraform.tfvars` in the repository beats your `TF_VAR_…`.
+  followUps:
+    - What happens if no source gives a value?
+    - What does a misspelled name in a tfvars file lead to?
+  mistakes:
+    - Believing that every tfvars file in the folder is loaded.
+    - Expecting that the environment beats the files.
+  docs: https://opentofu.org/docs/language/values/variables/#variable-definition-precedence
+  tags: [variables, tfvars, precedence]
+
+- id: tf-types-convert
+  level: medium
+  type: output
+  question: The values have the wrong types here and there, and some are missing. What does the output show?
+  code: |
+    cat > main.tf <<'EOF'
+    variable "services" {
+      type = map(object({
+        port    = number
+        public  = optional(bool, false)
+        regions = optional(set(string), ["mumbai"])
+      }))
+    }
+
+    output "services" {
+      value = var.services
+    }
+    EOF
+    cat > terraform.tfvars <<'EOF'
+    services = {
+      web = { port = "443", public = "true" }
+      api = { port = 8080, regions = ["pune", "mumbai", "pune"] }
+    }
+    EOF
+    tofu init > /dev/null
+    tofu apply -auto-approve > /dev/null
+    tofu output services
+  codeLang: bash
+  short: >-
+    The port "443" becomes the number 443 and "true" becomes true. For api, public is missing, so it's false. The set of regions loses the duplicate and is sorted. For web, it's the default mumbai. The map is shown in the order of its keys.
+  answer: |
+    ```text
+    tomap({
+      "api" = {
+        "port" = 8080
+        "public" = false
+        "regions" = toset([
+          "mumbai",
+          "pune",
+        ])
+      }
+      "web" = {
+        "port" = 443
+        "public" = true
+        "regions" = toset([
+          "mumbai",
+        ])
+      }
+    })
+    ```
+
+    - **Simple types are converted** where it's clear: `"443"` → `443`, `"true"` → `true`. A text such as `"many"` would be an error.
+    - **`optional(bool, false)`** makes a field optional and gives it a value. Without the second part, it would be `null`.
+    - **`set(string)`** has no order and no duplicates. For strings, it's shown sorted.
+    - **`map`** is sorted by its keys, whatever the order in the file.
+
+    | Type | For |
+    |---|---|
+    | `list(string)` | an order matters, or duplicates |
+    | `set(string)` | names, for example for `for_each` |
+    | `map(object({…}))` | several things with a name and settings |
+    | `object({…})` | one thing with known fields |
+
+    Always write a `type`. Without one, `"443"` stays text, and a typing mistake is found only by the cloud, in the middle of an apply.
+  followUps:
+    - What happens with a field that the type doesn't mention?
+    - Why is a map of objects a good input for a module?
+  mistakes:
+    - Expecting an error for "443".
+    - Relying on the order of a set or a map.
+  docs: https://opentofu.org/docs/language/expressions/type-constraints/#optional-object-type-attributes
+  tags: [types, variables, optional]
+
+- id: tf-for-expressions
+  level: medium
+  type: output
+  question: Three expressions run over the same map. What do they return?
+  code: |
+    cat > main.tf <<'EOF'
+    locals {
+      servers = {
+        web    = { team = "shop", public = true }
+        orders = { team = "shop", public = false }
+        report = { team = "data", public = false }
+      }
+    }
+
+    output "a_list" {
+      value = [for name, s in local.servers : upper(name)]
+    }
+
+    output "b_map" {
+      value = { for name, s in local.servers : name => s.team if !s.public }
+    }
+
+    output "c_groups" {
+      value = { for name, s in local.servers : s.team => name... }
+    }
+    EOF
+    tofu init > /dev/null
+    tofu apply -auto-approve > /dev/null
+    tofu output
+  codeLang: bash
+  short: >-
+    The first is a list with the names in capital letters, sorted by key. The second is a map with only the servers that aren't public. The third groups the names by team, which is what the three dots do.
+  answer: |
+    ```text
+    a_list = [
+      "ORDERS",
+      "REPORT",
+      "WEB",
+    ]
+    b_map = {
+      "orders" = "shop"
+      "report" = "data"
+    }
+    c_groups = {
+      "data" = [
+        "report",
+      ]
+      "shop" = [
+        "orders",
+        "web",
+      ]
+    }
+    ```
+
+    | Form | Result |
+    |---|---|
+    | `[for k, v in map : …]` | a list |
+    | `{ for k, v in map : key => value }` | a map |
+    | `… if condition` | only what fits |
+    | `key => value...` | grouping. Each key gets a list |
+
+    A map is always walked in the order of its keys. So `orders` comes before `web`, although it's second in the file.
+
+    Without the three dots, the last one would be an error, because the key `shop` appears twice.
+
+    In Java, the same would be a stream with `map`, `filter` and `Collectors.groupingBy`.
+
+    You can try out expressions without a project:
+
+    ```bash
+    echo '{ for s in ["a", "b"] : s => upper(s) }' | tofu console
+    ```
+
+    Often a `for` turns a list from a colleague into the map that `for_each` needs. If an expression gets longer than two lines, give it a name in `locals`.
+  followUps:
+    - How do you build a map from a list of objects with a field name?
+    - What does the short form local.list[*].id do?
+  mistakes:
+    - Expecting the order of the file.
+    - Forgetting that two equal keys are an error.
+  docs: https://opentofu.org/docs/language/expressions/for/#grouping-results
+  tags: [expressions, for, locals]
+
+- id: tf-ben-leaves
+  level: medium
+  type: output
+  question: Three users exist, once made with count and once with for_each. Then ben is taken out of the list. What does the plan say, and who suffers without a reason?
+  code: |
+    cat > main.tf <<'EOF'
+    variable "users" {
+      type    = list(string)
+      default = ["ana", "ben", "cy"]
+    }
+
+    resource "terraform_data" "by_index" {
+      count            = length(var.users)
+      triggers_replace = var.users[count.index]
+    }
+
+    resource "terraform_data" "by_name" {
+      for_each         = toset(var.users)
+      triggers_replace = each.key
+    }
+    EOF
+    tofu init > /dev/null
+    tofu apply -auto-approve > /dev/null
+
+    # ben leaves
+    tofu plan -var 'users=["ana", "cy"]' | grep -E "# terraform_data|Plan:"
+  codeLang: bash
+  short: >-
+    With count, number 1 is replaced and number 2 is destroyed, although only ben has left. cy moves up to place 1, so the old object of cy is deleted and a new one is made. With for_each, only ben is destroyed.
+  answer: |
+    ```text
+      # terraform_data.by_index[1] must be replaced
+      # terraform_data.by_index[2] will be destroyed
+      # terraform_data.by_name["ben"] will be destroyed
+    Plan: 1 to add, 0 to change, 3 to destroy.
+    ```
+
+    `count` knows its objects by **number**:
+
+    | Address | Before | After | Plan |
+    |---|---|---|---|
+    | `by_index[0]` | ana | ana | – |
+    | `by_index[1]` | ben | cy | replaced |
+    | `by_index[2]` | cy | – | destroyed |
+
+    `for_each` knows them by **name**, `by_name["cy"]`. A name doesn't move when another one leaves.
+
+    In the example, `triggers_replace` stands for a property that can't be changed, such as the name of a user. If those were databases, cy's data would be gone, and nobody has touched cy.
+
+    | Use | For |
+    |---|---|
+    | `for_each` | things that differ and have a name. The normal case |
+    | `count` | identical copies, and "zero or one" |
+
+    To change from `count` to `for_each` without a deletion, you need one `moved` block for each object.
+  followUps:
+    - What happens with count if you add a name at the end, and at the beginning?
+    - How do you move from count to for_each safely?
+  mistakes:
+    - Saying "only ben is deleted" for both.
+    - Avoiding count completely. For identical copies, it's fine.
+  docs: https://opentofu.org/docs/language/meta-arguments/count/#when-to-use-for_each-instead-of-count
+  tags: [count, for-each, replace]
+
+- id: tf-for-each-with-list
+  level: medium
+  type: debug
+  question: This gives the error below. Why doesn't the tool accept a list, and what are the two repairs?
+  code: |
+    variable "names" {
+      type    = list(string)
+      default = ["reports", "backups"]
+    }
+
+    resource "terraform_data" "bucket" {
+      for_each = var.names
+      input    = each.value
+    }
+
+    # Error: Invalid for_each argument
+    # The given "for_each" argument value is unsuitable: the "for_each" argument
+    # must be a map, or set of strings, and you have provided a value of type list
+    # of string.
+  codeLang: hcl
+  short: >-
+    Each object needs a unique name as its key. A list has only positions and may contain duplicates. Convert it with toset, or better, declare the variable as set(string). If there are settings for each bucket, use a map.
+  answer: |
+    ```hcl
+    variable "names" {
+      type    = set(string)
+      default = ["reports", "backups"]
+    }
+
+    resource "terraform_data" "bucket" {
+      for_each = var.names
+      input    = each.key
+    }
+    ```
+
+    Or, if you can't change the type:
+
+    ```hcl
+    resource "terraform_data" "bucket" {
+      for_each = toset(var.names)
+      input    = each.key
+    }
+    ```
+
+    The addresses are then `terraform_data.bucket["reports"]` and `terraform_data.bucket["backups"]`. If a list were allowed, the key would have to be the position, and you'd have the trap of `count` again. So the error is a help.
+
+    For a set, `each.key` and `each.value` are the same. For a map, they differ:
+
+    ```hcl
+    resource "terraform_data" "queue" {
+      for_each = {
+        mails  = 30
+        orders = 300
+      }
+      input = "${each.key} waits ${each.value} seconds"
+    }
+    ```
+
+    In a shell, put the address in single quotes, or the shell eats the inner ones:
+
+    ```bash
+    tofu state show 'terraform_data.bucket["reports"]'
+    ```
+  followUps:
+    - What happens to duplicates in toset?
+    - How do you use for_each on a list of objects?
+  mistakes:
+    - Falling back to count, just because it accepts the list.
+    - Using the value as the key when it may change.
+  docs: https://opentofu.org/docs/language/meta-arguments/for_each/#using-sets
+  tags: [for-each, set, error-message]
+
+- id: tf-hidden-not-secret
+  level: medium
+  type: output
+  question: The password is marked as sensitive. What do the three commands show?
+  code: |
+    cat > main.tf <<'EOF'
+    variable "password" {
+      type      = string
+      sensitive = true
+    }
+
+    resource "terraform_data" "db" {
+      input = "app:${var.password}@db"
+    }
+
+    output "url" {
+      value     = terraform_data.db.output
+      sensitive = true
+    }
+    EOF
+    export TF_VAR_password="s3cret"
+    tofu init > /dev/null
+    tofu apply -auto-approve > /dev/null
+    tofu output
+    tofu output -raw url
+    echo
+    echo "in the state: $(grep -c s3cret terraform.tfstate) times"
+  codeLang: bash
+  short: >-
+    tofu output shows only a placeholder. With -raw, the full text including the password appears. And the state contains it three times in plain text. sensitive only hides a value in the normal output. It encrypts nothing.
+  answer: |
+    ```text
+    url = <sensitive>
+    app:s3cret@db
+    in the state: 3 times
+    ```
+
+    The three places in the state are the `input` and the `output` of the resource and the output of the configuration.
+
+    What `sensitive = true` does:
+
+    - The value is shown as `(sensitive value)` in `plan` and `apply`.
+    - Everything that's computed from it is sensitive too. An output with it **must** be marked, or there's an error.
+
+    What it doesn't do: protect the state, the saved plan, or `output -raw` and `output -json`.
+
+    | Wish | Way |
+    |---|---|
+    | not visible in the log of the pipeline | `sensitive` |
+    | not in the state | `ephemeral`, write-only arguments |
+    | state readable for few | access rights of the backend, encryption |
+    | no secret at all | let the cloud create it, and store only its address |
+
+    A real program reads the password from a secret store at the start, and not from an output.
+  followUps:
+    - What does the function nonsensitive do, and when is it right?
+    - Who can read the state in your project?
+  mistakes:
+    - Believing that sensitive encrypts something.
+    - Marking everything as sensitive, so that nobody can read the plan any more.
+  docs: https://opentofu.org/docs/language/values/outputs/#sensitive--suppressing-values-in-cli-output
+  tags: [secrets, sensitive, state]
+
+- id: tf-only-renamed
+  level: medium
+  type: debug
+  question: Somebody only wanted a better name in the code and changed "db" to "orders". The plan is below. Why does it want to destroy something, and what is missing?
+  code: |
+    resource "terraform_data" "orders" {
+      input = "orders"
+    }
+
+    #   # terraform_data.db will be destroyed
+    #   # (because terraform_data.db is not in configuration)
+    #   # terraform_data.orders will be created
+    # Plan: 1 to add, 0 to change, 1 to destroy.
+  codeLang: hcl
+  short: >-
+    The address is the identity. For the tool, terraform_data.db has disappeared and something new has come. It can't know that you mean the same object. A moved block tells it. Then the plan has nothing to add and nothing to destroy.
+  answer: |
+    ```hcl
+    resource "terraform_data" "orders" {
+      input = "orders"
+    }
+
+    moved {
+      from = terraform_data.db
+      to   = terraform_data.orders
+    }
+    ```
+
+    The plan then:
+
+    ```text
+      # terraform_data.db has moved to terraform_data.orders
+    Plan: 0 to add, 0 to change, 0 to destroy.
+    ```
+
+    An apply is still needed, because it writes the new address into the state.
+
+    The same block helps when
+
+    - a resource moves into a module, `to = module.data.terraform_data.orders`;
+    - a module gets another name;
+    - `count` or `for_each` is added, `to = terraform_data.orders["main"]`.
+
+    How long does the block stay? Until **every** environment has applied it. In a module that others use, better forever: whoever skips two versions still needs it.
+
+    The older way is `tofu state mv`. It changes the state at once, without a plan and without a review, and it has to be repeated for each environment.
+  followUps:
+    - What happens if both addresses exist in the state?
+    - Can moved also change the type of a resource?
+  mistakes:
+    - Applying anyway, since "it's the same thing in the end".
+    - Removing the moved block after dev, before prod has seen it.
+  docs: https://opentofu.org/docs/language/modules/develop/refactoring/#renaming-a-resource
+  tags: [moved, refactoring, address]
+
+- id: tf-terraform-or-opentofu
+  level: medium
+  type: concept
+  question: What is OpenTofu, how is it related to Terraform, and what does the choice mean for a team? Stay neutral.
+  short: >-
+    OpenTofu is a fork of Terraform. Terraform changed its licence with version 1.6 from the open source licence MPL 2.0 to the Business Source License. OpenTofu keeps the MPL and belongs to the Linux Foundation. Language, commands and providers are largely the same, but both add features of their own.
+  answer: |
+    | | Terraform | OpenTofu |
+    |---|---|---|
+    | Made by | HashiCorp, now part of IBM | a project of the Linux Foundation |
+    | Licence | BSL 1.1 since version 1.6. Each version becomes MPL 2.0 after four years | MPL 2.0 |
+    | Use in a company | allowed, also in production | allowed |
+    | Not allowed | offering a product that competes with the paid versions | – |
+    | Command | `terraform` | `tofu` |
+    | Providers | the same ones | the same ones, from its own registry |
+
+    What's different in the features (December 2026), for example:
+
+    - OpenTofu: encryption of state and plan, `-exclude`, `enabled`, files with the ending `.tofu`.
+    - Terraform: actions, `terraform query`, Stacks and a policy language, partly tied to HCP Terraform.
+
+    What this means:
+
+    - What you learn for one is valid for the other.
+    - For most teams, the licence changes nothing in daily work. Whoever **sells** a product around it should have the licence read by somebody who knows about it.
+    - A team should use **one** of them, with a fixed version, also in the pipeline. The more special features you use, the harder the way back.
+  followUps:
+    - How do you switch an existing project from one to the other?
+    - How can one module support both?
+  mistakes:
+    - Saying that Terraform may no longer be used for free in companies.
+    - Assuming that the two will always stay compatible.
+  docs: https://opentofu.org/faq/
+  tags: [opentofu, licence, comparison]
+
+- id: tf-versions-and-lock
+  level: hard
+  type: concept
+  question: What do these three version lines allow? Which versions are written into .terraform.lock.hcl, and why can a build change tomorrow although nobody touched the code?
+  code: |
+    terraform {
+      required_providers {
+        aws = {
+          source  = "hashicorp/aws"
+          version = "~> 6.0"
+        }
+        cloudflare = {
+          source  = "cloudflare/cloudflare"
+          version = "~> 5.1.2"
+        }
+      }
+    }
+
+    module "vpc" {
+      source  = "terraform-aws-modules/vpc/aws"
+      version = ">= 6.0"
+    }
+  codeLang: hcl
+  short: >-
+    The first allows every 6.x, the second only 5.1.x from 5.1.2 on, the third everything from 6.0, also 7 and 8. The lock file holds only the providers, with checksums. The module isn't in it. So a fresh init takes the newest module that fits, and the build changes.
+  answer: |
+    | Constraint | Allows | Not |
+    |---|---|---|
+    | `~> 6.0` | 6.0, 6.1, 6.40 | 7.0 |
+    | `~> 5.1.2` | 5.1.2, 5.1.9 | 5.2.0 |
+    | `>= 6.0` | 6.0, 7.3, 8.0 | 5.9 |
+    | `6.0.1` | exactly this one | everything else |
+
+    `~>` lets only the **last** number that you write go up.
+
+    The **lock file** remembers the choice for each provider and its checksums. `init` takes the same version again, even if a newer one fits. So commit the file. The update is a step of its own:
+
+    ```bash
+    tofu init -upgrade      # takes the newest ones that fit, and rewrites the lock file
+    git diff .terraform.lock.hcl
+    ```
+
+    **Modules** aren't locked. With `>= 6.0`, an empty machine such as the pipeline gets tomorrow's version, while your laptop still has the old one in `.terraform`. So:
+
+    - from a registry: an exact version, `version = "6.0.1"`;
+    - from Git: `?ref=` with a commit. A tag can be moved.
+
+    In a module that others use, it's the other way round: give only a minimum for providers, `>= 6.0`. All constraints have to fit together, and a narrow one in a module blocks everybody.
+  followUps:
+    - What does the pipeline do if the lock file is missing?
+    - What are the checksums good for?
+  mistakes:
+    - Reading "~> 6.0" as 6.0.x.
+    - Putting the lock file into .gitignore.
+  docs: https://opentofu.org/docs/language/files/dependency-lock/
+  tags: [versions, lock-file, modules]
+
+- id: tf-new-one-first
+  level: hard
+  type: output
+  question: Only the server has create_before_destroy. A new release replaces all three. What does the log show, and what happens to config, which has no such rule?
+  code: |
+    cat > main.tf <<'EOF'
+    variable "release" {
+      type    = string
+      default = "1"
+    }
+
+    resource "terraform_data" "config" {
+      triggers_replace = var.release
+    }
+
+    resource "terraform_data" "server" {
+      input            = terraform_data.config.id
+      triggers_replace = var.release
+      lifecycle {
+        create_before_destroy = true
+      }
+    }
+
+    resource "terraform_data" "job" {
+      triggers_replace = var.release
+    }
+    EOF
+    tofu init > /dev/null
+    tofu apply -auto-approve > /dev/null
+    tofu apply -auto-approve -var release=2 > log.txt
+    grep -E "^[-+]/[-+] resource" log.txt
+    echo "--"
+    grep -E "(config|server).*(Creating|Destroying)\.\.\." log.txt | sed -E 's/ [(\[][^])]*[])]//g'
+  codeLang: bash
+  short: >-
+    server and also config are created first and destroyed later, shown as +/-. job is destroyed first, shown as -/+. The server depends on config, so config takes over the rule. Otherwise the old server would still run while its config is already gone.
+  answer: |
+    ```text
+    +/- resource "terraform_data" "config" {
+    -/+ resource "terraform_data" "job" {
+    +/- resource "terraform_data" "server" {
+    --
+    terraform_data.config: Creating...
+    terraform_data.server: Creating...
+    terraform_data.server: Destroying...
+    terraform_data.config: Destroying...
+    ```
+
+    The order for the two:
+
+    1. the new `config`, then the new `server`, which needs its id;
+    2. the old `server` goes, and then the old `config`, which nobody uses any more.
+
+    If `config` had the normal order, it would have to be destroyed first, while the old server still uses it. That would be a circle in the graph. So the rule is passed on to **everything that the resource depends on**. You can't switch it off there.
+
+    | | Normal, `-/+` | `create_before_destroy`, `+/-` |
+    |---|---|---|
+    | Gap | yes | no |
+    | Both at once | no | yes, for a short time |
+    | Unique name | fine | **error**, the name is still taken |
+
+    So a fixed name and this rule don't fit together. Many AWS resources have `name_prefix` for that. The provider then adds something random.
+
+    "No gap" is true only for the resource. Whether the new server already answers, the tool doesn't know. That needs a load balancer with a health check.
+  followUps:
+    - What would happen with a database under this rule?
+    - What does "deposed" mean in a log?
+  mistakes:
+    - Thinking that the rule applies only to the block that has it.
+    - Using it together with a fixed name.
+  docs: https://opentofu.org/docs/language/resources/behavior/#lifecycle-customizations
+  tags: [lifecycle, create-before-destroy, graph]
+
+- id: tf-prevent-destroy-gone
+  level: hard
+  type: output
+  question: The database has prevent_destroy. Three attempts to get rid of it. Which ones are stopped?
+  code: |
+    cat > main.tf <<'EOF'
+    variable "release" {
+      type    = string
+      default = "1"
+    }
+
+    resource "terraform_data" "db" {
+      triggers_replace = var.release
+      lifecycle {
+        prevent_destroy = true
+      }
+    }
+    EOF
+    tofu init > /dev/null
+    tofu apply -auto-approve > /dev/null
+
+    echo "1. replace"
+    tofu plan -var release=2 2>&1 | grep -E "Error:|Plan:"
+    echo "2. destroy"
+    tofu destroy -auto-approve 2>&1 | grep -E "Error:|Destroy complete"
+    echo "3. block deleted"
+    echo > main.tf
+    tofu plan 2>&1 | grep -E "Error:|Plan:"
+  codeLang: bash
+  short: >-
+    The replacement and the destroy command are stopped with an error. The third is not. With the block, the rule has gone too, so the plan simply wants to destroy the database. prevent_destroy protects against a changed setting, but not against a deleted block.
+  answer: |
+    ```text
+    1. replace
+    Plan: 1 to add, 0 to change, 1 to destroy.
+    Error: Resource instance cannot be destroyed
+    2. destroy
+    Error: Resource instance cannot be destroyed
+    3. block deleted
+    Plan: 0 to add, 0 to change, 1 to destroy.
+    ```
+
+    In the first case, the plan line is still shown, and then the error. The exit code is 1, and nothing can be applied.
+
+    The third case is the most dangerous one, because it looks like tidying up. Protection in several layers:
+
+    | Layer | Helps against |
+    |---|---|
+    | `prevent_destroy` | a change that forces a replacement |
+    | `deletion_protection = true` in the cloud | everything, also the console and other tools |
+    | a policy on the plan | a `delete` for certain types |
+    | own state for data | a `destroy` of the services |
+    | backups in another account | all the rest |
+
+    If the block should go but the database should stay:
+
+    ```hcl
+    removed {
+      from = terraform_data.db
+      lifecycle {
+        destroy = false
+      }
+    }
+    ```
+
+    In OpenTofu, the rule may also use a variable, for example `prevent_destroy = var.env == "prod"`. Terraform accepts only a fixed value there.
+  followUps:
+    - How do you delete the database when it's really wanted?
+    - Why is it better to have the database in a state of its own?
+  mistakes:
+    - Trusting prevent_destroy as the only protection.
+    - Setting it on everything, until people remove it without thinking.
+  docs: https://opentofu.org/docs/language/resources/behavior/#lifecycle-customizations
+  tags: [lifecycle, prevent-destroy, protection]
+
+- id: tf-ignored-until-replaced
+  level: hard
+  type: output
+  question: The input is ignored after the creation. It's then changed twice, and the second time together with the colour, which forces a replacement. What does the resource contain each time?
+  code: |
+    write() {
+    cat > main.tf <<EOF
+    resource "terraform_data" "service" {
+      input            = { image = "shop:$1", copies = $2 }
+      triggers_replace = "$3"
+      lifecycle {
+        ignore_changes = [input]
+      }
+    }
+
+    output "service" {
+      value = terraform_data.service.output
+    }
+    EOF
+    tofu apply -auto-approve | grep -E "Apply complete"
+    tofu output -json service
+    echo
+    }
+    echo > main.tf
+    tofu init > /dev/null
+    write 1 2 blue
+    write 2 5 blue
+    write 2 5 green
+  codeLang: bash
+  short: >-
+    After the first change, nothing happens, and image 1 with 2 copies stays. The third run replaces the resource because of the colour, and a new one is created with the values from the code. So image 2 and 5 copies arrive all at once.
+  answer: |
+    ```text
+    Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
+    {"copies":2,"image":"shop:1"}
+
+    Apply complete! Resources: 0 added, 0 changed, 0 destroyed.
+    {"copies":2,"image":"shop:1"}
+
+    Apply complete! Resources: 1 added, 0 changed, 1 destroyed.
+    {"copies":5,"image":"shop:2"}
+    ```
+
+    `ignore_changes` is looked at only for an **update**. For a creation, all arguments count, and a replacement is a creation.
+
+    What the rule is for: two parties share one object.
+
+    | Attribute | Who sets it in truth |
+    |---|---|
+    | number of copies | the autoscaler |
+    | the image of a service | the deployment pipeline |
+    | some tags | a tool of the company |
+
+    Without the rule, every apply sets the number back to that in the code, perhaps at the time of the highest load.
+
+    The trap is the third run. For months, the code says something that isn't true, and nobody notices. Then a replacement brings the old values back, such as an image from last year. So:
+
+    - ignore as little as possible, never `all` out of convenience;
+    - write a comment that names the owner of the value;
+    - keep the start value in the code sensible.
+  followUps:
+    - How would you find out the current value instead of ignoring it?
+    - Why is ignore_changes a bad repair for a plan that never gets empty?
+  mistakes:
+    - Thinking that the ignored change is stored and applied later.
+    - Ignoring everything because of one noisy tag.
+  docs: https://opentofu.org/docs/language/resources/behavior/#lifecycle-customizations
+  tags: [lifecycle, ignore-changes, replace]
+
+- id: tf-keys-unknown
+  level: hard
+  type: debug
+  question: Each subnet should get a server. The plan stops with this error. Why is the id not possible here, and how do you write it?
+  code: |
+    resource "terraform_data" "subnet" {
+      count = 2
+      input = "10.0.${count.index}.0/24"
+    }
+
+    resource "terraform_data" "server" {
+      for_each = toset(terraform_data.subnet[*].id)
+      input    = each.key
+    }
+
+    # Error: Invalid for_each argument
+    # The "for_each" set includes values derived from resource attributes that
+    # cannot be determined until apply, and so OpenTofu cannot determine the full
+    # set of keys that will identify the instances of this resource.
+  codeLang: hcl
+  short: >-
+    The keys become part of the addresses, so they must be known in the plan. The id of a subnet exists only after its creation. Use names from your own code as keys and let the id be a value. It's simplest to give both resources the same keys.
+  answer: |
+    ```hcl
+    resource "terraform_data" "subnet" {
+      for_each = {
+        a = "10.0.0.0/24"
+        b = "10.0.1.0/24"
+      }
+      input = each.value
+    }
+
+    resource "terraform_data" "server" {
+      for_each = terraform_data.subnet
+      input    = each.value.id
+    }
+    ```
+
+    Now the plan knows four addresses, `subnet["a"]`, `subnet["b"]`, `server["a"]` and `server["b"]`. The **values** may stay unknown, only the **keys** may not.
+
+    `for_each = terraform_data.subnet` works because a resource with `for_each` is itself a map with these keys.
+
+    The error is treacherous for another reason. If the subnets already exist, their ids are in the state, and the plan works. The colleague who builds a new environment from zero sees the error. So test your code once with an empty state.
+
+    The message also proposes `-exclude`, and Terraform proposes `-target`: first the subnets, then the rest. That's a way out at night, but not a solution, as every new environment then needs two steps.
+
+    The same is true for `count`. Its number must be known in the plan.
+  followUps:
+    - What does the plan show for values that aren't known yet?
+    - Why may sensitive values not be used as keys?
+  mistakes:
+    - Making the first step with -target part of the instructions.
+    - Using random names as keys.
+  docs: https://opentofu.org/docs/language/meta-arguments/for_each/#limitations-on-values-used-in-for_each
+  tags: [for-each, unknown-values, plan]
+
+- id: tf-changed-in-console
+  level: hard
+  type: scenario
+  question: At night, somebody opened a port in the web console to end an outage. In the morning, your harmless pull request shows a plan that wants to close this port. What is this called, what do you do now, and how do you find such things earlier?
+  short: >-
+    It's drift. The plan reads the real objects and wants to restore what the code says. Don't apply before you know why the port was opened. Then either write the rule into the code, or let the apply remove it. A plan every night with detailed-exitcode reports drift early.
+  answer: |
+    First ask, then act. Your apply would bring the outage back.
+
+    ```bash
+    tofu plan -refresh-only      # shows only what has changed outside
+    ```
+
+    | Decision | How |
+    |---|---|
+    | the change was right | write it into the code. The plan becomes empty |
+    | it was only for the night | apply. The port is closed again |
+    | another system owns this value | `ignore_changes` for exactly this attribute |
+
+    `apply -refresh-only` writes the new values into the state, but not into the code. The next normal plan still wants to set them back. So it isn't a repair for this case.
+
+    To find it earlier, a job at night:
+
+    ```bash
+    tofu plan -input=false -detailed-exitcode > /dev/null
+    case $? in
+      0) echo "no drift" ;;
+      2) echo "something differs"; exit 1 ;;
+      *) echo "the plan failed"; exit 1 ;;
+    esac
+    ```
+
+    It also reports changes that were merged but not applied. That's drift of another kind.
+
+    What it doesn't find: things that were created **next to** the managed ones. An additional server isn't in the state, so nobody looks at it. In AWS, that takes an inventory of the account.
+
+    And the cause: people need a fast, allowed way for the night. If the pipeline takes 40 minutes, they'll use the console again. Read-only rights in the console plus an emergency role that is logged is a usual compromise.
+  followUps:
+    - Why does drift matter more when the state is large?
+    - What does plan -refresh=false do with drift?
+  mistakes:
+    - Applying your pull request because the change isn't yours.
+    - Using ignore_changes for everything that differs.
+  docs: https://opentofu.org/docs/cli/commands/plan/#planning-modes
+  tags: [drift, refresh, operations]
+
+- id: tf-read-other-state
+  level: hard
+  type: output
+  question: The folder app reads the state of the folder network. What does it see at first, and what changes after the new output?
+  code: |
+    mkdir -p network app
+    cat > network/main.tf <<'EOF'
+    module "subnets" {
+      source = "./subnets"
+    }
+
+    resource "terraform_data" "vpc" {
+      input = "vpc-10-0"
+    }
+
+    output "vpc_id" {
+      value = terraform_data.vpc.output
+    }
+    EOF
+    mkdir -p network/subnets
+    cat > network/subnets/main.tf <<'EOF'
+    output "public" {
+      value = ["10.0.1.0/24", "10.0.2.0/24"]
+    }
+    EOF
+    cat > app/main.tf <<'EOF'
+    data "terraform_remote_state" "network" {
+      backend = "local"
+      config = {
+        path = "../network/terraform.tfstate"
+      }
+    }
+
+    output "names" {
+      value = keys(data.terraform_remote_state.network.outputs)
+    }
+
+    output "vpc" {
+      value = data.terraform_remote_state.network.outputs.vpc_id
+    }
+    EOF
+    run() { tofu -chdir="$1" init > /dev/null && tofu -chdir="$1" apply -auto-approve > /dev/null; }
+
+    run network
+    run app
+    tofu -chdir=app output
+
+    cat >> network/main.tf <<'EOF'
+    output "public_subnets" {
+      value = module.subnets.public
+    }
+    EOF
+    run network
+    tofu -chdir=app plan | grep -A 5 "Changes to Outputs"
+  codeLang: bash
+  short: >-
+    Only vpc_id is visible at first. The output of the module inside network isn't passed on, and resources aren't visible either. After network has a root output for the subnets and was applied, the plan of app shows the new name.
+  answer: |
+    ```text
+    names = [
+      "vpc_id",
+    ]
+    vpc = "vpc-10-0"
+    Changes to Outputs:
+      ~ names = [
+          + "public_subnets",
+            "vpc_id",
+        ]
+    ```
+
+    `terraform_remote_state` gives only the **outputs of the root module**. They are the public interface of a folder. Everything else stays inside, unless you pass it on with an output.
+
+    Two more things are easy to miss:
+
+    - `network` had to be **applied**. An output is stored in the state, and until then nobody can read it.
+    - `app` doesn't notice changes by itself. It sees them at its own next plan.
+
+    The price of this way: whoever may read the outputs needs access to the **whole state file**, with all secrets in it. The documentation therefore recommends publishing values on purpose:
+
+    | Way | Good for |
+    |---|---|
+    | `terraform_remote_state` | the same team, no secrets in there |
+    | a parameter store, `aws_ssm_parameter` | several teams, separate rights, also readable by programs |
+    | a data source that searches by tag or name | things with fixed names |
+
+    If the other state is encrypted with OpenTofu, `app` also needs the key.
+  followUps:
+    - In which order do you have to apply the two folders?
+    - What happens if network removes an output that app uses?
+  mistakes:
+    - Trying to read a resource of the other folder.
+    - Giving every team the right to read every state.
+  docs: https://opentofu.org/docs/language/state/remote-state-data/#root-outputs-only
+  tags: [remote-state, outputs, modules]
+
+- id: tf-write-a-module
+  level: hard
+  type: code
+  question: Write a module for a bucket that adds a prefix with the environment, checks the name, and has versions only in production. Then use it for two buckets. Work with terraform_data in place of the real bucket.
+  short: >-
+    A folder with typed and described variables, a validation, the resource and one output. The caller uses for_each on the module block and builds a map from the outputs. After adding a module, init has to run again.
+  answer: |
+    `modules/bucket/main.tf`:
+
+    ```hcl
+    variable "name" {
+      description = "Name of the bucket, without the prefix"
+      type        = string
+      validation {
+        condition     = can(regex("^[a-z][a-z0-9-]{2,30}$", var.name))
+        error_message = "Use 3 to 31 characters: small letters, digits and hyphens."
+      }
+    }
+
+    variable "env" {
+      description = "dev or prod"
+      type        = string
+    }
+
+    resource "terraform_data" "this" {
+      input = {
+        name       = "acme-${var.env}-${var.name}"
+        versioning = var.env == "prod"
+      }
+    }
+
+    output "name" {
+      description = "Full name of the bucket"
+      value       = terraform_data.this.output.name
+    }
+    ```
+
+    `main.tf`:
+
+    ```hcl
+    module "bucket" {
+      source   = "./modules/bucket"
+      for_each = toset(["uploads", "reports"])
+
+      name = each.key
+      env  = "prod"
+    }
+
+    output "buckets" {
+      value = { for key, bucket in module.bucket : key => bucket.name }
+    }
+    ```
+
+    After `tofu init` and `tofu apply`, `tofu output` prints:
+
+    ```text
+    buckets = {
+      "reports" = "acme-prod-reports"
+      "uploads" = "acme-prod-uploads"
+    }
+    ```
+
+    The addresses in the state are `module.bucket["reports"].terraform_data.this` and the same with `uploads`.
+
+    What makes it a good module:
+
+    - It **decides** something, here the naming and the versions. A module that only passes on twenty variables adds nothing.
+    - It has few inputs, with types and descriptions.
+    - It contains no `provider` block. With one, `for_each` on the module wouldn't be possible.
+    - The caller sees only outputs. `module.bucket["uploads"].this` gives `Unsupported attribute`.
+  followUps:
+    - How do you give the module a version if it lies in another repository?
+    - How do you pass two regions to a module?
+  mistakes:
+    - Making a module for each single resource.
+    - Forgetting init after adding the module.
+  docs: https://opentofu.org/docs/language/modules/syntax/
+  tags: [modules, for-each, validation]
+
+- id: tf-take-over-existing
+  level: hard
+  type: code
+  question: A queue was created by hand two years ago. It must come under control without being touched. Show the steps. How do you know that you've succeeded?
+  short: >-
+    Write an import block with the address and the id, let the tool generate the resource block or write it yourself, and then change the code until the plan shows 1 to import and nothing to add, change or destroy. Only then apply. The next plan is empty.
+  answer: |
+    ```hcl
+    import {
+      to = terraform_data.queue
+      id = "queue-7"
+    }
+    ```
+
+    ```bash
+    tofu plan -generate-config-out=generated.tf
+    ```
+
+    The tool reads the object and writes a first version of the block:
+
+    ```hcl
+    resource "terraform_data" "queue" {
+      input            = null
+      triggers_replace = null
+    }
+    ```
+
+    The last line of the plan is the one that counts:
+
+    ```text
+    Plan: 1 to import, 0 to add, 0 to change, 0 to destroy.
+    ```
+
+    1. Clean up the generated file. Remove `null` values and computed attributes, and put in variables.
+    2. Run `plan` again until it's exactly this line. `1 to change` means that your code differs from reality, and the apply would change the real object.
+    3. Apply. Then `plan` says "No changes".
+    4. The `import` block has done its work and may be removed.
+
+    What the id looks like depends on the resource type. For some it's a name, for others an ARN or two values with a slash. It's at the end of each page in the provider's documentation.
+
+    For many objects, the block can use `for_each`. The generation of code doesn't work with it, though.
+
+    The command `tofu import ADDRESS ID` does the same at once. It writes to the state without a plan and without a review, so the block is better.
+
+    Generating the configuration is marked as experimental in OpenTofu. Read what it writes.
+  followUps:
+    - What happens if the same object is imported in two folders?
+    - What if the plan wants to replace the imported object?
+  mistakes:
+    - Applying with "1 to change", because it's only a small thing.
+    - Importing without a resource block and wondering about the error.
+  docs: https://opentofu.org/docs/language/import/#plan-and-apply-an-import
+  tags: [import, migration, legacy]
+
+- id: tf-let-it-go
+  level: hard
+  type: output
+  question: Another team takes over the bucket. It must go on living, but no longer in this code. What do the two plans say, and what's in the state at the end?
+  code: |
+    cat > main.tf <<'EOF'
+    resource "terraform_data" "bucket" {
+      input = "uploads"
+    }
+
+    resource "terraform_data" "queue" {
+      input = "mails"
+    }
+    EOF
+    tofu init > /dev/null
+    tofu apply -auto-approve > /dev/null
+
+    cat > main.tf <<'EOF'
+    resource "terraform_data" "queue" {
+      input = "mails"
+    }
+    EOF
+    echo "1. block deleted"
+    tofu plan | grep "Plan:"
+
+    cat >> main.tf <<'EOF'
+    removed {
+      from = terraform_data.bucket
+      lifecycle {
+        destroy = false
+      }
+    }
+    EOF
+    echo "2. with removed"
+    tofu plan | grep "Plan:"
+    tofu apply -auto-approve > /dev/null
+    tofu state list
+  codeLang: bash
+  short: >-
+    Just deleting the block means 1 to destroy. With a removed block and destroy false, it's 0 to destroy and 1 to forget. After that, only the queue is in the state. The bucket still exists, but this configuration doesn't know it any more.
+  answer: |
+    ```text
+    1. block deleted
+    Plan: 0 to add, 0 to change, 1 to destroy.
+    2. with removed
+    Plan: 0 to add, 0 to change, 0 to destroy, 1 to forget.
+    terraform_data.queue
+    ```
+
+    A block that's missing in the code means "should not exist". `removed` says it more precisely, "should not be managed here".
+
+    The handover in the right order:
+
+    1. The other team writes the resource and an `import` block. Their plan says `1 to import`.
+    2. You merge your `removed` block and apply. For a short time, both know the bucket, so neither should change it.
+    3. They apply.
+    4. Later, both blocks can go.
+
+    | | `destroy = false` | `destroy = true` |
+    |---|---|---|
+    | Real object | stays | is deleted |
+    | State | forgotten | forgotten |
+    | Good for | handover, splitting a state | a deletion that should stand in the review |
+
+    **Always write the lifecycle part.** Without it, the tools do opposite things. OpenTofu 1.13 only forgets the object and warns. Terraform's documentation says that it destroys the object by default.
+
+    The word `forget` in the summary is from OpenTofu. The old command is `tofu state rm`. It works at once and leaves no trace in Git.
+
+    The same rule exists at the living resource, `lifecycle { destroy = false }`. Then it's never deleted by this tool, only forgotten.
+  followUps:
+    - What happens if you put the block back after a month?
+    - How do you do it for a whole module?
+  mistakes:
+    - Deleting the block first and thinking about it later.
+    - Leaving an object that nobody manages after the handover.
+  docs: https://opentofu.org/docs/language/resources/syntax/#removing-resources
+  tags: [removed, forget, handover]
+
+- id: tf-stop-or-warn
+  level: hard
+  type: output
+  question: The configuration has a validation, a precondition and a check. Which of them stops the plan? What are the exit codes?
+  code: |
+    cat > main.tf <<'EOF'
+    variable "env" {
+      type = string
+      validation {
+        condition     = contains(["dev", "prod"], var.env)
+        error_message = "env must be dev or prod."
+      }
+    }
+
+    variable "copies" {
+      type = number
+    }
+
+    resource "terraform_data" "service" {
+      input = var.copies
+      lifecycle {
+        precondition {
+          condition     = var.env != "prod" || var.copies >= 2
+          error_message = "Production needs at least two copies."
+        }
+      }
+    }
+
+    check "spread" {
+      assert {
+        condition     = var.copies % 2 == 0
+        error_message = "An odd number is spread unevenly."
+      }
+    }
+    EOF
+    try() {
+      tofu plan -var env=$1 -var copies=$2 > log.txt 2>&1
+      code=$?
+      echo "$1 $2: exit code $code"
+      grep -E "Error:|Warning:|Plan:" log.txt
+    }
+    tofu init > /dev/null
+    try test 2
+    try prod 1
+    try prod 3
+  codeLang: bash
+  short: >-
+    The wrong environment stops at the validation, and one copy in production at the precondition, both with exit code 1. Three copies only break the check, which gives a warning. The plan goes on, and the exit code is 0.
+  answer: |
+    ```text
+    test 2: exit code 1
+    Error: Invalid value for variable
+    prod 1: exit code 1
+    Warning: Check block assertion failed
+    Error: Resource precondition failed
+    prod 3: exit code 0
+    Plan: 1 to add, 0 to change, 0 to destroy.
+    Warning: Check block assertion failed
+    ```
+
+    | | Looks at | Breaks the run |
+    |---|---|---|
+    | `validation` | the input of a module | yes |
+    | `precondition` | an assumption, just before a resource | yes |
+    | `postcondition` | a promise, just after it, with `self` | yes, for all that depends on it |
+    | `check` | the whole, at the end of plan and apply | no, a warning |
+
+    In the second case, the check warns as well, since 1 is odd too.
+
+    How to choose:
+
+    - Can a wrong value be seen in the variable alone? `validation`.
+    - Is it about the combination with a resource? `precondition`.
+    - Does the cloud decide it, for example whether a server got a public name? `postcondition`.
+    - Is it about health, for example "the site answers with 200"? `check`. A deployment shouldn't fail because of it, but somebody should read it.
+
+    In a pipeline, warnings disappear in the log. If you want to be told, search the output for them or read the JSON of the plan.
+
+    A message for people names the rule **and** the way out: "Production needs at least two copies" is better than "invalid value".
+  followUps:
+    - When is a condition checked if its value is known only after the apply?
+    - Why does a check often warn at the very first run?
+  mistakes:
+    - Using check for a rule that must hold.
+    - Repeating in a validation what the provider checks already.
+  docs: https://opentofu.org/docs/language/expressions/custom-conditions/#selecting-a-custom-condition-for-your-use-case
+  tags: [validation, precondition, check]
+
+- id: tf-null-is-a-value
+  level: hard
+  type: output
+  question: Module a gets no values. Module b gets null twice, once through a variable that nobody has set. What are the settings of b?
+  code: |
+    mkdir -p service
+    cat > service/main.tf <<'EOF'
+    variable "copies" {
+      type    = number
+      default = 2
+    }
+
+    variable "memory" {
+      type     = number
+      default  = 512
+      nullable = false
+    }
+
+    output "settings" {
+      value = "copies=${coalesce(var.copies, 0)} memory=${var.memory}"
+    }
+    EOF
+    cat > main.tf <<'EOF'
+    variable "copies" {
+      type    = number
+      default = null
+    }
+
+    module "a" {
+      source = "./service"
+    }
+
+    module "b" {
+      source = "./service"
+      copies = var.copies
+      memory = null
+    }
+
+    output "a" {
+      value = module.a.settings
+    }
+
+    output "b" {
+      value = module.b.settings
+    }
+    EOF
+    tofu init > /dev/null
+    tofu apply -auto-approve > /dev/null
+    tofu output
+  codeLang: bash
+  short: >-
+    a has 2 copies and 512 of memory from the defaults. b has 0 copies, as null was passed on purpose and replaces the default. For memory, nullable is false, so null means "take the default", and it stays 512.
+  answer: |
+    ```text
+    a = "copies=2 memory=512"
+    b = "copies=0 memory=512"
+    ```
+
+    A default counts only if the argument is **missing**. `copies = null` isn't missing. The variable really is `null` then, and the 0 comes from `coalesce`.
+
+    With `nullable = false`, `null` is replaced by the default. That's what most people expect.
+
+    Where this happens: a wrapper module passes on its own optional variables.
+
+    ```hcl
+    variable "copies" {
+      type    = number
+      default = null
+    }
+
+    module "service" {
+      source = "./service"
+      copies = var.copies
+    }
+    ```
+
+    The wrapper wants to say "if nobody says anything, the inner module decides". Without `nullable = false` in the inner one, the inner default is lost.
+
+    At a **resource**, it's different again. There, `null` means "as if this argument weren't written", and the provider takes its own default. That makes such lines possible:
+
+    ```hcl
+    kms_key_id = var.encrypt ? var.key : null
+    ```
+
+    A rule for modules: every variable with a default that isn't `null` gets `nullable = false`.
+  followUps:
+    - What does a validation see if the value is null?
+    - What happens with nullable false and no default?
+  mistakes:
+    - Thinking that null and "not given" are always the same.
+    - Repeating the inner default in the wrapper. Then there are two truths.
+  docs: https://opentofu.org/docs/language/values/variables/#disallowing-null-input-values
+  tags: ["null", variables, modules]
+
+- id: tf-first-test
+  level: hard
+  type: output
+  question: The test file has three runs, and one expectation in it is wrong. What is printed, and is anything left behind?
+  code: |
+    cat > main.tf <<'EOF'
+    variable "env" {
+      type = string
+      validation {
+        condition     = contains(["dev", "prod"], var.env)
+        error_message = "env must be dev or prod."
+      }
+    }
+
+    resource "terraform_data" "service" {
+      input = { name = "shop-${var.env}", copies = var.env == "prod" ? 3 : 1 }
+    }
+
+    output "service" {
+      value = terraform_data.service.output
+    }
+    EOF
+    cat > service.tftest.hcl <<'EOF'
+    variables {
+      env = "prod"
+    }
+
+    run "prod_has_three_copies" {
+      command = plan
+      assert {
+        condition     = terraform_data.service.input.copies == 3
+        error_message = "Production needs three copies."
+      }
+    }
+
+    run "dev_has_the_right_name" {
+      variables {
+        env = "dev"
+      }
+      assert {
+        condition     = output.service.name == "shop-prod"
+        error_message = "The name is ${output.service.name}."
+      }
+    }
+
+    run "refuses_other_names" {
+      command = plan
+      variables {
+        env = "test"
+      }
+      expect_failures = [var.env]
+    }
+    EOF
+    tofu init > /dev/null
+    tofu test > log.txt 2>&1
+    echo "exit code $?"
+    grep -E 'run .*\.\.\.|The name|passed' log.txt
+    ls terraform.tfstate 2> /dev/null || echo "no state file"
+  codeLang: bash
+  short: >-
+    The first run passes, the second fails because the name is shop-dev, and the third passes because the refusal is expected. The exit code is 1. Nothing is left behind, as the test keeps its own state in memory and removes what it has created.
+  answer: |
+    ```text
+    exit code 1
+      run "prod_has_three_copies"... pass
+      run "dev_has_the_right_name"... fail
+    The name is shop-dev.
+      run "refuses_other_names"... pass
+    Failure! 2 passed, 1 failed.
+    no state file
+    ```
+
+    | Part | Meaning |
+    |---|---|
+    | `variables` at the top | for all runs |
+    | `variables` in a run | only there, and stronger |
+    | `command = plan` | nothing is created. Fast |
+    | without `command` | a real **apply**, removed at the end |
+    | `expect_failures` | the test passes if exactly this rule complains |
+
+    The second run needs an apply, because the output is known only after it.
+
+    With a real provider, an apply in a test creates real things and costs money. There are three ways to deal with that:
+
+    - only plans, for the logic with names, numbers and conditions;
+    - `mock_provider "aws" {}`, which invents the computed values and needs no login;
+    - a few real applies in a separate account, perhaps once a night.
+
+    What's worth a test: rules that you've written yourself, such as "prod has three copies". It isn't worth testing that AWS makes a bucket when you ask for one.
+
+    The same file runs with `terraform test`. OpenTofu also accepts the ending `.tofutest.hcl`.
+  followUps:
+    - What happens if the clean-up after a test fails?
+    - How do you test a module without a root configuration?
+  mistakes:
+    - Forgetting that a run without command really creates something.
+    - Testing each argument a second time.
+  docs: https://opentofu.org/docs/cli/commands/test/#the-runexpect_failures-list
+  tags: [tests, expect-failures, modules]
+
+- id: tf-lock-stays
+  level: hard
+  type: debug
+  question: The pipeline stops with this message. A colleague proposes "just use -lock=false". What do you check, and what is the right command?
+  code: |
+    Error: Error acquiring the state lock
+
+    Lock Info:
+      ID:        3d9828f9-1a90-ff37-9b71-a2f1f72be105
+      Path:      acme-tf-state/shop/prod/terraform.tfstate
+      Operation: OperationTypeApply
+      Who:       runner@runner-41
+      Version:   1.13.11
+      Created:   2026-12-29 01:59:42 +0000 UTC
+  codeLang: text
+  short: >-
+    The lock says who holds it and since when. Look whether this run is still going on. If yes, wait. If the machine died in the middle, release the lock with force-unlock and the id, and then run a plan, since the apply may be half done. With lock false, two applies could overwrite each other's state.
+  answer: |
+    1. **Who and since when?** Here it's an apply of `runner-41`. Look for this run in the pipeline.
+    2. **Still running?** Wait, or let the tool wait: `tofu apply -lock-timeout=5m`.
+    3. **Dead for certain?** Only then:
+
+    ```bash
+    tofu force-unlock 3d9828f9-1a90-ff37-9b71-a2f1f72be105
+    tofu plan
+    ```
+
+    The id makes sure that you don't release a **newer** lock of somebody else.
+
+    The plan afterwards is important. The apply was interrupted, so perhaps something was created and didn't get into the state. Such an object has to be imported or deleted by hand.
+
+    Why `-lock=false` is wrong: both runs read state 17, both write a state 18, and the later one wins. What the other one has created is then unknown to everybody.
+
+    How the lock got stuck, and how to prevent it:
+
+    | Cause | Prevention |
+    |---|---|
+    | job cancelled or timed out | `cancel-in-progress: false`, a generous timeout |
+    | two pipelines at once | one concurrency group for each state |
+    | somebody at a laptop | apply only in the pipeline |
+
+    The message is shortened. A local state file can't be released this way, because there the operating system holds the lock.
+  followUps:
+    - Does a plan also take the lock?
+    - Where is the lock stored with the S3 backend?
+  mistakes:
+    - Making -lock=false a habit.
+    - Unlocking without looking at the other run.
+  docs: https://opentofu.org/docs/language/state/locking/#force-unlock
+  tags: [lock, state, pipeline]
+
+- id: tf-plan-too-old
+  level: hard
+  type: output
+  question: A plan is saved, and somebody else is faster. What happens to the saved plan? And why is that good?
+  code: |
+    cat > main.tf <<'EOF'
+    variable "copies" {
+      type    = number
+      default = 1
+    }
+
+    resource "terraform_data" "service" {
+      input = var.copies
+    }
+    EOF
+    tofu init > /dev/null
+    tofu apply -auto-approve > /dev/null
+
+    tofu plan -var copies=2 -out=two.plan > /dev/null
+    tofu apply -auto-approve -var copies=5 | grep "Apply complete"
+    tofu apply two.plan 2>&1 | grep -E "Error:|Apply complete"
+
+    tofu plan -var copies=2 -out=two.plan > /dev/null
+    tofu apply two.plan | grep -E "Error:|Apply complete"
+  codeLang: bash
+  short: >-
+    The other apply changes one resource. The saved plan is then refused as stale, because it was made for an older state. A new plan works. This way, what was approved is exactly what's carried out, or nothing at all.
+  answer: |
+    ```text
+    Apply complete! Resources: 0 added, 1 changed, 0 destroyed.
+    Error: Saved plan is stale
+    Apply complete! Resources: 0 added, 1 changed, 0 destroyed.
+    ```
+
+    A saved plan contains the changes, the configuration, the variables and the state that it was made for. If the state has moved on in the meantime, the calculation isn't valid any more.
+
+    What a saved plan guarantees:
+
+    - `apply` with a file doesn't ask and doesn't plan again.
+    - It does what the reviewer has seen. Without a file, `apply` makes a new plan, and that may be another one.
+
+    What it doesn't guarantee: that the apply works. The cloud may still say no, for example because a name is taken. Also, a change by hand in the console doesn't make the plan stale, since the state is still the same.
+
+    For a pipeline, this means:
+
+    - Don't store plans for days. Only one per state can win, and all the others become stale.
+    - The file contains **secrets in readable form**. Store it for a short time and with few readers, or encrypt it, which OpenTofu can do.
+    - Use the same version of the tool and of the providers for both steps. The committed lock file takes care of the providers.
+  followUps:
+    - How do you look at a saved plan?
+    - Why shouldn't the plan from the pull request be applied after the merge?
+  mistakes:
+    - Applying without a file, since "the plan was fine a moment ago".
+    - Uploading the plan as a public artifact.
+  docs: https://opentofu.org/docs/cli/commands/apply/#saved-plan-mode
+  tags: [plan, stale, pipeline]
+
+- id: tf-three-exit-codes
+  level: hard
+  type: output
+  question: Two of these plans contain a change, and one has a wrong value. What does a script see?
+  code: |
+    cat > main.tf <<'EOF'
+    variable "copies" {
+      type    = number
+      default = 1
+    }
+
+    resource "terraform_data" "service" {
+      input = var.copies
+    }
+    EOF
+    code() { "$@" > /dev/null 2>&1; echo "exit code $?"; }
+
+    tofu init > /dev/null
+    tofu apply -auto-approve > /dev/null
+    code tofu plan
+    code tofu plan -var copies=2
+    code tofu plan -detailed-exitcode
+    code tofu plan -detailed-exitcode -var copies=2
+    code tofu plan -detailed-exitcode -var copies=many
+  codeLang: bash
+  short: >-
+    A normal plan always ends with 0 if it worked, with or without changes. With detailed-exitcode, 0 means no changes, 2 means changes, and 1 is an error. So a script can tell the three cases apart.
+  answer: |
+    ```text
+    exit code 0
+    exit code 0
+    exit code 0
+    exit code 2
+    exit code 1
+    ```
+
+    | Code | With `-detailed-exitcode` |
+    |---|---|
+    | 0 | worked, nothing to do |
+    | 1 | error |
+    | 2 | worked, there are changes |
+
+    What it's good for:
+
+    - a job at night that reports drift;
+    - a pipeline that skips the approval if there's nothing to do;
+    - a check after an apply. If the next plan isn't empty, something in the code never comes to rest.
+
+    In a shell with `-e`, code 2 ends the script at once, although it isn't an error. So catch it:
+
+    ```bash
+    code=0
+    tofu plan -detailed-exitcode -out=tf.plan || code=$?
+    if [ "$code" -eq 1 ]; then exit 1; fi
+    echo "changes=$([ "$code" -eq 2 ] && echo true || echo false)"
+    ```
+
+    On GitHub, the action `setup-opentofu` puts a small wrapper around the command, which can disturb exit codes. Its documentation recommends `tofu_wrapper: false` in this case.
+  followUps:
+    - Why isn't 2 an error?
+    - How do you find out what has changed, not only that something has?
+  mistakes:
+    - Testing with "if tofu plan" and treating 0 as "nothing changed".
+    - Forgetting set -e, which stops at code 2.
+  docs: https://opentofu.org/docs/cli/commands/plan/#other-options
+  tags: [exit-codes, pipeline, drift]
+
+- id: tf-circle
+  level: hard
+  type: debug
+  question: The web servers may talk to the database, and the database should accept only the web servers. validate stops with a cycle. Why, and how do you solve it?
+  code: |
+    resource "aws_security_group" "web" {
+      name = "web"
+      egress {
+        from_port       = 5432
+        to_port         = 5432
+        protocol        = "tcp"
+        security_groups = [aws_security_group.db.id]
+      }
+    }
+
+    resource "aws_security_group" "db" {
+      name = "db"
+      ingress {
+        from_port       = 5432
+        to_port         = 5432
+        protocol        = "tcp"
+        security_groups = [aws_security_group.web.id]
+      }
+    }
+
+    # Error: Cycle: aws_security_group.db, aws_security_group.web
+  codeLang: hcl
+  short: >-
+    Each group needs the id of the other before it can be created, so there's no first one. Create both groups without rules, and then the rules as resources of their own that point to both. This removes the circle from the graph, and it's also what the AWS provider recommends.
+  answer: |
+    ```hcl
+    resource "aws_security_group" "web" {
+      name = "web"
+    }
+
+    resource "aws_security_group" "db" {
+      name = "db"
+    }
+
+    resource "aws_vpc_security_group_egress_rule" "web_to_db" {
+      security_group_id            = aws_security_group.web.id
+      referenced_security_group_id = aws_security_group.db.id
+      ip_protocol                  = "tcp"
+      from_port                    = 5432
+      to_port                      = 5432
+    }
+
+    resource "aws_vpc_security_group_ingress_rule" "db_from_web" {
+      security_group_id            = aws_security_group.db.id
+      referenced_security_group_id = aws_security_group.web.id
+      ip_protocol                  = "tcp"
+      from_port                    = 5432
+      to_port                      = 5432
+    }
+    ```
+
+    The graph has no circle now: first two groups at the same time, then two rules at the same time.
+
+    The general pattern: if A and B need each other, there's a **connection** between them. Make it a third thing. The same helps with a bucket and its policy, or with a role and its permissions.
+
+    Don't mix the two styles. If a group has inline rules **and** rules of its own, both overwrite each other, and the plan is never empty.
+
+    The error was reproduced with two `terraform_data` resources that use each other's id. The AWS code follows the provider's documentation and wasn't run.
+  followUps:
+    - How do you find the circle if ten resources are in the message?
+    - Can depends_on also cause a cycle?
+  mistakes:
+    - Adding depends_on. This adds one more arrow and never removes one.
+    - Opening the port for all addresses, because it's easier.
+  docs: https://github.com/hashicorp/terraform-provider-aws/blob/main/website/docs/r/security_group.html.markdown
+  tags: [cycle, graph, security-group]
+
+- id: tf-workspace-or-folder
+  level: hard
+  type: scenario
+  question: A team has dev and prod as two workspaces of one folder. Yesterday, somebody applied a change for dev on prod. What went wrong in the design, and what do you propose?
+  short: >-
+    The selected workspace is an invisible setting on the laptop. Both share the backend, the code and usually the login, so nothing stops the mistake. Use one folder per environment with its own backend and its own account, both calling the same modules. Keep workspaces for short-lived copies.
+  answer: |
+    ```text
+    infra/
+      modules/
+        shop/              one place for the logic
+      envs/
+        dev/
+          main.tf          backend, provider, module "shop" with small values
+        prod/
+          main.tf          other backend, other account, larger values
+    ```
+
+    `envs/prod/main.tf` has hardly more than this:
+
+    ```hcl
+    module "shop" {
+      source = "../../modules/shop"
+
+      env    = "prod"
+      copies = 3
+    }
+    ```
+
+    | | Workspaces | Folders |
+    |---|---|---|
+    | Which one is active? | `tofu workspace show` | the path |
+    | Login | the same | a different one for each |
+    | Who may read the state? | the same people | separate |
+    | Test a new module version in dev first | hard | a line in dev |
+    | Cost | `if`s with `terraform.workspace` everywhere | a few repeated lines |
+
+    The strongest protection isn't the folder but the **account**. If the login for dev has no rights in prod, the mistake ends with "access denied".
+
+    The way there without a deletion: copy the state of the workspace into the new backend with `state pull` and `state push`, then `plan`. It must say "No changes". Addresses that are now in the module need `moved` blocks.
+
+    Workspaces stay useful for equal copies that live for a short time, for example one for each pull request.
+  followUps:
+    - How do you keep the two folders from growing apart?
+    - What is a workspace in HCP Terraform?
+  mistakes:
+    - Adding a question "are you sure?" and leaving the rest.
+    - Copying all the code instead of making a module.
+  docs: https://opentofu.org/docs/cli/workspaces/#when-not-to-use-multiple-workspaces
+  tags: [workspaces, environments, structure]
+
+- id: tf-zero-or-one
+  level: hard
+  type: debug
+  question: The cache should be optional. The plan fails with this message. Repair it in a way that works with both tools, and show what OpenTofu offers in addition.
+  code: |
+    variable "cache" {
+      type    = bool
+      default = true
+    }
+
+    resource "terraform_data" "cache" {
+      count = var.cache ? 1 : 0
+      input = "redis"
+    }
+
+    output "cache" {
+      value = terraform_data.cache.output
+    }
+
+    # Error: Missing resource instance key
+    # Because terraform_data.cache has "count" set, its attributes must be accessed
+    # on specific instances.
+  codeLang: hcl
+  short: >-
+    With count, the resource is a list, also if there's only one. Use one with the star form, which gives the value or null. An index 0 would fail as soon as the cache is switched off. OpenTofu also has enabled in the lifecycle block, and then no index is needed.
+  answer: |
+    For both tools:
+
+    ```hcl
+    output "cache" {
+      value = one(terraform_data.cache[*].output)
+    }
+    ```
+
+    `[*]` makes a list of all outputs, with one element or none. `one(…)` returns the element or `null`.
+
+    `terraform_data.cache[0].output` looks simpler, but it's an error with `cache = false`. So the mistake shows up in the environment that has no cache.
+
+    With OpenTofu since 1.11:
+
+    ```hcl
+    resource "terraform_data" "cache" {
+      input = "redis"
+      lifecycle {
+        enabled = var.cache
+      }
+    }
+
+    output "cache" {
+      value = var.cache ? terraform_data.cache.output : "none"
+    }
+    ```
+
+    The change from `count` to `enabled` needs no `moved` block. The plan shows that `terraform_data.cache[0]` has moved to `terraform_data.cache`, with 0 to add and 0 to destroy.
+
+    Terraform doesn't know `enabled`. A module for both has to stay with `count`.
+
+    Think of the other direction too. `cache = false` in production doesn't mean "don't create", it means **delete**, if there was one. For a cache, that's fine. For a database, such a switch is a trap.
+  followUps:
+    - How do you pass the address of the cache to a service if there's none?
+    - Does count with a condition have the index trap?
+  mistakes:
+    - Writing [0] everywhere.
+    - Putting on/off switches for ten things into one module.
+  docs: https://opentofu.org/docs/language/meta-arguments/enabled/
+  tags: [count, enabled, conditional]
+
+- id: tf-remote-backend
+  level: hard
+  type: code
+  question: Set up a remote state in S3 for a new project. What must the bucket have, who creates it, and which rights does the pipeline need?
+  short: >-
+    A bucket with versioning, encryption and no public access, created once outside of this project. The backend block names the bucket, a key for each state, the region and use_lockfile for the lock. The pipeline may list the bucket and read, write and delete only its own key and the lock file next to it.
+  answer: |
+    ```hcl
+    terraform {
+      backend "s3" {
+        bucket       = "acme-tf-state"
+        key          = "shop/prod/terraform.tfstate"
+        region       = "ap-south-1"
+        encrypt      = true
+        use_lockfile = true
+      }
+    }
+    ```
+
+    **The bucket** is a hen-and-egg problem, as its own state must be somewhere. Usual ways: a tiny separate folder that is applied once with a local state and then moved into the bucket itself, or a script. It needs:
+
+    - **versioning**, so that a broken state can be taken back;
+    - blocked public access, encryption, few readers;
+    - `prevent_destroy`, if it's managed as code.
+
+    **The rights**, for this one key:
+
+    | Action | On |
+    |---|---|
+    | `s3:ListBucket` | the bucket |
+    | `s3:GetObject`, `s3:PutObject` | `shop/prod/terraform.tfstate` |
+    | `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` | `shop/prod/terraform.tfstate.tflock` |
+
+    A job that only plans still needs the lock file, or it runs with `-lock=false`, which is acceptable for a plan that nobody applies.
+
+    **The lock:** with `use_lockfile`, S3 itself makes sure that only one can create the lock file. Many guides show a DynamoDB table for that. In Terraform, this way is deprecated. OpenTofu supports both and has no plans to remove one.
+
+    Don't put keys into this block. They'd be stored in Git and in `.terraform`. The backend finds the login in the environment, as the AWS command line does.
+
+    This wasn't run, as it needs an account. It follows the pages of both tools.
+  followUps:
+    - How do you use one configuration with different buckets?
+    - What do you do if the state in the bucket is damaged?
+  mistakes:
+    - Forgetting versioning. It can't bring back what was overwritten before.
+    - The same key for two projects.
+  docs: https://opentofu.org/docs/language/settings/backends/s3/#s3-state-locking
+  tags: [backend, s3, locking]
+
+- id: tf-password-stays-out
+  level: advanced
+  type: code
+  question: An RDS database needs a password. Show three ways, from bad to good, and say for each where the password can be found afterwards.
+  short: >-
+    With password, it's in the state and in the plan file, even if the variable is sensitive. With password_wo and an ephemeral variable, it's in neither, but you still have to bring it along. With manage_master_user_password, RDS creates it in Secrets Manager, and the tool never sees it. The last one is best.
+  answer: |
+    **1. Hidden on the screen only**
+
+    ```hcl
+    resource "aws_db_instance" "orders" {
+      # …
+      password = var.db_password # sensitive = true
+    }
+    ```
+
+    The password stands in the state and in every saved plan.
+
+    **2. Passed through, not stored**
+
+    ```hcl
+    variable "db_password" {
+      type      = string
+      sensitive = true
+      ephemeral = true
+    }
+
+    resource "aws_db_instance" "orders" {
+      # …
+      password_wo         = var.db_password
+      password_wo_version = 2
+    }
+    ```
+
+    A **write-only** argument is sent to the cloud and always stored as `null`. So the tool can't notice a new password. You tell it by raising `password_wo_version`.
+
+    **3. Never seen**
+
+    ```hcl
+    resource "aws_db_instance" "orders" {
+      # …
+      manage_master_user_password = true
+    }
+    ```
+
+    RDS makes the password, stores it in Secrets Manager and rotates it. The state contains only the ARN of the secret.
+
+    | | Screen | State, plan file | Rotation |
+    |---|---|---|---|
+    | 1 | hidden | **readable** | by hand |
+    | 2 | hidden | not there | by hand, with the version |
+    | 3 | – | not there | automatic |
+
+    Needed for way 2: OpenTofu 1.11, or Terraform 1.10 for `ephemeral` and 1.11 for write-only arguments, and a provider that offers them.
+
+    When you move from 1 to 2, the old password is still in the old versions of the state. So change it.
+
+    The code follows the documentation of the provider and wasn't run.
+  followUps:
+    - How does the application get the password in way 3?
+    - Why can't the tool show a difference for a write-only argument?
+  mistakes:
+    - Thinking that a secret from a data source isn't stored. A normal data source is in the state too.
+    - Changing password_wo and forgetting the version.
+  docs: https://developer.hashicorp.com/terraform/language/manage-sensitive-data#use-write-only-arguments
+  tags: [secrets, write-only, rds]
+
+- id: tf-ephemeral-token
+  level: advanced
+  type: output
+  question: The token is ephemeral. It's first used in a command and then, after the change with sed, as an input of the resource. What is printed?
+  code: |
+    cat > main.tf <<'EOF'
+    variable "token" {
+      type      = string
+      ephemeral = true
+    }
+
+    resource "terraform_data" "register" {
+      input = "shop"
+      provisioner "local-exec" {
+        command     = "echo registered with $(printf %s $TOKEN | wc -c | tr -d ' ') characters"
+        environment = { TOKEN = var.token }
+      }
+    }
+    EOF
+    tofu init > /dev/null
+    tofu apply -auto-approve -var token=abcxyz | grep -o "registered with.*characters$"
+    grep -c abcxyz terraform.tfstate
+    sed -i.bak 's/"shop"/var.token/' main.tf
+    tofu plan -var token=abcxyz 2>&1 | grep "Error"
+  codeLang: bash
+  short: >-
+    The command gets the token and counts 6 characters. The state contains the token 0 times. After the change, the plan fails, because input is stored in the state, and an ephemeral value may not go to such a place.
+  answer: |
+    ```text
+    registered with 6 characters
+    0
+    Error: Ephemeral value used in non-ephemeral context
+    ```
+
+    `sensitive` is a promise about the **screen**. `ephemeral` is a rule about **storing**, and the tool enforces it. The value may only go to places that aren't saved:
+
+    - other ephemeral variables, outputs of child modules, and `locals`;
+    - the configuration of a `provider`;
+    - `ephemeral` blocks, which fetch something for the time of the run;
+    - provisioners and `connection`;
+    - write-only arguments, such as `password_wo`.
+
+    So the error is the protection, not a bug.
+
+    Two consequences:
+
+    - The value is needed **again** at the apply of a saved plan, because it isn't in the plan file.
+    - `ephemeral` doesn't hide. If the command had printed the token, it would be in the log. Set both, `sensitive` and `ephemeral`.
+
+    A typical use is a short-lived token for a provider, fetched by an `ephemeral` block. Read with a normal `data` block, it would be in the state.
+  followUps:
+    - How does a colleague see that a new token has to be sent?
+    - What does the function ephemeralasnull do?
+  mistakes:
+    - Repairing the error by removing ephemeral.
+    - Believing that ephemeral values never appear in the log.
+  docs: https://opentofu.org/docs/language/ephemerality/
+  tags: [ephemeral, secrets, state]
+
+- id: tf-encrypted-state
+  level: advanced
+  type: output
+  question: An existing project switches on the state encryption of OpenTofu. What does the file contain before and after, and what does somebody with the wrong passphrase see? What is the fallback for?
+  code: |
+    cat > main.tf <<'EOF'
+    resource "terraform_data" "db" {
+      input = "s3cret"
+    }
+    EOF
+    cat > encryption.off <<'EOF'
+    variable "passphrase" {
+      type      = string
+      sensitive = true
+    }
+
+    terraform {
+      encryption {
+        key_provider "pbkdf2" "main" {
+          passphrase = var.passphrase
+        }
+        method "aes_gcm" "main" {
+          keys = key_provider.pbkdf2.main
+        }
+        method "unencrypted" "old" {}
+        state {
+          method = method.aes_gcm.main
+          fallback {
+            method = method.unencrypted.old
+          }
+        }
+      }
+    }
+    EOF
+    look() {
+      echo "s3cret: $(grep -c s3cret terraform.tfstate), db: $(grep -c '"db"' terraform.tfstate), serial: $(grep -c serial terraform.tfstate)"
+    }
+    tofu init > /dev/null
+    tofu apply -auto-approve > /dev/null
+    look
+
+    mv encryption.off encryption.tf
+    export TF_VAR_passphrase="correct horse battery staple"
+    tofu apply -auto-approve 2>&1 | grep "Apply complete"
+    look
+    tofu state list
+    TF_VAR_passphrase="wrong horse battery staple" tofu state list 2>&1 | grep -o "decryption failed" | head -1
+  codeLang: bash
+  short: >-
+    Before, the password is there twice and the name of the resource once. After the apply, neither is there, only the serial number stays readable. The wrong passphrase leads to "decryption failed". The fallback lets the tool read the old, unencrypted state once. After that, it must go.
+  answer: |
+    ```text
+    s3cret: 2, db: 1, serial: 1
+    Apply complete! Resources: 0 added, 0 changed, 0 destroyed.
+    s3cret: 0, db: 0, serial: 1
+    terraform_data.db
+    decryption failed
+    ```
+
+    Three parts belong together:
+
+    | Block | Task |
+    |---|---|
+    | `key_provider` | where the key comes from. Here from a passphrase, in a company from AWS KMS or similar |
+    | `method` | how it's encrypted, here AES-GCM |
+    | `state`, `plan` | what's encrypted, and with which method |
+
+    Without the `fallback`, OpenTofu refuses to read the old file. That's on purpose, as somebody could have replaced it with a forged one. After the first apply, the clean-up:
+
+    ```hcl
+    state {
+      method   = method.aes_gcm.main
+      enforced = true
+    }
+    ```
+
+    `enforced` makes sure that nobody writes an unencrypted state by accident.
+
+    What to think of before:
+
+    - **Without the key, the state is lost.** Back up the key as carefully as the state.
+    - The `plan` needs its own block. It contains the same secrets.
+    - Whoever runs `tofu` can read everything. It protects the file, not the output.
+    - It doesn't help against an **old** state that somebody puts back.
+    - There's no way to Terraform without decrypting first. Terraform has no such feature and leaves the encryption to the backend, for example S3.
+  followUps:
+    - How do you change the key later?
+    - What does another folder need to read the outputs?
+  mistakes:
+    - Leaving the fallback in place forever.
+    - Writing the passphrase into the same repository.
+  docs: https://opentofu.org/docs/language/state/encryption/#pre-existing-project
+  tags: [encryption, state, opentofu]
+
+- id: tf-policy-on-plan
+  level: advanced
+  type: output
+  question: This small policy reads the plan as JSON. What does it print for the larger size? Which gaps does it have?
+  code: |
+    cat > main.tf <<'EOF'
+    variable "size" {
+      type    = string
+      default = "small"
+    }
+
+    resource "terraform_data" "database" {
+      triggers_replace = var.size
+    }
+
+    resource "terraform_data" "service" {
+      input = var.size
+    }
+    EOF
+    cat > policy.py <<'EOF'
+    import json, sys
+
+    PROTECTED = {"database"}
+    bad = 0
+    for change in json.load(sys.stdin)["resource_changes"]:
+        actions = change["change"]["actions"]
+        print(change["address"], actions)
+        if "delete" in actions and change["name"] in PROTECTED:
+            print("  DENIED: this would delete a protected resource")
+            bad = 1
+    sys.exit(bad)
+    EOF
+    tofu init > /dev/null
+    tofu apply -auto-approve > /dev/null
+
+    tofu plan -var size=large -out=tf.plan > /dev/null
+    tofu show -json tf.plan | python3 policy.py
+    echo "exit code $?"
+  codeLang: bash
+  short: >-
+    The database is to be replaced, which appears as delete plus create, so the policy refuses it with exit code 1. The service is only updated. Gaps are that it relies on names, that some values are still unknown in the plan, and that whoever can change the policy in the same pull request gets around it.
+  answer: |
+    ```text
+    terraform_data.database ['delete', 'create']
+      DENIED: this would delete a protected resource
+    terraform_data.service ['update']
+    exit code 1
+    ```
+
+    `show -json` gives a stable, documented format. The interesting part is `resource_changes`, with these values in `actions`:
+
+    | Actions | Meaning |
+    |---|---|
+    | `["no-op"]` | nothing |
+    | `["create"]`, `["update"]`, `["delete"]` | as it says |
+    | `["delete", "create"]` | replace, with a gap |
+    | `["create", "delete"]` | replace, new one first |
+
+    A replacement has **two** entries. So the test has to be `"delete" in actions`, and not `actions == ["delete"]`.
+
+    The gaps:
+
+    1. It looks at the name. Better is the **type**, such as `aws_db_instance`, or a tag.
+    2. Values that are known only after the apply are missing under `after` and are listed in `after_unknown`. A good policy says no if it can't see something important.
+    3. The policy must come from another place than the pull request, such as a repository of its own.
+    4. There has to be a way for the exception, with a second person.
+
+    For more than three rules, take a tool. Open Policy Agent works with the JSON of both, and HCP Terraform has its own policies. The Python program shows that there's no magic in it.
+
+    The JSON contains sensitive values **in plain text**, also those marked as sensitive. Don't store it as a public artifact.
+  followUps:
+    - How do you write a rule "every resource has a tag Owner"?
+    - Why not simply search the text of the plan?
+  mistakes:
+    - Searching for ["delete"] and missing the replacements.
+    - Letting the policy only warn, forever.
+  docs: https://opentofu.org/docs/internals/json-format/#change-representation
+  tags: [policy, json, plan]
+
+- id: tf-pipeline-with-oidc
+  level: advanced
+  type: code
+  question: Write the GitHub workflow. A plan for each pull request, and after the merge an approved apply of exactly the plan that was reviewed. No stored cloud keys. Explain the rights of each job.
+  short: >-
+    Three jobs. On a pull request, plan runs with a role that can only read. On main, a job makes a new plan and saves it. The apply job waits for the approval of the environment production, gets its own role by OIDC and applies the file. A concurrency group lets only one run at a time touch the state.
+  answer: |
+    ```yaml
+    name: infra
+    on:
+      pull_request:
+      push:
+        branches: [main]
+
+    permissions:
+      contents: read
+
+    defaults:
+      run:
+        shell: bash
+        working-directory: envs/prod
+
+    jobs:
+      plan:
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        permissions:
+          contents: read
+          id-token: write
+        steps:
+          - uses: actions/checkout@v6
+          - uses: opentofu/setup-opentofu@v2
+            with:
+              tofu_version_file: .opentofu-version
+              tofu_wrapper: false
+          - uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+            with:
+              role-to-assume: ${{ vars.PLAN_ROLE }}
+              aws-region: ${{ vars.AWS_REGION }}
+          - run: tofu fmt -check -recursive
+          - run: tofu init -input=false
+          - run: tofu validate
+          - run: tofu test
+          - run: tofu plan -input=false -out=tf.plan
+          - run: tofu show -no-color tf.plan >> "$GITHUB_STEP_SUMMARY"
+          - uses: actions/upload-artifact@v4
+            if: github.event_name == 'push'
+            with:
+              name: plan
+              path: envs/prod/tf.plan
+              retention-days: 1
+
+      apply:
+        if: github.event_name == 'push'
+        needs: plan
+        runs-on: ubuntu-latest
+        timeout-minutes: 60
+        environment: production
+        concurrency:
+          group: infra-prod
+          cancel-in-progress: false
+        permissions:
+          contents: read
+          id-token: write
+        steps:
+          - uses: actions/checkout@v6
+          - uses: opentofu/setup-opentofu@v2
+            with:
+              tofu_version_file: .opentofu-version
+          - uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+            with:
+              role-to-assume: ${{ vars.APPLY_ROLE }}
+              aws-region: ${{ vars.AWS_REGION }}
+          - uses: actions/download-artifact@v5
+            with:
+              name: plan
+              path: envs/prod
+          - run: tofu init -input=false
+          - run: tofu apply -input=false tf.plan
+    ```
+
+    | Job | Role | Who may take it |
+    |---|---|---|
+    | `plan` | reads the cloud, reads the state, may write the lock | pull requests and `main` of this repository |
+    | `apply` | changes things, writes the state | only the environment `production` |
+
+    The choices:
+
+    - **Two plans.** The one in the pull request is for the discussion. After the merge, `main` may look different, so there's a new one, and that's the one that's approved and applied. If something else was applied in between, the file is stale and refused.
+    - **The plan file contains secrets.** One day of storage, a private repository, and with OpenTofu also encryption with `enforced = true` in the `plan` block.
+    - **`cancel-in-progress: false`.** An apply that's killed leaves a lock and half a change behind.
+    - **Forks** get no OIDC token here, so their plan fails. That's right, since a plan runs foreign code with your rights.
+
+    Pin all actions to a commit or use a lock file. The tags are here for reading. The workflow was checked with actionlint, but not run on GitHub.
+  followUps:
+    - How do you extend this to several folders?
+    - What do you do if the apply fails halfway?
+  mistakes:
+    - Giving the plan job the role for the apply.
+    - Running apply -auto-approve without the file after the approval.
+  docs: https://developer.hashicorp.com/terraform/tutorials/automation/automate-terraform
+  tags: [pipeline, oidc, github-actions]
+
+- id: tf-trust-too-wide
+  level: advanced
+  type: debug
+  question: This is the trust policy of the role that may change everything in production. The apply works. A security review finds a serious hole. Which one, and how do you close it?
+  code: |
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::123456789012:oidc-provider/token.actions.githubusercontent.com"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
+        },
+        "StringLike": {
+          "token.actions.githubusercontent.com:sub": "repo:acme/infra:*"
+        }
+      }
+    }
+  codeLang: json
+  short: >-
+    The star accepts every branch and every pull request of the repository. So anybody who can push a branch can change the workflow in it and take the production role, without review and without approval. Bind the role to the environment production, and give the plan a second role that can only read.
+  answer: |
+    The way of the attack: a new branch, a workflow with `role-to-assume` and `aws sts get-caller-identity`, a push. No merge is needed. The approval of the environment isn't asked, because the job doesn't name an environment.
+
+    The subject for `apply`, compared exactly:
+
+    ```json
+    "StringEquals": {
+      "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+      "token.actions.githubusercontent.com:sub": "repo:acme/infra:environment:production"
+    }
+    ```
+
+    And for the reading role:
+
+    ```json
+    "StringEquals": {
+      "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+      "token.actions.githubusercontent.com:sub": [
+        "repo:acme/infra:pull_request",
+        "repo:acme/infra:ref:refs/heads/main"
+      ]
+    }
+    ```
+
+    | Job | `sub` |
+    |---|---|
+    | with `environment: production` | `repo:acme/infra:environment:production` |
+    | on a pull request | `repo:acme/infra:pull_request` |
+    | on a push to `main` | `repo:acme/infra:ref:refs/heads/main` |
+
+    The environment is only as strong as its rules. It needs reviewers, and it may accept only the branch `main`.
+
+    For repositories created after 15 July 2026, the subject also contains the numbers of owner and repository, such as `repo:acme@123456/infra@456789:…`. Look at a real token before you write the rule.
+
+    Reading isn't harmless either. The plan role can read the state, and with it all secrets in there. So let it read only what a plan needs.
+  followUps:
+    - What would happen without the condition on sub?
+    - How do you notice that somebody has taken the role?
+  mistakes:
+    - Relying on the review of the workflow file. The changed file runs before any review.
+    - One role for plan and apply.
+  docs: https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws
+  tags: [oidc, iam, security]
+
+- id: tf-count-becomes-for-each
+  level: advanced
+  type: output
+  question: Three users were made with count and now get for_each. Two of the three moved blocks are written. What do the two plans say, and what's missing?
+  code: |
+    cat > main.tf <<'EOF'
+    resource "terraform_data" "user" {
+      count            = 3
+      triggers_replace = ["ana", "ben", "cy"][count.index]
+    }
+    EOF
+    tofu init > /dev/null
+    tofu apply -auto-approve > /dev/null
+
+    cat > main.tf <<'EOF'
+    resource "terraform_data" "user" {
+      for_each         = toset(["ana", "ben", "cy"])
+      triggers_replace = each.key
+    }
+    EOF
+    tofu plan | grep "Plan:"
+
+    cat > moved.tf <<'EOF'
+    moved {
+      from = terraform_data.user[0]
+      to   = terraform_data.user["ana"]
+    }
+    moved {
+      from = terraform_data.user[1]
+      to   = terraform_data.user["ben"]
+    }
+    EOF
+    tofu plan | grep -E "Plan:|# terraform_data"
+  codeLang: bash
+  short: >-
+    Without moved, all three are destroyed and created again. With two blocks, ana and ben just move, but cy is still destroyed and created. The block from index 2 to "cy" is missing. Only 0 to add and 0 to destroy is a finished refactoring.
+  answer: |
+    ```text
+    Plan: 3 to add, 0 to change, 3 to destroy.
+      # terraform_data.user[2] will be destroyed
+      # terraform_data.user[0] has moved to terraform_data.user["ana"]
+      # terraform_data.user[1] has moved to terraform_data.user["ben"]
+      # terraform_data.user["cy"] will be created
+    Plan: 1 to add, 0 to change, 1 to destroy.
+    ```
+
+    `[0]` and `["ana"]` are two addresses, and the tool doesn't guess that they mean the same. The third block:
+
+    ```hcl
+    moved {
+      from = terraform_data.user[2]
+      to   = terraform_data.user["cy"]
+    }
+    ```
+
+    With fifty users, let a program write the blocks. The current order is in the list that `count` has used:
+
+    ```bash
+    i=0
+    for name in ana ben cy; do
+      printf 'moved {\n  from = terraform_data.user[%d]\n  to   = terraform_data.user["%s"]\n}\n' "$i" "$name"
+      i=$((i + 1))
+    done > moved.tf
+    ```
+
+    The rules for a refactoring without an accident:
+
+    1. **One pull request changes only addresses.** No new values at the same time, or you can't see which line of the plan comes from what.
+    2. The goal is `0 to add, 0 to change, 0 to destroy`.
+    3. Check it against **each** environment. In one of them, the list may have had another order. Then `[0]` is somebody else there, and the blocks would swap the users.
+    4. Delete the blocks only when all have applied them.
+  followUps:
+    - What does the plan say if you mix up two users in the moved blocks?
+    - Can a moved block use for_each?
+  mistakes:
+    - Being satisfied with "only one replacement".
+    - Combining the move with an update of the provider.
+  docs: https://opentofu.org/docs/language/modules/develop/refactoring/#enabling-count-or-for_each-for-a-resource
+  tags: [moved, count, for-each, refactoring]
+
+- id: tf-walk-the-graph
+  level: advanced
+  type: internals
+  question: The blocks are written in the wrong order on purpose. Which arrows does the graph have, and what comes first and last at apply and at destroy? How does the tool work through it?
+  code: |
+    cat > main.tf <<'EOF'
+    resource "terraform_data" "service" {
+      input      = terraform_data.database.id
+      depends_on = [terraform_data.queue]
+    }
+
+    resource "terraform_data" "queue" {
+      input = terraform_data.network.id
+    }
+
+    resource "terraform_data" "database" {
+      input = terraform_data.network.id
+    }
+
+    resource "terraform_data" "network" {}
+    EOF
+    names() { grep -o "terraform_data[a-z._]*" | sed -n '1s/^/first: /p; $s/^/last: /p'; }
+
+    tofu init > /dev/null
+    tofu graph | grep -E '"[^"]*_data\..*" -> "[^"]*_data\.' |
+      sed -E 's/\[root\] terraform_data\.//g; s/ \(expand\)//g; s/^[[:space:]]+//'
+    echo "create"
+    tofu apply -auto-approve | grep "Creating\.\.\." | names
+    echo "destroy"
+    tofu destroy -auto-approve | grep "Destroying\.\.\." | names
+  codeLang: bash
+  short: >-
+    Three arrows come from references and one from depends_on. network is created first and service last, and destroy goes the other way. database and queue have no arrow between them, so they're made at the same time. Every node starts as soon as all its predecessors are done, up to ten at once.
+  answer: |
+    ```text
+    "database" -> "network"
+    "queue" -> "network"
+    "service" -> "database"
+    "service" -> "queue"
+    create
+    first: terraform_data.network
+    last: terraform_data.service
+    destroy
+    first: terraform_data.service
+    last: terraform_data.network
+    ```
+
+    An arrow `"service" -> "database"` reads "service needs database".
+
+    How the graph is built, in short:
+
+    1. one node for each resource, from the code and also from the **state**. What's only in the state has to be deleted;
+    2. arrows from `depends_on` and from each reference;
+    3. a node for each provider, before all its resources;
+    4. if something is replaced, its node is split into "delete" and "create";
+    5. a check that there's no circle.
+
+    Then it's walked with up to 10 nodes at once (`-parallelism=10`).
+
+    | You see | Reason |
+    |---|---|
+    | the order in the log changes from run to run | independent nodes at the same time |
+    | an apply takes 14 minutes | the longest **chain**, not the number of resources |
+    | an error, and other things still go on | only what depends on the failed one is skipped |
+    | the API of the cloud complains about too many requests | lower `-parallelism` |
+
+    The dependencies are stored in the state too. Otherwise the tool couldn't delete a removed service and its database in the right order.
+
+    A number of nodes above 10 rarely helps, as the time is spent waiting for the cloud. It helps to remove needless `depends_on` lines and to split the state.
+  followUps:
+    - Why does the program sort only the first and the last line and not print them all?
+    - How does create_before_destroy change the arrows?
+  mistakes:
+    - Ordering the files with names such as 01-network.tf.
+    - Adding depends_on where a reference exists already.
+  docs: https://opentofu.org/docs/internals/graph/#walking-the-graph
+  tags: [graph, parallelism, internals]
+
+- id: tf-failed-halfway
+  level: advanced
+  type: output
+  question: The creation of the server fails in the middle of the apply. What's in the state now, and what does the next plan want? Is there a rollback?
+  code: |
+    cat > main.tf <<'EOF'
+    variable "fail" {
+      type    = bool
+      default = true
+    }
+
+    resource "terraform_data" "network" {}
+
+    resource "terraform_data" "server" {
+      input = terraform_data.network.id
+      provisioner "local-exec" {
+        command = var.fail ? "exit 1" : "true"
+      }
+    }
+
+    resource "terraform_data" "dns" {
+      input = terraform_data.server.id
+    }
+    EOF
+    tofu init > /dev/null
+    tofu apply -auto-approve > /dev/null 2>&1
+    echo "exit code $?"
+    tofu state list
+    echo "--"
+    tofu plan -var fail=false | grep -E "# terraform_data|Plan:"
+  codeLang: bash
+  short: >-
+    There's no rollback. network and server are in the state, dns isn't. The server exists, but it's marked as tainted, because its provisioner failed. So the next plan replaces it and creates dns. Repair the cause and apply again.
+  answer: |
+    ```text
+    exit code 1
+    terraform_data.network
+    terraform_data.server
+    --
+      # terraform_data.dns will be created
+      # terraform_data.server is tainted, so it must be replaced
+    Plan: 2 to add, 0 to change, 1 to destroy.
+    ```
+
+    | Resource | What happened | Next plan |
+    |---|---|---|
+    | `network` | finished | nothing |
+    | `server` | created, then the command failed | replace |
+    | `dns` | never started, as it needs the server | create |
+
+    An apply isn't a transaction. The state is written along the way, so it describes what's really there. That makes "repair and run again" the normal way.
+
+    **Tainted** means "exists, but nobody knows whether it's complete". If you've checked that the server is fine, you can take the mark away:
+
+    ```bash
+    tofu untaint terraform_data.server
+    ```
+
+    The opposite, for something that's broken without the tool knowing it, is `apply -replace=ADDRESS`.
+
+    Going back to the old version: revert the commit and apply. That's a **new** change forward, with its own plan. What was deleted doesn't come back with it.
+
+    For the design, this means:
+
+    - Small steps. An apply with three changes fails in a harmless way.
+    - Avoid provisioners. The image or cloud-init should configure the server, then it can't be half done in this way.
+    - After a failure in the pipeline, make a **new** plan. The old file is stale.
+  followUps:
+    - What if the process is killed before the state is written?
+    - Why does the failed command not appear in the plan?
+  mistakes:
+    - Expecting that everything is undone.
+    - Deleting the half-finished server by hand, without telling the state.
+  docs: https://opentofu.org/docs/cli/state/taint/#the-tainted-status
+  tags: [apply, tainted, failure]
+
+- id: tf-old-state-back
+  level: advanced
+  type: output
+  question: After a mistake, somebody wants to bring back the state from this morning. What do the serial numbers say, why is the first push refused, and what does the plan show after the forced one?
+  code: |
+    cat > main.tf <<'EOF'
+    variable "copies" {
+      type    = number
+      default = 1
+    }
+
+    resource "terraform_data" "service" {
+      input = var.copies
+    }
+    EOF
+    serial() { grep -o '"serial": *[0-9]*' "$1" | tr -d '" '; }
+
+    tofu init > /dev/null
+    tofu apply -auto-approve > /dev/null
+    tofu state pull > backup.json
+    tofu apply -auto-approve -var copies=2 > /dev/null
+    tofu apply -auto-approve -var copies=2 > /dev/null
+    serial backup.json
+    serial terraform.tfstate
+
+    tofu state push backup.json 2>&1 | grep "cannot"
+    tofu state push -force backup.json
+    serial terraform.tfstate
+    tofu plan -var copies=2 | grep -E "Plan:|No changes"
+  codeLang: bash
+  short: >-
+    The backup has serial 1 and the current state serial 2, since the third apply changed nothing. A push of an older number is refused. With force, it's accepted and gets number 3. The state now says 1 copy, so the plan wants to change it to 2.
+  answer: |
+    ```text
+    serial:1
+    serial:2
+    cannot import state with serial 1 over newer state with serial 2
+    serial:3
+    Plan: 0 to add, 1 to change, 0 to destroy.
+    ```
+
+    Two fields protect the state:
+
+    | Field | Meaning | A push is refused if |
+    |---|---|---|
+    | `serial` | goes up with every change of the state | the target has a higher one |
+    | `lineage` | the identity, made at the first apply | it's a different one, so another project |
+
+    `terraform_data` lives only in the state, so here the "real" value went back too. With a real cloud, the state would be old and the **world** would be new. The next plan reads the real objects again:
+
+    - attributes are corrected by the refresh;
+    - what was created **after** the backup is unknown, and would be created a second time. It has to be imported;
+    - what was deleted after the backup is missed, and the plan wants to create it again.
+
+    So the way after an accident:
+
+    1. Stop all pipelines, and save the current state, even if it's broken: `tofu state pull > broken.json`.
+    2. Find the last good version, in S3 with the versions of the object.
+    3. Compare the two. Often, only a few resources are missing, and `import` is better than going back.
+    4. `state push`, with `-force` only if you can explain why.
+    5. `plan`, and don't apply before every line is understood.
+
+    Restoring a state never restores data. It's only the list of things.
+  followUps:
+    - How do you compare two states quickly?
+    - What is in the state if somebody has created it anew?
+  mistakes:
+    - Using -force because the message is in the way.
+    - Editing the JSON by hand and forgetting the serial.
+  docs: https://opentofu.org/docs/cli/commands/state/push/
+  tags: [state, serial, recovery]
+
+- id: tf-depends-on-side-effect
+  level: advanced
+  type: output
+  question: A data source got depends_on "to be safe". Now a change of the role leads to a new server, although the network is the same. What do the three plans show, and why?
+  code: |
+    mkdir -p other
+    cat > other/main.tf <<'EOF'
+    output "vpc" {
+      value = "vpc-1"
+    }
+    EOF
+    tofu -chdir=other init > /dev/null
+    tofu -chdir=other apply -auto-approve > /dev/null
+
+    write() {
+    cat > main.tf <<EOF
+    variable "size" {
+      type    = number
+      default = 1
+    }
+
+    resource "terraform_data" "role" {
+      input = var.size
+    }
+
+    data "terraform_remote_state" "network" {
+      backend = "local"
+      config  = { path = "other/terraform.tfstate" }
+      $1
+    }
+
+    resource "terraform_data" "server" {
+      triggers_replace = data.terraform_remote_state.network.outputs.vpc
+    }
+    EOF
+    }
+
+    write "depends_on = [terraform_data.role]"
+    tofu init > /dev/null
+    tofu apply -auto-approve > /dev/null
+    echo "1. nothing changed"
+    tofu plan | grep -E "Plan:|No changes"
+    echo "2. the role changes"
+    tofu plan -var size=2 | grep -E "will be|must be|Plan:"
+
+    write ""
+    echo "3. without depends_on"
+    tofu plan -var size=2 | grep -E "will be|must be|Plan:"
+  codeLang: bash
+  short: >-
+    With depends_on, the data source is read only during the apply as soon as the role has a change. Its values are unknown in the plan, and an unknown value in triggers_replace means a replacement. Without depends_on, it's read in the plan, and only the role is updated.
+  answer: |
+    ```text
+    1. nothing changed
+    No changes. Your infrastructure matches the configuration.
+    2. the role changes
+      # data.terraform_remote_state.network will be read during apply
+      # terraform_data.role will be updated in-place
+      # terraform_data.server must be replaced
+    Plan: 1 to add, 1 to change, 1 to destroy.
+    3. without depends_on
+      # terraform_data.role will be updated in-place
+    Plan: 0 to add, 1 to change, 0 to destroy.
+    ```
+
+    The chain of reasons:
+
+    1. The role is to be changed.
+    2. The data source "depends" on it, so it may give something else afterwards. It has to wait for the apply.
+    3. In the plan, `outputs.vpc` is `(known after apply)`.
+    4. The server compares `"vpc-1"` with "unknown". It can't rule out a change, so it's replaced.
+
+    In the first plan, all is quiet, as nothing is pending. That's why the problem appears only weeks later, with a harmless change.
+
+    With `depends_on` at a **module**, it's worse. Every data source in it waits for everything named there.
+
+    | Instead | How |
+    |---|---|
+    | pass the value | a reference creates an arrow for exactly this value |
+    | narrow it down | `depends_on` at the one resource that needs the permission |
+    | no data source | use the resource or the output of the module directly |
+
+    A good hint in a plan is the line "will be read during apply". For each one, ask what makes it wait.
+
+    A replacement of this kind may even be a false alarm. If the value turns out to be the same, the old server is gone all the same, as the decision was made in the plan.
+  followUps:
+    - When is depends_on at a data source right?
+    - What does a provider do with an unknown value if the argument can be changed in place?
+  mistakes:
+    - Adding depends_on whenever an apply fails once.
+    - Looking for the cause at the server. It's two steps earlier.
+  docs: https://opentofu.org/docs/language/meta-arguments/depends_on/#processing-and-planning-consequences
+  tags: [depends-on, data-source, unknown-values]
+
+- id: tf-never-empty-plan
+  level: advanced
+  type: debug
+  question: The plan is never empty. Even directly after an apply, it wants to update the service and replace the DNS entry. What's the cause, and which other causes do you know for such an endless plan?
+  code: |
+    resource "terraform_data" "service" {
+      input = {
+        image    = "shop:42"
+        deployed = timestamp()
+      }
+    }
+
+    resource "terraform_data" "dns" {
+      triggers_replace = terraform_data.service.output
+    }
+
+    #   # terraform_data.dns must be replaced
+    #   # terraform_data.service will be updated in-place
+    # Plan: 1 to add, 1 to change, 1 to destroy.
+  codeLang: hcl
+  short: >-
+    timestamp gives another value at each run, and it's unknown in the plan. So the service always has a change. Its output becomes unknown as well, and this replaces the DNS entry. Take such a value from outside, or store it once. And let the DNS entry depend only on what it needs.
+  answer: |
+    ```hcl
+    variable "commit" {
+      type = string
+    }
+
+    resource "terraform_data" "service" {
+      input = {
+        image  = "shop:42"
+        commit = var.commit
+      }
+    }
+
+    resource "terraform_data" "dns" {
+      triggers_replace = terraform_data.service.id
+    }
+    ```
+
+    The commit changes only if there's something new, and it also says more than a time. The id of the service stays the same during an update, so the DNS entry is left alone.
+
+    Two mistakes were working together. The first makes a small noise at each run. The second turns it into a replacement.
+
+    Other causes of a plan that never rests:
+
+    | Cause | Repair |
+    |---|---|
+    | the same rule is managed in two places | keep one of them |
+    | a list whose order the cloud changes | a set, or sort it |
+    | JSON text that the cloud writes in another form | `jsonencode`, or the policy document of the provider |
+    | another system changes the value | `ignore_changes` for this attribute |
+    | a mistake in the provider | update it, or look for the report |
+
+    Why does it matter if nothing breaks? Because people get used to "there's always something". Then nobody reads the plan any more, and the one dangerous line goes through. An empty plan after each apply is a goal of its own, and the pipeline can test it with `-detailed-exitcode`.
+  followUps:
+    - Why is ignore_changes a poor repair for the timestamp?
+    - Which other functions give a new value at each run?
+  mistakes:
+    - Accepting the noise as normal.
+    - Repairing only the DNS entry.
+  docs: https://opentofu.org/docs/language/functions/timestamp/
+  tags: [plan, perpetual-diff, timestamp]
+
+- id: tf-split-the-state
+  level: advanced
+  type: scenario
+  question: One state has 900 resources. A plan takes 12 minutes, and three teams wait for the same lock. How do you split it without destroying anything?
+  short: >-
+    Cut along lifetime and ownership, for example network, data and services. Move one part at a time. The new folder imports the objects, the old one lets go of them with removed and destroy false. Both plans must show 0 to destroy. Values between the parts go through a parameter store or outputs.
+  answer: |
+    First the cut. Good borders:
+
+    | Part | Changes | Owner |
+    |---|---|---|
+    | network, DNS | a few times a year | platform |
+    | databases, buckets | rarely, and dangerous | platform with the team |
+    | services | every day | each team its own |
+
+    Things that change together stay together. If each feature needs three folders, the cut is wrong.
+
+    The move, one part at a time:
+
+    1. Announce a freeze. Save the state with `state pull`.
+    2. Create the new folder with the same resource blocks and an `import` block for each. Its plan says `N to import, 0 to add, 0 to change, 0 to destroy`.
+    3. In the old folder, replace the blocks by `removed` with `destroy = false`. Its plan says `N to forget, 0 to destroy`.
+    4. Apply the new one, then the old one.
+    5. Both plans are empty. Then lift the freeze.
+
+    With hundreds of objects, looking up all ids is much work. Then `state mv` is faster:
+
+    ```bash
+    tofu state pull > old.tfstate
+    tofu state mv -state=old.tfstate -state-out=data.tfstate \
+      'module.database' 'module.database'
+    ```
+
+    Then `state push` each file from its own folder. The way was tried out with a small example, and both plans were empty afterwards. The options `-state` and `-state-out` are called legacy in the documentation. There's no preview of the kind that `plan` gives, so practise it with copies.
+
+    References over the border: `aws_db_instance.orders.address` becomes a parameter that one side writes and the other reads. The order of the applies is now **your** task, as the graph ends at the border of the folder.
+
+    What not to do: `-target` as a permanent way to a fast plan. It hides drift and unfinished changes.
+  followUps:
+    - How small is too small?
+    - How do you test the move beforehand?
+  mistakes:
+    - Splitting by technology, all buckets here and all roles there.
+    - Doing everything in one night.
+  docs: https://opentofu.org/docs/language/modules/develop/composition/
+  tags: [state, structure, import, removed]
+
+- id: tf-destroyed-production
+  level: advanced
+  type: scenario
+  question: An apply has just deleted the production database. The plan said "2 to add, 2 to destroy", and two people had approved it. What do you do in the first hour, and what do you change afterwards?
+  short: >-
+    Stop everything that can apply, restore the data from the last snapshot under a new name, import it into the code and point the service to it. Afterwards, no blame, but layers. Deletion protection in the cloud, a policy against deletes, the data in a state of its own, and backups that a pipeline can't delete.
+  answer: |
+    **The first hour**
+
+    1. Block the pipeline. No second apply "to repair it".
+    2. Tell people what's down.
+    3. Look for the data: the final snapshot, automatic backups, a restore to a point in time. A new, empty database may already stand under the old name. Don't let the application write into it.
+    4. Restore under a **new** name, check the data, switch the application.
+    5. Only then the code. Set the name to the restored database, use `import`, and work until the plan is empty.
+
+    `git revert` doesn't bring anything back. It creates another empty database.
+
+    **Why did it happen?** Two people have read "2 to add, 2 to destroy" and thought of an exchange. The words `must be replaced` stood on line 400 of the plan.
+
+    **Afterwards**
+
+    | Layer | Measure |
+    |---|---|
+    | cloud | `deletion_protection = true`, `skip_final_snapshot = false` |
+    | code | `prevent_destroy` |
+    | pipeline | a policy stops each `delete` of a type with data, and shows it at the top of the pull request |
+    | structure | databases in a state of their own, whose role isn't used daily |
+    | backup | copies in another account. And a restore that was practised |
+    | people | small pull requests, with a plan that fits on one page |
+
+    The first layer is the strongest, since it's outside of the tool. A plan with a replacement then fails at the cloud, without damage.
+
+    Automatic backups can be deleted together with the instance. Look at the settings of your database today, not after the accident.
+  followUps:
+    - How would you practise this without a real loss?
+    - Which of these measures costs the least?
+  mistakes:
+    - Starting with the code instead of the data.
+    - Demanding "read more carefully" as the only measure.
+  docs: https://github.com/hashicorp/terraform-provider-aws/blob/main/website/docs/r/db_instance.html.markdown
+  tags: [accident, recovery, database, review]
+
+- id: tf-change-the-tool
+  level: advanced
+  type: scenario
+  question: A company wants to move twelve folders from Terraform to OpenTofu. Some read the state of others. How do you proceed, what can go wrong, and how does a shared module stay usable for both?
+  short: >-
+    Save all states, bring all folders to one Terraform version, and move those first that nobody else reads. For each, run init and plan with tofu, and the plan must be empty. Leave out the special features of OpenTofu until the end, since they make the way back hard. Modules for both use files with the ending .tofu for the differences.
+  answer: |
+    OpenTofu can read the states of Terraform 1.x. The other way round isn't promised, above all if special features were used. From this follows the order: **first the readers, then those that are read**.
+
+    ```text
+    network  ←  database  ←  services
+    last         second       first
+    ```
+
+    For each folder:
+
+    1. Save the state, commit the lock file.
+    2. `tofu init`, then look at the change in the lock file. The providers now come from `registry.opentofu.org`.
+    3. `tofu plan`. It must say "No changes". If not, stop and find out why.
+    4. `tofu apply`, then a small, harmless change.
+    5. Change the pipeline at once. If two tools write to one state in turn, you'll get trouble.
+
+    What may differ:
+
+    | Used in Terraform | In OpenTofu 1.13 |
+    |---|---|
+    | actions, `query`, Stacks, Terraform policy | not there |
+    | `removed` without `lifecycle` | only forgets, with a warning |
+    | DynamoDB lock or `use_lockfile` | both work |
+
+    A module for both:
+
+    ```text
+    versions.tf      required_version for Terraform
+    versions.tofu    required_version for OpenTofu, which then ignores versions.tf
+    main.tf          for both, without special features
+    ```
+
+    The way back is open as long as the saved states exist and nothing special is in use. After switching on the state encryption, you'd have to decrypt first.
+
+    Before the technical part comes the question why. A licence matter, a feature, or only a feeling? The move costs some days, and it doesn't make a single server better.
+
+    The steps come from OpenTofu's migration guide. They weren't tried out here, as Terraform wasn't installed.
+  followUps:
+    - What would the way from OpenTofu to Terraform look like?
+    - How do you prevent a colleague from using the old tool by habit?
+  mistakes:
+    - Moving the network first, because everything depends on it.
+    - Switching on new features in the same week.
+  docs: https://opentofu.org/docs/intro/migration/multiple-configurations/#migration-order-bottom-up-approach
+  tags: [opentofu, migration, compatibility]

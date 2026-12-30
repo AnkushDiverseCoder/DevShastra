@@ -1,0 +1,430 @@
+## TL;DR
+
+- **Infrastructure as code**: text files say what should exist. A tool compares them with what's there and makes the difference disappear.
+- `plan` shows the changes, `apply` makes them. Read the plan, above all the lines with **destroy** and **must be replaced**.
+- The **state** maps each name in your code to a real object. It's needed, it contains **secrets in plain text**, and it doesn't belong in Git.
+- Keep the state in a **remote backend** with locking and versions.
+- Use `for_each` with names. With `count` on a list, removing one element shifts all the others.
+- A renamed block means "delete and create" unless a **`moved`** block says otherwise.
+- Split by environment and by lifetime, in separate folders with separate state.
+- **OpenTofu** is a fork of Terraform. Nearly everything on this page is the same in both.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["Code<br/>what should exist"] --> C["Plan<br/>the difference"]
+  B["State + cloud<br/>what exists"] --> C
+  C --> D["Apply<br/>create, change, delete"]
+```
+
+A server that was clicked together by hand has no history, no review and no copy. With code, a second environment is a second folder, a change is a pull request, and "who opened this port?" is answered by `git blame`.
+
+The language is **declarative**. A script says "create two buckets", and running it twice gives four or an error. Here you write "there are two buckets". The second run does nothing.
+
+```hcl
+# from the AWS provider's documentation, not run here
+provider "aws" {
+  region = "ap-south-1"
+}
+
+data "aws_vpc" "main" {
+  default = true
+}
+
+resource "aws_security_group" "web" {
+  name   = "web"
+  vpc_id = data.aws_vpc.main.id
+}
+```
+
+| Word | Meaning |
+|---|---|
+| **Provider** | a plugin that knows one API: AWS, GitHub, Cloudflare |
+| **Resource** | something that the tool creates, changes and deletes. Address: `aws_security_group.web` |
+| **Data source** | something that already exists and is only read |
+| **Module** | a folder with `.tf` files. The one you start in is the **root module** |
+
+### Terraform or OpenTofu?
+
+Terraform was open source under the MPL 2.0 until version 1.5. Since version 1.6, it's under the [Business Source License](https://github.com/hashicorp/terraform/blob/main/LICENSE). You may use it in production, also in a company, but not to offer a product that competes with the paid versions. Each version becomes MPL 2.0 after four years. OpenTofu was [started as a fork](https://opentofu.org/faq/) as an answer to this change. It stays under the MPL 2.0 and belongs to the Linux Foundation.
+
+The language, the commands (`terraform plan`, `tofu plan`) and the providers are the same. Both have added things of their own since then. Section 12 lists the differences that matter.
+
+**The examples on this page were run with OpenTofu 1.13**, with the built-in resource `terraform_data`, which stores a value and needs no cloud. Code with `aws_…` follows the provider's documentation and wasn't run.
+
+## Under the hood
+
+### 1. Four commands
+
+| Command | What it does |
+|---|---|
+| `init` | downloads providers and modules, connects the backend. Again after every change to these |
+| `plan` | reads the real objects, compares, shows. Changes nothing |
+| `apply` | plans again, asks, and does it. With a saved plan, it does exactly that one |
+| `destroy` | deletes everything in this state |
+
+Besides: `fmt` formats, `validate` checks without a cloud, `console` tries out expressions.
+
+| Sign | Meaning |
+|---|---|
+| `+` | create |
+| `~` | change in place |
+| `-` | destroy |
+| `-/+` | destroy, **then** create. There's a gap, and the data is gone |
+| `+/-` | create, then destroy |
+| `<=` | read a data source during apply |
+
+Whether a change is `~` or `-/+` is decided by the provider. A tag can be changed, the availability zone of a server can't. The plan marks the guilty line with `# forces replacement`. `(known after apply)` means that the value doesn't exist yet, such as an id.
+
+### 2. State
+
+The state is a JSON file. It holds for each resource the address, the id of the real object, **all** attributes and the dependencies. Without it, the tool wouldn't know that `aws_security_group.web` is `sg-0a1b`, and it would create everything again.
+
+- **Secrets:** a password that you pass to a resource is in there as text. `sensitive = true` only hides it on the screen.
+- **Never edit it by hand.** There are commands and blocks for that (section 8).
+- **Local or remote:** by default it's the file `terraform.tfstate`. A team needs a **backend**:
+
+```hcl
+# not run here
+terraform {
+  backend "s3" {
+    bucket       = "acme-tf-state"
+    key          = "shop/prod/terraform.tfstate"
+    region       = "ap-south-1"
+    encrypt      = true
+    use_lockfile = true
+  }
+}
+```
+
+The bucket needs **versioning**, and few people should be able to read it. The lock lets one `apply` run at a time. The second one stops with `Error acquiring the state lock`. S3 can do this alone now. Older setups use a DynamoDB table, which Terraform calls deprecated and OpenTofu doesn't.
+
+### 3. Drift
+
+Somebody changes a rule in the web console. The code and the cloud now differ, which is called **drift**. Each `plan` reads the real objects first, so you see it and have two ways:
+
+- the code is right: `apply` sets it back;
+- the console is right: write the change into the code. The plan is empty again.
+
+`plan -refresh-only` only shows what has changed outside. `plan -detailed-exitcode` returns 2 if there's something to do, so a nightly job can report drift.
+
+The tool sees only what's in its state. A server that was created by hand next to it stays invisible.
+
+### 4. The graph
+
+If one resource **mentions** another, it depends on it. That's all you have to write. From the references comes a graph without circles:
+
+- Independent things are done at the same time, up to 10.
+- Deleting goes the other way round.
+- The order in the file, and the names of the files, mean nothing.
+
+`depends_on` is for the rare case where no value is passed, such as "the server needs this permission at the start". Use it with care: a **data source** or a module with `depends_on` is read later, so its values become unknown, and that can replace resources for no reason.
+
+### 5. Variables, locals, outputs
+
+```hcl
+variable "copies" {
+  description = "How many instances run"
+  type        = number
+  default     = 1
+  validation {
+    condition     = var.copies >= 1 && var.copies <= 10
+    error_message = "copies must be between 1 and 10."
+  }
+}
+
+locals {
+  name = "shop-${terraform.workspace}"
+}
+
+output "name" {
+  value = local.name
+}
+```
+
+A **variable** is an input, a **local** is a name for an expression, an **output** is a result. If a variable gets several values, the last in this list wins:
+
+`default` → `TF_VAR_copies` → `terraform.tfvars` → `*.auto.tfvars` → `-var` and `-var-file`
+
+Types: `string`, `number`, `bool`, `list(…)`, `set(…)`, `map(…)`, `object({…})`. `"8080"` becomes a number by itself if the type says so. In an object, `optional(bool, false)` makes a field optional.
+
+### 6. `count` or `for_each`
+
+`count` numbers the copies, `for_each` names them:
+
+```hcl
+resource "terraform_data" "by_index" {
+  count            = length(var.users)
+  triggers_replace = var.users[count.index]
+}
+
+resource "terraform_data" "by_name" {
+  for_each         = toset(var.users)
+  triggers_replace = each.key
+}
+```
+
+The list was `["ana", "ben", "cy"]`, and ben leaves. The plan:
+
+```text
+  # terraform_data.by_index[1] must be replaced
+  # terraform_data.by_index[2] will be destroyed
+  # terraform_data.by_name["ben"] will be destroyed
+Plan: 1 to add, 0 to change, 3 to destroy.
+```
+
+With `count`, cy moves from place 2 to place 1. So cy's object is destroyed and built again. With databases or accounts, that's an accident.
+
+- `for_each` takes a **map or a set of strings**, not a list. Write `toset(…)`.
+- Its keys must be known at plan time. Take names from your code, not ids of new objects.
+- `count` is fine for identical copies and for "zero or one".
+
+### 7. `lifecycle`
+
+| Rule | Effect |
+|---|---|
+| `create_before_destroy` | the new one first. Fails if a name must be unique. Also applies to everything it depends on |
+| `prevent_destroy` | a plan that would delete it is an error. Useless if the whole block is removed |
+| `ignore_changes = [tags]` | differences there are left alone, for example if an autoscaler sets the number |
+| `replace_triggered_by` | replace this one too if another one changes |
+| `destroy = false` | forget instead of delete |
+
+To rebuild one thing that's broken: `apply -replace=ADDRESS`. For a database, switch on the protection of the **cloud** as well, such as `deletion_protection`. It also helps against people in the console.
+
+### 8. Rename, take over, let go
+
+The address is the identity. These blocks change it without touching the real object, and they're reviewed like any other code:
+
+```hcl
+moved {
+  from = aws_s3_bucket.files
+  to   = module.uploads.aws_s3_bucket.this
+}
+
+import {
+  to = aws_s3_bucket.reports
+  id = "acme-reports"
+}
+
+removed {
+  from = aws_s3_bucket.legacy
+  lifecycle {
+    destroy = false
+  }
+}
+```
+
+`moved` renames, also into a module or from `[0]` to `["ana"]`. `import` takes over something that was made by hand. `removed` with `destroy = false` lets go. Always write that line, as the defaults of the two tools differ. The goal is always a plan with **0 to destroy**. The older commands `state mv`, `import` and `state rm` do the same at once, without a plan.
+
+### 9. Modules and versions
+
+A module is a function: variables in, outputs out, and nobody sees the inside. Make one when three or more resources belong together and are used more than once. A module around a single resource only adds a layer.
+
+```hcl
+# not run here
+terraform {
+  required_version = ">= 1.10"
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 6.0"
+    }
+  }
+}
+```
+
+- `~> 6.0` allows 6.1 but not 7.0. `~> 6.0.2` allows 6.0.9 but not 6.1.
+- `.terraform.lock.hcl` holds the chosen **provider** versions with checksums. **Commit it.** `init -upgrade` renews it.
+- **Modules aren't in the lock file.** Give an exact version, or `?ref=<commit>` for Git.
+- `provider` blocks belong in the root module only.
+
+### 10. Environments
+
+| | Workspaces | Separate folders |
+|---|---|---|
+| Is | several states for one folder | one folder and one backend each |
+| Access rights | the same for all | different for each |
+| Differences | `if`s in the code | visible in the files |
+| Risk | the wrong one is selected | some repetition |
+
+Use workspaces for short-lived copies, such as one per pull request. They share one backend, so both documentations advise against them where access rights must differ, as with dev and prod. Take small folders that call the same modules, with separate cloud accounts. Also split by lifetime: network, database and services change at a different speed. A smaller state means a smaller accident and a faster plan.
+
+### 11. Secrets
+
+| Way | On the screen | In the state |
+|---|---|---|
+| nothing | visible | visible |
+| `sensitive = true` | hidden | **visible** |
+| `ephemeral = true`, write-only arguments (`password_wo`) | hidden only with `sensitive` too | **not there** |
+| state encryption (OpenTofu) | – | encrypted |
+
+The best secret is one the tool never sees. RDS, for example, can create its own password in Secrets Manager. The plan file contains secrets too, so treat it like the state.
+
+### 12. Tests and checks
+
+| | When | If it fails |
+|---|---|---|
+| `validation` | on the input | stops |
+| `precondition`, `postcondition` | before and after one resource | stops |
+| `check` | at the end of plan and apply | only a **warning** |
+| `tofu test`, `terraform test` | in the pipeline, `*.tftest.hcl` | exit code 1 |
+| policy | on the plan as JSON | what you decide |
+
+A run in a test is a real `apply` by default and is removed afterwards. With `command = plan` or a mocked provider, nothing is created. A **policy** reads `show -json` of the saved plan: "no public bucket", "no deleted database". Open Policy Agent does this for both tools.
+
+Where the two tools differ (December 2026):
+
+| | OpenTofu 1.13 | Terraform 1.17 |
+|---|---|---|
+| Encrypted state and plan | built in | only through the backend |
+| Leave something out | `-exclude` | `-target` only |
+| Zero or one | `enabled` in `lifecycle` | `count` |
+| `prevent_destroy` | may use variables | fixed value |
+| `removed` without `lifecycle` | only forgets, with a warning | destroys |
+| Own files | `.tofu` wins over `.tf` | ignores `.tofu` |
+| Only there | | actions, `query`, Stacks, its own policy language |
+
+### 13. The pipeline
+
+1. **Pull request:** `fmt -check`, `validate`, tests, `plan`. The plan is shown in the pull request. The role may only **read**.
+2. **Merge:** a new plan with `-out`, an approval, then `apply` of **this** file. The role may write.
+3. Login with OIDC, no stored keys. One run at a time.
+
+A plan runs code: providers and data sources of the pull request are executed. So a stranger's pull request never gets cloud rights. The workflow syntax is explained in [GitHub Actions](/devops/github-actions), and what a rollout needs in [CI/CD and delivery](/devops/ci-cd-and-delivery).
+
+## Code
+
+A module with a rule, a root module and a test. `modules/service/main.tf`:
+
+```hcl
+variable "name" {
+  type = string
+}
+
+variable "env" {
+  type = string
+  validation {
+    condition     = contains(["dev", "prod"], var.env)
+    error_message = "env must be dev or prod."
+  }
+}
+
+variable "copies" {
+  type    = number
+  default = 1
+}
+
+resource "terraform_data" "this" {
+  input = {
+    name   = "${var.env}-${var.name}"
+    copies = var.copies
+  }
+  lifecycle {
+    precondition {
+      condition     = var.env != "prod" || var.copies >= 2
+      error_message = "Production needs at least two copies of ${var.name}."
+    }
+  }
+}
+
+output "name" {
+  value = terraform_data.this.output.name
+}
+```
+
+`main.tf`:
+
+```hcl
+variable "env" {
+  type    = string
+  default = "prod"
+}
+
+variable "services" {
+  type = map(object({
+    copies = optional(number, 2)
+  }))
+  default = {
+    orders = { copies = 3 }
+    mail   = {}
+  }
+}
+
+module "service" {
+  source   = "./modules/service"
+  for_each = var.services
+
+  name   = each.key
+  env    = var.env
+  copies = each.value.copies
+}
+
+output "names" {
+  value = [for s in module.service : s.name]
+}
+```
+
+`main.tftest.hcl`:
+
+```hcl
+run "names_start_with_the_environment" {
+  assert {
+    condition     = output.names == ["prod-mail", "prod-orders"]
+    error_message = "Unexpected names."
+  }
+}
+
+run "unknown_environment_is_refused" {
+  command = plan
+  module {
+    source = "./modules/service"
+  }
+  variables {
+    name = "orders"
+    env  = "test"
+  }
+  expect_failures = [var.env]
+}
+```
+
+```bash
+tofu init
+tofu test
+tofu plan -out=tf.plan
+tofu apply tf.plan
+tofu output names
+```
+
+The last command prints:
+
+```text
+[
+  "prod-mail",
+  "prod-orders",
+]
+```
+
+What belongs in `.gitignore`: `.terraform/`, `*.tfstate`, `*.tfstate.*`, `*.plan`, and `*.tfvars` files with secrets. **Not** the lock file.
+
+## Gotchas
+
+- **"1 to add, 1 to destroy" after a rename.** That's a deletion. Add `moved`.
+- **`prevent_destroy` is deleted together with its block.** Then nothing protects the database any more.
+- **`-target` in daily work** leaves half of the changes undone. It's for repairs.
+- **An old saved plan** is refused after any other `apply`: `Saved plan is stale`. Plan again.
+- **`apply` stopped halfway.** Nothing is rolled back. What was created is in the state. Repair the cause and run it again.
+- **The lock stays after a crash.** Make sure that nobody is running, then `force-unlock` with the id from the message.
+- **The state is lost or broken.** Take the previous version of the bucket. Without one, `import` everything.
+- **Rules in two places**, inline in the security group and as resources of their own, overwrite each other at every run.
+- **A provisioner** (`local-exec`) isn't in the plan and doesn't run again when its command changes. Use it last.
+- **`destroy` in the wrong folder.** Separate accounts and read-only rights for people prevent it. A question on the screen doesn't.
+
+## What changed
+
+- **Ephemeral values** and write-only arguments keep secrets out of the state: Terraform 1.10 and 1.11, OpenTofu 1.11.
+- **S3 locks without DynamoDB**, with `use_lockfile`.
+- **`removed` and `import` blocks** replace the commands of the same purpose.
+- **`terraform_data`** replaces `null_resource`.
+- **`destroy = false`** in `lifecycle`: OpenTofu 1.12, Terraform 1.16.
+- **Variables in the `source` of a module**: OpenTofu, and Terraform since 1.15.
