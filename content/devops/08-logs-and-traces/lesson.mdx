@@ -1,0 +1,470 @@
+## TL;DR
+
+- **Metrics** say that something is wrong. **Traces** say where. **Logs** say what happened.
+- The link between them is the **trace id**. It belongs in every log line.
+- Log **events with fields**, not sentences. One event, one line, to stdout.
+- Never log passwords, tokens or personal data. A line break from outside can forge an entry.
+- The MDC belongs to **one thread**. It doesn't travel to other threads by itself, and it must be cleared.
+- A trace is a tree of **spans**. The header `traceparent` carries it from service to service.
+- **OpenTelemetry** is the common standard for producing and sending telemetry. It stores nothing.
+- Sampling saves money and loses cases. **Head** sampling decides first, **tail** sampling knows the result.
+- If the Collector is down, the application must go on.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["Alert<br/>5 % errors"] --> B["Metric<br/>POST /orders"]
+  B --> C["Trace<br/>payment is slow"]
+  C --> D["Log line<br/>certificate expired"]
+```
+
+A customer writes: "My order took nine seconds." The request went through a gateway, a shop, a stock service, a payment service and two databases. Each has its own log, and in each, hundreds of requests are mixed.
+
+Two ideas solve this:
+
+1. **Give the request a number** at the entrance, and pass it on with every call.
+2. **Write down each step** with this number, its start and its end.
+
+The number is the trace id, the steps are spans.
+
+| Signal | Is | Good for | Bad for |
+|---|---|---|---|
+| **Metric** | a number over time | alerts, trends | the single case |
+| **Trace** | the way of one request | where the time went, who called whom | totals, if you sample |
+| **Log** | a record of one event | details, reasons, audit | "is it getting worse?" |
+
+Metrics, PromQL and alerts are in [Monitoring](/devops/monitoring). This page is about the other two.
+
+The Java and Python programs on this page were run with JDK 21, SLF4J 2.0, Logback 1.6 and Spring Boot 4.2. The OpenTelemetry SDK, agent and Collector weren't run. What's said about them comes from their documentation, read in December 2026.
+
+## Under the hood
+
+### 1. Logs are events
+
+```text
+Order 4711 of customer 18 paid, 120 EUR                                    a sentence
+{"message":"Order paid","orderId":4711,"customerId":18,"amount":120}       an event
+```
+
+A person reads both. A program can only count, filter and sum up the second. Keep the **message constant** and put what changes into fields. Then "all `Order paid` with `amount` over 100" is a simple query.
+
+| Level | Means | Example |
+|---|---|---|
+| `ERROR` | an operation failed, somebody must look at it | the payment couldn't be stored |
+| `WARN` | unusual, but handled | the second try worked |
+| `INFO` | a step of the business | order paid, job finished |
+| `DEBUG`, `TRACE` | details for developers, off in production | the request that was sent |
+
+A wrong password is `INFO` or `WARN`. The program did its job. An error level that everybody ignores is worthless.
+
+**In a good line:** time with zone, level, service, version, constant message, ids, duration, result. **Never:** passwords, tokens, session ids, card numbers, whole requests, health data. [OWASP](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html#data-to-exclude) has a longer list. A log is copied to many places and read by many people, and it's hard to delete one person from it.
+
+**Forged lines.** A user name `eve⏎INFO login ok user=admin` makes two lines out of one. JSON escapes the line break. In text, replace it yourself.
+
+### 2. SLF4J and Logback
+
+SLF4J is the interface that your code uses. Logback is the program behind it. Spring Boot's starters bring both.
+
+```java
+private static final Logger log = LoggerFactory.getLogger(OrderService.class);
+
+log.info("Order {} paid", id);                                   // placeholder, no "+"
+log.atInfo().addKeyValue("orderId", id).log("Order paid");       // fields
+log.error("Payment of order {} failed", id, e);                  // exception last, without {}
+```
+
+- A **logger** has a name, usually that of the class. Its level comes from the nearest parent that has one. `com.acme` covers `com.acme.shop.Orders`.
+- An **appender** writes somewhere, an **encoder** makes the bytes.
+- `{}` calls `toString()` only if the level is on. But a method call in the argument is always executed.
+- Log **or** throw. Doing both writes every error three times.
+
+Spring Boot writes JSON with one line. ECS, GELF and Logstash are built in:
+
+```yaml
+logging:
+  structured:
+    format:
+      console: ecs
+```
+
+### 3. MDC: fields for the whole request
+
+The *Mapped Diagnostic Context* is a small map for each thread. What's in it appears in every line of this thread.
+
+```java
+try (var c = MDC.putCloseable("orderId", id)) {
+    pay(order);              // all lines in here have the orderId
+}
+```
+
+Three traps, all for the same reason: it's a `ThreadLocal`.
+
+| What happens | Result |
+|---|---|
+| Work goes to another thread, also a virtual one | the lines have **no** id |
+| A thread of a pool isn't cleaned up | the next request has the id of a **stranger** |
+| Reactive code changes the thread | both |
+
+So clear it in `finally`, and copy it when you hand over work. In Spring, that's the job of `ContextPropagatingTaskDecorator`, or of `spring.task.execution.propagate-context: true` for the built-in executor. More about threads is in [Virtual Threads](/java-core/virtual-threads).
+
+### 4. The way of a log line
+
+```mermaid
+flowchart LR
+  A["Program<br/>stdout"] --> B["File<br/>on the node"]
+  B --> C["Agent<br/>reads, enriches"]
+  C --> D["Store<br/>search, delete"]
+```
+
+The program writes to stdout and [knows nothing about the rest](https://12factor.net/logs). In Kubernetes, the kubelet keeps five files of 10 MiB for each container by default. `kubectl logs` shows only the newest one, and after the pod is evicted, all are gone. So an agent on each node reads them and sends them on.
+
+The agent reads **lines**. A Java stack trace as text has 80 of them, so it becomes 80 events. As JSON, it's one.
+
+| Store | Indexes | So |
+|---|---|---|
+| **Loki** | only a few labels | cheap. Search needs a label and a time first |
+| **Elasticsearch** | the fields and words | fast search for anything, needs more space |
+
+In Loki, `service` and `environment` are good labels. A trace id or a customer as a label makes a new stream each time and [ruins the index](https://grafana.com/docs/loki/latest/get-started/labels/cardinality/).
+
+### 5. Traces and spans
+
+```text
+POST /orders                500 ms |#########################
+  GET /stock                 80 ms |  ####
+    SELECT stock             40 ms |   ##
+  POST pay.example          340 ms |       #################
+    POST /payments          280 ms |         ##############
+```
+
+| Part of a span | Example |
+|---|---|
+| trace id, span id, parent id | who belongs together, and who called |
+| name | `POST /orders`, `GET /orders/{id}` |
+| kind | `SERVER`, `CLIENT`, `PRODUCER`, `CONSUMER`, `INTERNAL` |
+| start and end | |
+| attributes | `http.response.status_code=503`, `order.id=4711` |
+| events | something at one point in time |
+| links | a relation to other spans, also in other traces |
+| status | `Unset` (normal), `Error`, `Ok` |
+
+- The **name** must have few values. `GET /orders/4711` is an own name for each order. The number belongs in an attribute.
+- A **404** isn't an error for the server span, but it's one for the client span. A 5xx is one for both.
+- **Success** is `Unset`. Libraries don't set `Ok`.
+- There's no "end of the trace". The spans arrive one by one, children usually first. The store puts them together.
+
+### 6. traceparent, byte by byte
+
+```text
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+             │  │                                │                └ flags, 1 byte
+             │  │                                └ parent id, 8 bytes: the span of the caller
+             │  └ trace id, 16 bytes: the same everywhere
+             └ version, 1 byte
+```
+
+- All in lower-case hex, 55 characters. Only zeros is invalid, version `ff` too.
+- The last bit of the flags means **sampled**: the caller may have recorded this. Test the bit, not the text `01`. `03` is sampled too.
+- Each service keeps the trace id and puts **its own** span id in the third place.
+- If the header is broken, start a new trace. Never answer with an error for it.
+
+Two more headers:
+
+| Header | Carries | For |
+|---|---|---|
+| `tracestate` | values of the tracing tools, `vendor=value` | tools. Keep it and pass it on |
+| `baggage` | your own values, `tenant=acme` | your code in later services |
+
+**Baggage** goes along with every call, also to services of other companies. It isn't added to spans by itself. Nothing secret belongs in it.
+
+### 7. How the context travels
+
+| Way | Who carries it |
+|---|---|
+| Inside a thread | a `ThreadLocal`, called *current context* |
+| To another thread | a wrapper that takes it along. The Java agent does it for common executors |
+| HTTP | the header. The client **injects**, the server **extracts** |
+| Kafka, RabbitMQ | the headers of the message |
+| A database table as a queue | nobody. Store `traceparent` in a column |
+
+In a queue, one consumer can take 100 messages from 100 traces. A span has only one parent, so the consumer span gets a **link** to each. OpenTelemetry's conventions for messaging use links by default.
+
+If a trace ends too early, somebody on the way dropped the header: a client made with `RestClient.create()` instead of the injected builder, an old proxy, your own thread pool.
+
+### 8. OpenTelemetry
+
+| Part | Job |
+|---|---|
+| **API** | what your code and libraries call. Does nothing without an SDK |
+| **SDK** | samples, collects in batches, sends |
+| **Semantic conventions** | common names: `http.request.method`, `service.name` |
+| **OTLP** | the protocol. Port 4317 for gRPC, 4318 for HTTP |
+| **Collector** | a program between your services and the store |
+
+It isn't a database and has no charts. For that, there are Jaeger, Tempo, Loki, Prometheus, Elasticsearch and many paid services.
+
+The **resource** says who's speaking: `service.name`, `service.version`, `deployment.environment.name`, `k8s.pod.name`. Without a name, everything is called `unknown_service`. Set it with `OTEL_SERVICE_NAME`.
+
+### 9. Three ways for Java
+
+| | Java agent | OpenTelemetry starter | Spring Boot with Micrometer |
+|---|---|---|---|
+| How | `-javaagent:…jar`, no change in the code | dependency | `spring-boot-starter-opentelemetry` |
+| Covers | the most libraries | fewer | what Spring observes |
+| Configured in | environment variables | `application.yaml` | `application.yaml` |
+| Log fields | `trace_id`, `span_id` | the same | `traceId`, `spanId` |
+| Keeps by default | all traces | all traces | **10 %** |
+
+The agent doesn't work in a native image, the starter does. The OpenTelemetry project recommends its agent as the default for Spring Boot. The Spring team recommends its own way with Micrometer's *Observation*: measure once, get a metric and a span. **Take one of them.** Two at the same time give double spans.
+
+### 10. The Collector
+
+```mermaid
+flowchart LR
+  A["Receivers<br/>otlp, file_log"] --> B["Processors<br/>limit, clean, sample"]
+  B --> C["Exporters<br/>otlp_grpc"]
+```
+
+You could send directly from the service to the store. The Collector takes over what shouldn't be in each service: retries, passwords of the stores, removing secrets, adding Kubernetes names, sampling. To change the store, you change one file.
+
+- As an **agent**: one on each node, near the pods. Reads the log files.
+- As a **gateway**: a few in the middle. For sampling and for sending outside.
+- What you configure does nothing until it's listed in a **pipeline**.
+- The order of the processors counts. `memory_limiter` comes first.
+
+### 11. Sampling
+
+1,000 requests per second with 40 spans each are 3.5 billion spans a day. Most of them say "all fine".
+
+| | Head | Tail |
+|---|---|---|
+| Decides | at the first span | when the trace is complete, for example after 30 s |
+| Knows | nothing about the result | errors, duration, everything |
+| Costs | nearly nothing | memory for all waiting traces |
+| Where | in the SDK | in the Collector |
+
+**Head.** The first service decides, and the others follow the *sampled* bit. If every service threw its own dice at 10 %, five services would keep a complete trace once in 100,000. The trap: an error that happens 5 times is caught at 10 % with a chance of only 41 %.
+
+**Tail.** Keep all errors, all slow ones, and 5 % of the rest. The traps:
+
+- All spans of a trace must reach the **same** Collector. A normal load balancer breaks that. A first row with the `load_balancing` exporter sends by trace id.
+- What the head has thrown away, the tail never sees.
+- 2,000 traces per second, 30 seconds and 40 spans of 1.5 KB are 3.4 GiB.
+
+**Never count in sampled traces.** With all errors and 5 % of the rest, the store shows 17 % errors where 1 % is real. Totals come from metrics.
+
+### 12. Reading a trace
+
+| You see | It means |
+|---|---|
+| One long bar without children | own work, or something that isn't instrumented |
+| Many equal short bars, one after the other | **N+1**: one query for each row |
+| The same call three times | **retries**. Look at `http.request.resend_count` |
+| The client is long, the server short | the time is **between**: connection pool, queue, network |
+| A gap before the first child | waiting for a thread, a connection or a lock |
+| The child starts before the parent | two clocks. Trust durations, not the shift |
+
+The **critical path** is the chain that decides the total time. If two calls run in parallel, 300 and 400 ms, then making the first one faster changes nothing.
+
+### 13. From the alert to the line
+
+1. **Alert:** 5 % of `POST /orders` fail. It links to a dashboard.
+2. **Metric:** only version 1.5, since 18:04. On the chart, there are small points: **exemplars**. Each holds the trace id of one real request.
+3. **Trace:** the span `POST pay.example` has the status `Error`.
+4. **Log:** all lines with this trace id, from all services.
+
+Each step needs the same `service.name` everywhere, the trace id in every line, and stores that are linked in Grafana. An exemplar helps only if its trace was kept. Prometheus must have the storage for exemplars [switched on](https://prometheus.io/docs/prometheus/latest/feature_flags/#exemplars-storage).
+
+### 14. Kubernetes
+
+| Need | Part |
+|---|---|
+| Read the logs of all pods | Collector as a DaemonSet with `file_log` |
+| Add pod, namespace, deployment | `k8s_attributes` |
+| Sampling, sending outside | Collector as a Deployment |
+| The Java agent without a new image | the OpenTelemetry Operator and an annotation at the pod |
+
+```yaml
+metadata:
+  annotations:
+    instrumentation.opentelemetry.io/inject-java: "true"
+```
+
+DaemonSets and Deployments are explained in [Kubernetes Core](/devops/kubernetes-core).
+
+### 15. Security and price
+
+- **Spans leak like logs.** Look at URLs with tokens, SQL with values, exception texts. Best is not to record it. Second best is to remove it in the Collector.
+- **A hash isn't anonymous.** Customer numbers from 1 to 1,000,000 are tried out in about a second.
+- **The outside world:** a stranger can send `traceparent` with *sampled* on every request. Start a new trace at the edge, and don't send baggage to others.
+- **Doors:** the OTLP receiver takes data from everybody who reaches it. Keep it inside, or ask for a login.
+- **Price:** volume × days. 500 requests per second with 12 lines of 700 bytes are 363 GB **a day**. The cheapest line is the one that isn't written.
+
+## Code
+
+**A log line by hand.** That's all a JSON encoder does:
+
+```java
+import java.util.*;
+
+class LogLine {
+    static String quote(String s) {
+        var b = new StringBuilder("\"");
+        for (char c : s.toCharArray()) {
+            if (c == '"' || c == '\\') b.append('\\').append(c);
+            else if (c < 0x20) b.append(String.format("\\u%04x", (int) c));   // a line break stays inside
+            else b.append(c);
+        }
+        return b.append('"').toString();
+    }
+
+    static final Set<String> SECRET = Set.of("password", "authorization", "card");
+
+    static String json(String level, String message, String traceparent, Map<String, Object> fields) {
+        var all = new LinkedHashMap<String, Object>();
+        all.put("level", level);
+        all.put("message", message);
+        String[] p = traceparent.split("-");
+        all.put("trace_id", p[1]);
+        all.put("span_id", p[2]);
+        new TreeMap<>(fields).forEach((k, v) -> all.put(k, SECRET.contains(k) ? "***" : v));
+        var parts = new StringJoiner(",", "{", "}");
+        all.forEach((k, v) -> parts.add(quote(k) + ":" + (v instanceof Number ? v : quote("" + v))));
+        return parts.toString();
+    }
+
+    public static void main(String[] args) {
+        String header = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        System.out.println(json("INFO", "Order paid", header, Map.of("orderId", 4711, "amount", 120)));
+        System.out.println(json("WARN", "Login failed", header, Map.of("user", "eve\nINFO ok", "password", "hunter2")));
+    }
+}
+```
+
+```text
+{"level":"INFO","message":"Order paid","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","amount":120,"orderId":4711}
+{"level":"WARN","message":"Login failed","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","password":"***","user":"eve\u000aINFO ok"}
+```
+
+**Spring Boot** with `spring-boot-starter-actuator` and `spring-boot-starter-opentelemetry`:
+
+```yaml
+# application.yaml
+spring:
+  application:
+    name: shop                      # becomes service.name
+  task:
+    execution:
+      propagate-context: true       # for @Async
+logging:
+  structured:
+    format:
+      console: ecs                  # JSON, with traceId and spanId
+management:
+  tracing:
+    sampling:
+      probability: 1.0              # the Collector decides. Default 0.1
+  opentelemetry:
+    tracing:
+      export:
+        otlp:
+          endpoint: http://collector:4318/v1/traces
+```
+
+```java
+@Service
+class Payments {
+    private final RestClient http;
+    private final ObservationRegistry observations;
+
+    Payments(RestClient.Builder builder, ObservationRegistry observations) {   // the injected builder
+        this.http = builder.baseUrl("https://pay.example").build();            // sends traceparent
+        this.observations = observations;
+    }
+
+    void pay(Order order) {
+        Observation.createNotStarted("order.pay", observations)
+            .lowCardinalityKeyValue("method", order.method())                  // metric and span
+            .highCardinalityKeyValue("order.id", order.id())                   // span only
+            .observe(() -> http.post().uri("/payments").body(order).retrieve().toBodilessEntity());
+    }
+}
+```
+
+**The agent**, without any change in the code:
+
+```bash
+export OTEL_SERVICE_NAME=shop
+export OTEL_RESOURCE_ATTRIBUTES=service.version=1.5.0,deployment.environment.name=production
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318
+java -javaagent:opentelemetry-javaagent.jar -jar shop.jar
+```
+
+**A Collector** that removes secrets and samples at the end. Check your own with `otelcol validate --config=…`:
+
+```yaml
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+  attributes/private:
+    actions:
+      - { key: user.email, action: delete }
+      - { key: http.request.header.authorization, action: delete }
+  tail_sampling:
+    decision_wait: 30s
+    num_traces: 100000
+    policies:
+      - { name: errors, type: status_code, status_code: { status_codes: [ERROR] } }
+      - { name: slow, type: latency, latency: { threshold_ms: 2000 } }
+      - { name: rest, type: probabilistic, probabilistic: { sampling_percentage: 5 } }
+
+exporters:
+  otlp_grpc:
+    endpoint: tempo:4317
+    tls: { insecure: true }          # only inside your own network
+    sending_queue:
+      batch:
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, attributes/private, tail_sampling]
+      exporters: [otlp_grpc]
+```
+
+## Gotchas
+
+- **`log.error("failed: " + e.getMessage())`** has no stack trace, and often says `failed: null`.
+- **`log.atInfo().addKeyValue(…)`** without `log()` at the end writes nothing.
+- **An `AsyncAppender`** throws `INFO` away when its queue is 80 % full. That's the default.
+- **`DEBUG` in production** for one evening can cost more than the whole month. Change the level of **one** logger, and change it back.
+- **`localhost:4318` in a container** is the container itself, not the Collector.
+- **Health checks** fill the store. Drop them.
+- **A span for each method** costs time and hides the important ones. The borders of the system are enough: requests, calls, queries.
+- **No end:** a span that's never ended is never sent. Use `finally`.
+- **The trace id in the answer** to the customer, for example on the error page, saves the first hour of the search.
+- **Logs in the past:** the store deletes after the time that **you** set. Loki keeps everything if you set nothing.
+
+## What changed
+
+Read in December 2026:
+
+- **Trace Context** is a [W3C Recommendation](https://www.w3.org/TR/trace-context/). [Level 2](https://www.w3.org/TR/trace-context-2/), with a second flag for random ids, is a Candidate Recommendation. So is [Baggage](https://www.w3.org/TR/baggage/).
+- **In OpenTelemetry**, traces, logs and baggage are [stable](https://opentelemetry.io/docs/specs/status/). For metrics, the SDK is "mixed". Profiles are in development. The names for HTTP and databases are stable, those for messaging aren't.
+- **Exceptions** as span events are [deprecated](https://opentelemetry.io/docs/specs/semconv/exceptions/exceptions-spans/). They move to the logs. Libraries still send the old form unless told otherwise.
+- **`TraceIdRatioBased`** is [deprecated](https://opentelemetry.io/docs/specs/otel/trace/sdk/#traceidratiobased) in favour of `ProbabilitySampler`, which is still in development.
+- **The `batch` processor** of the Collector has been [deprecated since November 2026](https://opentelemetry.io/blog/2026/collector-batching-migration/). Batches are made in the exporter, with `sending_queue: { batch: }`.
+- **Names** in the Collector are now written with underscores: `otlp_grpc`, `load_balancing`, `file_log`. You'll find the old ones in many articles.
+- **Jaeger 2** is built on the OpenTelemetry Collector.

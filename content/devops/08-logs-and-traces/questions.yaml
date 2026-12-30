@@ -1,0 +1,2937 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Programs were run with JDK 21, SLF4J 2.0.20, Logback 1.6.6, Spring Boot 4.2.0 and Python 3.9.
+# The OpenTelemetry SDK, agent and Collector were not run. These parts follow their documentation, read in December 2026.
+# Traces shown as text without a program are drawn examples.
+
+- id: obs-which-signal
+  level: medium
+  type: scenario
+  question: Six people ask something about the same shop. Which signal answers each question best, a metric, a trace or a log? The questions are "Is it getting worse?", "Why did order 4711 take nine seconds?", "Which services does a checkout touch?", "Why was this card refused?", "Wake somebody up if 5 percent of the orders fail" and "Who changed this price?"
+  short: >-
+    Metrics for "is it getting worse" and for the alarm. Traces for the slow order and for the services that take part. Logs for the refused card and for the changed price. The trace id connects them, so nobody has to choose only one.
+  answer: |
+    | Question | Signal | Why |
+    |---|---|---|
+    | Is it getting worse? | metric | a number over weeks, cheap to keep |
+    | Why nine seconds? | trace | shows every step with its duration |
+    | Which services take part? | trace | the tree is the answer |
+    | Why was the card refused? | log | the reason is a detail of one event |
+    | Wake somebody up | metric | counts **all** requests, also those that weren't sampled |
+    | Who changed the price? | log, better an audit table | must be complete and must not be deleted after 14 days |
+
+    Each signal has forgotten something:
+
+    - A metric has forgotten the single case.
+    - A trace has forgotten the other requests. With sampling, it may not exist at all.
+    - A log line knows only its own moment. Without an id, it doesn't know to which request it belongs.
+
+    That's why the three need common names. The same `service.name` everywhere, and the trace id in every log line. Then the way goes from the alert to the metric, to one trace, to its log lines.
+
+    The last question is a trap. If something must be provable, it isn't telemetry but business data. Telemetry may lose events: queues get full, samplers drop, stores delete. An audit entry belongs in the same transaction as the change.
+  followUps:
+    - Can metrics be made out of spans, and what goes wrong with sampling?
+    - What would you add first to an application that has only logs?
+  mistakes:
+    - Counting log lines for every dashboard, although a counter would do.
+    - Using the log as proof for invoices or changes of rights.
+  docs: https://opentelemetry.io/docs/concepts/observability-primer/
+  tags: [basics, metrics, traces, logs]
+
+- id: obs-which-level
+  level: medium
+  type: scenario
+  question: Choose a log level for each event. A user types a wrong password, an order is paid, the payment service answers only at the second try, an order can't be stored, the body of a request, the cache is empty after the start, and a nightly job finds nothing to do.
+  short: >-
+    ERROR only for the order that can't be stored. WARN for the second try. INFO for the paid order, the finished job and usually the wrong password. DEBUG for the request body, without secrets, and for the empty cache. The test for ERROR is whether somebody has to do something.
+  answer: |
+    | Event | Level | Reason |
+    |---|---|---|
+    | Wrong password | `INFO` | the program did its job. Count it as a metric, many at once are an attack |
+    | Order paid | `INFO` | a step of the business |
+    | Second try worked | `WARN` | handled, but worth a look if it happens often |
+    | Order can't be stored | `ERROR` | something is lost, somebody must act |
+    | Request body | `DEBUG` | and only without passwords and personal data |
+    | Cache empty after the start | `DEBUG` | normal |
+    | Job had nothing to do | `INFO` | one line. If it's missing, the job didn't run |
+
+    Two questions decide nearly every case:
+
+    1. Must a person do something? Then `ERROR`.
+    2. Would you miss the line in production? If not, `DEBUG`.
+
+    An error of the **caller**, such as a wrong password or a missing field, isn't an error of your service. If it's logged as `ERROR`, anybody on the internet can fill your error dashboard.
+
+    SLF4J has five levels: `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`. There's no `FATAL`. OpenTelemetry maps the names of all languages to numbers from 1 to 24, for example 9 to 12 for `INFO` and 17 to 20 for `ERROR`.
+
+    In Spring Boot, the level of one logger can be changed while the program runs, through the actuator endpoint `loggers`. So nobody has to leave `DEBUG` on "just in case".
+  followUps:
+    - Should an alert fire for every ERROR line?
+    - What's the level of an exception that's caught and answered with status 404?
+  mistakes:
+    - Logging every exception as ERROR.
+    - Turning on DEBUG for the root logger in production.
+  docs: https://opentelemetry.io/docs/specs/otel/logs/data-model/#field-severitynumber
+  tags: [logs, levels]
+
+- id: obs-text-or-fields
+  level: medium
+  type: output
+  question: Three paid orders are logged, once as a sentence and once as fields. A program adds up the amounts. What does it print, and which two mistakes come from the text?
+  code: |
+    import java.util.*;
+    import java.util.regex.*;
+
+    class Fields {
+        record Order(String customer, int amount, String city) {}
+
+        public static void main(String[] args) {
+            var orders = List.of(new Order("asha", 120, "Pune"),
+                                 new Order("ben amount=9999", 40, "Leeds"),
+                                 new Order("chloe", 300, "New York"));
+
+            // 1: a sentence, and a pattern that takes it apart again
+            Pattern p = Pattern.compile("customer=(\\S+) amount=(\\d+) city=(\\S+)");
+            int found = 0, sum = 0;
+            for (Order o : orders) {
+                String line = "Order paid: customer=" + o.customer() + " amount=" + o.amount() + " city=" + o.city();
+                Matcher m = p.matcher(line);
+                if (m.find()) { found++; sum += Integer.parseInt(m.group(2)); System.out.println(m.group(1) + " " + m.group(2) + " " + m.group(3)); }
+            }
+            System.out.println("text:   " + found + " lines, sum " + sum);
+
+            // 2: the same as fields
+            List<Map<String, Object>> events = new ArrayList<>();
+            for (Order o : orders)
+                events.add(Map.of("message", "Order paid", "customer", o.customer(), "amount", o.amount(), "city", o.city()));
+            System.out.println("fields: " + events.size() + " lines, sum "
+                    + events.stream().mapToInt(e -> (Integer) e.get("amount")).sum());
+        }
+    }
+  codeLang: java
+  short: >-
+    From the text, it gets two of three orders and 420 instead of 460, and "New York" becomes "New". A blank in a value is enough to break the pattern, and no error is reported. With fields, the values stay what they were.
+  answer: |
+    ```text
+    asha 120 Pune
+    chloe 300 New
+    text:   2 lines, sum 420
+    fields: 3 lines, sum 460
+    ```
+
+    The pattern looks right, and with the first test data it is. Then comes real data:
+
+    - `ben amount=9999` contains a blank. The pattern doesn't fit any more, and the line is **skipped without a message**.
+    - `New York` is cut after the blank. The line counts, but the city is wrong.
+
+    Somebody who can choose their own name could even put a wrong amount into your report, if the pattern were a little more generous.
+
+    A structured log keeps the event as what it is: a name and typed fields.
+
+    ```json
+    {"message":"Order paid","customer":"ben amount=9999","amount":40,"city":"Leeds"}
+    ```
+
+    Now `amount` is a number, and the store can filter and sum up without any pattern.
+
+    Three rules for good fields:
+
+    - The **message is constant**: `Order paid`, not `Order 4711 paid`. Then equal events can be grouped.
+    - **The same name for the same thing** in all services: `orderId`, not also `order_id` and `id`.
+    - **The same type** always. A field that's a number today and a text tomorrow can be refused by some stores.
+  followUps:
+    - Is every line that's valid JSON also a well-structured log?
+    - Why is a constant message useful for errors in particular?
+  mistakes:
+    - Putting the whole sentence into one JSON field called message and calling it structured.
+    - Building JSON by hand with plus signs. One quotation mark in a name breaks it.
+  docs: https://opentelemetry.io/docs/concepts/signals/logs/#structured-unstructured-and-semistructured-logs
+  tags: [structured-logging, json, parsing]
+
+- id: obs-forged-line
+  level: medium
+  type: output
+  question: Somebody types a strange user name into the login form. How many lines are in the file, and how many successful logins does the report count, before and after the repair?
+  code: |
+    import java.util.*;
+
+    class Forged {
+        static String safe(String s) {
+            var b = new StringBuilder();
+            for (char c : s.toCharArray()) {
+                if (c == '\n') b.append("\\n");
+                else if (c == '\r') b.append("\\r");
+                else if (Character.isISOControl(c) || c == '\u2028' || c == '\u2029') b.append(String.format("\\u%04x", (int) c));
+                else b.append(c);
+            }
+            return b.toString();
+        }
+
+        static void show(String title, List<String> log) {
+            String file = String.join("\n", log);
+            System.out.println(title);
+            file.lines().forEach(l -> System.out.println("  " + l));
+            System.out.println("  written " + log.size() + ", lines in the file " + file.lines().count()
+                    + ", successful logins " + file.lines().filter(l -> l.startsWith("INFO") && l.contains("login ok")).count());
+        }
+
+        public static void main(String[] args) {
+            String name = "eve\nINFO  login ok user=admin";      // typed into the login form
+            show("raw", List.of("WARN  login failed user=" + name));
+            show("escaped", List.of("WARN  login failed user=" + safe(name)));
+        }
+    }
+  codeLang: java
+  short: >-
+    Without protection, one event becomes two lines, and the second says that admin has logged in. The report counts one successful login that never happened. With escaped line breaks, it stays one line and zero logins.
+  answer: |
+    ```text
+    raw
+      WARN  login failed user=eve
+      INFO  login ok user=admin
+      written 1, lines in the file 2, successful logins 1
+    escaped
+      WARN  login failed user=eve\nINFO  login ok user=admin
+      written 1, lines in the file 1, successful logins 0
+    ```
+
+    This is **log injection**, also called log forging. The attacker writes into a file that people and programs trust. They can invent events, hide their own among hundreds of false ones, or put the blame on somebody else.
+
+    It isn't only the line break. Control characters can delete a line in the terminal or change its colour. And if a web page shows logs without escaping, a `<script>` in a user name is executed there.
+
+    The protection:
+
+    - **JSON output.** The encoder has to escape line breaks inside a value. That solves the forged lines for every message at once.
+    - **Plain text:** replace control characters, as above. In Logback, a pattern can do it: `%replace(%msg){'[\r\n]+', ' '}`.
+    - **Validate** at the entrance. A user name has no line break.
+
+    What JSON doesn't solve: a value may still be a lie. The field `user` contains what somebody typed. So don't call a login "ok" because of what a value says, but because of the event.
+
+    Everything that comes from outside counts: names, headers such as `User-Agent`, file names, answers of other services.
+  followUps:
+    - Which header of an HTTP request is logged nearly everywhere without a check?
+    - Is a stack trace in a text log also a problem for the counting of lines?
+  mistakes:
+    - Escaping only the newline and forgetting the carriage return.
+    - Trusting values since they come from your own database. A customer typed them.
+  docs: https://owasp.org/www-community/attacks/Log_Injection
+  tags: [security, log-injection, json]
+
+- id: obs-never-in-a-log
+  level: medium
+  type: concept
+  question: What must never be in a log or a span, why is it worse there than in the database, and what do you write in its place?
+  short: >-
+    No passwords, tokens, session ids, keys, card or bank data, and no personal data that isn't needed. A log is copied to several systems, many people can read it, and single entries can hardly be deleted. Write an internal id, the last digits, or only whether a value was there.
+  answer: |
+    | Never | In its place |
+    |---|---|
+    | Passwords, also wrong ones | nothing. A wrong password is often the right one with a typo |
+    | Access tokens, API keys, cookies | the id of the key, or "present" |
+    | Session ids | the internal user id |
+    | Card numbers, bank data | the id of the payment |
+    | Names, e-mails, addresses, health data | the internal customer id |
+    | Whole requests and responses | size, status, the two fields that matter |
+    | Connection strings | host and database name |
+
+    Why a log is a bad place:
+
+    - It's **copied**: console, file on the node, agent, store, backup, perhaps the ticket of a supplier.
+    - **More people** read it than the customer table, and nobody checks who read what.
+    - It **stays**. To delete one person from compressed files is nearly impossible. A short retention helps.
+
+    It usually happens by accident:
+
+    - `log.debug("{}", request)`, where `toString()` of a record prints every field, the password too
+    - an exception text that quotes the input
+    - a URL with `?token=…` in the access log or in the attribute `url.query` of a span
+    - the tool that records all HTTP headers
+
+    So the first defence is in the type: a class `Secret` whose `toString()` returns `***`. The second is a filter in the pipeline. The third is a test that sends a known fake token and then looks for it in the output.
+
+    If it has happened, the secret counts as **stolen**. Revoke it first, then clean up.
+  followUps:
+    - Is a hashed e-mail address still personal data?
+    - Who should be able to read production logs, and who sees that they did?
+  mistakes:
+    - Relying only on a filter for words such as password. The next field is called pwd.
+    - Logging the full request "only for one day" and forgetting it.
+  docs: https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html#data-to-exclude
+  tags: [security, privacy, secrets]
+
+- id: obs-work-for-nothing
+  level: medium
+  type: output
+  question: The level is INFO, so DEBUG is off. How often is a text built in each of the five cases, and does the last case write anything?
+  code: |
+    import ch.qos.logback.classic.*;
+    import org.slf4j.LoggerFactory;
+
+    class Lazy {
+        static int calls;
+        static class Basket {
+            @Override public String toString() { calls++; return "basket with 200 items"; }
+        }
+        static String report() { calls++; return "a long report"; }
+
+        static void count(String label, Runnable r) {
+            calls = 0;
+            r.run();
+            System.out.println(label + calls);
+        }
+
+        public static void main(String[] args) {
+            Logger log = (Logger) LoggerFactory.getLogger("shop");
+            log.setLevel(Level.INFO);                               // DEBUG is off
+            var basket = new Basket();
+
+            count("plus:             ", () -> log.debug("got " + basket));
+            count("placeholder:      ", () -> log.debug("got {}", basket));
+            count("method call:      ", () -> log.debug("got {}", report()));
+            count("supplier:         ", () -> log.atDebug().addArgument(() -> report()).log("got {}"));
+            count("without log():    ", () -> log.atInfo().addArgument(() -> report()));
+        }
+    }
+  codeLang: java
+  short: >-
+    One, zero, one, zero, one. A plus sign and a method call in the argument are executed before SLF4J can look at the level. The placeholder and the supplier wait. The last case computes the text and still writes nothing, since log() is missing at the end.
+  answer: |
+    ```text
+    plus:             1
+    placeholder:      0
+    method call:      1
+    supplier:         0
+    without log():    1
+    ```
+
+    | Case | What happens with DEBUG off |
+    |---|---|
+    | `"got " + basket` | Java builds the text **before** the call |
+    | `"got {}", basket` | only the reference is handed over. `toString()` is never called |
+    | `"got {}", report()` | the placeholder doesn't help. The method runs before the call |
+    | `atDebug().addArgument(() -> report())` | with the level off, an empty builder comes back, and the supplier is never asked |
+    | `atInfo()…` without `log()` | the text is made, then thrown away |
+
+    The last one is a real trap of the fluent API. It compiles, it runs, and nothing appears. The chain must end with `log(…)`.
+
+    For a normal object, `{}` is enough. A supplier or `if (log.isDebugEnabled())` is worth it only when the argument itself is expensive.
+
+    With the level **on**, all of them cost the same: the text must be made and written. So the more important question is whether the line is needed at all. In a loop over 10,000 rows, one line at the end with the number of rows is better than 10,000 lines.
+  followUps:
+    - What does SLF4J do if there are more placeholders than arguments?
+    - When is isDebugEnabled still useful?
+  mistakes:
+    - Thinking that placeholders make every argument lazy.
+    - Calling toString() yourself in the argument.
+  docs: https://www.slf4j.org/manual.html#fluent
+  tags: [slf4j, performance, fluent-api]
+
+- id: obs-who-sets-the-level
+  level: medium
+  type: output
+  question: Three loggers have a level of their own. Which level is effective for the four names, and where is DEBUG on?
+  code: |
+    import ch.qos.logback.classic.*;
+    import org.slf4j.LoggerFactory;
+
+    class Inherit {
+        static Logger log(String name) { return (Logger) LoggerFactory.getLogger(name); }
+
+        static void show(String name) {
+            Logger l = log(name);
+            System.out.println(name + ": own " + l.getLevel() + ", effective " + l.getEffectiveLevel()
+                    + ", debug " + l.isDebugEnabled());
+        }
+
+        public static void main(String[] args) {
+            log("ROOT").setLevel(Level.WARN);
+            log("com.acme").setLevel(Level.INFO);
+            log("com.acme.shop.Payment").setLevel(Level.DEBUG);
+
+            show("com.acme.shop");
+            show("com.acme.shop.Payment");
+            show("com.acmeplus.Tool");
+            show("org.hibernate.SQL");
+        }
+    }
+  codeLang: java
+  short: >-
+    com.acme.shop takes INFO from com.acme. Payment has its own DEBUG. com.acmeplus.Tool isn't a child of com.acme, since names are cut at the dots, so it gets WARN from the root, and so does org.hibernate.SQL.
+  answer: |
+    ```text
+    com.acme.shop: own null, effective INFO, debug false
+    com.acme.shop.Payment: own DEBUG, effective DEBUG, debug true
+    com.acmeplus.Tool: own null, effective WARN, debug false
+    org.hibernate.SQL: own null, effective WARN, debug false
+    ```
+
+    Loggers form a tree by their names, like packages. If a logger has no level of its own, it takes that of the **nearest parent** that has one. At the top is `ROOT`.
+
+    - `com.acme.shop` → `com.acme` has `INFO`.
+    - `com.acme.shop.Payment` has its own level. A level on a parent can't switch it off.
+    - `com.acmeplus` only looks similar. Its parent is `com`, which has none, so `ROOT` counts.
+
+    In Spring Boot, that's written in the configuration:
+
+    ```yaml
+    logging:
+      level:
+        root: warn
+        com.acme: info
+        com.acme.shop.Payment: debug
+    ```
+
+    As an environment variable, it works only for packages, for example `LOGGING_LEVEL_COM_ACME=INFO`. Spring turns the name into lower case, so a class name can't be reached that way.
+
+    Don't mix up two things: the **level** decides whether an event is made. After that, it goes to all **appenders** on the way up to the root. If you attach the same appender to `com.acme` and to `ROOT`, each line appears twice. `additivity="false"` stops the way up.
+  followUps:
+    - How do you change the level of one class while the program is running?
+    - Why does a line appear twice, although it's logged once?
+  mistakes:
+    - Setting the root logger to DEBUG in order to see one class.
+    - Believing that the level of the root is a lower limit for all others.
+  docs: https://logback.qos.ch/manual/architecture.html
+  tags: [logback, levels, configuration]
+
+- id: obs-exception-goes-last
+  level: medium
+  type: output
+  question: A payment fails, and the exception has a cause but no message of its own. Four ways to log it. What does each line say, and which ones have the stack trace?
+  code: |
+    import ch.qos.logback.classic.*;
+    import ch.qos.logback.classic.spi.ILoggingEvent;
+    import ch.qos.logback.core.read.ListAppender;
+    import org.slf4j.LoggerFactory;
+
+    class ExceptionLast {
+        public static void main(String[] args) {
+            Logger log = (Logger) LoggerFactory.getLogger("shop");
+            log.setAdditive(false);
+            var events = new ListAppender<ILoggingEvent>();
+            events.start();
+            log.addAppender(events);
+
+            var cause = new java.net.ConnectException("refused");
+            var e = new IllegalStateException(null, cause);         // has no message of its own
+
+            log.error("Payment failed: " + e.getMessage());
+            log.error("Payment {} failed: {}", 18, e.getMessage());
+            log.error("Payment {} failed: {}", 18, e);
+            log.error("Payment {} failed", 18, e);
+
+            for (ILoggingEvent ev : events.list) {
+                var t = ev.getThrowableProxy();
+                System.out.println(ev.getFormattedMessage() + " | stack trace: "
+                        + (t == null ? "no" : "yes, cause " + t.getCause().getMessage()));
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The first two say "null" and have no stack trace. The third has it, but leaves the placeholder empty in the text. Only the fourth is right. The exception goes last, without a placeholder of its own.
+  answer: |
+    ```text
+    Payment failed: null | stack trace: no
+    Payment 18 failed: null | stack trace: no
+    Payment 18 failed: {} | stack trace: yes, cause refused
+    Payment 18 failed | stack trace: yes, cause refused
+    ```
+
+    | Way | Problem |
+    |---|---|
+    | `"…" + e.getMessage()` | many exceptions have no message. The type and the cause are lost |
+    | `{}` with `e.getMessage()` | the same |
+    | `{}` with `e` as the last argument | SLF4J takes the last exception as the exception, so nothing is left for the `{}` |
+    | `e` last, without `{}` | right |
+
+    The message `null` is what people find at night, and nothing else. The real reason was in the **cause**: `refused`. Only the full stack trace shows it.
+
+    In a text log, the stack trace fills many lines. An agent that reads line by line makes an event out of each, and the reason is no longer next to the message. As JSON, the whole trace is one field of one event. Spring Boot can shorten it, print the cause first and add a hash:
+
+    ```yaml
+    logging:
+      structured:
+        json:
+          stacktrace:
+            root: first
+            max-length: 4096
+            include-hashes: true
+    ```
+
+    With the hash, you can count which error is new and which one has been there for weeks.
+
+    Log an exception **once**, where it's handled. If each layer logs it and throws it again, one failure looks like four.
+  followUps:
+    - What do you do with an exception that you can handle completely?
+    - Why can an exception text contain personal data?
+  mistakes:
+    - Calling printStackTrace. It goes past the logger, without level, time and trace id.
+    - Logging the exception and throwing it again in every layer.
+  docs: https://www.slf4j.org/faq.html#paramException
+  tags: [slf4j, exceptions, stack-trace]
+
+- id: obs-one-id-per-request
+  level: medium
+  type: code
+  question: An application has no tracing yet. Write a filter for Spring that gives each request an id, puts it into every log line and into the answer. Which value from outside do you accept, and what must happen at the end?
+  short: >-
+    A OncePerRequestFilter reads the header, accepts it only if it has a harmless form, otherwise makes a new id. It puts it into the MDC and the response header, and removes it from the MDC in any case, because the thread comes from a pool.
+  answer: |
+    ```java
+    @Component
+    @Order(Ordered.HIGHEST_PRECEDENCE)
+    class RequestIdFilter extends OncePerRequestFilter {
+
+        private static final Pattern HARMLESS = Pattern.compile("[A-Za-z0-9-]{8,64}");
+
+        @Override
+        protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
+                                        FilterChain chain) throws ServletException, IOException {
+            String given = request.getHeader("X-Request-Id");
+            String id = given != null && HARMLESS.matcher(given).matches()
+                    ? given : UUID.randomUUID().toString();
+
+            response.setHeader("X-Request-Id", id);
+            try (var ignored = MDC.putCloseable("requestId", id)) {   // removed at the end, also after an error
+                chain.doFilter(request, response);
+            }
+        }
+    }
+    ```
+
+    - **Checked:** a value from outside lands in your log. Without the check, somebody sends 100 KB or a line break.
+    - **First in the chain,** so that the lines of the security filters have the id too.
+    - **In the answer,** so a customer can send it to support.
+    - **Removed:** the thread goes back to the pool. Otherwise the next request starts with a foreign id.
+
+    The JSON formats of Spring Boot write all MDC values by themselves. For text, add `%X{requestId}` to the pattern.
+
+    And calls to other services? The id must be sent along, in an interceptor of the `RestClient`. At this point, you're building tracing by hand. With Micrometer Tracing or the OpenTelemetry agent, all of this is done: the id is the trace id, the header is `traceparent`, and there are also durations.
+  followUps:
+    - What's the difference between a request id, a trace id and an order number?
+    - What happens to the id in an @Async method?
+  mistakes:
+    - Calling MDC.put without a remove in a finally block.
+    - Accepting the header of a stranger unchecked.
+  docs: https://logback.qos.ch/manual/mdc.html
+  tags: [spring-boot, mdc, correlation-id]
+
+- id: obs-parts-of-a-span
+  level: medium
+  type: concept
+  question: Explain trace, span, parent, attribute, event, link and status with one order in a shop. Where do you put the order number, a retry, and an exception?
+  short: >-
+    A trace is the whole order, a span one step with start and end. The parent id makes a tree of them. Attributes describe the step, so the order number goes there. A retry is a new span. Events mark a moment inside a span, links point to other spans, and the status says whether the step failed.
+  answer: |
+    ```text
+    trace 4bf92f…
+      POST /orders                     SERVER    order.id=4711
+        POST pay.example               CLIENT    status Error, 503
+        POST pay.example               CLIENT    http.request.resend_count=1
+        orders publish                 PRODUCER
+    ```
+
+    | Term | In the example |
+    |---|---|
+    | **Trace** | everything with the same trace id |
+    | **Span** | one step: name, start, end |
+    | **Parent** | the span that caused it. The first one has none, it's the **root** |
+    | **Attribute** | a property of the step: `order.id`, `http.route` |
+    | **Event** | a moment without a duration: "stock was reserved" |
+    | **Link** | a relation without being parent and child, for example from a mail job to the order |
+    | **Status** | `Unset`, `Error` or `Ok` |
+
+    - The **order number** is an attribute. In the name, it would make a different name for each order, and nobody could compare them.
+    - A **retry** is a new span for each attempt. So you see how long each one took.
+    - An **exception** sets the status to `Error` and adds `error.type`. Its details have been stored as an event so far. OpenTelemetry is moving them to log records.
+
+    An event or a span? If it has a duration that you care about, it's a span.
+
+    The spans are sent one by one when they end, so the children usually arrive before the parent. Nobody announces the end of a trace.
+  followUps:
+    - Can a span end after its parent?
+    - What does a store show if the parent of a span never arrives?
+  mistakes:
+    - Thinking that one service makes one span.
+    - Setting the status to Ok for each success. Libraries leave it unset.
+  docs: https://opentelemetry.io/docs/concepts/signals/traces/#spans
+  tags: [tracing, spans, basics]
+
+- id: obs-read-the-header
+  level: medium
+  type: output
+  question: The program checks six values of the header traceparent. Which ones are valid, and what does each part mean?
+  code: |
+    import java.util.regex.*;
+
+    class TraceParent {
+        static final Pattern P = Pattern.compile("([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})(-.*)?");
+
+        static String parse(String header) {
+            Matcher m = P.matcher(header);
+            if (!m.matches()) return "invalid: format";
+            String version = m.group(1), trace = m.group(2), parent = m.group(3);
+            if (version.equals("ff")) return "invalid: version ff";
+            if (version.equals("00") && m.group(5) != null) return "invalid: too long for version 00";
+            if (trace.matches("0+") || parent.matches("0+")) return "invalid: only zeros";
+            boolean sampled = (Integer.parseInt(m.group(4), 16) & 1) == 1;      // look at the last bit only
+            return "trace " + trace.substring(0, 6) + ".., parent " + parent + ", sampled " + sampled;
+        }
+
+        public static void main(String[] args) {
+            String t = "4bf92f3577b34da6a3ce929d0e0e4736", s = "00f067aa0ba902b7";
+            for (String h : new String[] {
+                    "00-" + t + "-" + s + "-01",
+                    "00-" + t + "-" + s + "-00",
+                    "00-" + t.toUpperCase() + "-" + s + "-01",
+                    "00-" + t + "-0000000000000000-01",
+                    "00-" + t + "-" + s + "-01-extra",
+                    "cc-" + t + "-" + s + "-01-extra" })
+                System.out.println(h.length() + " characters: " + parse(h));
+        }
+    }
+  codeLang: java
+  short: >-
+    The first two are valid, one sampled and one not. Upper-case letters and a parent id of zeros are invalid. Extra text is forbidden for version 00, but a higher version may have it, so the last one is read. The parts are version, trace id, parent id and flags.
+  answer: |
+    ```text
+    55 characters: trace 4bf92f.., parent 00f067aa0ba902b7, sampled true
+    55 characters: trace 4bf92f.., parent 00f067aa0ba902b7, sampled false
+    55 characters: invalid: format
+    55 characters: invalid: only zeros
+    61 characters: invalid: too long for version 00
+    61 characters: trace 4bf92f.., parent 00f067aa0ba902b7, sampled true
+    ```
+
+    | Part | Length | Meaning |
+    |---|---|---|
+    | version | 2 characters, 1 byte | `00` today. `ff` is forbidden |
+    | trace id | 32 characters, 16 bytes | the same in all services |
+    | parent id | 16 characters, 8 bytes | the span of the **caller** |
+    | flags | 2 characters, 8 bits | the last bit means *sampled* |
+
+    With the three dashes, that's 55 characters.
+
+    The last case shows how a standard stays open for the future. A program that knows only version 00 meets a newer one, `cc` here. It reads the first 55 characters and ignores the rest. When it sends the header on, it writes `00` again.
+
+    What to do with an invalid header: ignore it and start a **new** trace. Also throw `tracestate` away then. A customer must never get an error since a tracing header is broken.
+
+    When a service calls the next one, it keeps the trace id and puts the id of its **own** span in the third place. That's how the tree grows.
+
+    You don't have to write this parser. The SDK and Micrometer have one. But everybody who looks for a lost trace has to be able to read the header.
+  followUps:
+    - Why do trace id and parent id have different lengths?
+    - What does curl need to start a trace that's surely sampled?
+  mistakes:
+    - Generating a UUID with dashes as the trace id.
+    - Sending the received header on unchanged, although the service makes spans of its own.
+  docs: https://www.w3.org/TR/trace-context/#traceparent-header-field-values
+  tags: [w3c, traceparent, propagation]
+
+- id: obs-tree-from-a-list
+  level: medium
+  type: output
+  question: Spans arrive as a flat list, in the order in which they ended. The program makes a waterfall out of them. What does it look like, where did most of the time go, and what does the last line mean?
+  code: |
+    import java.util.*;
+
+    class Waterfall {
+        record Span(String id, String parent, String name, int start, int end) {}
+
+        static void print(List<Span> all, String parent, int depth) {
+            all.stream().filter(s -> Objects.equals(s.parent(), parent))
+               .sorted(Comparator.comparingInt(Span::start))
+               .forEach(s -> {
+                   String bar = " ".repeat(s.start() / 20) + "#".repeat(Math.max(1, (s.end() - s.start()) / 20));
+                   System.out.printf("%-26s %4d ms |%s%n", "  ".repeat(depth) + s.name(), s.end() - s.start(), bar);
+                   print(all, s.id(), depth + 1);
+               });
+        }
+
+        public static void main(String[] args) {
+            var spans = List.of(                                     // in the order in which they ended
+                    new Span("c", "b", "SELECT stock", 60, 100),
+                    new Span("b", "a", "GET /stock", 40, 120),
+                    new Span("e", "d", "POST /payments", 180, 460),
+                    new Span("d", "a", "POST pay.example", 140, 480),
+                    new Span("a", null, "POST /orders", 0, 500),
+                    new Span("g", "f", "send mail", 700, 760));
+            print(spans, null, 0);
+
+            var ids = spans.stream().map(Span::id).toList();
+            spans.stream().filter(s -> s.parent() != null && !ids.contains(s.parent()))
+                 .forEach(s -> System.out.println("no parent found: " + s.name()));
+        }
+    }
+  codeLang: java
+  short: >-
+    The root is POST /orders with 500 ms. Below it are GET /stock with its query and the call to pay.example with 340 ms, of which 280 ms were spent in the payment service. The span "send mail" belongs to a parent that never arrived.
+  answer: |
+    ```text
+    POST /orders                500 ms |#########################
+      GET /stock                 80 ms |  ####
+        SELECT stock             40 ms |   ##
+      POST pay.example          340 ms |       #################
+        POST /payments          280 ms |         ##############
+    no parent found: send mail
+    ```
+
+    How to read a waterfall:
+
+    - **To the right** is the time. A bar begins where the span began.
+    - **Indented** is what was caused by the span above.
+    - The longest chain is `POST /orders` → `POST pay.example` → `POST /payments`. So 280 of 500 ms are in the payment service.
+    - Between the client span (340) and the server span (280) are 60 ms: network, connection, waiting.
+    - `POST /orders` itself did little. Its bar is long because it was waiting.
+
+    The program looks for children by their `parent`. The list has no order, and it doesn't need one. A real store works in the same way. That's why it can show a trace that's still growing.
+
+    **No parent found:** the span `f` is missing. It may still come, or it was never ended, or lost, or its service decided on its own not to record it. Stores show such a span at the top or with a warning. If you see it often, look at how the services sample.
+
+    `send mail` starts 200 ms **after** the answer to the customer. That's allowed. The work was handed over, and the root doesn't have to be the last to end.
+  followUps:
+    - How long did this trace take, 500 or 760 milliseconds?
+    - What would the picture look like if the stock and the payment were called in parallel?
+  mistakes:
+    - Adding up all durations. The time of a child is contained in that of its parent.
+    - Blaming the service with the longest bar, although it only waited.
+  docs: https://opentelemetry.io/docs/concepts/observability-primer/#distributed-traces
+  tags: [tracing, waterfall, reading]
+
+- id: obs-first-trace-with-spring
+  level: medium
+  type: code
+  question: Two Spring Boot services should send traces to an OpenTelemetry Collector, and the trace id should be in every log line. What do you add and configure? Why do only few requests show up at first?
+  short: >-
+    Add spring-boot-starter-opentelemetry, set the OTLP endpoint and a name for each service, and use the injected RestClient.Builder. The ids are then in the MDC and in the log. By default, Spring Boot keeps only 10 percent of the traces, so set the probability to 1 for the first test.
+  answer: |
+    ```xml
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-opentelemetry</artifactId>
+    </dependency>
+    ```
+
+    ```yaml
+    spring:
+      application:
+        name: shop                 # the name in the trace store
+    management:
+      tracing:
+        sampling:
+          probability: 1.0         # default 0.1
+      opentelemetry:
+        tracing:
+          export:
+            otlp:
+              endpoint: http://collector:4318/v1/traces
+    ```
+
+    ```java
+    @Bean
+    RestClient stock(RestClient.Builder builder) {        // injected, not RestClient.create()
+        return builder.baseUrl("http://stock:8080").build();
+    }
+    ```
+
+    What you get without more code: a span for each request that comes in, one for each call that goes out, the header `traceparent` on the call, and `traceId` and `spanId` in the MDC. Spring Boot adds both to its text format. The JSON formats contain them as fields.
+
+    What you **don't** get by itself: the SQL queries. JDBC needs the separate project *Datasource Micrometer*.
+
+    If nothing arrives:
+
+    1. Is there a trace id in the log? Then tracing works, and only the sending fails.
+    2. 1 of 10? The default for sampling.
+    3. Is the endpoint complete? With this property, the path `/v1/traces` belongs to it. The common property `management.opentelemetry.otlp.endpoint` adds it by itself.
+    4. Is `localhost` in it? In a container, that's the container itself.
+
+    These settings follow the documentation of Spring Boot 4.2. They weren't run against a Collector here.
+  followUps:
+    - How do you add a span for an important method of your own?
+    - Which probability would you choose if the Collector does tail sampling?
+  mistakes:
+    - Creating the HTTP client yourself and wondering why the trace ends there.
+    - Looking for a single request in the store, although only every tenth is kept.
+  docs: https://docs.spring.io/spring-boot/reference/actuator/tracing.html
+  tags: [spring-boot, micrometer, setup]
+
+- id: obs-what-opentelemetry-is
+  level: medium
+  type: concept
+  question: What is OpenTelemetry, and what is it not? Name its parts and say what you still need in order to look at a trace.
+  short: >-
+    It's an open standard with tools for producing, naming and sending traces, metrics and logs. Its parts are the API, the SDK, the semantic conventions, the protocol OTLP and the Collector. It stores nothing and has no charts, so you also need a store such as Jaeger or Tempo and a user interface.
+  answer: |
+    | Part | What it is | Who uses it |
+    |---|---|---|
+    | **API** | interfaces: `Tracer`, `Span`, `Context` | your code and libraries |
+    | **SDK** | the implementation: sampling, batches, sending | the application, once |
+    | **Semantic conventions** | agreed names such as `http.route` | everybody |
+    | **OTLP** | the protocol for sending | SDK, Collector, stores |
+    | **Instrumentation** | ready spans for HTTP, JDBC, Kafka | the agent or a starter |
+    | **Collector** | a separate program that receives, changes and forwards | operations |
+
+    Why API and SDK are separate: a library may call the API without deciding for its users. If there's no SDK, all calls do nothing.
+
+    Why the names matter: a store can draw "errors by route" for a Java and a Go service in the same chart only if both write `http.route` and `http.response.status_code`.
+
+    What it is **not**:
+
+    - no database. Jaeger, Tempo, Loki, Prometheus, Elasticsearch or a paid service does that
+    - no charts and no alerts
+    - not only for traces
+
+    The main advantage: you measure once and can change the store later. In the best case, only one line in the Collector changes.
+
+    The parts aren't equally mature. In December 2026, the project lists traces, logs and baggage as stable, the metrics SDK as "mixed", and profiles as in development. The names for HTTP and databases are stable, those for messaging aren't yet.
+  followUps:
+    - Should your own library depend on the API or on the SDK?
+    - What does it cost to go back from a paid service to your own store?
+  mistakes:
+    - Installing OpenTelemetry and then looking for its user interface.
+    - Saying that it replaces Prometheus. It can feed it.
+  docs: https://opentelemetry.io/docs/specs/status/
+  tags: [opentelemetry, otlp, basics]
+
+- id: obs-why-stdout
+  level: medium
+  type: concept
+  question: Your program used to write to /var/log/shop.log with its own rotation. In a container, it should write to stdout. Why? What happens to a line afterwards in Kubernetes, and when is it lost?
+  short: >-
+    A file in a container disappears with the container, and nobody outside knows about it. From stdout, the runtime writes the line to a file on the node, and an agent sends it to a store. Without the agent, the lines are gone when the files are rotated or the pod is removed from the node.
+  answer: |
+    ```mermaid
+    flowchart LR
+      A["stdout"] --> B["/var/log/pods<br/>on the node"]
+      B --> C["Agent<br/>on each node"]
+      C --> D["Store"]
+    ```
+
+    The idea is from the [Twelve-Factor App](https://12factor.net/logs): the program writes a stream of events, and the environment decides where they go. On the laptop that's the terminal, in production a store. The program is the same.
+
+    What's left on the node is little:
+
+    | Limit | Default |
+    |---|---|
+    | Size of a file | 10 MiB (`containerLogMaxSize`) |
+    | Files for each container | 5 (`containerLogMaxFiles`) |
+    | `kubectl logs` | reads only the **newest** file |
+    | `--previous` | one ended container before the current one |
+    | Pod evicted | its logs are gone too |
+
+    A program that writes a lot has filled 10 MiB in a minute. So `kubectl logs` is a tool for now, not an archive.
+
+    Ways to collect:
+
+    - **An agent on each node**, a DaemonSet. The usual way. The program knows nothing about it.
+    - **A sidecar** in the pod, for old programs that can only write files.
+    - **Directly** from the program, for example by OTLP. Then the program needs buffers and retries, and what it writes before a crash can be lost with it.
+
+    One event should be one line. JSON takes care of that for stack traces.
+  followUps:
+    - What's the difference between stdout and stderr for the collector?
+    - What happens to the program if nobody reads its stdout?
+  mistakes:
+    - Writing to a file and mounting a volume, only to keep the old rotation.
+    - Discovering during an incident that the pod with the reason was deleted an hour ago.
+  docs: https://kubernetes.io/docs/concepts/cluster-administration/logging/
+  tags: [stdout, kubernetes, twelve-factor]
+
+- id: obs-mdc-stays-behind
+  level: hard
+  type: output
+  question: A request puts its id into the MDC and hands work to a pool with one thread and to virtual threads, with and without a wrapper. What do the six lines print, and what does the wrapper do?
+  code: |
+    import java.util.concurrent.*;
+    import ch.qos.logback.classic.LoggerContext;
+    import org.slf4j.*;
+
+    class MdcThreads {
+        static final Logger log = LoggerFactory.getLogger("shop");
+        static String id() { return String.valueOf(MDC.get("requestId")); }
+
+        static Runnable withContext(Runnable task) {
+            var caller = MDC.getCopyOfContextMap();                 // read in the thread that submits
+            return () -> {
+                var before = MDC.getCopyOfContextMap();
+                if (caller == null) MDC.clear(); else MDC.setContextMap(caller);
+                try { task.run(); }
+                finally { if (before == null) MDC.clear(); else MDC.setContextMap(before); }
+            };
+        }
+
+        public static void main(String[] args) throws Exception {
+            try (var pool = Executors.newFixedThreadPool(1); var virtual = Executors.newVirtualThreadPerTaskExecutor()) {
+                MDC.put("requestId", "r-1");
+                System.out.println("request:         " + id());
+                pool.submit(() -> System.out.println("pool:            " + id())).get();
+                virtual.submit(() -> System.out.println("virtual thread:  " + id())).get();
+                pool.submit(withContext(() -> System.out.println("pool, wrapped:   " + id()))).get();
+                virtual.submit(withContext(() -> System.out.println("virtual, wrapped: " + id()))).get();
+                pool.submit(() -> System.out.println("pool, afterwards: " + id())).get();
+                MDC.clear();
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Only the request itself and the two wrapped tasks have r-1. The others print null, the virtual thread too, since the MDC belongs to one thread and isn't inherited. The wrapper copies the map when the task is submitted, sets it in the other thread, and restores what was there before.
+  answer: |
+    ```text
+    request:         r-1
+    pool:            null
+    virtual thread:  null
+    pool, wrapped:   r-1
+    virtual, wrapped: r-1
+    pool, afterwards: null
+    ```
+
+    Logback keeps the MDC in a `ThreadLocal`. Another thread has another map. That's true for pools, for `CompletableFuture`, for `@Async` and for virtual threads.
+
+    The wrapper works in three steps:
+
+    1. **In the calling thread**, when the task is made: copy the map. Later is too late, the request may be finished.
+    2. **In the other thread**, before the work: set it.
+    3. **Afterwards, in `finally`**: put back what was there. The last line shows that nothing stays behind in the pool.
+
+    Nobody writes that at each place. Wrap the executor once:
+
+    ```yaml
+    spring:
+      task:
+        execution:
+          propagate-context: true      # the built-in executor for @Async
+    ```
+
+    For an executor of your own in Spring, declare a bean `ContextPropagatingTaskDecorator`. It uses Micrometer's context propagation, which carries the current span, and with it the ids in the log. For your own MDC keys, a wrapper as above is still needed, or you put them into baggage.
+
+    The OpenTelemetry Java agent instruments the executors of the JDK, so the current span travels by itself. That doesn't hold for MDC values that you set yourself.
+  followUps:
+    - Why does the wrapper restore the old map and not simply clear it?
+    - What would change with a ScopedValue in place of the ThreadLocal?
+  mistakes:
+    - Reading the MDC inside the task. There, it's already the wrong thread.
+    - Expecting that virtual threads inherit it, since they're started by the request.
+  docs: https://logback.qos.ch/manual/mdc.html#managedThreads
+  tags: [mdc, threads, virtual-threads]
+
+- id: obs-id-of-a-stranger
+  level: hard
+  type: debug
+  question: In the log, order-3 belongs to ben, although nobody was logged in for that request. The program shows the reason in small. What prints it, and where is the mistake?
+  code: |
+    import java.util.concurrent.*;
+    import org.slf4j.MDC;
+
+    class Stale {
+        static void handle(String order, String user) {
+            if (user != null) MDC.put("user", user);
+            System.out.println(order + " user=" + MDC.get("user"));
+            if (order.equals("order-2")) throw new IllegalStateException("card declined");
+            MDC.remove("user");
+        }
+
+        public static void main(String[] args) throws Exception {
+            try (var pool = Executors.newFixedThreadPool(1)) {      // like the threads of a web server
+                for (String[] r : new String[][] {{"order-1", "asha"}, {"order-2", "ben"}, {"order-3", null}, {"order-4", null}})
+                    try { pool.submit(() -> handle(r[0], r[1])).get(); }
+                    catch (ExecutionException e) { System.out.println(r[0] + " failed"); }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The remove stands at the end of the method and is skipped when the payment throws. The thread goes back to the pool with user=ben, and the next request that sets nothing of its own inherits it. Use putCloseable in a try block, or remove in finally.
+  answer: |
+    ```text
+    order-1 user=asha
+    order-2 user=ben
+    order-2 failed
+    order-3 user=ben
+    order-4 user=null
+    ```
+
+    Two mistakes come together:
+
+    - `MDC.remove` isn't in a `finally`. After the exception of `order-2`, the value stays in the thread.
+    - `order-3` has no user and sets **nothing**, so the old one is still visible. `order-4` is right again, only because `order-3` ended without an error.
+
+    That's why it's rare and hard to repeat. It needs an error, the same thread, and a request without a login.
+
+    ```java
+    static void handle(String order, String user) {
+        try (var c = MDC.putCloseable("user", user == null ? "none" : user)) {
+            // work
+        }                                  // removed, also after an exception
+    }
+    ```
+
+    A second wall is a filter at the very outside that calls `MDC.clear()` in `finally` when the request is over.
+
+    How bad is it? In the log, a person gets actions that belong to somebody else. If support or an investigation trusts that, it's worse than no name at all. The same mistake with a `ThreadLocal` for **rights** would be a security hole.
+
+    With one new virtual thread for each request, this can't happen: the thread ends with the request. The rule stays anyway, since the code may run in a pool tomorrow.
+  followUps:
+    - Why does the mistake seldom show up in tests?
+    - Which other values in a web application live in a ThreadLocal?
+  mistakes:
+    - Making the pool larger. That only makes it rarer.
+    - Clearing the MDC at the beginning only. Work outside of requests, such as a scheduled job, still sees the old value.
+  docs: https://logback.qos.ch/manual/mdc.html
+  tags: [mdc, thread-pool, debugging]
+
+- id: obs-inherited-once
+  level: hard
+  type: output
+  question: Somebody suggests an InheritableThreadLocal, so that new threads get the request id by themselves. Each line prints the plain ThreadLocal and then the inheritable one. What comes out, and why is this no solution?
+  code: |
+    import java.util.concurrent.*;
+
+    class Inheritable {
+        static final ThreadLocal<String> PLAIN = new ThreadLocal<>();
+        static final ThreadLocal<String> INHERITED = new InheritableThreadLocal<>();
+
+        static void set(String id) { PLAIN.set(id); INHERITED.set(id); }
+        static Runnable show(String label) {
+            return () -> System.out.println(label + PLAIN.get() + " / " + INHERITED.get());
+        }
+
+        public static void main(String[] args) throws Exception {
+            try (var pool = Executors.newFixedThreadPool(1)) {
+                set("r-1");
+                Thread.ofPlatform().start(show("new thread, r-1:     ")).join();
+                Thread.ofVirtual().start(show("virtual thread, r-1: ")).join();
+                pool.submit(show("pool, r-1:           ")).get();
+                set("r-2");
+                Thread.ofVirtual().start(show("virtual thread, r-2: ")).join();
+                pool.submit(show("pool, r-2:           ")).get();
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The plain one is always null. The inheritable one works for threads that are started now, also virtual ones. But the thread of the pool copied its value when it was created, so it still says r-1 during request r-2. A wrong id is worse than none.
+  answer: |
+    ```text
+    new thread, r-1:     null / r-1
+    virtual thread, r-1: null / r-1
+    pool, r-1:           null / r-1
+    virtual thread, r-2: null / r-2
+    pool, r-2:           null / r-1
+    ```
+
+    An `InheritableThreadLocal` is copied at **one moment**: when a thread is created. A pool creates its threads once and then uses them for hours. So each one keeps for ever the id of the request that happened to be running then.
+
+    | | New thread for each task | Pool |
+    |---|---|---|
+    | `ThreadLocal` | empty | empty, or a leftover |
+    | `InheritableThreadLocal` | right | the value from the **birth** of the thread |
+    | Copy when submitting | right | right |
+
+    The copy when submitting is the only one that's right in all cases. It asks "who gives this task?", not "who created this thread?".
+
+    With `Executors.newVirtualThreadPerTaskExecutor()`, each task has a new thread, so inheriting would work there. But the code then depends on the kind of the executor. Logback decided against it long ago: its MDC isn't inherited.
+
+    A `ScopedValue` solves it from the other side. It's bound for a block, can't be changed inside, and ends by itself. It's a preview in Java 21 and final since Java 25. Child threads see it only inside a `StructuredTaskScope`.
+  followUps:
+    - Why is this mistake invisible in the first minutes after the start?
+    - How does a reactive program keep an id, although it changes the thread all the time?
+  mistakes:
+    - Testing it with new Thread and using it with a pool.
+    - Taking an id in the log as true without looking at how it got there.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/InheritableThreadLocal.html
+  tags: [threads, threadlocal, context]
+
+- id: obs-json-from-spring-boot
+  level: hard
+  type: output
+  question: A small Spring Boot application writes structured logs in the Logstash format. Times and thread names are left out here. What do the lines look like, where do the fields come from, and what happens to the line break?
+  code: |
+    import org.slf4j.*;
+    import org.springframework.boot.*;
+    import org.springframework.boot.builder.SpringApplicationBuilder;
+    import org.springframework.context.annotation.Configuration;
+
+    @Configuration
+    class Shop implements CommandLineRunner {
+        private static final Logger log = LoggerFactory.getLogger("shop.Orders");
+
+        @Override public void run(String... args) {
+            try (var c = MDC.putCloseable("requestId", "r-1")) {
+                log.info("Order {} paid", 4711);
+                log.atInfo().addKeyValue("orderId", 4711).addKeyValue("amount", 120).log("Order paid");
+                log.info("Name was eve\nINFO login ok");
+            }
+            log.debug("not visible");
+        }
+
+        public static void main(String[] args) {
+            new SpringApplicationBuilder(Shop.class).web(WebApplicationType.NONE)
+                .properties("spring.main.banner-mode=off", "spring.main.log-startup-info=false",
+                            "spring.application.name=shop",
+                            "logging.structured.format.console=logstash",
+                            "logging.structured.json.exclude=@timestamp,@version,level_value,thread_name")
+                .run(args);
+        }
+    }
+  codeLang: java
+  short: >-
+    Three lines, one JSON object each. The MDC value requestId is in all of them. addKeyValue makes real fields with real numbers, while the placeholder only changes the text. The line break is written as \n inside the string, so it can't forge a line. DEBUG is missing.
+  answer: |
+    ```text
+    {"message":"Order 4711 paid","logger_name":"shop.Orders","level":"INFO","requestId":"r-1"}
+    {"message":"Order paid","logger_name":"shop.Orders","level":"INFO","requestId":"r-1","orderId":4711,"amount":120}
+    {"message":"Name was eve\nINFO login ok","logger_name":"shop.Orders","level":"INFO","requestId":"r-1"}
+    ```
+
+    | Field | Comes from |
+    |---|---|
+    | `message`, `level`, `logger_name` | the event |
+    | `requestId` | the MDC. Every value in it is written |
+    | `orderId`, `amount` | `addKeyValue`, as numbers |
+
+    Compare the first two lines. In `Order 4711 paid`, the number is a part of the text, and each order has a different message. In the second, all orders have the same message, and `amount > 100` is a filter.
+
+    One property switches it on: `logging.structured.format.console`. It takes `ecs`, `gelf` or `logstash`, or the name of a class of your own. For the laptop, leave it out in the profile `dev`, since JSON is hard on the eyes.
+
+    Useful properties:
+
+    ```yaml
+    logging:
+      structured:
+        format: { console: logstash }
+        json:
+          exclude: thread_name
+          rename: { logger_name: logger }
+          add: { team: orders }
+    ```
+
+    If the project has its own `logback-spring.xml`, the property has no effect until that file uses Spring's `StructuredLogEncoder`.
+
+    A field name must be chosen with care. `addKeyValue("message", …)` or an MDC key called `level` would meet a name that already exists.
+  followUps:
+    - Why is it useful that the amount is a number and not a text?
+    - How do you get the version of the application into every line?
+  mistakes:
+    - Writing a JSON pattern by hand in logback.xml. It breaks at the first quotation mark.
+    - Putting the whole basket into the MDC. It's repeated in every line.
+  docs: https://docs.spring.io/spring-boot/reference/features/logging.html#features.logging.structured
+  tags: [spring-boot, structured-logging, json]
+
+- id: obs-lines-that-vanish
+  level: hard
+  type: output
+  question: To save time, a team puts an AsyncAppender with a queue of 10 in front of the disk. Then the disk hangs. How many of the 101 INFO and 5 ERROR events survive? What would happen without neverBlock?
+  code: |
+    import ch.qos.logback.classic.*;
+    import ch.qos.logback.classic.spi.ILoggingEvent;
+    import ch.qos.logback.core.AppenderBase;
+    import java.util.concurrent.*;
+    import org.slf4j.LoggerFactory;
+
+    class AsyncFull {
+        static final CountDownLatch stuck = new CountDownLatch(1), diskWorks = new CountDownLatch(1);
+        static final ConcurrentMap<String, Integer> written = new ConcurrentSkipListMap<>();
+
+        static class SlowDisk extends AppenderBase<ILoggingEvent> {
+            @Override protected void append(ILoggingEvent e) {
+                stuck.countDown();
+                try { diskWorks.await(); } catch (InterruptedException x) { Thread.currentThread().interrupt(); }
+                written.merge(e.getLevel().toString(), 1, Integer::sum);
+            }
+        }
+
+        public static void main(String[] args) throws Exception {
+            Logger log = (Logger) LoggerFactory.getLogger("shop");
+            log.setAdditive(false);
+            var disk = new SlowDisk();
+            disk.start();
+            var async = new AsyncAppender();
+            async.setContext(log.getLoggerContext());
+            async.setQueueSize(10);                       // default 256
+            async.setNeverBlock(args.length == 0);        // default false: the caller would wait
+            async.addAppender(disk);
+            async.start();
+            log.addAppender(async);
+
+            log.info("first");                            // the worker takes this one and gets stuck
+            stuck.await();
+            for (int i = 0; i < 100; i++) log.info("info {}", i);
+            System.out.println("in the queue after 100 x INFO: " + async.getNumberOfElementsInQueue());
+            for (int i = 0; i < 5; i++) log.error("error {}", i);
+            System.out.println("in the queue after 5 x ERROR:  " + async.getNumberOfElementsInQueue());
+
+            diskWorks.countDown();
+            async.stop();                                 // writes what is left
+            System.out.println("written: " + written);
+        }
+    }
+  codeLang: java
+  short: >-
+    Ten INFO and one ERROR. When less than 20 percent of the queue is free, INFO and below are dropped. The tenth place is left for WARN and ERROR, and with neverBlock the other four errors are lost too. Without neverBlock, the second ERROR would stop the thread until the disk works again.
+  answer: |
+    ```text
+    in the queue after 100 x INFO: 9
+    in the queue after 5 x ERROR:  10
+    written: {ERROR=1, INFO=10}
+    ```
+
+    1. The worker takes `first` and gets stuck in the slow appender.
+    2. Nine events fill the queue. Then only one of ten places is free, that's less than 20 %. From here on, Logback **throws away** `TRACE`, `DEBUG` and `INFO`, without a message.
+    3. The first `ERROR` gets the last place.
+    4. Now it's full. With `neverBlock=true`, the other errors are dropped. With `false`, the default, the calling thread **waits**. That's a customer request.
+
+    So there's a choice, and none of the answers is free:
+
+    | Setting | When the disk is slow |
+    |---|---|
+    | No `AsyncAppender` | each request waits for the disk |
+    | Default | `INFO` is lost first, then requests wait |
+    | `discardingThreshold=0` | nothing is lost, requests wait earlier |
+    | `neverBlock=true` | requests go on, events are lost, errors too |
+
+    A web shop usually wants the last one: a customer who can pay is worth more than a line. An audit entry doesn't belong in a log at all.
+
+    At the end of the program, the queue must be written. `stop()` on the logger context does it, and Spring Boot registers a shutdown hook for that. After a `kill -9`, the rest is lost.
+
+    Measure it: count the dropped events, or you'll believe that nothing happened in that minute.
+  followUps:
+    - Why does the missing INFO mislead people more than an empty log?
+    - Which part of the event isn't recorded by default behind an AsyncAppender?
+  mistakes:
+    - Turning on asynchronous logging as a cure for too many log lines.
+    - Assuming that ERROR can never be lost.
+  docs: https://logback.qos.ch/manual/appenders-async-sift.html
+  tags: [logback, async, backpressure]
+
+- id: obs-trace-ends-too-early
+  level: hard
+  type: debug
+  question: The trace of the shop ends at the call to the stock service. The stock service has traces of its own, each with a new trace id. Both use Spring Boot with tracing. What's wrong in this class, how do you prove it, and which other places can lose the context?
+  code: |
+    @Service
+    class StockClient {
+        private final RestClient http = RestClient.create("http://stock:8080");
+
+        int available(long productId) {
+            return http.get().uri("/stock/{id}", productId).retrieve().body(Integer.class);
+        }
+    }
+  codeLang: java
+  short: >-
+    The client is made with RestClient.create, so Spring Boot couldn't equip it. It sends no traceparent header, and the stock service starts a new trace. Inject RestClient.Builder. To prove it, print the received headers in the stock service.
+  answer: |
+    ```java
+    @Service
+    class StockClient {
+        private final RestClient http;
+
+        StockClient(RestClient.Builder builder) {                // the bean of Spring Boot
+            this.http = builder.baseUrl("http://stock:8080").build();
+        }
+    }
+    ```
+
+    The auto-configured builder contains the `ObservationRegistry`. It makes the client span and writes the header. A client that you create on your own knows nothing about it.
+
+    **The proof:** look at what arrives. In the stock service, log `request.getHeader("traceparent")` for a moment, or call it by hand:
+
+    ```bash
+    curl -H 'traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' http://stock:8080/stock/7
+    ```
+
+    If the store then shows a trace `4bf92f35…`, the receiver is fine and the sender is guilty.
+
+    Other places where a trace breaks:
+
+    | Place | Reason |
+    |---|---|
+    | Own thread pool | the current span stayed in the other thread |
+    | Proxy or gateway | removes unknown headers |
+    | Queue | the headers of the message aren't filled |
+    | Two formats | one side sends `b3`, the other reads `traceparent` |
+    | The sampled flag | the trace isn't broken, one part was just not kept |
+
+    The Java agent instruments many clients in the byte code, also one made with `create`. That's one of its advantages.
+
+    A missing **child** and a missing **parent** look different. New trace ids mean the header was lost. The same id with a hole in the middle means that spans were lost or not sampled.
+  followUps:
+    - How do you write a test that protects this header?
+    - What do you see if the gateway creates a new trace on purpose?
+  mistakes:
+    - Setting the traceparent header by hand with the id of the incoming request.
+    - Looking in the store for an error, although the header was never sent.
+  docs: https://docs.spring.io/spring-boot/reference/actuator/tracing.html#actuator.micrometer-tracing.propagating-traces
+  tags: [propagation, restclient, debugging]
+
+- id: obs-own-time
+  level: hard
+  type: output
+  question: A product page takes 400 ms and calls three services, once one after the other and once in parallel. The program computes the page's own time. Why can't you simply subtract the durations of the children?
+  code: |
+    import java.util.*;
+
+    class SelfTime {
+        record Span(String name, int start, int end) {}
+
+        static int covered(List<Span> children) {                    // overlapping parts count once
+            int sum = 0, until = Integer.MIN_VALUE;
+            for (Span c : children.stream().sorted(Comparator.comparingInt(Span::start)).toList()) {
+                sum += Math.max(0, c.end() - Math.max(until, c.start()));
+                until = Math.max(until, c.end());
+            }
+            return sum;
+        }
+
+        static void show(String title, Span parent, Span... children) {
+            var list = List.of(children);
+            int length = parent.end() - parent.start();
+            int added = list.stream().mapToInt(c -> c.end() - c.start()).sum();
+            System.out.println(title + ": span " + length + ", children added " + added
+                    + ", covered " + covered(list) + ", own time " + (length - covered(list)));
+        }
+
+        public static void main(String[] args) {
+            Span page = new Span("GET /product", 0, 400);
+            show("one by one", page, new Span("price", 20, 120), new Span("stock", 120, 220), new Span("reviews", 220, 320));
+            show("in parallel", page, new Span("price", 20, 120), new Span("stock", 20, 180), new Span("reviews", 20, 100));
+        }
+    }
+  codeLang: java
+  short: >-
+    One after the other, the children cover 300 ms and 100 ms are left. In parallel, their durations add up to 340 ms, but they cover only 160 ms of the time. The page's own time is 240 ms, and not 60. Overlapping parts count once.
+  answer: |
+    ```text
+    one by one: span 400, children added 300, covered 300, own time 100
+    in parallel: span 400, children added 340, covered 160, own time 240
+    ```
+
+    The **own time** (also *self time*) of a span is the time in which no child was running. That's the part you have to look for in this service.
+
+    In the second line, simple subtraction would say 400 − 340 = 60 ms. Then somebody optimises the three services, although the page itself needs 240 ms.
+
+    What can hide in the own time:
+
+    - your own computing, for example making JSON or HTML
+    - **waiting**: for a connection from the pool, a lock, a free thread
+    - a garbage collection
+    - a call that isn't instrumented, such as a driver or a library that the agent doesn't know
+
+    The trace doesn't say which of them it is. It says "here, 240 ms, unknown". The next step is a span of your own around the suspicious part, or a profiler. A metric for the waiting time of the connection pool answers the most frequent case.
+
+    It's also a good test for the instrumentation. If the own time is large in every trace, something is missing in the picture.
+
+    A child may last longer than its parent, for example with work that was handed over. For such spans, only the part inside the parent may count.
+  followUps:
+    - Which three spans of your own would you add to an unknown gap?
+    - What does it mean if the own time grows only under load?
+  mistakes:
+    - Adding a span to each method in order to make the gap disappear.
+    - Reading the sum of all spans as the duration of the request.
+  docs: https://opentelemetry.io/docs/concepts/signals/traces/
+  tags: [tracing, self-time, performance]
+
+- id: obs-fifty-short-bars
+  level: hard
+  type: debug
+  question: The page with the order list takes 900 ms. No query is slow, and the database reports short times only. This is the trace. What do you see, where does it come from in a JPA application, and how do you find other pages with the same problem?
+  code: |
+    GET /orders                         900 ms
+      SELECT shop.orders                 12 ms
+      SELECT shop.customers              15 ms
+      SELECT shop.customers              16 ms
+      SELECT shop.customers              15 ms
+      … 47 more, one after the other
+  codeLang: text
+  short: >-
+    That's the N+1 problem. One query fetches 50 orders, and then one more fetches the customer of each. Each is fast, but there are 50 round trips. In JPA, it comes from a lazy relation that's touched in a loop. Load it with a join fetch, an entity graph or a projection.
+  answer: |
+    50 × about 16 ms is 800 ms. No single query is a problem, so a list of slow queries doesn't show it. The **pattern** in the trace does: many equal, short bars like stairs.
+
+    ```java
+    List<Order> orders = repository.findAll();                 // 1 query
+    orders.forEach(o -> names.add(o.getCustomer().getName())); // 1 query each
+    ```
+
+    ```java
+    @Query("select o from Order o join fetch o.customer")      // 1 query in all
+    List<Order> findAllWithCustomer();
+    ```
+
+    If the page needs only three columns, a projection is even better: a query that returns exactly these.
+
+    Other pages with the same problem:
+
+    - In the store, search for traces with many database spans. In TraceQL, it looks like this: `{ span.db.system.name = "postgresql" } | count() > 30`.
+    - In a test, count the statements for one call, and let it fail above a limit.
+
+    The same picture appears with HTTP: one call for the list, then one call for each entry. The solution there is an endpoint that takes many ids at once.
+
+    Two warnings:
+
+    - A page with 2,000 spans is expensive for the trace store too. SDKs limit the attributes of a span, not the number of spans in a trace.
+    - The spans of the JDBC driver show the query text. OpenTelemetry's rules say that values must be replaced by `?`, or that the text isn't recorded. Check it in your own traces.
+  followUps:
+    - Why does the page seem fast on the developer's laptop?
+    - When is N+1 harmless?
+  mistakes:
+    - Adding an index to the customers table. The queries are already fast.
+    - Making the relation eager for the whole application.
+  docs: https://opentelemetry.io/docs/specs/semconv/db/database-spans/
+  tags: [n-plus-one, jpa, reading]
+
+- id: obs-three-times-two-seconds
+  level: hard
+  type: debug
+  question: Some orders take a little more than six seconds and then fail. The payment service says that it answers every request within three seconds and has no errors. Read the trace. What happens here, and what's the danger for the customer?
+  code: |
+    shop      POST /orders                 6,310 ms   Error
+    shop        POST pay.example           2,000 ms   Error  error.type=timeout
+    payment       POST /payments           2,900 ms   201
+    shop        POST pay.example           2,000 ms   Error  error.type=timeout  resend_count=1
+    payment       POST /payments           2,850 ms   201
+    shop        POST pay.example           2,000 ms   Error  error.type=timeout  resend_count=2
+    payment       POST /payments           2,910 ms   201
+  codeLang: text
+  short: >-
+    The shop gives up after two seconds, but the payment needs almost three. So each attempt fails in the shop and succeeds in the payment service. After three attempts, the customer sees an error and may have paid three times. An idempotency key and a longer timeout are needed.
+  answer: |
+    Three signs in the trace:
+
+    - Three client spans with **exactly** 2,000 ms. A round number is nearly always a timeout.
+    - Each server span is **longer** than its client span. The caller had already gone when the service was finished.
+    - The server spans say `201`. For the payment service, everything is fine.
+
+    So both teams are right about their own numbers. Only the trace shows both sides in one picture.
+
+    The repair:
+
+    1. **An idempotency key** with each payment, the same for all attempts. The service recognises the second one and returns the first result.
+    2. **The timeout** fits the reality. The p99 of the service is close to 3 seconds, so 2 seconds can't work. Better still, make the payment faster.
+    3. **A limit in all:** three attempts with 2 seconds mean 6 seconds for the customer. Set a deadline for the whole order.
+    4. **A pause** between the attempts, with some randomness. Three quick retries make an overloaded service worse.
+
+    And the alarm: the payment service had no error, the shop had. So measure on the side of the **caller** too. The attribute `http.request.resend_count` is a standard name, and the share of requests with retries is a good early warning.
+
+    The status of the client span is `Error`, that of the server span is unset. Both are correct.
+  followUps:
+    - How would the trace look if the service recognised the repeated payment?
+    - Why should retries be made in only one layer?
+  mistakes:
+    - Adding more retries, since the service is "sometimes slow".
+    - Trusting the dashboard of the called service alone.
+  docs: https://opentelemetry.io/docs/specs/semconv/http/http-spans/#http-request-retries-and-redirects
+  tags: [retries, timeout, reading]
+
+- id: obs-between-client-and-server
+  level: hard
+  type: output
+  question: The same call in three situations, as a client span and a server span. What does the program print, where were 850 ms lost, and why does the last server seem to start before it was called?
+  code: |
+    import java.util.*;
+
+    class Between {
+        record Span(long start, long end) { long length() { return end - start; } }
+
+        static void show(String title, Span client, Span server) {
+            System.out.println(title + ": client " + client.length() + ", server " + server.length()
+                    + ", outside the server " + (client.length() - server.length())
+                    + ", server seems to start after " + (server.start() - client.start()));
+        }
+
+        public static void main(String[] args) {
+            show("quiet     ", new Span(1000, 1050), new Span(1002, 1048));
+            show("busy      ", new Span(1000, 1900), new Span(1850, 1898));
+            show("other clock", new Span(1000, 1050), new Span(970, 1016));   // the server's clock is 32 ms behind
+        }
+    }
+  codeLang: java
+  short: >-
+    In the busy case, the client waits 900 ms and the server works 48. The missing 852 ms lie between them, for example in a full connection pool or a queue. In the last case, the clocks of the two machines differ, so the start looks wrong while the durations are still right.
+  answer: |
+    ```text
+    quiet     : client 50, server 46, outside the server 4, server seems to start after 2
+    busy      : client 900, server 48, outside the server 852, server seems to start after 850
+    other clock: client 50, server 46, outside the server 4, server seems to start after -30
+    ```
+
+    | Outside the server | What it can be |
+    |---|---|
+    | A few milliseconds | network. Normal |
+    | Hundreds, before the start | waiting for a free connection, DNS, TLS, a queue in front of the server |
+    | Hundreds, after the end | a large answer over a slow line |
+
+    In the busy case, almost everything is **before** the server starts. The team of that service sees 48 ms and is content. The reason is often on the side of the caller: its connection pool is full, and requests stand in line. Or the server has no free thread, and the time passes before its span begins.
+
+    Which one is it? Look at the metrics of the connection pool of the client, and at the queue and the busy threads of the server.
+
+    **The clocks.** Each machine writes the time of its own clock. A difference of 32 ms is enough to let the child begin before its parent. So:
+
+    - A **duration** comes from one machine and can be trusted.
+    - The **difference** between two durations is good too.
+    - A **distance** between points in time on two machines is only as good as the clocks. Use time synchronisation, and don't argue about 5 ms.
+
+    Some stores shift the spans to make the picture look right. Then you don't see the real times any more.
+  followUps:
+    - How can a span for "waiting for a connection" be made?
+    - What does the picture look like with a message queue, where the message waits for minutes?
+  mistakes:
+    - Reporting the server's duration as the speed of the service. The customer waits for the client's.
+    - Believing in a negative time and looking for a bug in the program.
+  docs: https://opentelemetry.io/docs/specs/otel/trace/api/#spankind
+  tags: [queue-time, clock-skew, reading]
+
+- id: obs-five-coins
+  level: hard
+  type: output
+  question: 100,000 traces go through five services. Each should keep 10 percent. Compare a coin in each service with a decision by the trace id. And what happens if two services have different ratios?
+  code: |
+    import java.util.*;
+
+    class HeadSampling {
+        static boolean byId(long random56, double ratio) {           // the same id gives the same answer everywhere
+            return random56 >= (long) ((1 - ratio) * (1L << 56));
+        }
+
+        public static void main(String[] args) {
+            var rnd = new Random(7);
+            int traces = 100_000, coin = 0, id = 0, mixed = 0, broken = 0;
+            for (int i = 0; i < traces; i++) {
+                long r = rnd.nextLong() >>> 8;                       // the last 7 bytes of the trace id
+                int kept = 0;                                        // five services toss a coin each
+                for (int s = 0; s < 5; s++) if (rnd.nextDouble() < 0.10) kept++;
+                if (kept == 5) coin++;
+                if (byId(r, 0.10)) id++;                             // five services look at the id
+                boolean shop = byId(r, 0.10), stock = byId(r, 0.50); // two services, two ratios
+                if (shop && stock) mixed++;
+                if (shop && !stock) broken++;
+            }
+            System.out.println("own coin in each of 5 services: " + coin + " complete traces");
+            System.out.println("decided by the id, 10 %:        " + id + " complete traces");
+            System.out.println("shop 10 %, stock 50 %:          " + mixed + " complete, " + broken + " without stock");
+        }
+    }
+  codeLang: java
+  short: >-
+    With a coin in each service, a complete trace has a chance of 1 in 100,000, and here there was none. If all decide by the same id, about 10,000 are complete. With 10 and 50 percent, everything that the first service keeps is also kept by the second, since both compare the same number.
+  answer: |
+    ```text
+    own coin in each of 5 services: 0 complete traces
+    decided by the id, 10 %:        9940 complete traces
+    shop 10 %, stock 50 %:          9940 complete, 0 without stock
+    ```
+
+    With five independent coins, the chance for a complete trace is 0.1⁵ = 0.00001. What the store gets are 50,000 fragments, for which you pay.
+
+    Two ways make the decision common:
+
+    | Way | How |
+    |---|---|
+    | **The parent decides** | the first service throws the dice, and `traceparent` carries the result in the *sampled* bit. The others obey |
+    | **The id decides** | everybody computes the same result from the trace id |
+
+    The first is the usual one. In OpenTelemetry, it's called `ParentBased`. The default is `parentbased_always_on`: follow the parent, and without one, keep everything. With a ratio, set:
+
+    ```bash
+    OTEL_TRACES_SAMPLER=parentbased_traceidratio
+    OTEL_TRACES_SAMPLER_ARG=0.1
+    ```
+
+    The ratio then counts **only** for services that start traces. 50 % in the stock service has no effect if the shop has already decided.
+
+    The program takes the last 7 bytes of the id as a number and keeps it if it lies above a limit. That's the rule of OpenTelemetry's newer `ProbabilitySampler`, which is still in development. For the older `TraceIdRatioBased`, the exact computation was never fixed. So two languages may decide differently, and it should be used only for the first span.
+  followUps:
+    - Who should decide if a mobile app starts the trace?
+    - What does the id have to be like, so that the second way works?
+  mistakes:
+    - Setting a pure ratio without "parentbased" in each service.
+    - Raising the ratio in the last service in order to see more of it.
+  docs: https://opentelemetry.io/docs/specs/otel/trace/sdk/#parentbased
+  tags: [sampling, probability, parent-based]
+
+- id: obs-chance-to-catch-it
+  level: hard
+  type: output
+  question: A rare error happens a few times a day. With head sampling at 1, 10 or 50 percent, how likely is it that at least one of the k failed requests has a trace?
+  code: |
+    def at_least_one(p, k):
+        return 1 - (1 - p) ** k
+
+    print("errors   1 %    10 %   50 %")
+    for k in (1, 5, 10, 50, 300):
+        print("%6d" % k, *("%5.1f%%" % (100 * at_least_one(p, k)) for p in (0.01, 0.10, 0.50)))
+  codeLang: python
+  short: >-
+    With one error, the chance is just the ratio. With five errors and 10 percent, it's 41 percent, so you'll probably have nothing. With 1 percent, you need about 300 errors for 95 percent. The formula is 1 minus (1 - p) to the power of k.
+  answer: |
+    ```text
+    errors   1 %    10 %   50 %
+         1   1.0%  10.0%  50.0%
+         5   4.9%  41.0%  96.9%
+        10   9.6%  65.1%  99.9%
+        50  39.5%  99.5% 100.0%
+       300  95.1% 100.0% 100.0%
+    ```
+
+    The chance to miss **one** is `1 − p`. To miss all `k`, it's `(1 − p)^k`. The rest is the chance to have at least one.
+
+    What follows from it:
+
+    - Head sampling is fine for **frequent** things. With a million requests, 1 % is enough to see how the normal case looks and where the time goes.
+    - It's bad for **rare** things, and these are the ones you're looking for.
+    - A rule of thumb: for 95 %, you need about `3 / p` cases. With 1 %, that's 300, with 10 % it's 30.
+
+    What helps:
+
+    | Way | Price |
+    |---|---|
+    | Tail sampling: keep all errors | memory and operation of a Collector |
+    | 100 % for important, rare paths, such as payments | a little more data |
+    | Always write a log line for an error | the trace is missing, but the reason isn't |
+    | Keep everything for a few days | storage. For small systems the simplest answer |
+
+    OpenTelemetry's documentation advises against sampling if there's little traffic, with some tens of small traces per second or fewer.
+
+    With every ratio, logs and metrics must not depend on it. If the log lines were sampled in the same way, the error would have vanished completely.
+  followUps:
+    - How can support make sure that the next attempt of one customer is recorded?
+    - Why is a low ratio still good enough for finding out the slowest endpoint?
+  mistakes:
+    - Concluding from "no trace in the store" that there was no error.
+    - Taking the same ratio for a shop with 3 and one with 30,000 requests per second.
+  docs: https://opentelemetry.io/docs/concepts/sampling/#when-not-to-sample
+  tags: [sampling, probability, errors]
+
+- id: obs-decide-at-the-end
+  level: hard
+  type: code
+  question: Write the core of a tail sampler. It gets spans in any order, waits, and then decides for each trace. Errors and slow traces are kept, and 10 percent of the rest. How does the same look in the Collector, and what goes wrong with late spans?
+  short: >-
+    Collect the spans by trace id, wait for a fixed time, then ask the rules in order. The random part is computed from the trace id, so the same trace always gets the same answer. In the Collector, that's the tail_sampling processor. A span that comes after the decision needs a cache of decisions.
+  answer: |
+    ```java
+    import java.util.*;
+
+    class TailSampler {
+        record Span(String trace, String parent, int start, int end, boolean error) {}
+
+        static String decide(String trace, List<Span> spans) {
+            if (spans.stream().anyMatch(Span::error)) return "keep: error";
+            int from = spans.stream().mapToInt(Span::start).min().orElseThrow();
+            int to = spans.stream().mapToInt(Span::end).max().orElseThrow();
+            if (to - from > 2000) return "keep: slow";
+            int bucket = Math.floorMod(trace.hashCode(), 100);       // no dice: the same id, the same answer
+            return bucket < 10 ? "keep: one of the 10 %" : "drop";
+        }
+
+        public static void main(String[] args) {
+            var waiting = new LinkedHashMap<String, List<Span>>();
+            for (Span s : List.of(
+                    new Span("t1", "a", 10, 60, false), new Span("t2", "a", 5, 90, true),
+                    new Span("t1", null, 0, 80, false), new Span("t3", "a", 20, 2900, false),
+                    new Span("t2", null, 0, 100, false), new Span("t3", null, 0, 2950, false)))
+                waiting.computeIfAbsent(s.trace(), k -> new ArrayList<>()).add(s);
+
+            // after decision_wait
+            waiting.forEach((trace, spans) -> System.out.println(trace + ", " + spans.size() + " spans, " + decide(trace, spans)));
+        }
+    }
+    ```
+
+    ```text
+    t1, 2 spans, drop
+    t2, 2 spans, keep: error
+    t3, 2 spans, keep: slow
+    ```
+
+    - `t2` has a failed **child**. The root says nothing about it. Head sampling could never have known.
+    - `t3` is slow. The duration is taken from the earliest start to the latest end.
+    - `t1` is normal, and its number isn't among the 10 %.
+
+    In the Collector:
+
+    ```yaml
+    processors:
+      tail_sampling:
+        decision_wait: 30s
+        num_traces: 50000
+        decision_cache:
+          sampled_cache_size: 200000
+          non_sampled_cache_size: 200000
+        policies:
+          - { name: errors, type: status_code, status_code: { status_codes: [ERROR] } }
+          - { name: slow, type: latency, latency: { threshold_ms: 2000 } }
+          - { name: rest, type: probabilistic, probabilistic: { sampling_percentage: 10 } }
+    ```
+
+    **Late spans.** After `decision_wait`, the trace is decided and removed from memory. If a span comes later, for example from a job that ran for a minute, it looks like the start of a new trace. With `decision_cache`, the Collector remembers the decision and applies it. By default, the cache is off.
+
+    **Too long, too short.** A long wait costs memory. A short one cuts slow traces into pieces, and exactly these are interesting. Take a little more than your longest normal request.
+
+    The sampler sees only what the SDKs send. So they have to keep everything: `parentbased_always_on`, and in Spring Boot `management.tracing.sampling.probability: 1.0`.
+  followUps:
+    - Why is the random part not made with a random number?
+    - What happens to waiting traces when the Collector is restarted?
+  mistakes:
+    - Combining 10 percent in the SDK with "keep all errors" in the Collector.
+    - Placing the sampler before the processor that adds the Kubernetes names.
+  docs: https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/processor/tailsamplingprocessor
+  tags: [sampling, tail-sampling, collector]
+
+- id: obs-parent-or-link
+  level: hard
+  type: concept
+  question: The shop writes a message, and an hour later a consumer takes 100 messages at once. How does the trace context get into the message, and is the consumer span a child or does it have links? Compare the two.
+  short: >-
+    The producer writes traceparent into the headers of the message, and the consumer reads it. A span has only one parent, so a batch of 100 messages can only have links to all of them. For a single message, a parent is possible, but then the trace of the customer lasts an hour. OpenTelemetry uses links by default.
+  answer: |
+    | | Child | Link |
+    |---|---|---|
+    | Trace | the same as the producer's | a new one, with a reference |
+    | Number of origins | exactly one | as many as you like |
+    | Picture | everything in one waterfall | two traces, with a jump between them |
+    | Duration of the trace | contains the hour in the queue | each trace shows only its own work |
+    | Sampling | the producer has already decided | the consumer decides itself |
+
+    **How the context travels:** in Kafka and RabbitMQ, a message has headers. The instrumentation writes `traceparent` when sending (inject) and reads it when receiving (extract). It's the same text as in HTTP.
+
+    With an **outbox**, a table that a job empties, the context has nowhere to go. The job runs in another thread, minutes later. So store it in a column:
+
+    ```sql
+    ALTER TABLE outbox ADD COLUMN traceparent text;
+    ```
+
+    The job sets it as the header of the message.
+
+    **Which one?**
+
+    - One message, handled at once: a child is pleasant to read. The conventions allow it as an option.
+    - Batches, long waiting, several consumers: links.
+
+    The waiting time deserves its own number. Neither picture shows it well. Write the time of sending into the message, and measure the difference as a metric when it's processed. That's the age of the oldest work, and a better alarm than the length of the queue.
+
+    The conventions for messaging were still marked "in development" in December 2026, so names of attributes can change.
+  followUps:
+    - What does the trace look like if the consumer processes the message three times?
+    - Where does the link end if the trace of the producer wasn't sampled?
+  mistakes:
+    - Taking the first of the 100 messages as the parent. 99 customers don't find their trace.
+    - Putting the trace id into the body of the message.
+  docs: https://opentelemetry.io/docs/specs/semconv/messaging/messaging-spans/#consumer-spans
+  tags: [messaging, links, propagation]
+
+- id: obs-name-of-a-span
+  level: hard
+  type: scenario
+  question: A team names its spans "GET /orders/4711", "doIt", "SELECT * FROM orders WHERE id=4711" and "order of asha@example.com paid". What's wrong with each? Suggest names and attributes, and say what a store does with the names.
+  short: >-
+    A name must stand for a kind of work, so it needs few different values. Take GET /orders/{id}, a name for the business step, SELECT orders, and pay order. The number belongs in an attribute, and the e-mail address nowhere.
+  answer: |
+    | Now | Problem | Better |
+    |---|---|---|
+    | `GET /orders/4711` | a new name for each order | `GET /orders/{id}`, attribute `order.id=4711` |
+    | `doIt` | says nothing | `reserve stock` |
+    | `SELECT * … id=4711` | too long, contains values | `SELECT orders`, attribute `db.query.text` with `?` |
+    | `order of asha@… paid` | personal data, new for each customer | `pay order`, attribute `customer.id` if it's allowed |
+
+    The store **groups by name**. It shows lists such as "the slowest operations". With 100,000 names, each one has exactly one entry, and the list is useless. Many systems also make metrics from the spans, with the name as a label. Then every order becomes a time series.
+
+    For HTTP, the convention is `{method} {route}`. The route is the pattern from the code, not the path. If a library doesn't know the route, it should write only `GET`, and not the path.
+
+    For attributes, there's no such limit. High numbers of values are fine there: `order.id` is exactly what you want to search for. But:
+
+    - Take the **standard names** where they exist: `http.route`, `db.system.name`, `error.type`. Give your own a prefix, such as `shop.order.id`.
+    - Same type always.
+    - No secrets, no whole requests.
+
+    In Micrometer, the difference is part of the method: `lowCardinalityKeyValue` goes into the metric and the span, `highCardinalityKeyValue` only into the span. An order number with the first method is an expensive mistake.
+  followUps:
+    - Why can a sampler decide by an attribute only if it's set when the span starts?
+    - Who should be able to add new attribute names in a large company?
+  mistakes:
+    - Choosing the name of the Java method. After a refactoring, the history is broken.
+    - Putting the status or the duration into the name.
+  docs: https://opentelemetry.io/docs/specs/otel/trace/api/#span
+  tags: [naming, cardinality, attributes]
+
+- id: obs-is-404-an-error
+  level: hard
+  type: output
+  question: Which status does a span get for these HTTP answers? The program follows OpenTelemetry's rule. Why do server and client differ for 404, and why is there no OK?
+  code: |
+    class HttpStatus {
+        static String status(String kind, int code) {
+            if (code >= 500) return "ERROR";
+            if (code >= 400 && kind.equals("CLIENT")) return "ERROR";
+            return "UNSET";
+        }
+
+        public static void main(String[] args) {
+            System.out.println("code  SERVER span  CLIENT span");
+            for (int code : new int[] {200, 302, 404, 429, 500, 503})
+                System.out.printf("%d   %-12s %s%n", code, status("SERVER", code), status("CLIENT", code));
+        }
+    }
+  codeLang: java
+  short: >-
+    5xx is an error on both sides. 4xx is an error only for the client span. For the server, a wrong request from outside isn't its own failure. Success stays unset, since OK is reserved for people who have checked it and want to overrule an error.
+  answer: |
+    ```text
+    code  SERVER span  CLIENT span
+    200   UNSET        UNSET
+    302   UNSET        UNSET
+    404   UNSET        ERROR
+    429   UNSET        ERROR
+    500   ERROR        ERROR
+    503   ERROR        ERROR
+    ```
+
+    **404 as a server:** somebody asked for a page that doesn't exist. The service answered correctly. If that were an error, any scanner on the internet could set off your alarm.
+
+    **404 as a client:** your code called another service and expected something. It didn't get it. By default, that counts as an error. If the 404 is normal for you ("does this customer exist?"), your code may know better and leave the status alone.
+
+    **429 as a server:** the same rule, so it's unset. But a rate limit that hits real customers is a problem. Measure it as a metric of its own.
+
+    | Status | Meaning |
+    |---|---|
+    | `Unset` | the default. No error was noticed |
+    | `Error` | failed |
+    | `Ok` | a person says so. It wins over `Error` and can't be changed later |
+
+    So don't search for `status = ok` in order to find the successful ones. You'd find nearly nothing. Search for `status != error`.
+
+    What the rule can't see: an answer `200` with `{"success": false}` in it. For the trace, all is well. Set the status yourself there, or better, send a fitting HTTP code.
+
+    And one failed attempt that was repeated with success: the client span of the attempt has an error, the span above it doesn't. The operation has worked.
+  followUps:
+    - What does your error rate say if a partner sends broken requests all day?
+    - Which status fits when the customer closes the page during the request?
+  mistakes:
+    - Setting Ok at the end of every successful method.
+    - Computing the error rate from all spans of a trace, not only from the server spans.
+  docs: https://opentelemetry.io/docs/specs/semconv/http/http-spans/#status
+  tags: [status, http, semantic-conventions]
+
+- id: obs-unknown-service
+  level: hard
+  type: debug
+  question: Since yesterday, traces from four services arrive in the store. All of them are called "unknown_service:java", and nobody can say whether a slow span comes from production or test, or from the old or the new version. This is how they're started. What's missing, and where do you set it?
+  code: |
+    java -javaagent:/otel/opentelemetry-javaagent.jar \
+         -Dotel.exporter.otlp.endpoint=http://collector:4318 \
+         -jar shop.jar
+  codeLang: bash
+  short: >-
+    The resource is missing, the description of who sends. Without a name, the SDK writes unknown_service. Set OTEL_SERVICE_NAME, and add the version and the environment with OTEL_RESOURCE_ATTRIBUTES. In Kubernetes, the Collector can add pod, namespace and deployment.
+  answer: |
+    ```bash
+    export OTEL_SERVICE_NAME=shop
+    export OTEL_RESOURCE_ATTRIBUTES=service.namespace=store,service.version=1.5.0,deployment.environment.name=production
+    ```
+
+    A **resource** is a set of attributes that's fixed at the start and belongs to all spans, metrics and logs of this process.
+
+    | Attribute | Answers |
+    |---|---|
+    | `service.name` | which program? The same for all its copies |
+    | `service.version` | is it only the new one? |
+    | `service.instance.id` | is it only this copy? |
+    | `deployment.environment.name` | production or test? |
+    | `k8s.namespace.name`, `k8s.pod.name` | where does it run? |
+
+    With them, the two most important questions of an evening become simple filters: "only since version 1.5?" and "only on one pod?".
+
+    Good places to set them:
+
+    - **name and environment** in the deployment, not in the code
+    - **version** by the pipeline that builds the image
+    - **Kubernetes names** by the Collector, with the processor `k8s_attributes`. It finds the pod by its address
+
+    In Spring Boot without the agent, the name comes from `spring.application.name`, and more goes into `management.opentelemetry.resource-attributes`. Spring also reads the two environment variables. If both are set, the property wins.
+
+    The name must be **equal** in all three signals. If the metric says `shop`, the trace `shop-service` and the log `shop-prod`, no link works, and everybody searches three times.
+  followUps:
+    - Why should the pod name not become part of service.name?
+    - What happens to your dashboards when a service is renamed?
+  mistakes:
+    - Naming the service shop-production-v1.5. Three facts belong in three attributes.
+    - Setting the name in the image, so that test and production can't differ in the environment.
+  docs: https://opentelemetry.io/docs/concepts/resources/
+  tags: [resource, service-name, debugging]
+
+- id: obs-collector-does-nothing
+  level: hard
+  type: debug
+  question: This Collector starts without an error. But no service can reach it from another container, passwords still appear in the store, and under load it's killed for using too much memory. Find the three mistakes in the configuration.
+  code: |
+    receivers:
+      otlp:
+        protocols:
+          http:
+            endpoint: localhost:4318
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 80
+      attributes/secrets:
+        actions:
+          - { key: user.password, action: delete }
+    exporters:
+      otlp_grpc:
+        endpoint: tempo:4317
+    service:
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: []
+          exporters: [otlp_grpc]
+  codeLang: yaml
+  short: >-
+    The receiver listens only on localhost, so other containers can't reach it. Both processors are defined, but not listed in the pipeline, so neither the secrets are removed nor the memory is limited. A definition alone does nothing.
+  answer: |
+    ```yaml
+    receivers:
+      otlp:
+        protocols:
+          http:
+            endpoint: 0.0.0.0:4318              # or better, the address of the pod
+    service:
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, attributes/secrets]
+          exporters: [otlp_grpc]
+    ```
+
+    **1. `localhost`** in a container is only the container itself. That's the Collector's default on purpose, so that a new installation isn't open to everybody. When you open it, a network policy or a login has to protect it.
+
+    **2. Defined isn't used.** The file has two levels. Above are the parts with their settings. Below, in `service.pipelines`, stands which of them are used, for which signal. A part that isn't listed is ignored. Logs and metrics have pipelines of their own, so a cleaning step for traces doesn't clean the logs.
+
+    **3. The order counts.** The list is processed from left to right:
+
+    | Position | Why |
+    |---|---|
+    | `memory_limiter` first | refuses data before memory is spent on it |
+    | `k8s_attributes` | needs the connection of the sender, which later steps lose |
+    | cleaning | before anything leaves |
+    | `tail_sampling` | last |
+
+    Batches are made in the exporter, with `sending_queue: { batch: }`. The old processor `batch` has been deprecated since November 2026.
+
+    Before a rollout, run `otelcol validate --config=file.yaml`. It finds unknown names, but not these three mistakes. For that, the exporter `debug` with `verbosity: detailed` helps: it prints what's really sent on.
+
+    This file wasn't run here. The rules come from the Collector's documentation.
+  followUps:
+    - How does a service notice that the memory limiter refuses its data?
+    - Which numbers about itself does the Collector publish?
+  mistakes:
+    - Taking a successful start as proof that the processors work.
+    - Exposing port 4318 to the internet, since the browser should send too.
+  docs: https://opentelemetry.io/docs/collector/configuration/#processors
+  tags: [collector, configuration, debugging]
+
+- id: obs-what-baggage-does
+  level: hard
+  type: concept
+  question: Later services should know the tenant of a request, although only the gateway knows it. Is baggage the right tool? Explain how it travels, how it differs from span attributes and tracestate, and what can go wrong.
+  short: >-
+    Yes, for a small value that isn't secret. Baggage is a header with key and value pairs that goes along with every call. It doesn't appear in spans by itself. Span attributes stay in one span, and tracestate belongs to the tracing tools. The danger is that it also goes to services of others and that anybody can send it to you.
+  answer: |
+    ```text
+    baggage: tenant=acme,plan=gold
+    ```
+
+    | | Travels to other services | Appears in the trace | For |
+    |---|---|---|---|
+    | Span attribute | no | yes | describing this step |
+    | **Baggage** | yes, to all | only if you copy it | your own code and telemetry |
+    | `tracestate` | yes | no | the tracing systems |
+
+    A use: the gateway sets `tenant`. The stock service, three calls away, writes it into its spans and log lines. Nobody has to add a parameter to all interfaces in between.
+
+    In Spring Boot, a list says what should be copied:
+
+    ```yaml
+    management:
+      tracing:
+        baggage:
+          remote-fields: tenant          # as a header of its own
+          correlation:
+            fields: tenant               # into the MDC
+          tag-fields: tenant             # into the spans
+    ```
+
+    What goes wrong:
+
+    - **It leaves the house.** A call to a payment company carries it too, if nobody prevents it. So no e-mail address, no token, no prices.
+    - **It comes from strangers.** Anybody can send `baggage: tenant=other` to your gateway. Never use it to decide about **rights**. Read only the keys you expect, and check the values.
+    - **It costs** something on every single call. A system has to pass on at least 64 entries and 8,192 bytes in all. More may be cut.
+    - **It's no parameter.** If a service needs the value in order to work, it belongs in the request.
+
+    The W3C document for baggage was a Candidate Recommendation in December 2026. In OpenTelemetry, baggage is stable.
+  followUps:
+    - Where would you remove foreign baggage, and where your own?
+    - Is the user id a good candidate for baggage?
+  mistakes:
+    - Taking the tenant for access checks from baggage and not from the token.
+    - Expecting to find the values in the trace without copying them.
+  docs: https://www.w3.org/TR/baggage/
+  tags: [baggage, propagation, security]
+
+- id: obs-agent-or-starter
+  level: hard
+  type: concept
+  question: A Spring Boot service needs traces. Compare the OpenTelemetry Java agent, the OpenTelemetry Spring Boot starter, and Spring Boot's own support with Micrometer. When do you take which, and what happens if you use two of them?
+  short: >-
+    The agent needs no change in the code and covers the most libraries. The starter is for native images or when an agent isn't possible. Spring's own way fits if Micrometer is already used, and one measurement gives a metric and a span. With two at once, you get double spans, so take one.
+  answer: |
+    | | Agent | OpenTelemetry starter | Micrometer in Spring Boot |
+    |---|---|---|---|
+    | Needs | `-javaagent` | a dependency | a dependency |
+    | Code changed | no | no, but a new build | no, but a new build |
+    | JDBC, Kafka, foreign HTTP clients | most of them | a part | a part, JDBC with an extra project |
+    | Old applications, other frameworks | yes | no | no |
+    | Native image | no | yes | see Spring's documentation |
+    | Start | slower | hardly | hardly |
+    | Names | OpenTelemetry | OpenTelemetry | Spring's own, or OpenTelemetry's with `management.observations.conventions` |
+    | Default | keep all | keep all | keep 10 % |
+
+    - **Agent:** many services, several frameworks, one team that wants to see everything quickly. The OpenTelemetry project names it as the default choice.
+    - **Starter:** a native image, a second agent that's already there, or a start time that matters.
+    - **Micrometer:** the team writes Spring and already has metrics with Micrometer. `Observation` measures once and makes both. The Spring team recommends this API over calling OpenTelemetry directly.
+
+    **Two at once** means two spans for every request, two headers that compete, and a doubled bill. This happens easily when the operations team adds the agent to all services by an annotation in the cluster.
+
+    You can switch later without much loss, if your own code uses few spans of its own. The store doesn't notice much: both send OTLP. But names differ, so dashboards and alerts have to be adjusted.
+
+    What the agent costs in time and memory depends on the application. The project gives no number and says that you have to measure it. Turn off what you don't need, for example `OTEL_INSTRUMENTATION_JDBC_ENABLED=false`.
+  followUps:
+    - How do you find out that a service is instrumented twice?
+    - What has to be tested when the version of the agent changes?
+  mistakes:
+    - Adding the agent to an application that already has the starter.
+    - Putting @WithSpan on every method.
+  docs: https://opentelemetry.io/docs/zero-code/java/spring-boot-starter/
+  tags: [java-agent, micrometer, spring-boot]
+
+- id: obs-tracer-in-small
+  level: advanced
+  type: internals
+  question: How does a tracer work inside? This small one connects two services with a real HTTP call. The second call "forgets" the header. Explain the output line by line, with the four characters at the front as the trace id.
+  code: |
+    import com.sun.net.httpserver.HttpServer;
+    import java.net.*;
+    import java.net.http.*;
+    import java.util.*;
+    import java.util.concurrent.*;
+
+    class TinyTracer {
+        record Context(String trace, String span, boolean sampled) {
+            String header() { return "00-" + trace + "-" + span + "-" + (sampled ? "01" : "00"); }
+            static Context from(String h) {
+                if (h == null || !h.matches("00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}")) return null;
+                return new Context(h.substring(3, 35), h.substring(36, 52), (Integer.parseInt(h.substring(53), 16) & 1) == 1);
+            }
+        }
+        static final ThreadLocal<Context> CURRENT = new ThreadLocal<>();
+        static final List<String> EXPORTED = new CopyOnWriteArrayList<>();
+        static final Random IDS = new Random(1);                                // a real tracer has no fixed seed
+        static synchronized String id(int bytes) { byte[] b = new byte[bytes]; IDS.nextBytes(b); return HexFormat.of().formatHex(b); }
+
+        static class Span implements AutoCloseable {
+            final String name; final Context parent, before, own;
+            Span(String name, Context parent) {
+                this.name = name; this.parent = parent; this.before = CURRENT.get();
+                own = new Context(parent == null ? id(16) : parent.trace(), id(8), parent == null || parent.sampled());
+                CURRENT.set(own);                                               // whoever starts now is a child
+            }
+            @Override public void close() {
+                if (before == null) CURRENT.remove(); else CURRENT.set(before);
+                if (own.sampled()) EXPORTED.add(own.trace().substring(0, 4) + " " + own.span().substring(0, 4)
+                        + " parent " + (parent == null ? "none" : parent.span().substring(0, 4)) + "  " + name);
+            }
+        }
+
+        public static void main(String[] args) throws Exception {
+            var stock = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);     // the second service
+            stock.createContext("/stock", x -> {
+                Context remote = Context.from(x.getRequestHeaders().getFirst("traceparent"));   // extract
+                try (var s = new Span("stock: GET /stock", remote); var db = new Span("stock: SELECT", CURRENT.get())) { }
+                x.sendResponseHeaders(204, -1);
+                x.close();
+            });
+            stock.start();
+            try (var http = HttpClient.newHttpClient(); var order = new Span("shop: POST /orders", null)) {
+                for (boolean inject : new boolean[] {true, false})
+                    try (var call = new Span("shop: GET", CURRENT.get())) {
+                        var r = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + stock.getAddress().getPort() + "/stock"));
+                        if (inject) r.header("traceparent", CURRENT.get().header());            // inject
+                        http.send(r.build(), HttpResponse.BodyHandlers.discarding());
+                    }
+            }
+            stock.stop(0);
+            EXPORTED.forEach(System.out::println);
+        }
+    }
+  codeLang: java
+  short: >-
+    A ThreadLocal holds the current span, a new span takes it as its parent, and close puts the old one back. Inject writes the current context into the header, extract reads it on the other side. With the header, the five spans form one trace. Without it, the stock service starts a second one.
+  answer: |
+    ```text
+    73d5 72e5 parent d5d9  stock: SELECT
+    73d5 d5d9 parent e5f1  stock: GET /stock
+    73d5 e5f1 parent fccc  shop: GET
+    b404 8137 parent a99d  stock: SELECT
+    b404 a99d parent none  stock: GET /stock
+    73d5 ba5b parent fccc  shop: GET
+    73d5 fccc parent none  shop: POST /orders
+    ```
+
+    - **The order** is that of the ends. The innermost span is finished first, so the children come before their parents. The root comes last.
+    - **Lines 1 to 3:** `SELECT` → `GET /stock` → `GET` in the shop → `POST /orders` (`fccc`). The parent of the server span was in the other service. Its id came in the header.
+    - **Lines 4 and 5:** no header, so `Context.from` returns `null`. The stock service begins a new trace, `b404`. Both services did their work, and nobody got an error.
+    - **Line 6:** the client span of the second call is in the first trace, but has no child. That's exactly how a broken trace looks in the store.
+
+    What the real SDK does in addition:
+
+    | Here | OpenTelemetry |
+    |---|---|
+    | `CURRENT` | `Context.current()`, also a `ThreadLocal` by default |
+    | `new Span(…)` | `spanBuilder(…).startSpan()`, and separately `makeCurrent()` |
+    | `close()` | `scope.close()` and `span.end()`: two things |
+    | `parent.sampled()` | the sampler, here only "follow the parent" |
+    | `EXPORTED` | a queue, batches, OTLP |
+
+    Start and *make current* are separate for a reason. A span can be started in one thread and ended in another, for example with an asynchronous call. The scope, however, belongs to the thread that opened it and must be closed there.
+
+    ```java
+    Span span = tracer.spanBuilder("reserve stock").startSpan();
+    try (Scope scope = span.makeCurrent()) {
+        reserve();
+    } finally {
+        span.end();
+    }
+    ```
+
+    The ids must be really random, not as here with a fixed seed. Otherwise two services produce the same trace id after each start.
+  followUps:
+    - What happens to the tree if somebody forgets to close the scope?
+    - How would you carry the context into a CompletableFuture?
+  mistakes:
+    - Closing the scope and forgetting span.end. The span is never sent.
+    - Closing the scope in the callback of another thread.
+  docs: https://opentelemetry.io/docs/languages/java/api/
+  tags: [tracer, context, internals]
+
+- id: obs-flags-are-bits
+  level: advanced
+  type: output
+  question: A library decides with flags.equals("01") whether a trace is sampled. Which values does it get wrong, what does the second bit mean, and how do you clear "sampled" without damaging the rest?
+  code: |
+    class Flags {
+        public static void main(String[] args) {
+            System.out.println("flags  equals 01  sampled  random");
+            for (String hex : new String[] {"00", "01", "02", "03", "09"}) {
+                int flags = Integer.parseInt(hex, 16);
+                System.out.printf("%-6s %-10s %-8s %s%n", hex, hex.equals("01"),
+                        (flags & 1) != 0, (flags & 2) != 0);
+            }
+            String out = String.format("%02x", 0x03 & ~1);          // this service doesn't record
+            System.out.println("03 without sampled: " + out);
+        }
+    }
+  codeLang: java
+  short: >-
+    It gets 03 and 09 wrong. The flags are eight separate bits, and only the lowest one means sampled. The second bit, from Level 2 of the standard, says that the right part of the trace id is random. Test with a mask, and clear a bit with AND NOT.
+  answer: |
+    ```text
+    flags  equals 01  sampled  random
+    00     false      false    false
+    01     true       true     false
+    02     false      false    true
+    03     false      true     true
+    09     false      true     false
+    03 without sampled: 02
+    ```
+
+    `03` is sampled **and** random. With `equals("01")`, this service would drop all traces of a newer caller. In the store, the trace then ends here, although the header arrived. Such a mistake appears years later, when somebody else updates their library.
+
+    | Bit | Value | Meaning | Where |
+    |---|---|---|---|
+    | 0 | `01` | sampled | Trace Context, a W3C Recommendation |
+    | 1 | `02` | random trace id | Level 2, a Candidate Recommendation in December 2026 |
+    | 2–7 | | not defined | |
+
+    **What "random" is good for.** If the last 7 bytes of the trace id are random, every service can use them as a common dice. Without the promise, some systems put a time or a fixed number there, and sampling by id would be unfair.
+
+    **What "sampled" says exactly:** the caller **may** have recorded the trace. It's a recommendation, not an order. A service can record less to protect itself. It can also record more for its own errors. If a service changes the decision, it changes the bit when it passes the header on.
+
+    Undefined bits: a service that only knows version 00 sets them to 0 when it creates a header. When it reads one, it ignores them.
+
+    The same care is needed with the version: a program should accept unknown higher versions, read what it knows and write its own version.
+  followUps:
+    - Why is the flag called sampled, and not "record this"?
+    - What could an attacker reach with the flag 01 on each request?
+  mistakes:
+    - Comparing the text of the flags.
+    - Writing 01 always, since then everything is visible.
+  docs: https://www.w3.org/TR/trace-context/#trace-flags
+  tags: [traceparent, bits, w3c]
+
+- id: obs-one-dice-for-all
+  level: advanced
+  type: internals
+  question: OpenTelemetry's newer probability sampling writes a threshold like ot=th:c into tracestate. The program computes it. How does the decision work, why can services have different ratios, and why should the threshold be in the header at all?
+  code: |
+    class Threshold {
+        static final long MAX = 1L << 56;
+
+        static long threshold(double p) { return Math.round((1 - p) * MAX); }
+
+        static String th(double p) {                                 // 14 hex digits, zeros at the end removed
+            String hex = String.format("%014x", threshold(p)).replaceAll("0+$", "");
+            return hex.isEmpty() ? "0" : hex;
+        }
+
+        public static void main(String[] args) {
+            for (double p : new double[] {1.0, 0.5, 0.25, 0.125})
+                System.out.println("keep " + p + ": tracestate ot=th:" + th(p) + ", each span stands for " + (int) (1 / p));
+
+            for (String id : new String[] {"4bf92f3577b34da6a3ce929d0e0e4736", "0af7651916cd43dd8448eb211cf1319c"}) {
+                long r = Long.parseLong(id.substring(18), 16);       // the last 7 bytes
+                System.out.print("R = " + id.substring(18) + ":");
+                for (double p : new double[] {0.5, 0.25, 0.125})
+                    System.out.print("  " + p + " " + (r >= threshold(p) ? "keep" : "drop"));
+                System.out.println();
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The last 7 bytes of the trace id are a random number R. The threshold T is (1 - p) times 2 to the power of 56, and a span is kept if R is at least T. Whoever keeps at 12.5 percent also keeps at 25 and 50. The threshold in the header tells later stages how many spans one kept span stands for.
+  answer: |
+    ```text
+    keep 1.0: tracestate ot=th:0, each span stands for 1
+    keep 0.5: tracestate ot=th:8, each span stands for 2
+    keep 0.25: tracestate ot=th:c, each span stands for 4
+    keep 0.125: tracestate ot=th:e, each span stands for 8
+    R = ce929d0e0e4736:  0.5 keep  0.25 keep  0.125 drop
+    R = 48eb211cf1319c:  0.5 drop  0.25 drop  0.125 drop
+    ```
+
+    Imagine a line from 0 to 2⁵⁶. Each trace has one fixed place on it, `R`. The threshold cuts the line, and everything to its right is kept.
+
+    - 50 %: the cut is in the middle, hexadecimal `8`.
+    - 25 %: at three quarters, `c`.
+    - 12.5 %: at seven eighths, `e`.
+
+    The zeros at the end are left out. For 1 %, the value is written with limited precision, for example `fd70a4`.
+
+    `ce92…` lies between `c` and `e`, so it's kept at 25 % and dropped at 12.5 %. The kept sets lie **inside each other**. If the shop keeps 12.5 % and the stock service 50 %, then each trace of the shop is complete. The other way round, there are holes, but no surprise.
+
+    **Why it's in the header.** The number of requests that one span stands for is `1 / p`. With `th:c`, it's 4. If a Collector later halves the number again, it raises the threshold to `e`, and each span counts for 8. So the count stays right over several stages, without a common configuration.
+
+    The state in December 2026:
+
+    - `ProbabilitySampler` is marked as in development.
+    - The older `TraceIdRatioBased` is deprecated. Its formula was never fixed, so different languages may decide differently.
+    - Many SDKs still have only the old one. As long as only the **first** service decides and the others follow the parent, that doesn't matter.
+  followUps:
+    - What's needed so that a trace id can serve as a dice?
+    - Which threshold does a span have that was kept because of an error?
+  mistakes:
+    - Using the first bytes of the trace id. In some systems, they contain the time.
+    - Building this yourself, since the exact format of the header is a matter of the specification.
+  docs: https://opentelemetry.io/docs/specs/otel/trace/tracestate-probability-sampling/
+  tags: [sampling, tracestate, internals]
+
+- id: obs-seventeen-percent-errors
+  level: advanced
+  type: output
+  question: The Collector keeps all errors and 5 percent of the successful requests. A dashboard that counts the stored traces shows an error rate of 17 percent, and the management is alarmed. What do the three lines say, and how do you do it right?
+  code: |
+    import java.util.*;
+
+    class AdjustedCount {
+        record Kept(boolean error, double probability) {}
+
+        public static void main(String[] args) {
+            var rnd = new Random(11);
+            int requests = 200_000, errors = 0;
+            List<Kept> store = new ArrayList<>();
+            for (int i = 0; i < requests; i++) {
+                boolean error = rnd.nextInt(100) == 0;               // 1 % of the requests fail
+                if (error) errors++;
+                double p = error ? 1.0 : 0.05;                       // keep all errors, 5 % of the rest
+                if (rnd.nextDouble() < p) store.add(new Kept(error, p));
+            }
+            long keptErrors = store.stream().filter(Kept::error).count();
+            double all = store.stream().mapToDouble(k -> 1 / k.probability()).sum();
+
+            System.out.printf(Locale.ROOT, "real:                 %d requests, %.1f %% errors%n", requests, 100.0 * errors / requests);
+            System.out.printf(Locale.ROOT, "counted in the store: %d requests, %.1f %% errors%n", store.size(), 100.0 * keptErrors / store.size());
+            System.out.printf(Locale.ROOT, "each with weight 1/p: %.0f requests, %.1f %% errors%n", all, 100.0 * keptErrors / all);
+        }
+    }
+  codeLang: java
+  short: >-
+    The real rate is 1 percent. In the store, all errors are there but only a twentieth of the successes, so the share is wrong, and so is the total. If each trace counts 1 divided by its probability, both are right again. Better, take rates from metrics that are made before sampling.
+  answer: |
+    ```text
+    real:                 200000 requests, 1.0 % errors
+    counted in the store: 11877 requests, 16.8 % errors
+    each with weight 1/p: 199711 requests, 1.0 % errors
+    ```
+
+    The store has about 2,000 errors and 9,900 of 198,000 successes. That's a sample in which errors are twenty times as likely. Each number computed from it inherits this:
+
+    - the error rate is much too high
+    - the number of requests is much too low
+    - the average duration is too high as well, if slow traces are also always kept
+
+    **The weight.** A successful trace was kept with p = 0.05, so it stands for 20. An error stands for 1. The sum of the weights is an estimate of the real number. It isn't exact, here 199,711 for 200,000, and with few traces it's much rougher.
+
+    Three ways, from good to emergency:
+
+    | Way | Remark |
+    |---|---|
+    | Metrics from the application | count every request, cheap, exact. The normal case |
+    | Metrics from spans **before** the sampler | the connector `span_metrics` in the Collector. The SDK must then send everything |
+    | Weights afterwards | only if the probability is stored with each trace |
+
+    So a store with tail sampling is good for the question "show me an example". For "how many?", ask Prometheus.
+
+    The same trap waits in every list "the most frequent errors", if several rules overlap. And in a comparison of two weeks between which somebody changed the ratio.
+
+    Write the ratio next to the chart. The next person can't guess it.
+  followUps:
+    - Where in the Collector must a component stand that makes metrics out of spans?
+    - Why can't a rare case be made more exact with weights?
+  mistakes:
+    - Setting an alert on the number of stored error traces.
+    - Switching off sampling only to get the right error rate.
+  docs: https://opentelemetry.io/docs/concepts/sampling/
+  tags: [sampling, statistics, metrics]
+
+- id: obs-half-of-the-trace
+  level: advanced
+  type: debug
+  question: Tail sampling worked with one Collector. For more load, a second one was added behind a normal Kubernetes service. Since then, traces of failed orders are incomplete, and some are missing. Explain the symptom with this example and repair the architecture.
+  code: |
+    trace 4bf9: 4 spans, the third one failed
+
+    collector-1 got: POST /orders, GET /stock         no error  -> 5 percent rule -> dropped
+    collector-2 got: POST pay.example (Error), INSERT error     -> kept
+
+    store: a trace with 2 spans, no root, no idea which request it was
+  codeLang: text
+  short: >-
+    Each Collector decides only by the spans that it has. A normal service spreads connections and doesn't know trace ids. So a first layer has to send all spans of a trace to the same Collector, with the load_balancing exporter and the trace id as the key. The second layer samples.
+  answer: |
+    ```mermaid
+    flowchart LR
+      A["Services"] --> B["Layer 1<br/>load_balancing"]
+      B --> C["Layer 2<br/>tail_sampling"]
+      C --> D["Store"]
+    ```
+
+    ```yaml
+    # layer 1: only distributes
+    exporters:
+      load_balancing:
+        routing_key: traceID
+        protocol:
+          otlp:
+            tls: { insecure: true }
+        resolver:
+          dns:
+            hostname: otel-sampler-headless.observability.svc.cluster.local
+    ```
+
+    - Layer 1 can have as many copies as you like. Each of them computes the same target from the trace id.
+    - Layer 2 needs a **headless** service, so that DNS returns the addresses of all pods and not one common address.
+    - `tail_sampling` runs only in layer 2.
+
+    What remains difficult:
+
+    | Event | Effect |
+    |---|---|
+    | Layer 2 gets a third copy | a part of the trace ids moves. Traces that are just being collected are torn apart |
+    | A copy crashes | all traces waiting there are lost |
+    | One huge trace | sits completely in one copy |
+
+    So don't scale layer 2 up and down every minute, and plan in some reserve.
+
+    The same rule holds for other work that needs the whole picture. Metrics made from spans need all spans of a **service** at one place, thus `routing_key: service`.
+
+    And the question before all this: is one larger Collector enough? Then the whole layer isn't needed.
+
+    This setup wasn't run here. It follows the documentation of the Collector and its exporter.
+  followUps:
+    - Why does sticky routing by the client's address not help?
+    - How would you notice torn traces before a colleague complains?
+  mistakes:
+    - Raising decision_wait. The missing spans never arrive at this Collector.
+    - Placing a normal load balancer between layer 1 and layer 2.
+  docs: https://opentelemetry.io/docs/collector/scaling/
+  tags: [tail-sampling, load-balancing, debugging]
+
+- id: obs-memory-for-waiting
+  level: advanced
+  type: scenario
+  question: 2,000 traces per second with 40 spans of about 1.5 KB each go through a tail sampler that waits 30 seconds. How much memory do the waiting traces need, is the default of num_traces enough, and what happens if it isn't? What do you change?
+  short: >-
+    30 seconds times 2,000 are 60,000 traces, about 3.4 GiB for the raw data alone. The default is 50,000, so the oldest traces are thrown out before their time and decided on incomplete data. Raise num_traces with some reserve, give the Collector enough memory, or shorten the wait and send less.
+  answer: |
+    ```python
+    traces_per_second, spans, bytes_per_span = 2000, 40, 1500
+
+    for wait in (10, 30, 60):
+        waiting = traces_per_second * wait
+        gib = waiting * spans * bytes_per_span / 2**30
+        print("wait %2d s: %6d traces in memory, %4.1f GiB, fits num_traces=50000: %s" % (wait, waiting, gib, waiting <= 50000))
+    print("default 50000 traces and 30 s are enough for", 50000 // 30, "traces per second")
+    ```
+
+    ```text
+    wait 10 s:  20000 traces in memory,  1.1 GiB, fits num_traces=50000: True
+    wait 30 s:  60000 traces in memory,  3.4 GiB, fits num_traces=50000: False
+    wait 60 s: 120000 traces in memory,  6.7 GiB, fits num_traces=50000: False
+    default 50000 traces and 30 s are enough for 1666 traces per second
+    ```
+
+    The formula is `traces per second × wait × spans × bytes`. The size of a span in memory differs, so **measure** it. The 1.5 KB here is an assumption.
+
+    **If `num_traces` is too small,** nothing crashes. The Collector removes the oldest traces to make room. A slow trace, the one you wanted, is in danger first. You see it only in the Collector's own metrics.
+
+    **If the memory is too small,** `memory_limiter` refuses new data. The senders try again, and after that they drop. Without the limiter, the container is killed, and all waiting traces are gone.
+
+    What helps, in this order:
+
+    1. **Fewer spans.** Drop health checks at the start. Turn off instrumentation that nobody reads. From 40 to 20 spans halves everything.
+    2. **A shorter wait.** If 99.9 % of the requests end within 5 seconds, 10 seconds are enough. Then it's 1.1 GiB.
+    3. **Smaller spans.** Long SQL texts and stack traces are often the largest part. The length of an attribute has no limit by default. Set `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT`.
+    4. **More memory**, and `num_traces` to 80,000 or more.
+    5. **Several copies**, with a layer in front that distributes by trace id.
+
+    Set `GOMEMLIMIT` to about 80 % of the container's memory limit. The Collector is a Go program, and its garbage collector then works harder before the limit is reached.
+
+    Then compare the price: tail sampling costs machines and work all the time, so that the store has less to keep. With a cheap store in object storage, "keep all for three days" may be cheaper.
+  followUps:
+    - Which metric tells you that traces were removed too early?
+    - How does the calculation change with a few traces of 20,000 spans?
+  mistakes:
+    - Calculating with the average load. The incident with the most errors is also the peak.
+    - Raising decision_wait to five minutes in order to be safe.
+  docs: https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/processor/tailsamplingprocessor
+  tags: [tail-sampling, capacity, memory]
+
+- id: obs-what-decides-the-time
+  level: advanced
+  type: output
+  question: A page calls prices and reviews in parallel and then makes HTML. The program computes the critical path before and after two improvements. Which improvement helps, by how much, and why less than expected?
+  code: |
+    import java.util.*;
+
+    class CriticalPath {
+        record Span(String name, int start, int end, List<Span> children) {
+            Span(String name, int start, int end, Span... c) { this(name, start, end, List.of(c)); }
+        }
+
+        /** Walk backwards from the end: who was the last one that the parent waited for? */
+        static void walk(Span s, int until, Deque<String> path) {
+            int t = until;
+            var last = s.children().stream().sorted(Comparator.comparingInt(Span::end).reversed()).toList();
+            for (Span c : last) {
+                if (c.end() > t || c.start() >= t) continue;         // overlaps with one already on the path
+                if (c.end() < t) path.addFirst(s.name() + " " + (t - c.end()));
+                walk(c, c.end(), path);
+                t = c.start();
+            }
+            if (t > s.start()) path.addFirst(s.name() + " " + (t - s.start()));
+        }
+
+        static int show(String title, Span root) {
+            var path = new ArrayDeque<String>();
+            walk(root, root.end(), path);
+            System.out.println(title + ", " + root.end() + " ms: " + String.join(" > ", path));
+            return root.end();
+        }
+
+        public static void main(String[] args) {
+            show("before      ", new Span("page", 0, 500,
+                    new Span("prices", 20, 320), new Span("reviews", 20, 420), new Span("html", 430, 490)));
+            show("prices / 2  ", new Span("page", 0, 500,
+                    new Span("prices", 20, 170), new Span("reviews", 20, 420), new Span("html", 430, 490)));
+            show("reviews / 2 ", new Span("page", 0, 400,
+                    new Span("prices", 20, 320), new Span("reviews", 20, 220), new Span("html", 330, 390)));
+        }
+    }
+  codeLang: java
+  short: >-
+    Halving prices changes nothing, since the page waits for the slower reviews anyway. Halving reviews saves 100 ms and not 200, because prices with 300 ms is now the slowest. The critical path moves with each improvement, so you have to look again.
+  answer: |
+    ```text
+    before      , 500 ms: page 20 > reviews 400 > page 10 > html 60 > page 10
+    prices / 2  , 500 ms: page 20 > reviews 400 > page 10 > html 60 > page 10
+    reviews / 2 , 400 ms: page 20 > prices 300 > page 10 > html 60 > page 10
+    ```
+
+    The **critical path** is the chain of work that decides when the request is finished. If you walk back from the end, the question is always: "What was the last thing to wait for?"
+
+    - HTML has to wait for both calls, so for the later one: `reviews`.
+    - `prices` has 100 ms of *slack*. It can get slower or faster by that much, and nobody notices.
+    - After the improvement, `prices` is the longer one. From here on, work on `reviews` is worth nothing more.
+
+    So there's a sober formula for every idea: the most that you can win is the time on the critical path, and often it's less.
+
+    How to use it with a real trace:
+
+    1. Start at the end of the root span.
+    2. Go to the child that ended last before this point.
+    3. Repeat it inside this child, then with the time before it.
+    4. What isn't covered by children is own time of the span.
+
+    Some interfaces draw this path for you. If not, a look at the right edge of the bars is enough.
+
+    One trace isn't a proof. The slowest call may be another one in the next trace. So look at several traces from the **slow** end of the distribution, not from the middle. The tail has other reasons than the normal case.
+
+    And sometimes the best change is a different plan: HTML with the prices at once, and the reviews later. Then the first part is ready after 400 ms and not 500.
+  followUps:
+    - What's the critical path if a call is only needed for logging?
+    - Why do parallel calls get slower as a whole, the more there are?
+  mistakes:
+    - Optimising the service with the most calls, without looking at whether anybody waits for it.
+    - Adding up the possible savings of several parallel calls.
+  docs: https://opentelemetry.io/docs/concepts/observability-primer/
+  tags: [critical-path, latency, reading]
+
+- id: obs-point-on-the-chart
+  level: advanced
+  type: concept
+  question: What is an exemplar? Show how it looks in the output for Prometheus, how it gets there with Spring Boot, and name the reasons why a click on it leads to "trace not found".
+  short: >-
+    An exemplar is one real example attached to a metric, usually the trace id of a request that fell into a histogram bucket. It's the bridge from a chart to a trace. The click fails if the trace was dropped by a tail sampler, has already been deleted, or is in another store.
+  answer: |
+    ```text
+    http_server_requests_seconds_bucket{uri="/orders",le="1.0"} 1027 # {trace_id="4bf92f3577b34da6a3ce929d0e0e4736"} 0.67 1798600000.123
+    ```
+
+    After the `#` come the labels, the measured value and the time. This line is a drawn example in the OpenMetrics format.
+
+    A metric can't have the trace id as a label, since each request would make a new time series. The exemplar goes around it: it isn't a part of the series but a note beside it. There's **one** for each bucket, and a new one replaces the old.
+
+    The way it takes:
+
+    1. Micrometer records a duration while a sampled span is active, and keeps its id.
+    2. The endpoint `/actuator/prometheus` writes it, but only in the OpenMetrics format. Prometheus asks for that.
+    3. Prometheus keeps it only with `--enable-feature=exemplar-storage`, in a ring in memory. The oldest ones fall out.
+    4. In Grafana, the data source needs the link from the label `trace_id` to the trace store.
+
+    Spring Boot does steps 1 and 2 by itself if Micrometer Tracing and the registry for Prometheus are there. It needs a histogram, since only buckets and counters carry exemplars.
+
+    | "Trace not found" | Reason |
+    |---|---|
+    | at once | the head kept it, the **tail** sampler threw it away |
+    | after some days | the trace store deletes earlier than Prometheus |
+    | always | wrong name of the label, or the wrong store |
+
+    The first is common. The metric is made in the service, and there nobody knows how the Collector will decide in 30 seconds. With a rule "keep everything slow", at least the exemplars in the highest buckets work, and these are the interesting ones.
+  followUps:
+    - Why is the length of the labels of an exemplar limited?
+    - How do you get from a metric to a trace without exemplars?
+  mistakes:
+    - Adding the trace id as a normal label.
+    - Taking the exemplar for a typical request. It's just one of many.
+  docs: https://docs.spring.io/spring-boot/reference/actuator/metrics.html#actuator.metrics.export.prometheus
+  tags: [exemplars, prometheus, grafana]
+
+- id: obs-way-of-one-incident
+  level: advanced
+  type: scenario
+  question: At 18:09, an alert says that 5 percent of the orders fail. Describe the way to the cause with a metric, a trace and a log. At each step, say which question you ask and what must have been prepared months ago.
+  short: >-
+    The metric narrows it down by route, version and time. A trace of a failed request shows the step that failed. The log lines with its trace id name the reason. Prepared must be common names, the trace id in the logs, errors kept by the sampler, links in the tools, and a mark for each deployment.
+  answer: |
+    | Step | Question | What you find | Prepared before |
+    |---|---|---|---|
+    | **Alert** | is it real, and whom does it hit? | 5 % of `POST /orders` | an alert for a symptom, with a link |
+    | **Metric** | since when, where only? | since 18:04, only version 1.5 | `version` as an attribute, marks for deployments |
+    | **Trace** | which step? | `POST pay.example`: Error after 30 ms | errors are kept by the sampler |
+    | **Log** | why? | `PKIX path building failed` | trace id in each line, exception as a field |
+
+    Now it's clear: version 1.5 has a new image, and its list of certificates lacks one. **First roll back**, then repair.
+
+    30 ms are a hint, too. A timeout would have been a round, long time. A quick failure means refused, forbidden, or not understood.
+
+    **Compare**, don't only look. Put a failed trace next to a good one from the same minute. What's in one and not in the other? The same with attributes: do all failed ones have the same version, region or payment method?
+
+    When one step is missing:
+
+    - No trace: search the logs by time, route and level, and take the trace id from there. It's in the log even if the trace wasn't kept.
+    - No log: the attributes `error.type` and `http.response.status_code` of the span often suffice.
+    - Neither: that's the first point on the list for afterwards.
+
+    After the incident, two questions improve the system: which step took the longest, and which information did somebody have to find by hand?
+
+    Practise the way on a quiet day. Break something on purpose in the test environment, and let a colleague search.
+  followUps:
+    - Would you roll back before you know the cause?
+    - What do you do if the errors are spread evenly over all versions?
+  mistakes:
+    - Beginning with the logs of all services and the word "error".
+    - Looking for the cause for an hour while the old version would have worked.
+  docs: https://opentelemetry.io/docs/concepts/observability-primer/
+  tags: [incident, workflow, correlation]
+
+- id: obs-loki-or-elasticsearch
+  level: advanced
+  type: concept
+  question: Loki and Elasticsearch both store logs. Compare what they index, what a search for a trace id costs, and how each one is ruined by a wrong configuration. Where do Tempo and Jaeger fit in?
+  short: >-
+    Loki indexes only labels and reads the compressed text when searching. Elasticsearch indexes the content. So Loki is cheap to store, and Elasticsearch is fast for free searches. Loki suffers from labels with many values, Elasticsearch from too many different fields. Tempo and Jaeger are for traces.
+  answer: |
+    | | Loki | Elasticsearch |
+    |---|---|---|
+    | Index | labels, such as `app`, `env` | words and fields |
+    | Content | compressed, in object storage | with the index on disks, or cheaper levels for old data |
+    | "All errors of `shop`, last hour" | fast | fast |
+    | "This text anywhere in 30 days" | slow, reads a lot | fast |
+    | Statistics over fields | possible, reads the lines | a strength |
+    | Is ruined by | a trace id or customer id as a **label** | thousands of different **field names** |
+
+    **Loki.** Each combination of labels is a stream. With the trace id as a label, each request has its own stream with three lines. The index gets huge and the pieces tiny. High numbers of values belong in the line, or in *structured metadata*, which is stored beside the line and isn't indexed as a label.
+
+    ```logql
+    {app="shop"} |= "4bf92f3577b34da6a3ce929d0e0e4736"
+    ```
+
+    First a small stream and a short time, then the text. With the trace, you know the time.
+
+    **Elasticsearch.** Each new field is added to the mapping by default. If somebody writes a map with customer numbers as the **keys**, a *mapping explosion* follows. And if `amount` is a number today and a text tomorrow, documents are refused.
+
+    **Retention:** Loki keeps everything until you switch on the deletion in the compactor. Elasticsearch uses policies (ILM) that move and delete an index by its age.
+
+    **Traces:** *Tempo* stores them in object storage and is asked with TraceQL. *Jaeger* is a store and an interface, and its version 2 is built on the OpenTelemetry Collector. Both accept OTLP.
+
+    For the choice, the team often counts more than the table: who can run it, and what's already there?
+
+    These products weren't run here. The facts come from their documentation, read in December 2026.
+  followUps:
+    - What does a good set of labels look like for 50 services in three environments?
+    - Why is it useful to look at the trace before searching in Loki?
+  mistakes:
+    - Making every JSON field a label, since then it can be filtered.
+    - Choosing the store by the speed of a search that nobody makes.
+  docs: https://grafana.com/docs/loki/latest/get-started/labels/cardinality/
+  tags: [loki, elasticsearch, cardinality]
+
+- id: obs-bill-for-the-logs
+  level: advanced
+  type: scenario
+  question: Logs cost more than the servers. A service has 500 requests per second and writes 12 lines of about 700 bytes for each. Calculate the volume. What do you change first, what does each step bring, and what must not be lost?
+  short: >-
+    It's 363 GB a day and about 11 TB in 30 days. Three lines per request in place of twelve save three quarters, and seven days of storage save three quarters again. Remove before you sample. Errors, audit data and the numbers for alerts must not depend on it.
+  answer: |
+    ```python
+    requests = 500                       # per second
+    lines, size = 12, 700                # per request, bytes per line as JSON
+    day = 24 * 3600
+
+    def gb(lines, size, days=1):
+        return requests * lines * size * day * days / 1e9
+
+    print("today, per day:        %5.0f GB" % gb(12, 700))
+    print("in the store, 30 days: %5.0f GB" % gb(12, 700, 30))
+    print("3 lines per request:   %5.0f GB per day" % gb(3, 700))
+    print("+ 7 instead of 30 days:%5.0f GB in the store" % gb(3, 700, 7))
+    print("20 levels of DEBUG:    %5.0f GB per day" % gb(240, 700))
+    ```
+
+    ```text
+    today, per day:          363 GB
+    in the store, 30 days: 10886 GB
+    3 lines per request:      91 GB per day
+    + 7 instead of 30 days:  635 GB in the store
+    20 levels of DEBUG:     7258 GB per day
+    ```
+
+    The prices of providers differ, but nearly all count the volume that comes in, the time it's kept, or both. So these are the two levers.
+
+    1. **Find the loudest.** In most systems, a few messages make up the largest part. Group by logger and message for one hour. That's quick with constant messages.
+    2. **Remove lines** that say nothing: "entering method", "cache hit", a line for each health check.
+    3. **One wide line** at the end of a request, not twelve small ones: route, status, duration, customer, number of queries. It's also easier to search.
+    4. **Count instead of write.** If a line only feeds a chart, a counter is a thousand times cheaper.
+    5. **Shorter storage**, by kind: `DEBUG` 2 days, `INFO` 7 to 14, `ERROR` 30 or more.
+    6. **Sample** what's left and equal: 1 of 100 successful requests, all failed ones. Write the ratio in the line, so that it can still be counted.
+
+    What must stay complete:
+
+    - errors and warnings
+    - security events: logins, changed rights
+    - audit data. It doesn't belong here at all but in a table
+
+    **Alerts** and dashboards come from metrics. Whoever counts log lines for them breaks the alarm with step 2.
+
+    Traces follow the same calculation: spans × bytes × days. A tail sampler that keeps 5 % is step 6 for traces.
+
+    To keep it small, show each team its own volume. A bill that nobody sees grows.
+  followUps:
+    - How do you make sure that all lines of one kept request stay together?
+    - What does a wide event have that a span with attributes doesn't?
+  mistakes:
+    - Dropping lines at the store. The transport and often the intake are already paid.
+    - Raising the level to WARN everywhere. Then the normal way of a request is invisible.
+  docs: https://opentelemetry.io/docs/concepts/signals/logs/
+  tags: [cost, retention, sampling]
+
+- id: obs-header-from-a-stranger
+  level: advanced
+  type: scenario
+  question: Your public API accepts traceparent, tracestate and baggage from everybody, and it sends them to a partner company. Which attacks and leaks are possible, and what do you do at the border?
+  short: >-
+    A stranger can force you to record everything, mix foreign requests into one trace, and send large or false baggage. On the way out, baggage may reveal internal data. At the border, start a new trace, keep the foreign id as a link or attribute, and drop baggage in both directions.
+  answer: |
+    **Coming in:**
+
+    | What's sent | Effect |
+    |---|---|
+    | flag `01` on each request | with `ParentBased`, you keep 100 %. The bill and the queues grow |
+    | flag `00` on each request | the attacker is invisible in your traces |
+    | the same trace id a million times | one trace with millions of spans. Store and interface suffer |
+    | `baggage: tenant=other` | dangerous if some code trusts it |
+    | very long values | cost on every internal call, since they're passed on |
+
+    **Going out:** `baggage` with a customer number or an internal project name goes to the partner, and it lands in their logs. `traceparent` alone is harmless in most cases. It's a random number, but the partner can see which calls belong together.
+
+    What to do at the border:
+
+    ```mermaid
+    flowchart LR
+      A["Internet"] --> B["Gateway<br/>new trace, no baggage"]
+      B --> C["Your services<br/>trust each other"]
+      C --> D["Way out<br/>no baggage"]
+    ```
+
+    1. **Start a new trace** at the gateway. The W3C standard allows it explicitly for gates into a secure network.
+    2. Don't lose the foreign id if a partner needs it for support. Store it as a **link** or as an attribute, after a check of its form.
+    3. **Delete** `baggage` and `tracestate` from outside.
+    4. **Decide the sampling yourself.** For a known partner, you may follow their flag, with a limit.
+    5. On the way out, an HTTP client for strangers without baggage. Perhaps also without `traceparent`.
+
+    Your own web page and mobile app are also "outside": anybody can send what they send. If their traces are to be connected to yours, accept their id, but not their decision on sampling.
+
+    In the answer to the customer, the trace id may appear. It helps support and gives away nothing, as long as the store itself is protected.
+  followUps:
+    - Where would you do this, in the gateway or in each service?
+    - What changes if the partner uses OpenTelemetry too and wants one common trace?
+  mistakes:
+    - Using a value from baggage for the check of rights.
+    - Refusing requests with a broken header. A tracing header must never decide about an order.
+  docs: https://opentelemetry.io/docs/concepts/context-propagation/#security-best-practices
+  tags: [security, propagation, baggage]
+
+- id: obs-hash-is-no-mask
+  level: advanced
+  type: output
+  question: For data protection, the Collector replaces the customer number by a SHA-256 hash. Somebody from support has only the trace. What does the program show, what does a key change, and which way is best?
+  code: |
+    import java.security.*;
+    import java.util.HexFormat;
+    import javax.crypto.Mac;
+    import javax.crypto.spec.SecretKeySpec;
+
+    class HashedId {
+        static String sha(String s) throws Exception {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(s.getBytes())).substring(0, 16);
+        }
+        static String hmac(String s, String key) throws Exception {
+            Mac m = Mac.getInstance("HmacSHA256");
+            m.init(new SecretKeySpec(key.getBytes(), "HmacSHA256"));
+            return HexFormat.of().formatHex(m.doFinal(s.getBytes())).substring(0, 16);
+        }
+        static String guess(String wanted) throws Exception {
+            for (int i = 1; i <= 1_000_000; i++) if (sha("" + i).equals(wanted)) return "customer " + i;
+            return "not found";
+        }
+
+        public static void main(String[] args) throws Exception {
+            String inTrace = sha("482913");
+            System.out.println("user.hash = " + inTrace);
+            System.out.println("tried all numbers: " + guess(inTrace));
+
+            String withKey = hmac("482913", "key-from-the-secret-store");
+            System.out.println("with a key: " + guess(withKey) + ", still the same each time: "
+                    + withKey.equals(hmac("482913", "key-from-the-secret-store")));
+        }
+    }
+  codeLang: java
+  short: >-
+    There are only a million possible numbers, so all hashes are computed quickly and the customer is found. With a secret key, an HMAC, that doesn't work for somebody without the key, and equal customers still have equal values. It remains personal data. Best is not to record the number.
+  answer: |
+    ```text
+    user.hash = 4a8eec4925826f4b
+    tried all numbers: customer 482913
+    with a key: not found, still the same each time: true
+    ```
+
+    A hash can't be computed backwards. It needn't be: you compute it forwards for **all** candidates and compare. That works for everything with few possible values: customer numbers, phone numbers, dates of birth, IPv4 addresses. For e-mail addresses, a list from an old leak is enough.
+
+    | Way | Can it be guessed? | Still useful for |
+    |---|---|---|
+    | Plain value | not needed | everything |
+    | Hash | yes, with a small range of values | grouping |
+    | HMAC with a secret key | not without the key | grouping |
+    | Deleted | no | nothing |
+
+    The HMAC gives a **pseudonym**: with the key, the person can be found again. So it's still personal data, and rules on deletion and access apply. But a stolen copy of the traces is worth much less. The key belongs in a secret store, not next to the data.
+
+    In the Collector:
+
+    - `attributes` with the action `delete` or `hash`
+    - `redaction` with a list of **allowed** keys, or patterns for values such as card numbers. It can also use an HMAC
+    - `transform` for special cases, for example cutting off a part of the URL
+
+    A list of what's allowed is safer than one of what's forbidden. The next developer invents a new name that isn't on the forbidden list.
+
+    And the Collector is the **second** wall. If it's bypassed, or a pipeline forgets the processor, the data is in the store. The first wall is the code that doesn't record it.
+
+    Look in all places: attributes, events with exception texts, names of spans, log bodies, baggage.
+  followUps:
+    - What happens to the pseudonyms if the key is changed each month?
+    - How do you answer a customer who wants all their data deleted?
+  mistakes:
+    - Calling a hash anonymous in the data protection document.
+    - Adding a fixed salt that stands in the public configuration.
+  docs: https://opentelemetry.io/docs/security/handling-sensitive-data/
+  tags: [privacy, hashing, redaction]
+
+- id: obs-collector-is-down
+  level: advanced
+  type: internals
+  question: The Collector is unreachable. What happens in the application? This program copies the behaviour of the SDK's batch processor. Explain the four lines, and say where the data should be buffered and what's still lost.
+  code: |
+    import java.util.*;
+    import java.util.concurrent.*;
+
+    class BatchExport {
+        final BlockingQueue<String> queue = new ArrayBlockingQueue<>(2048);  // the default size of the SDK
+        int dropped, sent;
+
+        void end(String span) { if (!queue.offer(span)) dropped++; }         // never waits, never throws
+
+        void export(boolean collectorIsUp) {                                 // the SDK does this in its own thread
+            List<String> batch = new ArrayList<>();
+            while (queue.drainTo(batch, 512) > 0) {
+                if (collectorIsUp) sent += batch.size(); else dropped += batch.size();
+                batch.clear();
+            }
+        }
+
+        public static void main(String[] args) {
+            var sdk = new BatchExport();
+            for (int i = 0; i < 1000; i++) sdk.end("span");
+            sdk.export(true);
+            System.out.println("quiet:          sent " + sdk.sent + ", dropped " + sdk.dropped);
+
+            for (int i = 0; i < 5000; i++) sdk.end("span");                  // more than fits, before the next export
+            System.out.println("peak:           waiting " + sdk.queue.size() + ", dropped " + sdk.dropped);
+            sdk.export(true);
+
+            for (int i = 0; i < 1000; i++) sdk.end("span");
+            sdk.export(false);
+            System.out.println("collector down: sent " + sdk.sent + ", dropped " + sdk.dropped);
+
+            for (int i = 0; i < 300; i++) sdk.end("span");
+            System.out.println("process killed: " + sdk.queue.size() + " more are lost");
+        }
+    }
+  codeLang: java
+  short: >-
+    The application goes on. Ended spans go into a queue of 2,048, and what doesn't fit is dropped without waiting. That holds for a short peak and for a Collector that's down. If the process dies, its queue is lost. Longer failures have to be buffered in the Collector, on disk.
+  answer: |
+    ```text
+    quiet:          sent 1000, dropped 0
+    peak:           waiting 2048, dropped 2952
+    collector down: sent 3048, dropped 3952
+    process killed: 300 more are lost
+    ```
+
+    1. **Quiet:** the queue is emptied in batches of 512.
+    2. **Peak:** 5,000 spans end before the next export. 2,048 fit, 2,952 are dropped.
+    3. **Collector down:** the batch can't be delivered. The program simplifies here: the real exporter first tries some errors again. In the end, it's dropped too.
+    4. **Killed:** what was in memory is gone. With an orderly stop, the SDK sends the rest first.
+
+    `end()` must neither wait nor throw. The rule behind it: **telemetry must never bring down the thing it observes.** A shop that sells nothing because Jaeger is down has mixed up its priorities.
+
+    | Place | Buffer | Survives |
+    |---|---|---|
+    | SDK | 2,048 spans, sent at the latest every 5 s | a peak of a moment |
+    | Collector near the service | a queue in memory, retries for up to 5 minutes | a restart of the store |
+    | Collector with `file_storage` | a queue on disk | its own restart too |
+    | Kafka in between | hours or days | a long failure |
+
+    A Collector close by, on the same node, is worth it for this reason alone. The way to it is short, and the application is rid of its data quickly.
+
+    You have to **know** that something is missing. The Collector counts it: `otelcol_exporter_queue_size` against its capacity, `otelcol_exporter_send_failed_spans`, `otelcol_exporter_enqueue_failed_spans`. The SDK reports drops only quietly. So an alert on "no telemetry from `shop` for 5 minutes" is a good idea.
+
+    And logs should have a second way. If they go only by OTLP and the way is blocked, you're blind exactly during the failure. What's on stdout is at least on the node.
+  followUps:
+    - Why is a larger queue in the SDK only a small help?
+    - What happens on a serverless platform that freezes the process after the answer?
+  mistakes:
+    - Using the simple processor that sends each span at once in production.
+    - Trusting a missing trace as proof, without looking at the drops.
+  docs: https://opentelemetry.io/docs/specs/otel/trace/sdk/#batching-processor
+  tags: [batching, resilience, internals]
+
+- id: obs-cluster-from-zero
+  level: advanced
+  type: scenario
+  question: A Kubernetes cluster runs 30 services in Java, Go and Node and has nothing but kubectl logs. Plan the way to logs and traces that are linked. Which parts run where, in which order do you introduce them, and what do you leave out at first?
+  short: >-
+    First JSON logs with names and an agent on each node. Then one Collector as a gateway and the automatic instrumentation for the three most important services. Then the trace id in the logs and links in Grafana. Tail sampling, several Collector layers and own spans come only when there's a need.
+  answer: |
+    ```mermaid
+    flowchart LR
+      A["Pods<br/>stdout, OTLP"] --> B["Agent<br/>DaemonSet"]
+      B --> C["Gateway<br/>Deployment"]
+      C --> D["Stores"]
+    ```
+
+    | Part | Runs as | Job |
+    |---|---|---|
+    | Collector agent | DaemonSet | reads `/var/log/pods` with `file_log`, receives OTLP, adds pod and namespace |
+    | Collector gateway | Deployment | removes secrets, samples, sends on |
+    | OpenTelemetry Operator | Deployment | puts the Java agent into pods by an annotation |
+    | Stores and Grafana | in the cluster or bought | search and links |
+
+    **The order:**
+
+    1. **Names.** One rule for `service.name`, version and environment. That costs nothing and is hard to repair later.
+    2. **Logs:** JSON to stdout, an agent, a store with 14 days. This alone ends the worst searches.
+    3. **Traces** for the three services on the way of an order. Only these, but in a row, so that whole traces appear.
+    4. **The trace id in the log**, and the link in Grafana from trace to log and back.
+    5. **The others**, team by team. Go needs work in the code or other tools, since there's no agent as in Java.
+    6. **Sampling**, when the volume requires it. Begin with keeping everything for a few days.
+
+    **Leave out at first:** tail sampling, two layers, Kafka in between, spans of your own in each method, a perfect dashboard.
+
+    Traps in the cluster:
+
+    - The agent mustn't read its own log files. Otherwise it feeds itself.
+    - It needs a mount of the node's folder and rights to ask for pods. Give it only those.
+    - Set memory limits and `memory_limiter`. An agent that needs too much is on **every** node.
+    - The annotation takes effect only with new pods.
+    - Two kinds of instrumentation in one service give double spans.
+
+    Measure the success not by the number of spans but by the question: how long does it take from the alert to the cause?
+
+    This plan wasn't run in a cluster. It follows the documentation of OpenTelemetry and Kubernetes.
+  followUps:
+    - What do you do with an old service that writes only to files?
+    - Who runs all this in a company without a platform team?
+  mistakes:
+    - Beginning with 30 services at once.
+    - Installing the stores in the same cluster that they're meant to explain, without thinking of its failure.
+  docs: https://opentelemetry.io/docs/platforms/kubernetes/collector/components/
+  tags: [kubernetes, rollout, operator]
