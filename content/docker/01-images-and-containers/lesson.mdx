@@ -1,0 +1,370 @@
+## TL;DR
+
+- A container is a **normal process** that sees its own files, processes and network. All containers share the kernel of the host.
+- An **image** is a read-only package made of layers. A container is an image plus one thin layer of its own.
+- `docker rm` deletes this layer. Data that should survive belongs in a **volume**.
+- A container lives as long as its first process. `docker stop` sends SIGTERM to it, waits 10 seconds, then kills.
+- Containers find each other by **name**, but only on a network that you create. `localhost` in a container is the container itself.
+- Set `--memory`. Above the limit, the kernel kills the program with exit code **137**.
+- A **tag** can be moved, a **digest** can't.
+- `-p 8080:80` opens the port on all addresses of the host. Write `-p 127.0.0.1:8080:80` for your own computer.
+
+## The idea
+
+"It works on my machine" is a problem of everything around the program: the Java version, a library, a setting. An image contains all of that. So it runs the same way on your laptop, in CI and on the server.
+
+```mermaid
+flowchart LR
+  A["Dockerfile<br/>the recipe"] -->|build| B["Image<br/>read only"]
+  B -->|push, pull| C["Registry"]
+  B -->|run| D["Container<br/>a process"]
+```
+
+```bash
+docker run --rm alpine:3.22 echo hello
+```
+
+Docker looks for the image, pulls it if it's missing, makes a container, runs `echo` in it, and removes the container (`--rm`).
+
+| | Container | Virtual machine |
+|---|---|---|
+| Is | a process with walls | a whole computer in software |
+| Kernel | shared with the host | its own |
+| Start | like a program | like a computer |
+| Separation | good | stronger |
+
+The commands on this page were run with Docker 29 in a Linux VM. Ids, times and addresses are left out, as they're different each time. Not run: pushing to a registry, Docker Desktop, the firewall of a server and builds with Maven. What's said about them comes from the documentation, read in December 2026.
+
+## Under the hood
+
+### 1. What a container really is
+
+There's no "container" in the Linux kernel. There are three older features, and Docker combines them.
+
+**Namespaces** decide what a process **sees**. Each kind has its own list: process numbers, mounts, network, host name.
+
+```bash
+docker run --rm --hostname box alpine:3.22 sh -c 'hostname; exec ps -o pid,args'
+```
+
+```text
+box
+PID   COMMAND
+    1 ps -o pid,args
+```
+
+`ps` is process 1 and sees only itself. On the host, the same process has another number, and there it's visible like any other.
+
+**Cgroups** decide how much a group of processes may **use**. The limits are plain files:
+
+```bash
+docker run --rm --memory 128m --cpus 1.5 alpine:3.22 sh -c 'cd /sys/fs/cgroup; cat memory.max cpu.max'
+```
+
+```text
+134217728
+150000 100000
+```
+
+That's 128 MB, and 150 ms of CPU time in every 100 ms.
+
+**A layered file system** puts the folders of the image on top of each other, so that they look like one.
+
+What isn't in the image: a kernel. An Alpine and an Ubuntu container on the same host show the same `uname -r`.
+
+### 2. Who does what
+
+| Program | Job |
+|---|---|
+| `docker` | the client. Sends requests over a socket, nothing more |
+| `dockerd` | the daemon. API, networks, volumes, builds |
+| `containerd` | images and the life cycle of containers |
+| shim | one for each container. Holds its outputs, notes the exit code |
+| `runc` | makes namespaces and cgroup, starts the program and is gone |
+
+So nothing stands between your program and the kernel. It isn't slower than without a container.
+
+The daemon mostly runs as root. **Whoever may use its socket is as powerful as root on this machine**: they can mount `/` into a container.
+
+### 3. Images, layers and names
+
+Each instruction of a Dockerfile that changes files makes a **layer**: a tar file with what was added, changed or deleted. `ENV` and `CMD` only change the **config**, a small JSON file.
+
+| Word | Meaning |
+|---|---|
+| **Manifest** | lists the config and the layers by their hash |
+| **Digest** | the hash of the manifest, `sha256:…`. Names exactly this content |
+| **Tag** | a movable label, such as `17-alpine`. Without one, `latest` |
+| **Index** | a list of manifests, one per platform, such as `linux/arm64` |
+
+A full name is `registry/repository:tag`. `postgres` is short for `docker.io/library/postgres:latest`.
+
+- `latest` doesn't mean "newest". It's just the name that's used if you give none.
+- A Mac with an M processor needs `arm64`, most servers need `amd64`. With the wrong one, you get `exec format error`.
+- Layers are shared. If ten images have the same base, it's stored and sent once.
+
+### 4. Copy-on-write
+
+The layers of the image are read-only. A container gets one empty layer on top. If it changes a file of the image, the **whole file** is copied up first.
+
+```bash
+docker run --name shop-one alpine:3.22 sh -c 'echo hi > /root/new.txt; echo x >> /etc/motd; rm /etc/issue'
+docker diff shop-one | sort -k2
+```
+
+```text
+C /etc
+D /etc/issue
+C /etc/motd
+C /root
+A /root/new.txt
+```
+
+`A` is added, `C` changed, `D` deleted. The image is untouched, and the next container starts fresh.
+
+In a Dockerfile, this means: `RUN rm` in a later step hides a file, but it's still in the image. Clean up in the same step. And a password that was once copied in is known.
+
+### 5. Commands for every day
+
+| Command | What it does |
+|---|---|
+| `docker run -d --name api shop-api:1` | new container, in the background |
+| `docker ps -a` | all containers, also the stopped ones |
+| `docker logs -f -n 100 api` | what the program writes to stdout and stderr |
+| `docker exec -it api sh` | a second process in a running container |
+| `docker inspect api` | everything about it, as JSON |
+| `docker stats` | memory and CPU, live |
+| `docker stop api` | ask it to end |
+| `docker rm api` | delete the container and its layer |
+
+`run` makes a **new** container each time. `start` starts a stopped one again.
+
+The exit code tells who failed:
+
+| Code | Meaning |
+|---|---|
+| 125 | Docker couldn't start it, for example a wrong option |
+| 126, 127 | command not executable, command not found |
+| 137 | killed (128 + 9): out of memory, `docker kill`, or a stop that took too long |
+| 143 | ended by SIGTERM (128 + 15) |
+
+### 6. Signals and process 1
+
+`docker stop` sends **SIGTERM** to process 1, so that it can finish its work. After 10 seconds comes **SIGKILL**.
+
+Process 1 is special: the kernel drops signals for which it has no handler. And a shell as process 1 doesn't pass them on.
+
+```dockerfile
+ENTRYPOINT ["java", "-jar", "app.jar"]     # good: java is process 1
+ENTRYPOINT java -jar app.jar               # /bin/sh -c is started first
+```
+
+Does `docker stop` take 10 seconds every time? Then your program never got the signal. Use the list form, end start scripts with `exec`, or add `--init`, which puts a tiny init process in front.
+
+### 7. Settings and ports
+
+```bash
+docker run -d --name api \
+  -e SPRING_PROFILES_ACTIVE=prod --env-file api.env \
+  -p 127.0.0.1:8080:8080 shop-api:1
+```
+
+- `-e` beats `--env-file`, and both beat `ENV` in the image. The settings are fixed when the container is created.
+- The env file isn't a shell script. Quotes become part of the value.
+- `-p` is read from outside to inside: address, port of the host, port in the container.
+- `EXPOSE` in the Dockerfile only documents. It opens nothing.
+- The program must listen on `0.0.0.0`. On `127.0.0.1`, only the container itself reaches it.
+- On a Linux server, published ports go **around** `ufw`. A database with `-p 5432:5432` is open to the internet.
+
+### 8. Data
+
+| | Volume | Bind mount |
+|---|---|---|
+| Written as | `-v shop-data:/data` | `-v "$PWD/conf:/conf:ro"` |
+| Lives | in Docker's own area | in a folder of the host |
+| For | databases, uploads | source code, a settings file |
+| If empty | filled with the files of the image | hides the files of the image |
+| If the source is missing | is created | an empty **folder** is created |
+
+The last row is a trap: a typing error gives you an empty database or a folder instead of a file. `--mount type=bind,…` reports an error instead.
+
+`docker rm` doesn't delete named volumes. A volume isn't a backup.
+
+### 9. Networks and names
+
+```bash
+docker network create shop
+docker run -d --name db  --network shop -e POSTGRES_PASSWORD=only-local postgres:17-alpine
+docker run -d --name api --network shop -e DB_URL=jdbc:postgresql://db:5432/postgres shop-api:1
+```
+
+On your own network, Docker answers for the names of the containers. On the default network, it doesn't. Between containers, you use the inner port and need no `-p`.
+
+| From | To | Address |
+|---|---|---|
+| container | another container | `db:5432` |
+| host | container | `localhost:<published port>` |
+| container | host | `host.docker.internal` (Docker Desktop) |
+
+### 10. Limits, and what Java does with them
+
+Without limits, one container can take the whole host down.
+
+- **Memory** is hard. Above it, the kernel kills a process of the group: exit code 137, `OOMKilled: true`, and nothing in the log.
+- **CPU** is soft. With `--cpus 0.5`, the program has to pause after 50 ms in every 100 ms.
+
+The JVM reads both limits:
+
+```bash
+docker run --rm --memory 512m --cpus 1 eclipse-temurin:21-jre \
+  java -XX:+PrintFlagsFinal -version 2>/dev/null | awk '/ MaxHeapSize | UseSerialGC / { print $2, $4 }'
+```
+
+```text
+MaxHeapSize 134217728
+UseSerialGC true
+```
+
+By default, the heap gets only a **quarter**, here 128 MB. With one processor, JDK 21 also changes to the Serial collector. For a container with only one JVM, `-XX:MaxRAMPercentage=60` to `75` is usual. The rest is for threads, classes, compiled code and buffers. See [JVM memory](/java-core/jvm-memory).
+
+`OutOfMemoryError` comes from the JVM: the **heap** was too small. 137 comes from the kernel: the **container** was too small. A larger heap makes the second one worse.
+
+### 11. Restart rules
+
+| `--restart` | After a crash | After exit 0 | After a restart of the daemon |
+|---|---|---|---|
+| `no` (default) | – | – | – |
+| `on-failure:5` | up to 5 times | – | – |
+| `unless-stopped` | yes | yes | yes, unless you stopped it |
+| `always` | yes | yes | yes |
+
+Docker waits longer before each attempt. It only looks at the process: a container that hangs or is `unhealthy` isn't restarted.
+
+### 12. Registries and cleaning up
+
+```bash
+docker login ghcr.io
+docker tag shop-api:1 ghcr.io/acme/shop-api:1.4.2
+docker push ghcr.io/acme/shop-api:1.4.2
+```
+
+Only layers that the registry doesn't have are sent. `docker run` uses a local image without asking whether the tag has moved, so pull before you deploy. Docker Hub [limits pulls](https://docs.docker.com/docker-hub/usage/) for users who aren't logged in.
+
+```bash
+docker system df            # who needs the space?
+docker container prune      # stopped containers
+docker image prune -a       # images that no container uses
+docker builder prune        # build cache
+```
+
+Be careful with `docker volume prune -a`. "Unused" only means that no container has it right now.
+
+### 13. Docker on a Mac
+
+Linux containers need a Linux kernel. So Docker Desktop, or a tool such as Colima, runs a small **Linux VM**.
+
+- Memory: the VM has its own limit. See `docker info`.
+- Bind mounts go through a bridge between the Mac and the VM. Many small files are slow, so `node_modules` belongs in a volume.
+- Volumes are in the VM and not on your Mac.
+- You reach containers only through published ports.
+
+## Code
+
+A complete example: a small web server in Java that counts visits. It uses a setting, a port, a volume and a clean end.
+
+```java
+import com.sun.net.httpserver.HttpServer;
+import java.net.InetSocketAddress;
+import java.nio.file.*;
+
+public class Visits {
+    public static void main(String[] args) throws Exception {
+        var file = Path.of(System.getenv().getOrDefault("DATA_DIR", "/data"), "visits.txt");
+        var greeting = System.getenv().getOrDefault("GREETING", "Hello");
+
+        var server = HttpServer.create(new InetSocketAddress(8080), 0);   // all addresses
+        server.createContext("/", exchange -> {
+            int count = Files.exists(file) ? Integer.parseInt(Files.readString(file)) + 1 : 1;
+            Files.writeString(file, "" + count);
+            byte[] body = (greeting + ", visit " + count + "\n").getBytes();
+            exchange.sendResponseHeaders(200, body.length);
+            try (var out = exchange.getResponseBody()) { out.write(body); }
+        });
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            server.stop(1);
+            System.out.println("stopped cleanly");
+        }));
+        server.start();
+        System.out.println("ready");
+    }
+}
+```
+
+```dockerfile
+FROM eclipse-temurin:21-jre
+RUN mkdir /data && chown 10001 /data
+WORKDIR /app
+COPY *.class ./
+USER 10001
+EXPOSE 8080
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=60", "-cp", "/app", "Visits"]
+```
+
+What changes rarely comes first. A step is taken from the cache only if all steps before it were.
+
+```bash
+javac --release 21 Visits.java
+docker build -t shop-visits:1 .
+
+start() {
+  docker run -d --name shop-visits -e GREETING="$1" -v shop-visits:/data \
+    -p 127.0.0.1:18080:8080 --memory 256m --restart unless-stopped shop-visits:1
+}
+start Hello
+curl -s --retry 20 --retry-all-errors --retry-delay 1 http://localhost:18080
+curl -s http://localhost:18080
+
+docker stop shop-visits
+docker logs shop-visits
+docker inspect -f 'exit code {{.State.ExitCode}}' shop-visits
+
+docker rm shop-visits              # a new version would come now
+start Welcome
+curl -s --retry 20 --retry-all-errors --retry-delay 1 http://localhost:18080
+```
+
+Without the ids and the names that Docker prints:
+
+```text
+Hello, visit 1
+Hello, visit 2
+ready
+stopped cleanly
+exit code 143
+Welcome, visit 3
+```
+
+The container was replaced, the setting was changed, and the count went on. That's how every deployment works: **throw the container away, keep the volume.**
+
+## Gotchas
+
+- **`docker ps` is empty after `docker run -d`:** the program has already ended. Look at `docker ps -a` and `docker logs`.
+- **`docker exec api "ls | wc -l"`** fails. `exec` starts a program, not a command line. Use `sh -c '…'`.
+- **`docker restart` after a build** starts the old image again. A container never changes its image. Remove it and run a new one.
+- **A volume over a folder of the program** hides every later version of these files.
+- **Changing a file with `exec`** is lost with the next container.
+- **`free` and `/proc/meminfo`** in a container show the host, not the limit.
+- **`--memory` alone** allows the same amount of swap on top. Set `--memory-swap` to the same value to turn that off.
+- **Alpine** has another C library (musl) and `sh` instead of `bash`. A native library for Debian may not load.
+- **Logs grow without end** with the default driver `json-file`. Set `"log-driver": "local"` in `daemon.json`, or a `max-size`.
+- **Secrets in `ENV` or `ARG`** can be read by everybody who has the image.
+
+## What changed
+
+- **Docker Engine 29** keeps images in the store of **containerd** on fresh installations. It can hold images for several platforms, but needs more space, since layers are stored packed and unpacked.
+- **`docker image ls`** has a new view since 29 and hides images without a tag. `-a` shows them.
+- **cgroup v1** is deprecated. Old articles show paths such as `/sys/fs/cgroup/memory/memory.limit_in_bytes`. Now it's `memory.max`.
+- **`docker system prune --volumes`** removes only unnamed volumes. Those with a name need `docker volume prune -a`.
+- **`docker-compose`** with a hyphen was version 1. Today, it's `docker compose`.
+
+How an image gets from a push to production is the subject of [CI/CD and delivery](/devops/ci-cd-and-delivery). What comes after a single host is in [Kubernetes core](/devops/kubernetes-core).
