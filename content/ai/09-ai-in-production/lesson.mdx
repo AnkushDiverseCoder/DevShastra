@@ -1,0 +1,491 @@
+## TL;DR
+
+- A model call is a **slow, costly, limited** network call whose answer can be wrong with status 200.
+- Put **one layer** between your features and the providers: keys, limits, retries, versions, logs.
+- Measure **time to first token** and the total time, as percentiles. Stream what people read.
+- Count the cost per **solved task**, not per token. The prompt cache is the first saving.
+- Limit calls in flight with a `Semaphore`. Give each queue an end.
+- One **deadline** for everything, few retries, a circuit breaker, and an answer **without a model**.
+- Prompt, model and settings are one version. Roll it out like code, with a way back.
+- Log numbers and versions, **not** prompts and answers.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["Feature<br/>asks a question"] --> B["Gateway<br/>limits, versions"]
+  B --> C["Model A<br/>or model B"]
+  B --> D["No model<br/>still useful"]
+```
+
+Think of a restaurant that buys its bread from one bakery. The bread is good, but the van is sometimes late, delivers only so many loaves per hour, and the recipe may change. A good kitchen knows the delivery times, keeps a second bakery, and has a dish without bread.
+
+Your service is the kitchen. This topic is about everything around the model call, not about the prompt.
+
+No real model was called for this page. The programs talk to a **scripted fake**: a small server or a list that plays back prepared answers and failures. All prices, times and amounts in the examples are invented. What providers and standards say was read in December 2026.
+
+## Under the hood
+
+### 1. What is different
+
+| | A usual service call | A model call |
+|---|---|---|
+| Duration | milliseconds, similar each time | seconds, depends on the length of the answer |
+| Price | almost nothing | visible for each call |
+| Limits | your own servers | requests **and tokens** per minute, set by somebody else |
+| Same input | same result | often another wording |
+| Failure | an error status | also a wrong answer with status 200 |
+| New version | when you deploy | also when the provider retires a model |
+
+So the usual tools are needed, but with other numbers. A timeout of 2 seconds or a retry in each layer, which works for a database, does damage here.
+
+### 2. One layer in between
+
+If five features each call the provider, there are five sets of retries, five keys, and nobody knows the bill. Collect that in one place:
+
+- **A class or module** in your application is enough for one service.
+- **A gateway**, a small service of its own, pays off with several teams or languages. It's one more hop and one more thing that can fail, so run more than one copy.
+
+The feature says **what** it needs: "task `parcel-answer`, this customer, at most 8 seconds". The layer decides **how**: model, prompt version, limits, retries, fallback. It also hides the differences between providers, but only the simple ones. Tools, caches and schemas differ, and a layer that pretends otherwise gets in the way.
+
+### 3. Where the seconds go
+
+```text
+total = waiting in your queue + time to first token + output tokens / tokens per second
+```
+
+- **Time to first token (TTFT):** the network, the provider's queue, and reading the prompt. A long prompt makes it longer, a cached beginning shorter. A model that thinks first shows its first *visible* text later.
+- **Tokens per second:** the output is written one token after the other. Twice the text takes about twice the time.
+
+To get faster, in this order: write **less output**, make **fewer calls** in a row, run independent calls in parallel, keep the beginning of the prompt the same, take a smaller model if your tests allow it. And ask whether a model is needed at all. OpenAI's guide calls that last point [don't default to an LLM](https://developers.openai.com/api/docs/guides/latency-optimization#dont-default-to-an-llm).
+
+**Percentiles.** An average hides the slow calls. The **p95** is the value that 95 of 100 calls don't exceed. Watch p50 and p95 for both times, separately for each task. And never average percentiles of several servers: add [histograms](https://prometheus.io/docs/practices/histograms/#quantiles) instead.
+
+### 4. Streaming to the browser
+
+Streaming doesn't finish earlier, but people read while the rest is written. Each station on the way must pass the pieces on at once:
+
+- **Your code** flushes after each piece.
+- **The proxy** must not collect. nginx [buffers by default](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_buffering). Switch it off for this path, or send the header `X-Accel-Buffering: no`.
+- **Compression** may collect too. Leave it off for `text/event-stream`.
+- **Idle timeouts** cut a silent line. Send a comment line (`: ping`) while the model thinks.
+
+And when the user closes the tab, the call must end. Otherwise, you pay for text that nobody reads. The way back is a chain: the write to the browser fails, so you close the stream to the model.
+
+```java
+import com.sun.net.httpserver.*;
+import java.io.*;
+import java.net.*;
+import java.net.http.*;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.*;
+
+class Relay {
+    static final CompletableFuture<Boolean> stoppedEarly = new CompletableFuture<>();
+    static final CompletableFuture<String> relayEnd = new CompletableFuture<>();
+
+    // ---------- NOT A MODEL: a script that sends 2000 pieces, one every 5 ms ----------
+    static void fakeModel(HttpExchange x) throws IOException {
+        x.getResponseHeaders().set("Content-Type", "text/event-stream");
+        x.sendResponseHeaders(200, 0);
+        try (OutputStream out = x.getResponseBody()) {
+            for (int i = 1; i <= 2000; i++) {
+                out.write(("data: piece " + i + "\n\n").getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                Thread.sleep(5);
+            }
+            stoppedEarly.complete(false);
+        } catch (IOException | InterruptedException e) { stoppedEarly.complete(true); }
+    }
+
+    // ---------- your server: passes each line on at once, and stops when the browser is gone ----------
+    static void relay(HttpExchange x, HttpClient client, URI model) throws IOException {
+        var request = HttpRequest.newBuilder(model).build();
+        try (InputStream in = client.send(request, HttpResponse.BodyHandlers.ofInputStream()).body();
+             OutputStream out = x.getResponseBody()) {
+            x.getResponseHeaders().set("Content-Type", "text/event-stream");
+            x.getResponseHeaders().set("Cache-Control", "no-store");
+            x.getResponseHeaders().set("X-Accel-Buffering", "no");          // for nginx in front
+            x.sendResponseHeaders(200, 0);
+            byte[] buffer = new byte[4096];
+            for (int n; (n = in.read(buffer)) > 0; ) { out.write(buffer, 0, n); out.flush(); }
+            relayEnd.complete("answer complete");
+        } catch (IOException e) {
+            relayEnd.complete("browser is gone, model stream closed");
+        } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+    }
+
+    static HttpServer start(HttpHandler h) throws IOException {
+        var s = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        s.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        s.createContext("/", h);
+        s.start();
+        return s;
+    }
+
+    public static void main(String[] args) throws Exception {
+        var client = HttpClient.newHttpClient();
+        var model = start(Relay::fakeModel);
+        URI modelUri = URI.create("http://127.0.0.1:" + model.getAddress().getPort());
+        var server = start(x -> relay(x, client, modelUri));
+
+        // The browser: reads three pieces, then the user closes the tab.
+        try (var socket = new Socket("127.0.0.1", server.getAddress().getPort())) {
+            socket.getOutputStream().write("GET / HTTP/1.1\r\nHost: x\r\n\r\n".getBytes(StandardCharsets.UTF_8));
+            var in = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+            for (int seen = 0; seen < 3; ) {
+                String line = in.readLine();
+                if (line.startsWith("data: ")) { System.out.println("browser: " + line.substring(6)); seen++; }
+            }
+        }
+        System.out.println("relay: " + relayEnd.get(5, TimeUnit.SECONDS));
+        System.out.println("fake model stopped early: " + stoppedEarly.get(5, TimeUnit.SECONDS));
+        server.stop(0);
+        model.stop(0);
+    }
+}
+```
+
+It prints:
+
+```text
+browser: piece 1
+browser: piece 2
+browser: piece 3
+relay: browser is gone, model stream closed
+fake model stopped early: true
+```
+
+The servlet API [doesn't tell you](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-ann-async.html#mvc-ann-async-disconnects) when a client goes away. You notice it at the next write, so a ping also helps to notice it sooner. Whether a provider stops counting at once is a question for its documentation and your bill.
+
+### 5. What it costs
+
+The bill of one call has up to four parts: fresh input, input written to a cache, input read from a cache, and output. Compute it from `usage` in each answer and store it with **task, customer and version**. Then you can answer the only question that counts: what does a **solved task** cost, with all steps, retries and the people who repair the rest?
+
+Set limits on three levels:
+
+1. **Per call:** a maximum of output tokens.
+2. **Per task or user and day:** a budget in tokens or money. Reserve the worst case before the call, as [AI Security](/ai/ai-security) shows.
+3. **At the provider:** a hard limit, plus an alarm well below it. Know what happens there. At OpenAI, a [hard spend limit](https://developers.openai.com/api/docs/guides/rate-limits#spend-limits) answers with 429. At Claude, the cap of your tier gives a 429 and a limit [you set yourself](https://platform.claude.com/docs/en/api/rate-limits#setting-your-own-spend-limit) a 400. Waiting doesn't help against either.
+
+### 6. Three caches
+
+| | Prompt cache | Exact answer cache | Cache by meaning |
+|---|---|---|---|
+| Where | at the provider | your system | your system |
+| Saves | reading the same beginning again | the whole call | the whole call |
+| Hit when | the first tokens are identical | the whole key is identical | the vectors are similar |
+| Danger | none for the answer | old or foreign answers | **wrong** answers |
+
+**Prompt cache.** Fixed parts first, changing parts last. The answer is still written anew. Rules differ: a minimum length, a lifetime from minutes to hours, and sometimes a higher price for writing. For Claude, [writing](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#pricing) costs 1.25 times the input price for 5 minutes, and reading 0.1 times or less. So it pays from the second use on, if that comes in time.
+
+**Exact cache.** The key contains everything that changes the answer: tenant or user, model, prompt version, language, the version of the documents, and the question. Leave one out, and somebody gets a foreign or old answer. It works for questions that really repeat, such as buttons with fixed texts.
+
+**Cache by meaning.** It looks for a similar earlier question with [embeddings](/ai/embeddings-and-vector-search). "Switch on" and "switch off" are very similar, and so are order 17 and order 18. A [study](https://arxiv.org/abs/2502.03771) found that one fixed threshold for all questions leads to unexpected error rates. Another one [planted answers](https://arxiv.org/abs/2601.23088) for other users through crafted questions. Use it only for general questions without personal data, separated by tenant, with a short lifetime, and measure the wrong hits.
+
+**Batch jobs.** What can wait until tomorrow doesn't belong in the fast lane. Claude's [batches](https://platform.claude.com/docs/en/build-with-claude/batch-processing) cost half and may take up to 24 hours. They also have limits of their own, so the nightly job doesn't take tokens away from your users.
+
+### 7. Which model for which task
+
+- **By task:** the simplest router is a table. Sorting goes to a small model, contracts to a strong one. Start here.
+- **By difficulty:** a small classifier looks at the question first. Research such as [RouteLLM](https://arxiv.org/abs/2406.18665) learns this from data.
+- **Cascade:** the small model tries, a **check** decides, and the strong one takes the rest. That's cheap only if most cases pass and the check is good. The hard cases wait for both.
+
+A second model means a second prompt to care for, a second set of tests, and a cache that starts empty. First try one good model with less effort or shorter answers.
+
+### 8. Limits, queues and back pressure
+
+Providers limit requests and tokens per minute, often with a [token bucket](https://platform.claude.com/docs/en/api/rate-limits#about-rate-limits): it fills up evenly, and short bursts can already be too much. A sudden rise can be refused even below the limit. Cached input counts differently, too. For Claude it doesn't count by default, at [OpenAI](https://developers.openai.com/api/docs/guides/prompt-caching) and in the [token limit of Gemini](https://ai.google.dev/gemini-api/docs/rate-limits) it does.
+
+**Little's law** tells you how many calls run at once: arrivals per second × average seconds per call. With 6 questions per second and 9 seconds each, that's 54.
+
+Virtual threads make waiting cheap, and that's the trap: 5000 waiting calls are no problem for Java any more, but for the provider and for your users. The JDK guide says to use a [Semaphore](https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html#JSCOR-GUID-E695A4C5-D335-4FA4-B886-FEB88C73F23E) for a limited service, not a pool.
+
+- **A queue needs an end.** If more comes in than goes out, a long queue only makes everybody wait. Refuse early, with 429 or 503 and `Retry-After`. That's **back pressure**: the one in front learns that it has to slow down.
+- **Two lanes:** people first, jobs second. Give each tenant its turn, so that one import doesn't block all others.
+- **Several copies** of your service share one limit. Divide it, or count in one place such as Redis.
+- **Read the headers.** Many answers carry the remaining requests and tokens.
+
+### 9. When it fails
+
+| Tool | What it does | Typical mistake |
+|---|---|---|
+| **Deadline** | one end time for all tries together | a new full timeout for each try |
+| **Timeout** | first piece, and the gap between pieces | one short total time, which cuts long good answers |
+| **Retry** | for 429, 5xx and lost connections, with random waits | retries in three layers |
+| **Retry budget** | at most 10% extra calls | three times the load during an outage |
+| **Circuit breaker** | stops calling what is broken | counts 400 as a failure |
+| **Fallback** | another model, a saved text, or a form | never tested |
+
+[Prompts and LLM APIs](/ai/prompts-and-llm-apis) explains which status may be retried. The [10% budget](https://sre.google/sre-book/handling-overload/) comes from Google's SRE book.
+
+A **circuit breaker** has [three states](https://learn.microsoft.com/en-us/azure/architecture/patterns/circuit-breaker). *Closed:* calls pass, failures are counted. *Open:* calls are refused at once. *Half-open:* after a pause, a few trial calls decide. One breaker per model and provider, not one for all. In a real project, take a library such as [Resilience4j](https://resilience4j.readme.io/docs/circuitbreaker). It also counts calls that are too **slow**, and that's how trouble with models often starts.
+
+**Graceful degradation** means: less, but useful. Plan the steps before you need them.
+
+1. The same model at another provider or in another region.
+2. A smaller model with its own tested prompt.
+3. A saved answer, marked as such.
+4. No model: the order page, a search, a form, a person.
+
+Step 4 must work without any provider. If it's never used, it's probably broken, so [try it regularly](https://sre.google/sre-book/addressing-cascading-failures/#xref_cascading-failure_load-shed-graceful-degredation). And don't change the model in the middle of a visible answer. The second one doesn't continue the sentence of the first.
+
+### 10. Versions
+
+What decides about an answer is a **bundle**: prompt, model, settings, tools, schema, and the state of the documents. Give the bundle one version, keep it in git, and write it into each log line. Going back then means switching one number.
+
+**Pin the model.** Some names are fixed, others move. A Claude [model ID](https://platform.claude.com/docs/en/about-claude/models/model-ids-and-versions) stands for one unchanged model, but short aliases of some older models point to the newest snapshot. Even fixed names end:
+
+- [Claude](https://platform.claude.com/docs/en/about-claude/model-deprecations): at least 60 days' notice for public models. After that, requests fail.
+- [OpenAI](https://developers.openai.com/api/docs/deprecations#model-deprecation-notice-periods): at least 6 months for generally available models, 3 for special variants, less for safety reasons.
+- [Gemini](https://ai.google.dev/gemini-api/docs/deprecations): the table shows the earliest possible dates. In December 2026, requests to several deprecated models were sent on to a replacement model, at the price of the replacement.
+
+So keep a list of all model names with their end dates, let a job compare it with these pages, and plan a change of model as normal work.
+
+### 11. Rolling out a change
+
+1. **Test set.** [Testing AI features](/ai/testing-ai-features) explains how to judge answers. No rollout without it.
+2. **Shadow run.** Real questions also go to the new version, but nobody sees its answers. You learn time, cost, errors and format. It costs a second call, tools must not do anything real, and the data goes to one more place.
+3. **Canary.** 1%, then 10%, then 50% of the users get the new version. The same user always stays on the same side, by a hash of the user and the flag.
+4. **Compare** with the old version at the same time, not with last week.
+5. **Switch back** with the flag, without a deployment.
+
+A [canary](https://sre.google/workbook/canarying-releases/) needs enough cases. Two bad answers out of 40 look like 5%, but may be chance. Decide before the start which number stops the rollout.
+
+### 12. Traces, metrics, logs
+
+OpenTelemetry has names for this. In 2026, they **moved** to a [repository of their own](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/README.md). Its first release, v0.1.0, came in November 2026, and the status is still *Development*. So names can change, and they did. Many articles and libraries show the older ones.
+
+| What | Name in v0.1.0 | Before |
+|---|---|---|
+| Span | `gen_ai.client.inference`, shown as `chat model-a` | `gen_ai.inference.client` |
+| Duration | `gen_ai.client.inference.duration` | `gen_ai.client.operation.duration` |
+| First piece | `gen_ai.client.inference.time_to_first_chunk` | `gen_ai.client.operation.time_to_first_chunk` |
+| Tokens per call | `gen_ai.client.inference.operation.input_tokens` and `….output_tokens` | `gen_ai.client.token.usage` |
+| Sum of tokens | `gen_ai.client.inference.usage.input_tokens` and `….output_tokens` | |
+
+Useful attributes of the span are `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.prompt.name`, `gen_ai.prompt.version`, `gen_ai.response.finish_reasons`, `gen_ai.usage.cache_read.input_tokens` and `error.type`. The span covers the whole call with its retries. There's no name for money, so add your own.
+
+Keep these names in one class, pin the version of the convention, and don't put user ids into metrics. Each new value makes a new time series.
+
+**Not in the log:** prompts, answers, tool arguments, documents, keys. The convention says the same: don't record [instructions, inputs and outputs](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/README.md#capturing-instructions-inputs-and-outputs) by default. If you need texts to find errors, store them elsewhere with a reference, masked, for few people, with a date of deletion.
+
+**Alarms** go to a person when users are harmed. Start with the [four golden signals](https://sre.google/sre-book/monitoring-distributed-systems/#xref_monitoring_golden-signals): latency, traffic, errors, saturation. Then add **cost per hour** and **quality**. [Monitoring](/devops/monitoring) explains the tools.
+
+### 13. Quality after the launch
+
+Status 200 says nothing about the answer. Collect signs, from cheap to dear:
+
+- **Format:** share of cut-off, refused or unreadable answers. Free, for all calls.
+- **Behaviour:** did the person ask again, copy the text, or call the hotline?
+- **Votes:** thumbs up or down. Few people click, and mostly the angry ones. Good for finding cases, bad as a number.
+- **Samples:** some answers per day, judged by a person or by a model that was compared with people.
+
+**Drift** means that quality changes although you changed nothing. Either the **questions** are new (another language, a new product), or the **data** is old, or the **model** behind a name was replaced. A [paper from 2023](https://arxiv.org/abs/2307.09009) measured big changes within three months behind the same model name. Run a fixed small test set each day. If it stays the same while live quality falls, look at the questions and the data.
+
+Each bad case goes into the test set. That's how it grows in the right place.
+
+### 14. Incidents
+
+A runbook is a page that somebody can follow at 3 in the morning:
+
+| Sign | First look | First action |
+|---|---|---|
+| many 429 | limit, new job, or budget used up? | stop the jobs, not the users |
+| many 5xx or 529 | status page of the provider | is the breaker open, does the fallback work? |
+| TTFT rises, no errors | own queue, length of the prompts | shorten the queue, small model |
+| cost per hour doubles | share of cached input, steps per task | switch back the last version |
+| strange answers | which version, since when? | switch back, keep examples |
+| data in a wrong place | | switch the feature off, then [follow security](/ai/ai-security) |
+
+For this, you need switches that work without a deployment: feature off, version back, model B, jobs off. Try each one before the launch. Afterwards, write down what happened without looking for a guilty person, and add the missing test or alarm.
+
+### 15. Planning with numbers
+
+Take the busiest hour, not the average day. For example 6 questions per second, 4500 tokens of input, 3000 of them cached, 400 tokens of output, 9 seconds per call:
+
+```text
+calls at once     6 × 9            =     54
+requests/minute   6 × 60           =    360
+fresh input/min   360 × 1500       = 540,000
+output/min        360 × 400        = 144,000
+```
+
+Add a reserve for peaks and retries, for example half. Compare **each line** with your limit, because the first one that is full decides. Then ask what happens if the prompt cache is empty: here, three times as much fresh input. Order a higher limit weeks ahead, and test the load against a fake server, not against the real model.
+
+### 16. Before you go live
+
+- One layer, one key per environment, no key in the browser
+- Deadline, timeouts, limited retries, breaker, and the answer without a model was tried
+- Limit for calls at once, queue with an end, jobs in their own lane
+- Budgets per call, user and day, hard limit and alarm at the provider
+- Version of the bundle in each log line, and no texts
+- Test set passes, canary and way back were tried
+- Dashboard: both times, errors, tokens, cost, cache share, quality
+- Runbook, switches, and a name: who is called?
+- End dates of all models are on a list
+- The checks from [AI Security](/ai/ai-security) are done
+
+## Code
+
+The layer from section 2 in one class: a limit for calls at once, a deadline, two tries, a breaker per model, a second model, and an answer without one. The fake server at the bottom plays back a bad afternoon.
+
+```java
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.net.*;
+import java.net.http.*;
+import java.time.Duration;
+import java.util.*;
+import java.util.concurrent.*;
+
+public class ModelGateway {
+    record Answer(String text, String from) { }
+
+    /** Opens after 3 failures in a row. After each pause, one trial call may pass. */
+    static class Breaker {
+        static final long PAUSE = Duration.ofSeconds(30).toNanos();
+        private int failures; private long openUntil;
+        synchronized boolean allows() {
+            if (failures < 3) return true;
+            if (System.nanoTime() - openUntil < 0) return false;
+            openUntil = System.nanoTime() + PAUSE;                       // the others keep waiting
+            return true;
+        }
+        synchronized void result(boolean ok) {
+            failures = ok ? 0 : failures + 1;
+            if (failures >= 3) openUntil = System.nanoTime() + PAUSE;
+        }
+    }
+    record Route(String model, Breaker breaker) { }
+
+    static final Duration DEADLINE = Duration.ofSeconds(8), PER_CALL = Duration.ofSeconds(3);
+    static final String PROMPT_VERSION = "v7";
+    final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).build();
+    final Semaphore permits = new Semaphore(40);                         // calls at the same time
+    final List<Route> routes = List.of(new Route("model-a", new Breaker()), new Route("model-b", new Breaker()));
+    final URI base;
+
+    ModelGateway(URI base) { this.base = base; }
+
+    Answer ask(String question) throws InterruptedException {
+        long end = System.nanoTime() + DEADLINE.toNanos();
+        if (!permits.tryAcquire(300, TimeUnit.MILLISECONDS)) return new Answer("Please try again in a minute.", "busy");
+        try {
+            for (Route r : routes)
+                for (int attempt = 1; attempt <= 2; attempt++) {
+                    Duration left = Duration.ofNanos(end - System.nanoTime());
+                    if (left.toMillis() < 200) return noModel();
+                    if (!r.breaker().allows()) { log(r, attempt, "skipped, breaker open"); break; }
+                    try {
+                        var reply = call(r, question, left.compareTo(PER_CALL) < 0 ? left : PER_CALL);
+                        int status = reply.statusCode();
+                        boolean sick = status == 429 || status >= 500;
+                        r.breaker().result(!sick);
+                        log(r, attempt, "status " + status);
+                        if (status == 200) return new Answer(reply.body(), r.model());
+                        if (!sick) return noModel();                    // our request is wrong: no other try helps
+                    } catch (IOException e) {
+                        r.breaker().result(false);
+                        log(r, attempt, e.getClass().getSimpleName());
+                    }
+                    if (attempt == 1) Thread.sleep(ThreadLocalRandom.current().nextLong(50, 200));   // jitter
+                }
+            return noModel();
+        } finally { permits.release(); }
+    }
+
+    HttpResponse<String> call(Route r, String question, Duration timeout) throws IOException, InterruptedException {
+        var request = HttpRequest.newBuilder(base.resolve("/" + r.model())).timeout(timeout)
+                .POST(HttpRequest.BodyPublishers.ofString(question)).build();
+        return http.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    static Answer noModel() { return new Answer("Your order page shows the current state.", "no model"); }
+
+    /** No question and no answer in the log. */
+    static void log(Route r, int attempt, String what) {
+        System.out.println("  " + r.model() + " prompt " + PROMPT_VERSION + " try " + attempt + ": " + what);
+    }
+
+    public static void main(String[] args) throws Exception {
+        // ---------- NOT A MODEL: a small server that plays back these states ----------
+        var script = Map.of(
+            "/model-a", new ArrayDeque<>(List.of(200, 529, 200, 529, 529, 529)),
+            "/model-b", new ArrayDeque<>(List.of(200, 200, 200, 503, 503)));
+        var fake = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        fake.createContext("/", x -> {
+            x.getRequestBody().readAllBytes();
+            byte[] body = ("Prepared answer of " + x.getRequestURI().getPath().substring(1)).getBytes();
+            x.sendResponseHeaders(script.get(x.getRequestURI().getPath()).poll(), body.length);
+            x.getResponseBody().write(body);
+            x.close();
+        });
+        fake.start();
+        var gateway = new ModelGateway(URI.create("http://127.0.0.1:" + fake.getAddress().getPort()));
+        for (int i = 1; i <= 6; i++) {
+            System.out.println("question " + i);
+            System.out.println("  => " + gateway.ask("Where is my parcel?"));
+        }
+        fake.stop(0);
+    }
+}
+```
+
+This is what it prints on JDK 21:
+
+```text
+question 1
+  model-a prompt v7 try 1: status 200
+  => Answer[text=Prepared answer of model-a, from=model-a]
+question 2
+  model-a prompt v7 try 1: status 529
+  model-a prompt v7 try 2: status 200
+  => Answer[text=Prepared answer of model-a, from=model-a]
+question 3
+  model-a prompt v7 try 1: status 529
+  model-a prompt v7 try 2: status 529
+  model-b prompt v7 try 1: status 200
+  => Answer[text=Prepared answer of model-b, from=model-b]
+question 4
+  model-a prompt v7 try 1: status 529
+  model-a prompt v7 try 2: skipped, breaker open
+  model-b prompt v7 try 1: status 200
+  => Answer[text=Prepared answer of model-b, from=model-b]
+question 5
+  model-a prompt v7 try 1: skipped, breaker open
+  model-b prompt v7 try 1: status 200
+  => Answer[text=Prepared answer of model-b, from=model-b]
+question 6
+  model-a prompt v7 try 1: skipped, breaker open
+  model-b prompt v7 try 1: status 503
+  model-b prompt v7 try 2: status 503
+  => Answer[text=Your order page shows the current state., from=no model]
+```
+
+- **Question 2** needs a second try, and the user doesn't notice.
+- **Question 3** goes to `model-b`, after two failures.
+- **Question 4** brings the third failure in a row. The breaker opens, and even the second try is skipped.
+- **Question 5** doesn't touch `model-a` at all. That saves the time and gives the provider a rest.
+- **Question 6** finds both broken and still gets a useful sentence.
+
+What's missing for real use: streaming, `Retry-After`, a retry budget, JSON, and counting tokens. An official SDK already retries by itself. Switch that off, or leave your own retries out.
+
+## Gotchas
+
+- **A retry in the SDK, in your client and in the job queue.** They multiply.
+- **Fallback to the same provider.** If the account is blocked or its network is down, both models are gone.
+- **The fallback has the prompt of the first model.** It was never tested with it.
+- **One breaker for all tasks and models.** One broken model then switches off everything.
+- **The breaker counts 400.** One feature with a wrong request blocks all others.
+- **Average latency on the dashboard.** It looks fine while every twentieth person waits 30 seconds.
+- **The health check calls the model.** Then an outage of the provider restarts your healthy service.
+- **All caches expire at midnight.** Then all questions come at once. Spread the times.
+- **A tenfold launch without warning the provider.** The limit is reached in the first minute.
+
+## What changed
+
+- **October 2026:** the Claude API version `2026-10-21` refuses `temperature`. A pinned model doesn't protect from changes of the API, so read those notes as well.
+- **November 2026:** the first separate release of the OpenTelemetry names for generative AI, with many renamed metrics.
+- **January 2027, announced:** [Gemini 4 models](https://ai.google.dev/gemini-api/docs/caching) will charge 1.25 times the input price for writing to the prompt cache.
+- **JDK 21:** virtual threads are final. A blocking client with a `Semaphore` replaces most of the asynchronous code that was written for slow calls.

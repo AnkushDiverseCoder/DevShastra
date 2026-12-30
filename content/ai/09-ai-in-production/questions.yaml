@@ -1,0 +1,3063 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Every output below was run on JDK 21. No real model was called: programs play back prepared answers or only calculate.
+# All prices, times and amounts in the examples are invented.
+# What providers and OpenTelemetry say was read in December 2026.
+
+- id: aiops-not-a-usual-call
+  level: medium
+  type: concept
+  question: >-
+    A team wants to treat the model like any other service behind HTTP. These are their settings for all calls. Which of them don't fit a model, and why?
+  code: |
+    timeout            2 s in total
+    retries            3, in each layer
+    cache              by URL, 10 minutes
+    healthy            if the status is 200
+    monitoring         average duration, number of errors
+    limit              500 threads
+  codeLang: text
+  short: >-
+    None of them fits as it is. An answer may take many seconds, retries cost money and use up the limit, the question stands in the body and not in the URL, and status 200 doesn't mean a right answer. Averages hide slow calls, and 500 threads say nothing about the limit of the provider.
+  answer: |
+    | Setting | Problem | Better |
+    |---|---|---|
+    | 2 s in total | a long answer is healthy after 20 s | a limit for the first piece, one for gaps, and a deadline |
+    | 3 retries per layer | three layers make 27 calls, and each is paid | retry in one place, with a budget |
+    | cache by URL | all questions have the same URL | key from tenant, model, prompt version and question |
+    | 200 is healthy | cut off, refused or simply wrong also comes with 200 | read the stop reason, check the content |
+    | average, errors | one slow call in 20 disappears | p50 and p95, tokens, cost, quality |
+    | 500 threads | the provider allows a number of requests and tokens per minute | a limit for calls at once |
+
+    The model call differs from a usual service in four ways:
+
+    1. **Slow, and different each time.** The length of the answer decides about the duration.
+    2. **It costs money per call.** So mistakes such as endless retries show up on a bill.
+    3. **The limit belongs to somebody else.** More servers on your side don't help.
+    4. **The answer can be wrong without an error.** No status code tells you.
+
+    Everything else you know about distributed systems still holds: timeouts, limits, breakers, versions, logs. Only the numbers change, and quality is added as something to measure.
+
+    In an interview, start with these four points. The rest of the design follows from them.
+  followUps:
+    - Which of these settings would be fine for a call that only returns one word?
+    - Why does a second server on your side not raise the limit?
+  mistakes:
+    - Copying the settings of the database client.
+    - Counting only HTTP errors as failures.
+  docs: https://sre.google/sre-book/handling-overload/
+  tags: [basics, architecture, timeouts]
+
+- id: aiops-parts-of-the-wait
+  level: medium
+  type: output
+  question: >-
+    The program splits the waiting time of four calls into three parts. What does it print? For each call, name the one change that would help most.
+  code: |
+    import java.util.*;
+
+    class WaitParts {
+        record Call(String name, double queue, double firstToken, int outputTokens, int tokensPerSecond) {
+            double seesText() { return queue + firstToken; }
+            double finished() { return seesText() + (double) outputTokens / tokensPerSecond; }
+        }
+
+        public static void main(String[] args) {
+            List<Call> calls = List.of(
+                new Call("label a ticket ", 0.0, 0.5, 5, 50),
+                new Call("write a report ", 0.0, 1.0, 1500, 50),
+                new Call("long document  ", 0.0, 6.0, 100, 50),
+                new Call("busy afternoon ", 9.0, 0.5, 100, 50));
+            for (Call c : calls)
+                System.out.printf(Locale.ROOT, "%s first text %4.1f s, finished %4.1f s%n",
+                    c.name(), c.seesText(), c.finished());
+        }
+    }
+  codeLang: java
+  short: >-
+    The label is finished after 0.6 seconds. The report shows text after 1 second but needs 31, so write less or stream it. The long document waits 6 seconds for its first word, so shorten or cache the prompt. In the busy afternoon, 9 of 11.5 seconds are your own queue, and no faster model would change that.
+  answer: |
+    ```text
+    label a ticket  first text  0.5 s, finished  0.6 s
+    write a report  first text  1.0 s, finished 31.0 s
+    long document   first text  6.0 s, finished  8.0 s
+    busy afternoon  first text  9.5 s, finished 11.5 s
+    ```
+
+    The formula behind it:
+
+    ```text
+    total = queue + time to first token + output tokens / tokens per second
+    ```
+
+    | Call | Largest part | What helps |
+    |---|---|---|
+    | label a ticket | first token | hardly anything needed |
+    | write a report | 1500 tokens at 50 per second = 30 s | a shorter answer, streaming, or a faster model |
+    | long document | 6 s of reading before the first word | send only the parts that matter, use the prompt cache |
+    | busy afternoon | 9 s in your own queue | a higher limit, fewer calls, or refuse early |
+
+    So "the AI is slow" isn't a diagnosis. Without the three parts, people often buy a faster model and then wait in the same queue.
+
+    Streaming changes the first column, not the second. The report still takes 31 seconds, but people start to read after one. For a program that needs the whole JSON, streaming brings nothing.
+
+    Measure the queue **yourself**, because the provider can't see it. Start one clock when the question arrives and another when the request leaves. Models that think before they answer need a third point: the first **visible** text, because their first tokens are thoughts.
+  followUps:
+    - Which part grows if the model thinks before it answers?
+    - How would you measure tokens per second in your own logs?
+  mistakes:
+    - Choosing a faster model while the time is lost in the own queue.
+    - Expecting that streaming makes the whole answer finish earlier.
+  docs: https://platform.claude.com/docs/en/test-and-evaluate/strengthen-guardrails/reduce-latency#how-to-measure-latency
+  tags: [latency, ttft, streaming]
+
+- id: aiops-average-says-little
+  level: medium
+  type: output
+  question: >-
+    Twenty calls were measured. What does the program print? Which of the numbers would you show to somebody who asks how fast the feature is?
+  code: |
+    import java.util.*;
+
+    class SlowOnes {
+        /** Nearest rank: the smallest value that at least p percent of all values don't exceed. */
+        static int percentile(int[] sorted, int p) {
+            int rank = (int) Math.ceil(p / 100.0 * sorted.length);
+            return sorted[rank - 1];
+        }
+
+        public static void main(String[] args) {
+            // Seconds until the answer was complete, 20 calls
+            int[] s = { 2, 2, 3, 2, 2, 3, 2, 2, 3, 2, 2, 41, 2, 3, 2, 2, 3, 2, 30, 2 };
+            Arrays.sort(s);
+            System.out.println("average " + Arrays.stream(s).average().orElseThrow());
+            for (int p : new int[] { 50, 90, 95, 99 }) System.out.println("p" + p + " " + percentile(s, p));
+            long slower = Arrays.stream(s).filter(x -> x > 5).count();
+            System.out.println("over 5 s: " + slower + " of " + s.length);
+        }
+    }
+  codeLang: java
+  short: >-
+    The average is 5.6 seconds, p50 is 2, p90 is 3, p95 is 30 and p99 is 41. No call took anything near 5.6 seconds. Show p50 for the usual case and p95 for the bad one. Here, two of 20 people wait half a minute or longer.
+  answer: |
+    ```text
+    average 5.6
+    p50 2
+    p90 3
+    p95 30
+    p99 41
+    over 5 s: 2 of 20
+    ```
+
+    18 calls needed 2 or 3 seconds, one 30 and one 41. The average lies between the two groups, where there isn't a single call. It describes nobody.
+
+    A **percentile** is easy to explain: p95 = 30 means that 95 of 100 calls took at most 30 seconds. The rest took longer.
+
+    - **p50** (median): what a usual person sees.
+    - **p95**: what an unlucky person sees, about once in 20 calls.
+    - **p99**: needs many calls. With 20 values, it's simply the slowest one, so it jumps around.
+
+    Model calls have a long tail for several reasons: long answers, a full queue, a retry after a failure, or a busy provider. Here, two of 20 calls belong to it. A person who asks ten questions a day meets it about once a day.
+
+    Some rules for the dashboard:
+
+    - **Separate tasks.** A label and a report in one curve give two humps and a useless p50.
+    - **Two times:** first token and complete answer.
+    - **Failed calls apart.** A quick error makes the numbers look better.
+    - **State the window**, for example "p95 of the last 5 minutes".
+
+    There are several definitions of a percentile. This program uses *nearest rank*, others interpolate between two values. With many calls, the difference hardly matters.
+  followUps:
+    - Why is p99 of 20 values not a useful number?
+    - What happens to p50 if fast labels and slow reports share one curve?
+  mistakes:
+    - Setting an alarm on the average.
+    - Mixing failed and successful calls in one latency curve.
+  docs: https://sre.google/sre-book/monitoring-distributed-systems/#worrying-about-your-tail-or-instrumentation-and-performance-Yms9Ck
+  tags: [latency, percentiles, metrics]
+
+- id: aiops-one-place-for-calls
+  level: medium
+  type: concept
+  question: >-
+    Five features in three services call two model providers directly. Sort these jobs. Which belong in one common layer, and which stay with the feature?
+  code: |
+    a  API keys of the providers
+    b  wording of the prompt for return requests
+    c  retries, timeouts, circuit breaker
+    d  counting tokens and money per feature
+    e  check that the refund isn't larger than the order
+    f  limit for calls at the same time
+    g  decision what the page shows without a model
+    h  switch from one model version to the next
+  codeLang: text
+  short: >-
+    Into the common layer go a, c, d, f and h, because they concern the connection, the shared limit and the bill. With the feature stay b, e and g, because only the feature knows what a good answer is. The version of a prompt is noted by both.
+  answer: |
+    | Job | Where | Reason |
+    |---|---|---|
+    | a keys | layer | one place to store, change and block them |
+    | b wording | feature | belongs to the task and its tests |
+    | c retries, breaker | layer | otherwise they multiply |
+    | d tokens and money | layer | one format for all, with the name of the feature |
+    | e amount of the refund | feature | a business rule, not a matter of models |
+    | f calls at once | layer | the limit of the provider is shared by all |
+    | g page without a model | feature | only it knows what's still useful |
+    | h model version | layer, per task | one switch, one way back |
+
+    The layer can be a **module** in your code or a **service** of its own, then often called an AI gateway. A module is simpler and enough for one application. A service pays off when several teams or languages need the same rules. It's another hop, needs its own monitoring, and must not become the single point that stops everything.
+
+    Two things to avoid:
+
+    - **Too thin:** the layer passes on the raw request of one provider. Then each feature is tied to it anyway.
+    - **Too thick:** it hides everything behind `ask(String)`. Caches, tools and schemas differ between providers, and features can't use them any more.
+
+    A good middle is a call such as `run(task, input, deadline)`. The layer finds the model, the prompt version and the limits for this task in its configuration.
+  followUps:
+    - What does the layer need so that it doesn't become a single point of failure?
+    - Who may change the prompt of a task, and how is that tested?
+  mistakes:
+    - Giving each service its own key and its own retries.
+    - Moving business rules into the gateway.
+  docs: https://developers.openai.com/api/docs/guides/production-best-practices
+  tags: [architecture, gateway, responsibilities]
+
+- id: aiops-price-of-one-answer
+  level: medium
+  type: output
+  question: >-
+    The program calculates the cost of one question in millionths of a dollar. What does it print? What went wrong in the fourth line?
+  code: |
+    class OneQuestion {
+        // Invented prices in millionths of a dollar per token. Real ones belong into the configuration.
+        static final double INPUT = 2.0, CACHED = 0.2, OUTPUT = 10.0;
+
+        static long micros(int freshInput, int cachedInput, int output) {
+            return Math.round(freshInput * INPUT + cachedInput * CACHED + output * OUTPUT);
+        }
+
+        public static void main(String[] args) {
+            System.out.println("first question       " + micros(4000, 0, 300));
+            System.out.println("rules from cache     " + micros(500, 3500, 300));
+            System.out.println("answer twice as long " + micros(500, 3500, 600));
+            // The API reports input_tokens = 4000 INCLUDING 3500 cached ones. Somebody forgets that:
+            System.out.println("counted twice        " + micros(4000, 3500, 300));
+            System.out.println("100,000 questions, in dollars: " + 100_000 * micros(500, 3500, 300) / 1_000_000);
+        }
+    }
+  codeLang: java
+  short: >-
+    It prints 11000, 4700, 7700, 11700 and 470 dollars. In the fourth line, the cached tokens were counted twice, once at the full price and once at the small one. Providers report input differently, with or without the cached part, so the calculation must know which kind it gets.
+  answer: |
+    ```text
+    first question       11000
+    rules from cache     4700
+    answer twice as long 7700
+    counted twice        11700
+    100,000 questions, in dollars: 470
+    ```
+
+    | Line | Fresh | Cached | Output | Sum |
+    |---|---|---|---|---|
+    | first question | 4000 × 2 = 8000 | 0 | 300 × 10 = 3000 | 11000 |
+    | rules from cache | 500 × 2 = 1000 | 3500 × 0.2 = 700 | 3000 | 4700 |
+    | twice as long | 1000 | 700 | 6000 | 7700 |
+
+    With the cache, the output is already the largest part, although it's only 300 of 4300 tokens. That's typical. So after the prompt cache, the next step is a shorter answer.
+
+    **The trap in line four:** at OpenAI, `input_tokens` includes the cached tokens. At Claude, it doesn't, and the cached ones stand in fields of their own. The same formula for both gives wrong numbers for one of them. Convert the usage into **your own** record at the border: fresh, cache read, cache write, output.
+
+    Some providers also ask a higher price for **writing** to the cache. It's left out here.
+
+    For the monthly plan, multiply by the number of questions, but also by the steps. An agent with eight model calls per task costs about eight times as much, and more, because the history grows.
+
+    Prices belong into the configuration with a date. Note the price together with the call, otherwise old costs change when the price does.
+  followUps:
+    - How would you find out which of the two ways a provider counts?
+    - Which part of the bill grows when an agent takes more steps?
+  mistakes:
+    - Adding cached tokens to an input number that already contains them.
+    - Writing prices as constants into the code.
+  docs: https://platform.claude.com/docs/en/build-with-claude/prompt-caching#tracking-cache-performance
+  tags: [cost, tokens, prompt-cache]
+
+- id: aiops-all-words-at-once
+  level: medium
+  type: debug
+  question: >-
+    On the laptop, the answer appears word by word. In production, nothing happens for 15 seconds, and then the whole text is there. Where do you look, and what do you change?
+  code: |
+    location /api/ {
+        proxy_pass http://app:8080;
+        proxy_read_timeout 60s;
+        gzip on;
+        gzip_types text/event-stream application/json;
+    }
+  codeLang: text
+  short: >-
+    The proxy collects the answer before it sends it on. nginx buffers by default, and compression collects as well. Switch both off for the streaming path, or let the application send the header X-Accel-Buffering with the value no. On the laptop, there was no proxy in between.
+  answer: |
+    A stream is only as fast as its slowest station. Follow it from behind:
+
+    1. **Does the model stream?** Look at the time of the first piece in your own log.
+    2. **Does the application pass it on?** Call it directly, without the proxy, with `curl -N`. The option switches off curl's own buffer.
+    3. **Does the proxy pass it on?** Now call it through the proxy. If the text comes in one block, you've found the place.
+
+    For nginx, the repair can stand in the proxy or in the application:
+
+    ```text
+    location /api/chat {
+        proxy_pass http://app:8080;
+        proxy_buffering off;
+        proxy_read_timeout 60s;
+        gzip off;
+    }
+    ```
+
+    or as a header of the answer:
+
+    ```text
+    Content-Type: text/event-stream
+    Cache-Control: no-store
+    X-Accel-Buffering: no
+    ```
+
+    The header is handy, because the application decides for each answer and other paths keep their buffer. Buffering is useful for normal pages: it frees the application from slow clients.
+
+    There's a second trap in the file. `proxy_read_timeout` is the time **between two reads**, not for the whole answer. If the model thinks for more than 60 seconds without a piece, nginx cuts the line. Send a comment line such as `: ping` every 15 seconds.
+
+    Other stations can collect too: a load balancer, a CDN, a company proxy, or the framework, if it writes only when a buffer is full.
+  followUps:
+    - Why does a raised timeout not solve the problem?
+    - What does the browser do with a line that starts with a colon?
+  mistakes:
+    - Testing streaming only on the laptop.
+    - Switching off buffering for the whole server.
+  docs: https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_buffering
+  tags: [streaming, nginx, proxy]
+
+- id: aiops-key-of-a-saved-answer
+  level: medium
+  type: output
+  question: >-
+    Answers are saved and used again. One cache uses only the question as its key, the other one the full key. What does the program print? Which hits of the short key are wrong?
+  code: |
+    import java.util.*;
+
+    class CacheKey {
+        record Ask(String tenant, String model, String promptVersion, String question) { }
+
+        static String shortKey(Ask a) { return a.question().strip().toLowerCase(Locale.ROOT); }
+
+        static String fullKey(Ask a) {
+            return String.join("|", a.tenant(), a.model(), a.promptVersion(), shortKey(a));
+        }
+
+        public static void main(String[] args) {
+            List<Ask> asks = List.of(
+                new Ask("shop-a", "small-1", "v7", "When do you open?"),
+                new Ask("shop-a", "small-1", "v7", "  when do you open? "),
+                new Ask("shop-b", "small-1", "v7", "When do you open?"),
+                new Ask("shop-a", "small-1", "v8", "When do you open?"));
+            Map<String, Integer> shortCache = new HashMap<>(), fullCache = new HashMap<>();
+            for (int i = 0; i < asks.size(); i++) {
+                Integer s = shortCache.putIfAbsent(shortKey(asks.get(i)), i + 1);
+                Integer f = fullCache.putIfAbsent(fullKey(asks.get(i)), i + 1);
+                System.out.println("call " + (i + 1)
+                    + "  short key: " + (s == null ? "ask the model" : "answer of call " + s)
+                    + "  full key: " + (f == null ? "ask the model" : "answer of call " + f));
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Both caches answer call 2 from call 1, and that's right. The short key also answers calls 3 and 4. Call 3 belongs to another shop, which has its own opening hours, and call 4 uses a new prompt version. The full key asks the model in both cases.
+  answer: |
+    ```text
+    call 1  short key: ask the model  full key: ask the model
+    call 2  short key: answer of call 1  full key: answer of call 1
+    call 3  short key: answer of call 1  full key: ask the model
+    call 4  short key: answer of call 1  full key: ask the model
+    ```
+
+    - **Call 2** differs only in spaces and capital letters. Making them equal is safe for this kind of question.
+    - **Call 3** comes from shop B. With the short key, its customers see the hours of shop A. Here it's a wrong time, elsewhere it's personal data.
+    - **Call 4** uses prompt v8. Somebody improved the prompt, looks at the page, and still sees the old answer.
+
+    The rule: **everything that can change the answer belongs in the key.** That usually is
+
+    - tenant, and for personal answers the user or their rights,
+    - model and its settings,
+    - prompt version,
+    - language,
+    - version of the documents or prices the answer was made from,
+    - the question.
+
+    The more stands in it, the fewer hits you get. That's right. A cache that hits often and is wrong is worse than none.
+
+    An exact cache pays off when the same question really repeats: buttons with fixed texts, a summary of a page that thousands open, the same document sent twice. For free chat, hits are rare.
+
+    Also set a lifetime, don't save broken or refused answers, and use a hash of the key, so that no questions stand in the names. And remember the cache when somebody asks for the deletion of their data.
+  followUps:
+    - Why should a cut-off answer not be saved?
+    - Which part of the key changes when a document is updated?
+  mistakes:
+    - Leaving the tenant out of the key.
+    - Clearing the whole cache by hand after each new prompt.
+  docs: https://developers.openai.com/api/docs/guides/production-best-practices#scaling-your-solution-architecture
+  tags: [cache, tenant, versions]
+
+- id: aiops-now-or-tonight
+  level: medium
+  type: scenario
+  question: >-
+    The bill is too high, and at noon the limit of tokens per minute is reached. Which of these six tasks can move into a batch job, and what do you gain?
+  code: |
+    1  answer in the customer chat
+    2  summary of yesterday's calls for the team meeting at 9
+    3  tags for 80,000 old products
+    4  check of a comment before it's published
+    5  daily test set with 500 questions
+    6  suggestion while an agent is on the phone
+  codeLang: text
+  short: >-
+    Tasks 2, 3 and 5 can wait, so they go into a batch. That's often half the price, and it has limits of its own, so the noon traffic gets more room. Tasks 1, 4 and 6 have a person waiting. Number 2 needs a plan for the case that the batch isn't ready at 9.
+  answer: |
+    The question isn't how important a task is, but **whether somebody is waiting**.
+
+    | Task | Waiting? | Way |
+    |---|---|---|
+    | 1 chat | yes | at once, streamed |
+    | 2 summary for 9 o'clock | until 9 | batch in the evening, with a check at 7 |
+    | 3 old products | no | batch |
+    | 4 comment | the author | at once, small model |
+    | 5 test set | no | batch, unless you measure latency |
+    | 6 suggestion | yes, within a second or two | at once, small model, short answer |
+
+    What a batch means, using the example of Claude: you hand in up to 100,000 requests as one job. All of it costs 50% of the normal price. Most jobs are done within an hour, but the promise is 24 hours. What isn't finished by then **expires**.
+
+    So the program around it needs:
+
+    - an own id for each request, because the results come in any order,
+    - a way to handle single failed requests and expired ones,
+    - a place for the results, since they can be fetched only for a limited time,
+    - for task 2, a plan B: if it isn't ready at 7, do the most important calls at once.
+
+    The second gain is easy to miss. Batches have separate limits. If the 80,000 products run through the normal way at noon, they take the tokens from the customers in the chat.
+  followUps:
+    - What would you do if the summary must be ready within ten minutes?
+    - Why is a batch not useful for measuring latency?
+  mistakes:
+    - Sending the results to the customers in the order in which they arrive.
+    - Relying on the usual hour instead of the promised 24.
+  docs: https://platform.claude.com/docs/en/build-with-claude/batch-processing#batch-limitations
+  tags: [batch, cost, limits]
+
+- id: aiops-again-or-stop
+  level: medium
+  type: output
+  question: >-
+    The program decides for each failure whether another try makes sense. What does it print? Why do two of the answers with status 429 and 503 lead to a stop?
+  code: |
+    import java.util.*;
+
+    class RetryOrNot {
+        /** code: the machine-readable code in the body. shouldRetry: the header x-should-retry, or null. */
+        record Failure(int status, String code, Boolean shouldRetry) { }
+
+        static final Set<String> NEEDS_A_PERSON =
+            Set.of("enforced_spend_limit_reached", "credit_balance_exhausted", "project_spend_limit_exceeded");
+
+        static String decide(Failure f) {
+            if (NEEDS_A_PERSON.contains(f.code())) return "stop, tell a person";
+            if (Boolean.FALSE.equals(f.shouldRetry())) return "stop";
+            if (f.status() == 429 || f.status() >= 500) return "wait, then retry";
+            return "stop, the request is wrong";
+        }
+
+        public static void main(String[] args) {
+            List<Failure> list = List.of(
+                new Failure(429, "", null),
+                new Failure(429, "enforced_spend_limit_reached", null),
+                new Failure(400, "", null),
+                new Failure(503, "server_is_overloaded", false),
+                new Failure(529, "", null),
+                new Failure(404, "", null));
+            for (Failure f : list) System.out.println(f.status() + " " + decide(f));
+        }
+    }
+  codeLang: java
+  short: >-
+    It waits and retries for the plain 429 and for 529. It stops for the spent budget, although that's a 429 too, because waiting doesn't bring money back. It stops for the 503, since the provider said so in the header x-should-retry. 400 and 404 are mistakes in the request.
+  answer: |
+    ```text
+    429 wait, then retry
+    429 stop, tell a person
+    400 stop, the request is wrong
+    503 stop
+    529 wait, then retry
+    404 stop, the request is wrong
+    ```
+
+    The status alone isn't enough. The same **429** can mean
+
+    - *too fast*: wait some seconds, and it works again,
+    - *budget used up*: every try fails until next month or until somebody pays.
+
+    The difference stands in the body, in a code for machines. At Claude, that's `error.details.error_code` with values such as `enforced_spend_limit_reached`. At OpenAI, it's `error.code` with values such as `credit_balance_exhausted`. Don't search the text of the message, it can change.
+
+    Both providers also know the header **`x-should-retry`**. If it says `false`, stop, whatever the status is. Their SDKs follow it.
+
+    | Kind | Examples | Action |
+    |---|---|---|
+    | passes by itself | 429 for the rate, 500, 503, 529, lost connection | wait, few tries |
+    | needs a change in the request | 400, 404, 413 | stop, repair the code |
+    | needs a person | 401, 403, spent budget | stop, raise an alarm |
+
+    The 404 deserves a second look. A model that was **retired** answers like this at Claude. If all calls suddenly get a 404, look at the list of retired models.
+
+    For the wait: `Retry-After` first, otherwise a growing time with chance in it. And each of these decisions belongs in one place, not in every feature.
+  followUps:
+    - What would you log so that somebody can see the difference between the two 429s?
+    - Why is a lost connection not free of cost?
+  mistakes:
+    - Retrying every 429.
+    - Searching for words in the error message.
+  docs: https://platform.claude.com/docs/en/api/errors#retries
+  tags: [retries, rate-limits, errors]
+
+- id: aiops-names-that-move
+  level: medium
+  type: concept
+  question: >-
+    Nothing was deployed, but the answers are different since Tuesday. The configuration contains the name of a model with the ending "latest". Explain what may have happened, and what pinning does and doesn't protect from.
+  code: |
+    # invented names
+    chat.model    = tara-large-latest
+    sort.model    = tara-small-2026-03-10
+    embed.model   = tara-embed-2
+  codeLang: text
+  short: >-
+    A name with "latest" is a pointer. The provider moved it to a new model, so the feature got one without a test. A pinned name keeps the same model. It doesn't protect from the end of that model, from changes of the API, or from new questions and data.
+  answer: |
+    There are two kinds of names:
+
+    - **Fixed (snapshot):** stands for one model, often with a date in it.
+    - **Moving (alias):** stands for whatever is current.
+
+    The look of a name doesn't always tell. For Claude, IDs since generation 4.6 have no date and are still fixed, while short names of some older models are aliases. So read the page of your provider.
+
+    In production, pin all three lines. For the vectors, it's a must: a search compares vectors of the same model only, so a new embedding model means computing all of them again.
+
+    **What pinning gives you:** you decide when to change, after your tests. A strange answer from last week can be explained.
+
+    **What it doesn't give you:**
+
+    - **Eternal life.** Models are retired. The notice is months at best, 60 days for public Claude models.
+    - **Loyalty in every case.** In December 2026, Google sent requests for one Gemini 4 model on to another one, at the price of the new one.
+    - **Identical answers.** The same model can still use other words.
+    - **A frozen API.** Parameters come and go.
+
+    So write two names into the log: the one you **asked for** and the one that **answered**. The OpenTelemetry convention has an attribute for each, `gen_ai.request.model` and `gen_ai.response.model`. If they differ in an unexpected way, raise an alarm.
+
+    And run a small test set every day. It notices a change even if no name has changed.
+  followUps:
+    - Where could a moving name be useful?
+    - How do you change the embedding model without closing the search?
+  mistakes:
+    - Using "latest" in production because it sounds modern.
+    - Believing that a pinned model stays available for ever.
+  docs: https://platform.claude.com/docs/en/about-claude/models/model-ids-and-versions
+  tags: [versions, pinning, aliases]
+
+- id: aiops-levels-of-help
+  level: medium
+  type: output
+  question: >-
+    A question about a parcel goes through a list of levels. What does the program print? Why does the answer carry the name of its source?
+  code: |
+    import java.util.*;
+    import java.util.function.*;
+
+    class Levels {
+        record Reply(String text, String from) { }
+        record Level(String name, UnaryOperator<String> call) { }
+
+        static Reply answer(List<Level> levels, String question) {
+            for (Level l : levels) {
+                try { return new Reply(l.call().apply(question), l.name()); }
+                catch (RuntimeException e) { System.out.println("  " + l.name() + ": " + e.getMessage()); }
+            }
+            throw new IllegalStateException("the last level must never fail");
+        }
+
+        static UnaryOperator<String> down(String why) { return q -> { throw new RuntimeException(why); }; }
+
+        public static void main(String[] args) {
+            // Fake models: prepared answers, nothing is called.
+            Level strong = new Level("model-a", q -> "Your parcel is in Pune and arrives on Friday.");
+            Level small = new Level("model-b", q -> "Parcel: Pune, Friday.");
+            Level plain = new Level("no model", q -> "Status from the database: IN_TRANSIT, Pune, Friday");
+
+            System.out.println(answer(List.of(strong, small, plain), "Where is it?"));
+            Level strongDown = new Level("model-a", down("status 529"));
+            System.out.println(answer(List.of(strongDown, small, plain), "Where is it?"));
+            Level smallDown = new Level("model-b", down("timeout"));
+            System.out.println(answer(List.of(strongDown, smallDown, plain), "Where is it?"));
+        }
+    }
+  codeLang: java
+  short: >-
+    First, model-a answers. With model-a down, model-b does. With both down, the last level shows the state from the database. The source is needed for the log, for the numbers of the dashboard and sometimes for the page, because a fallback nobody notices can run for weeks.
+  answer: |
+    ```text
+    Reply[text=Your parcel is in Pune and arrives on Friday., from=model-a]
+      model-a: status 529
+    Reply[text=Parcel: Pune, Friday., from=model-b]
+      model-a: status 529
+      model-b: timeout
+    Reply[text=Status from the database: IN_TRANSIT, Pune, Friday, from=no model]
+    ```
+
+    The list goes from the best answer to the safest one. This is **graceful degradation**: less comfort, but still help.
+
+    Look at the last level. It needs no provider, only the own database. It isn't pretty, but it's true, and for the question "Where is it?" it's quite enough. Often, thinking about this level shows that a model wasn't necessary for the most frequent questions.
+
+    What to decide for each level:
+
+    - **When is it used?** After a failure, an open breaker, or a passed deadline.
+    - **Was it tested?** `model-b` needs its own prompt and its own test run.
+    - **What does the person see?** A saved or shortened answer should be marked.
+    - **What is forbidden?** A small model that sorts well may be too weak for contracts. Then the next level is a person, not the small model.
+
+    The source in `Reply` has three uses. The log explains a strange answer. The dashboard shows the **share of fallbacks**, and an alarm rings if it stays above, say, 5%. And tests can check that the right level answered.
+
+    The line `the last level must never fail` is a promise for the programmer. If the database is down too, the page has other problems, and a fixed sentence with a phone number helps.
+  followUps:
+    - Which task should never fall back to a smaller model?
+    - How do you test the last level in production without harming users?
+  mistakes:
+    - Using a fallback without counting how often it happens.
+    - Ending the list with a level that needs the same provider.
+  docs: https://sre.google/sre-book/addressing-cascading-failures/#xref_cascading-failure_load-shed-graceful-degredation
+  tags: [fallback, graceful-degradation, resilience]
+
+- id: aiops-what-goes-into-the-log
+  level: medium
+  type: concept
+  question: >-
+    Which of these fields belong in the log line of a model call, and which don't? What do you do if developers say that they can't find errors without the texts?
+  code: |
+    a  request id of the provider
+    b  the question of the user
+    c  model that was asked for, and model that answered
+    d  prompt version
+    e  input, cached and output tokens
+    f  the complete answer
+    g  stop reason and status
+    h  time to first token, total time, number of tries
+    i  arguments of the tool calls
+    j  Authorization header
+  codeLang: text
+  short: >-
+    Numbers, names and versions go in, so a, c, d, e, g and h. Texts stay out, so b, f and i, because they can contain anything a person types. The key never goes in. For finding errors, store some texts in a separate, protected place with a short lifetime, and write only a reference into the log.
+  answer: |
+    | Field | Log? | Reason |
+    |---|---|---|
+    | a, c, d, e, g, h | yes | explain nearly every incident, and contain nothing personal |
+    | b question, f answer, i arguments | no | names, illnesses, order numbers, passwords by accident |
+    | j key | never | whoever reads the log could use it |
+
+    Logs are read by many people, copied to other systems, and kept for long. That's fine for numbers and bad for conversations.
+
+    OpenTelemetry says the same. Instructions, inputs and outputs shouldn't be recorded by default, only if somebody switches it on. For production, it recommends the third way: store the texts **elsewhere** and note a reference.
+
+    So this is an answer to the developers:
+
+    1. **Most errors don't need the text.** "All cut-off answers have prompt v8 and exactly 300 output tokens" is already the solution.
+    2. **A sample** goes into a separate store: masked, for few readers, with a log of who looked, and deleted after for example 14 days.
+    3. **Cases from users.** If somebody presses "report this answer", ask whether the text may be sent along.
+    4. **In the test environment**, with invented data, log everything.
+
+    Check your libraries as well. Many tools for observing models record the texts from the first minute, and an HTTP client on level DEBUG prints headers and bodies.
+
+    One field that's missing in the list: the **task or feature**. Without it, you can't say who causes the cost.
+  followUps:
+    - Is an id of the user allowed in this line?
+    - How do you find out whether a library records texts?
+  mistakes:
+    - Masking texts and then treating them as anonymous.
+    - Leaving the HTTP client on DEBUG in production.
+  docs: https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/README.md#capturing-instructions-inputs-and-outputs
+  tags: [logging, privacy, opentelemetry]
+
+- id: aiops-answer-of-last-tuesday
+  level: medium
+  type: debug
+  question: >-
+    A customer complains about a wrong answer from last Tuesday. This is everything the log knows. What can't you find out, and how should the line look?
+  code: |
+    2026-11-17 14:02:11 INFO ChatService - model call ok (4312 ms)
+    2026-11-17 14:02:13 INFO ChatService - model call ok (2107 ms)
+    2026-11-17 14:02:13 INFO ChatService - model call ok (9120 ms)
+  codeLang: text
+  short: >-
+    You can't tell which line belongs to the customer, nor which model and prompt version answered, whether the answer was cut off, whether a fallback spoke, and which documents were used. The line needs an id that connects it with the request, plus the versions, the stop reason, tokens and source.
+  answer: |
+    "Ok" only means that the status was 200. The customer's question was: why did it say **that**?
+
+    A useful line has fields instead of a sentence:
+
+    ```text
+    trace=7f3a task=parcel-answer bundle=v7 model=model-a answered=model-a source=model-a
+    tries=1 stop=end_turn in=4210 cached=3500 out=212 first_ms=640 total_ms=4312
+    docs=returns@12,shipping@7 cost_micros=4240
+    ```
+
+    What each group is for:
+
+    - **`trace`** connects the page, your services and the model call. Show it to the user as a short code, then they can name it in a complaint.
+    - **`bundle`** is the version of prompt, settings, tools and schema together. With it, you find the exact text in git.
+    - **`source`** tells whether a fallback answered.
+    - **`stop`** shows cut-off and refused answers.
+    - **`docs`** lists documents with their version. Wrong answers in RAG often come from an old document.
+
+    None of this is a text of the customer.
+
+    With these fields, the search takes minutes: same bundle, same documents, ask the question again in the test environment. It may answer differently, since models aren't exact machines. But if the document was wrong, you'll see it at once.
+
+    For last Tuesday, it's too late. Say so honestly, ask the customer for the text, and build the line today. Then check it with a test: play through a complaint and see whether the log is enough.
+  followUps:
+    - Why is the time alone not enough to find the right line?
+    - What would you add for an agent with several steps?
+  mistakes:
+    - Writing the word ok for every answer with status 200.
+    - Logging the model name from the configuration instead of the one in the answer.
+  docs: https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/client-inference.md
+  tags: [logging, versions, tracing]
+
+- id: aiops-many-threads-few-calls
+  level: medium
+  type: output
+  question: >-
+    Twenty virtual threads call a fake model, first without a real limit, then with four permits. What does the program print? Why is a Semaphore used here and not a pool with four threads?
+  code: |
+    import java.util.concurrent.*;
+    import java.util.concurrent.atomic.*;
+
+    class FourAtOnce {
+        static final AtomicInteger now = new AtomicInteger(), most = new AtomicInteger(), done = new AtomicInteger();
+
+        /** The fake model finishes only when "together" calls are inside at the same time. */
+        static void model(CyclicBarrier together) throws Exception {
+            most.accumulateAndGet(now.incrementAndGet(), Math::max);
+            together.await();
+            now.decrementAndGet();
+            done.incrementAndGet();
+        }
+
+        static void run(String label, Semaphore permits, int together) {
+            now.set(0); most.set(0); done.set(0);
+            var barrier = new CyclicBarrier(together);
+            try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+                for (int i = 0; i < 20; i++) threads.submit(() -> {
+                    permits.acquire();
+                    try { model(barrier); } finally { permits.release(); }
+                    return null;
+                });
+            }                                             // close() waits for all 20
+            System.out.println(label + ": at most " + most + " at once, " + done + " done");
+        }
+
+        public static void main(String[] args) {
+            run("without a limit", new Semaphore(1000), 20);
+            run("with 4 permits ", new Semaphore(4), 4);
+        }
+    }
+  codeLang: java
+  short: >-
+    Without a limit, all 20 calls are in the model at the same time. With four permits, never more than 4, and still all 20 get done. Virtual threads are cheap and made for one task each, so they aren't pooled. The limit belongs to the calls, and that's exactly what a Semaphore counts.
+  answer: |
+    ```text
+    without a limit: at most 20 at once, 20 done
+    with 4 permits : at most 4 at once, 20 done
+    ```
+
+    The barrier makes the result exact. The fake model lets calls go only when 20, or in the second run 4, are inside together. So you see the real maximum and not a lucky number.
+
+    **Why limit at all?** A provider allows a certain number of requests and tokens per minute. With platform threads, a pool of 200 was a limit by accident. Virtual threads take this accident away: 5000 users start 5000 calls, and most get a 429.
+
+    **Why not a pool?** The JDK guide advises against pooling virtual threads. A pool shares something expensive, and they aren't expensive. A pool would also limit everything the task does, including reading the database. The `Semaphore` limits only the part between `acquire` and `release`.
+
+    Two details decide whether it works:
+
+    - **`release` in `finally`.** If a call throws and the permit isn't given back, the limit shrinks by one each time, until nothing runs any more.
+    - **`acquire` outside of `try`.** If waiting is interrupted, no permit was taken, so none may be returned.
+
+    For users, `acquire()` without an end is wrong. Take `tryAcquire(300, MILLISECONDS)` and give a clear answer if there's no room.
+
+    The right number comes from your limit and the average duration, see Little's law. And it holds for one process. Three copies of the service with 40 permits each are 120 calls.
+  followUps:
+    - What happens to the 16 others while four calls are running?
+    - Where would you put the permits if the database has its own limit?
+  mistakes:
+    - Creating a fixed pool of virtual threads as a limit.
+    - Forgetting that each copy of the service has its own Semaphore.
+  docs: https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html#JSCOR-GUID-E695A4C5-D335-4FA4-B886-FEB88C73F23E
+  tags: [virtual-threads, semaphore, limits]
+
+- id: aiops-first-dashboard
+  level: medium
+  type: scenario
+  question: >-
+    Tomorrow, the assistant goes live for 1000 users. There's time for one page of charts and three alarms. What do you put on it?
+  code: |
+    known so far:
+      - CPU and memory of the server
+      - number of HTTP requests
+      - monthly bill of the provider, by mail
+  codeLang: text
+  short: >-
+    Charts for the four golden signals, so latency, traffic, errors and saturation, plus cost and quality. Alarms only for what harms users or money right now, so failing or missing answers, p95 above the target, and cost per hour above a limit. CPU says nearly nothing here, since the work happens elsewhere.
+  answer: |
+    One page, from top to bottom:
+
+    | Chart | Shows |
+    |---|---|
+    | **Latency** | p50 and p95 of the first text and of the whole answer |
+    | **Traffic** | questions per minute, by task |
+    | **Errors** | by kind: 429, 5xx, timeout, cut off, refused |
+    | **Saturation** | used permits, length of the queue, remaining share of the provider's limit |
+    | **Cost** | per hour and per question, share of cached input |
+    | **Quality** | share of fallbacks, "asked again", votes |
+
+    Mark each deployment and each switch of a version as a line in all charts. Most changes in a curve begin at such a line.
+
+    **Three alarms:**
+
+    1. More than 5% of the questions in 10 minutes end without a useful answer.
+    2. p95 of the first text is above the target for 15 minutes.
+    3. Cost per hour is above three times the usual value.
+
+    Everything else is a chart or a message for the next morning. An alarm at night must mean that somebody has to do something **now**. If people get used to ignoring it, the important one is ignored too.
+
+    The numbers 5, 10, 15 and 3 are starting points. After two weeks of real traffic, you know what's normal.
+
+    The monthly bill is too late as a warning. An agent that runs in circles since Friday evening costs a lot by Monday. Set the hard limit at the provider today, before the first user comes.
+  followUps:
+    - Why is CPU a weak sign for this service?
+    - Which of the charts would show that a proxy buffers the stream?
+  mistakes:
+    - Building twenty charts and no alarm.
+    - Waking somebody up for a single failed call.
+  docs: https://sre.google/sre-book/monitoring-distributed-systems/#xref_monitoring_golden-signals
+  tags: [monitoring, alarms, golden-signals]
+
+- id: aiops-tab-was-closed
+  level: hard
+  type: output
+  question: >-
+    A user closes the tab after 12 pieces. Two versions of the server handle that differently. What does the program print? What does the difference mean for the bill and for the limits?
+  code: |
+    import java.util.*;
+
+    class UserLeaves {
+        /** NOT A MODEL: a script that produces 200 pieces and counts what was really produced. */
+        static class FakeStream implements Iterator<String>, AutoCloseable {
+            int produced; boolean closed;
+            public boolean hasNext() { return !closed && produced < 200; }
+            public String next() { return "w" + ++produced; }
+            public void close() { closed = true; }
+        }
+
+        static class Browser {
+            int received;
+            boolean open() { return received < 12; }          // closes the tab after 12 pieces
+            void send(String piece) { if (open()) received++; }
+        }
+
+        static int ignoring(FakeStream model, Browser b) {
+            while (model.hasNext()) b.send(model.next());
+            return model.produced;
+        }
+
+        static int stopping(FakeStream model, Browser b) {
+            try (model) {
+                while (b.open() && model.hasNext()) b.send(model.next());
+            }
+            return model.produced;
+        }
+
+        public static void main(String[] args) {
+            Browser one = new Browser(), two = new Browser();
+            System.out.println("ignoring: produced " + ignoring(new FakeStream(), one) + ", read " + one.received);
+            System.out.println("stopping: produced " + stopping(new FakeStream(), two) + ", read " + two.received);
+        }
+    }
+  codeLang: java
+  short: >-
+    The first version lets the model produce all 200 pieces although only 12 were read. The second one stops after 12, because it asks before each piece whether somebody is still there, and closes the stream. Unread text costs output tokens, keeps a permit busy and uses up the limit per minute.
+  answer: |
+    ```text
+    ignoring: produced 200, read 12
+    stopping: produced 12, read 12
+    ```
+
+    In the first version, `send` quietly does nothing once the browser is gone. That's the dangerous part: there's no error, so nobody notices.
+
+    What the 188 unread pieces cost:
+
+    - **Money.** Output is the dearest kind of token.
+    - **A place.** The call holds its permit until the end. During a rush, many people give up and ask again, so the old calls block the new ones.
+    - **The limit** of output tokens per minute.
+
+    `try (model)` closes the stream in every case, also after an exception. With `HttpClient`, that means closing the `InputStream` or the `Stream` of lines. Then the connection is closed, and the other side can stop.
+
+    In a real server, there's no method `open()`. You learn that the browser is gone when a **write fails**. While the model thinks and sends nothing, you don't write either, so you notice nothing. A ping every few seconds helps against that too.
+
+    In the browser, the other end is an `AbortController`. A button *Stop* should use it, instead of only hiding the text.
+
+    Whether a provider stops at once, and what it charges for a broken call, stands in its documentation. The `usage` often comes in the last event, so for a cancelled call you have to estimate the tokens from what arrived. Mark such calls in the log.
+
+    There are exceptions. If the answer is saved for later anyway, let it finish on purpose.
+  followUps:
+    - How do you notice a closed tab while the model is still thinking?
+    - When is it right to let the answer finish?
+  mistakes:
+    - Catching the write error and reading on from the model.
+    - Offering a stop button that only stops the display.
+  docs: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-ann-async.html#mvc-ann-async-disconnects
+  tags: [streaming, cancellation, cost]
+
+- id: aiops-what-comes-first
+  level: hard
+  type: output
+  question: >-
+    A prompt cache reuses only an identical beginning. The program counts how much of the second prompt could be reused. What does it print? Which small changes would repair the bad cases?
+  code: |
+    import java.util.*;
+
+    class SamePrefix {
+        static final String RULES = "rule ".repeat(1000).strip();
+
+        /** Words stand for tokens here. A provider compares tokens, but from the front as well. */
+        static int shared(String a, String b) {
+            String[] x = a.split(" "), y = b.split(" ");
+            int n = 0;
+            while (n < Math.min(x.length, y.length) && x[n].equals(y[n])) n++;
+            return n;
+        }
+
+        static void show(String label, String first, String second) {
+            System.out.println(label + shared(first, second) + " of " + second.split(" ").length + " words reusable");
+        }
+
+        public static void main(String[] args) {
+            show("time first:      ", "09:01 " + RULES + " where is it", "09:02 " + RULES + " do you open today");
+            show("time last:       ", RULES + " 09:01 where is it", RULES + " 09:02 do you open today");
+            show("user after half: ", RULES + " user=1 " + RULES + " hi", RULES + " user=2 " + RULES + " hi");
+            show("tools swapped:   ", "toolA toolB " + RULES, "toolB toolA " + RULES);
+        }
+    }
+  codeLang: java
+  short: >-
+    With the time first, 0 of 1005 words can be reused, with the time last, 1000. A user number in the middle leaves only the first 1000 of 2002. Swapped tools leave nothing. So put everything that's the same for all in front, in a fixed order, and what changes at the end.
+  answer: |
+    ```text
+    time first:      0 of 1005 words reusable
+    time last:       1000 of 1005 words reusable
+    user after half: 1000 of 2002 words reusable
+    tools swapped:   0 of 1002 words reusable
+    ```
+
+    The cache compares from the front and stops at the **first difference**. What comes after it is new, even if it's word for word the same.
+
+    | Case | Repair |
+    |---|---|
+    | time first | put the time behind the rules, or only the date |
+    | time last | fine |
+    | user in the middle | first all common parts, then the user |
+    | tools swapped | sort them by name before sending |
+
+    The last case is nasty, because nobody writes it on purpose. If the tools come from a `HashMap` or a `Set`, their order can differ between two starts of the program. The same goes for JSON with changing order of the fields.
+
+    A good order for a prompt:
+
+    1. tools,
+    2. rules and examples,
+    3. documents that many share,
+    4. data of this user,
+    5. history of the conversation,
+    6. the new question.
+
+    Real caches add conditions: a minimum length, a lifetime, and the same model. Below the minimum, nothing is stored, and there's no error.
+
+    So **measure it**. Each answer reports how many input tokens came from the cache. Put this share on the dashboard. If it falls from 80% to 0 after a deployment, somebody has changed the beginning. A test can do the same before: build the prompt for two users and compare the common beginning.
+  followUps:
+    - Why does a new version of the prompt cost more in its first minutes?
+    - What would you test so that nobody destroys the common beginning by accident?
+  mistakes:
+    - Putting the current time into the first line of the rules.
+    - Taking the tools from a collection without a fixed order.
+  docs: https://platform.claude.com/docs/en/build-with-claude/prompt-caching#what-invalidates-the-cache
+  tags: [prompt-cache, prefix, cost]
+
+- id: aiops-second-use-pays
+  level: hard
+  type: output
+  question: >-
+    Writing into the prompt cache costs more than normal input, reading costs much less. What does the program print? For which traffic does the cache make things dearer?
+  code: |
+    import java.util.*;
+
+    class WorthCaching {
+        public static void main(String[] args) {
+            int prefix = 10_000;                       // tokens that stay the same
+            double price = 2.0;                        // invented, millionths of a dollar per token
+            double write = 1.25, read = 0.1;           // factors: check them on the page of your provider
+            System.out.println("uses  without  with cache");
+            for (int uses : new int[] { 1, 2, 5, 20 }) {
+                double without = uses * prefix * price;
+                double with = prefix * price * write + (uses - 1) * prefix * price * read;
+                System.out.printf(Locale.ROOT, "%4d  %7.0f  %7.0f  %s%n", uses, without, with,
+                    with < without ? "cheaper" : "dearer");
+            }
+            // One use every 6 minutes, but an entry lives for 5 minutes: each use writes again.
+            System.out.printf(Locale.ROOT, "%4d  %7.0f  %7.0f  too rare%n", 20,
+                20 * prefix * price, 20 * prefix * price * write);
+        }
+    }
+  codeLang: java
+  short: >-
+    One use is dearer with the cache, 25000 instead of 20000. From the second use on, it's cheaper, and with 20 uses it costs 63000 instead of 400000. But if the uses come every 6 minutes and an entry lives for 5, each one writes again, and the cache costs a quarter more than nothing.
+  answer: |
+    ```text
+    uses  without  with cache
+       1    20000    25000  dearer
+       2    40000    27000  cheaper
+       5   100000    33000  cheaper
+      20   400000    63000  cheaper
+      20   400000   500000  too rare
+    ```
+
+    With a write factor of 1.25 and a read factor of 0.1, the second use costs 1.35 in sum instead of 2. So **one hit is enough**, if it comes in time.
+
+    The last line shows the trap. Twenty uses, not a single hit. Rare traffic pays the extra price for nothing.
+
+    What you can do then:
+
+    - **A longer lifetime,** if there is one. At Claude, an entry can live for an hour instead of 5 minutes, but writing costs 2 times the input price. Then you need two hits.
+    - **Share the beginning.** If ten tasks use the same rules in front, their traffic adds up.
+    - **Leave it out** for rare tasks.
+
+    Two more details from the Claude documentation. Each hit renews the lifetime. And an entry can be used only when the **first answer has begun**. Ten parallel calls at the start of a job therefore write ten times. Send one, wait for its first piece, then send the rest.
+
+    Not every provider works like this. Some cache by themselves and charge nothing extra for writing, and prices change. So the factors stand in variables here, and you should look at the page of your provider before you decide.
+
+    The time saved is a second gain. The beginning doesn't have to be read again, so the first word comes earlier. For chats, that can be worth more than the money.
+  followUps:
+    - How many hits are needed if writing costs 2 times and reading 0.1 times the price?
+    - Why does the history of a chat profit from the cache?
+  mistakes:
+    - Switching on the cache for a task that runs once an hour.
+    - Starting a job with many parallel calls on a cold cache.
+  docs: https://platform.claude.com/docs/en/build-with-claude/prompt-caching#pricing
+  tags: [prompt-cache, cost, calculation]
+
+- id: aiops-on-is-not-off
+  level: hard
+  type: output
+  question: >-
+    A cache by meaning reuses an answer when a new question is similar enough, here from 0.80 on. What does the program print? Why doesn't another threshold solve the problem?
+  code: |
+    import java.util.*;
+
+    class AlmostTheSame {
+        // NOT AN EMBEDDING MODEL: it only counts words. Real vectors are better, but have the same weak spot.
+        static Map<String, Integer> vector(String text) {
+            Map<String, Integer> v = new TreeMap<>();
+            for (String w : text.toLowerCase(Locale.ROOT).split("\\W+")) v.merge(w, 1, Integer::sum);
+            return v;
+        }
+
+        static double cosine(String a, String b) {
+            Map<String, Integer> x = vector(a), y = vector(b);
+            double dot = 0;
+            for (var e : x.entrySet()) dot += e.getValue() * y.getOrDefault(e.getKey(), 0);
+            return dot / (length(x) * length(y));
+        }
+
+        static double length(Map<String, Integer> v) {
+            return Math.sqrt(v.values().stream().mapToInt(n -> n * n).sum());
+        }
+
+        public static void main(String[] args) {
+            String[][] pairs = {
+                { "How do I switch on the night mode?", "How do I switch off the night mode?" },
+                { "What is the status of order 17?", "What is the status of order 18?" },
+                { "How do I get my money back?", "What are the steps for a refund?" } };
+            for (String[] p : pairs) {
+                double s = cosine(p[0], p[1]);
+                System.out.printf(Locale.ROOT, "%.2f %s  %s%n", s, s >= 0.80 ? "HIT " : "miss", p[1]);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    It reports two hits that are both wrong. Switching on and off reaches 0.87, order 17 and 18 reach 0.86. The third pair asks for the same thing in other words and gets 0.00. A higher threshold loses good hits, and a lower one brings more wrong ones, because similar texts can mean opposite things.
+  answer: |
+    ```text
+    0.87 HIT   How do I switch off the night mode?
+    0.86 HIT   What is the status of order 18?
+    0.00 miss  What are the steps for a refund?
+    ```
+
+    This program only counts words. A real embedding model would see that *money back* and *refund* belong together. But the first two pairs stay close there too: they're about the same topic, in the same form, and differ in **one** word. This word decides everything.
+
+    So the similarity answers the question "same topic?", and a cache needs "same **answer**?".
+
+    A study from 2025 (vCache) looked at this. A single threshold for all questions gave unexpected error rates. Its authors learn a threshold for each stored question instead.
+
+    If you want such a cache anyway:
+
+    - **Only general questions.** Opening hours, yes. Orders, prices, health, rights, no.
+    - **Take out the dangerous parts.** Numbers, names, dates and negations must be equal exactly, otherwise it's no hit.
+    - **Separate** by tenant, language and version, as in every cache.
+    - **Check samples.** For 1% of the hits, also ask the model and compare. That gives you the rate of wrong hits.
+    - **Short lifetime,** and a way to delete a single entry.
+
+    Often, another way is better. If 40 questions make up half of the traffic, write 40 checked answers and let the model or a search choose one. That's as fast, and somebody has read each answer.
+
+    A wrong hit is worse than a slow answer. The user gets a fluent sentence that fits a question they didn't ask.
+  followUps:
+    - How would you find out the rate of wrong hits in production?
+    - Why do order numbers make this kind of cache useless?
+  mistakes:
+    - Choosing the threshold with three examples.
+    - Saving personal answers in a cache by meaning.
+  docs: https://arxiv.org/abs/2502.03771
+  tags: [semantic-cache, embeddings, errors]
+
+- id: aiops-foreign-answer-from-the-cache
+  level: hard
+  type: scenario
+  question: >-
+    Mira asks "When does my parcel arrive?" and reads the name and address of another customer. The database rights are correct. What happened, what do you do in the first hour, and how do you prevent it?
+  code: |
+    09:14  cache lookup  similarity=0.98  hit  key=q-5531
+    09:14  answer from cache, 0 tokens
+    q-5531 stored 08:50  question="When does my parcel arrive?"  ttl=24h
+  codeLang: text
+  short: >-
+    The answer for another customer was saved without their id and served again, because the question is the same. Switch the cache off, delete all entries, find out who saw what, and inform the people responsible for data protection. After that, personal answers aren't cached, and every key contains the tenant and the user.
+  answer: |
+    The question is the same for everybody, the answer isn't. The cache stands **in front of** the check of rights, so the correct rights in the database never came into play.
+
+    **First hour:**
+
+    1. **Off.** Switch off the cache with the flag, not with a deployment.
+    2. **Keep evidence.** Copy the entries and the log of hits into a protected place before you delete them.
+    3. **Delete** all entries, not only `q-5531`.
+    4. **Count.** Which hits had another user than the one who made the entry? For that, the log needs both ids.
+    5. **Report.** Personal data has reached a stranger. Whether and when that must be reported is decided by the data protection officer, and deadlines can be short.
+
+    **Then repair the design:**
+
+    - The task decides whether it may be cached at all. The default is **no**.
+    - Answers that used a tool with customer data, or personal documents, are never saved.
+    - The key contains tenant, and user or a hash of their rights.
+    - Similarity is searched **inside** of this group, not in everything with a filter afterwards.
+    - The lifetime is minutes, not 24 hours. A state such as "arrives today" is wrong tomorrow anyway.
+
+    **And a test:** two users ask the same personal question one after the other, and each must see their own data. It runs without a real model, with a fake that writes the user id into the answer.
+
+    A cache by meaning has a further danger. In a study from 2026, attackers built questions that hit the entries of others or planted answers for them.
+  followUps:
+    - Would a cache with the user id in the key still be useful?
+    - Which other places of the system could mix up two users in the same way?
+  mistakes:
+    - Repairing only the one entry.
+    - Deleting everything before somebody has counted the wrong hits.
+  docs: https://arxiv.org/abs/2601.23088
+  tags: [cache, privacy, incident]
+
+- id: aiops-cheap-or-solved
+  level: hard
+  type: output
+  question: >-
+    A small model costs a tenth of a strong one. What a model can't solve is done by a person. What does the program print? What would you recommend, and which assumption is weak?
+  code: |
+    import java.util.*;
+
+    class PerSolvedCase {
+        /** Prices in tenths of a cent. A person who takes over costs 2000 of them (2 dollars). */
+        static void show(String name, int perCall, double solvedPerTry, int tries) {
+            double calls = 0, open = 1;                      // share of cases that are still open
+            for (int t = 0; t < tries; t++) { calls += open; open *= 1 - solvedPerTry; }
+            double model = calls * perCall, people = open * 2000;
+            System.out.printf(Locale.ROOT, "%-15s calls %.2f  model %5.1f  people %6.1f  sum %6.1f%n",
+                name, calls, model, people, model + people);
+        }
+
+        public static void main(String[] args) {
+            // Invented numbers for 1 case. Retries of the same case are treated as independent.
+            show("small, 1 try", 2, 0.70, 1);
+            show("small, 3 tries", 2, 0.70, 3);
+            show("strong, 1 try", 20, 0.95, 1);
+            show("strong, 2 tries", 20, 0.95, 2);
+        }
+    }
+  codeLang: java
+  short: >-
+    One try of the small model costs 602, three tries 56.8, one try of the strong one 120 and two tries 26. The price of the model hardly matters, the people do. So the strong model with two tries wins. The weak point is the assumption that a second try is independent of the first.
+  answer: |
+    ```text
+    small, 1 try    calls 1.00  model   2.0  people  600.0  sum  602.0
+    small, 3 tries  calls 1.39  model   2.8  people   54.0  sum   56.8
+    strong, 1 try   calls 1.00  model  20.0  people  100.0  sum  120.0
+    strong, 2 tries calls 1.05  model  21.0  people    5.0  sum   26.0
+    ```
+
+    How a line comes about, for example "small, 3 tries":
+
+    - Calls: 1 + 0.3 + 0.09 = 1.39, because only open cases are tried again.
+    - Still open at the end: 0.3 × 0.3 × 0.3 = 0.027.
+    - People: 0.027 × 2000 = 54.
+
+    Look at the columns. In the first line, the model costs 2 and the people 600. Whoever compares only the price of tokens saves 18 and pays 500 more.
+
+    This is the **cost per solved task**. It contains all steps and tries, the check, and the work for what remains. Sometimes also the damage of a wrong answer that nobody noticed.
+
+    **The weak assumption:** a try after a failure isn't a new throw of the dice. If a ticket is unclear, the model fails a second and a third time. Then the lines with several tries look worse than here. Measure it: how many of the failed cases does the second try really solve?
+
+    **The hidden assumption:** you know that a case is solved. For that, you need a check, such as valid fields, a sum that fits, or a person. Without it, wrong answers count as solved, and the small model looks better than it is.
+
+    The result also turns around with other numbers. If a person needs only ten seconds to correct a tag, the small model wins. So the calculation belongs to each task, with its own numbers.
+  followUps:
+    - From which price of human work on does the small model win with three tries?
+    - How would you measure whether the second try helps?
+  mistakes:
+    - Comparing models by the price per token.
+    - Counting an answer as solved because it has the right format.
+  docs: https://arxiv.org/abs/2305.05176
+  tags: [cost, model-choice, calculation]
+
+- id: aiops-small-one-first
+  level: hard
+  type: output
+  question: >-
+    A small model tries first, a check decides, and what fails goes to the strong model. What does the program print? From which share on is this arrangement worse than the strong model alone?
+  code: |
+    import java.util.*;
+
+    class SmallFirst {
+        public static void main(String[] args) {
+            double small = 2, check = 1, strong = 20;          // invented cost per call
+            double smallTime = 1, strongTime = 4;              // seconds
+            System.out.println("passed on  cost  average s  slowest s");
+            for (int percent : new int[] { 10, 50, 85, 95 }) {
+                double up = percent / 100.0;
+                double cost = small + check + up * strong;
+                double time = smallTime + up * strongTime;
+                System.out.printf(Locale.ROOT, "%7d %%  %4.1f  %9.1f  %9.1f%n", percent, cost, time, smallTime + strongTime);
+            }
+            System.out.printf(Locale.ROOT, "strong only %4.1f  %9.1f  %9.1f%n", strong, strongTime, strongTime);
+        }
+    }
+  codeLang: java
+  short: >-
+    With 10% passed on, a case costs 5 instead of 20, and on average it takes 1.4 seconds instead of 4. At 85%, the cost is equal, and it's already slower. Beyond that, it's worse in everything. The passed-on cases always wait 5 seconds, one more than with the strong model alone.
+  answer: |
+    ```text
+    passed on  cost  average s  slowest s
+         10 %   5.0        1.4        5.0
+         50 %  13.0        3.0        5.0
+         85 %  20.0        4.4        5.0
+         95 %  22.0        4.8        5.0
+    strong only 20.0        4.0        4.0
+    ```
+
+    This arrangement is called a **cascade**. The formula is short:
+
+    ```text
+    cost = small + check + share × strong
+    ```
+
+    The limit for the cost is (20 − 3) / 20 = 85%. For the average time, it's 75%, because 1 + 0.75 × 4 = 4.
+
+    The table hides two things:
+
+    - **The check decides everything.** If it lets a wrong answer pass, the case is cheap and wrong. If it's too strict, everything goes on to the strong model. A schema or a sum is a good check. "Are you sure?" to the same model isn't.
+    - **The slowest cases get slower.** The people with the difficult questions wait for both. Look at p95, not only at the average.
+
+    The alternative is a **router**. It looks at the question and chooses before the first call. Then each case waits for only one model, but the router can choose wrongly without noticing it.
+
+    | | Cascade | Router |
+    |---|---|---|
+    | Decides | after the first answer | before |
+    | Needs | a good check of the answer | a good guess of the difficulty |
+    | Hard cases | pay and wait twice | go straight to the strong one |
+
+    The paper FrugalGPT describes the cascade, RouteLLM learned routers. Before you build either: have you tried a table by task? "Sorting small, contracts strong" is a router too, and it needs no training.
+  followUps:
+    - What does a check cost that needs a model itself?
+    - How do you notice that the share of passed-on cases is growing?
+  mistakes:
+    - Presenting only the average time.
+    - Letting the small model judge its own answer.
+  docs: https://arxiv.org/abs/2406.18665
+  tags: [cascade, routing, model-choice]
+
+- id: aiops-requests-and-tokens
+  level: hard
+  type: output
+  question: >-
+    A limiter in your own code watches requests and tokens per minute at once. What does the program print? What's the problem with the last line?
+  code: |
+    import java.util.*;
+
+    class TwoBuckets {
+        static class Bucket {
+            final double capacity, perSecond; double level; long last;
+            Bucket(double perMinute, double capacity) { this.capacity = capacity; this.perSecond = perMinute / 60; level = capacity; }
+            void refill(long second) { level = Math.min(capacity, level + (second - last) * perSecond); last = second; }
+        }
+
+        static final Bucket requests = new Bucket(60, 5), tokens = new Bucket(60_000, 10_000);
+
+        /** Takes from both buckets or from none. */
+        static String ask(long second, int size) {
+            requests.refill(second); tokens.refill(second);
+            if (requests.level < 1) return "wait, no request left";
+            if (tokens.level < size) return "wait " + (long) Math.ceil((size - tokens.level) / tokens.perSecond) + " s for tokens";
+            requests.level--; tokens.level -= size;
+            return "send";
+        }
+
+        public static void main(String[] args) {
+            long[][] calls = { {0, 1000}, {0, 1000}, {0, 7000}, {0, 4000}, {3, 4000}, {4, 100}, {4, 100}, {4, 100}, {4, 100}, {4, 100} };
+            for (long[] c : calls) System.out.println("second " + c[0] + "  " + c[1] + " tokens: " + ask(c[0], (int) c[1]));
+            System.out.println("a call with 12000 tokens after a long break: " + ask(1000, 12_000));
+        }
+    }
+  codeLang: java
+  short: >-
+    Three calls go through, then the tokens are used up, and the fourth must wait 3 seconds. In second 3, it fits. The five small calls pass. The last call says wait 2 seconds, but it will never fit, since 12000 tokens are more than the bucket can hold. Such a call must be refused at once.
+  answer: |
+    ```text
+    second 0  1000 tokens: send
+    second 0  1000 tokens: send
+    second 0  7000 tokens: send
+    second 0  4000 tokens: wait 3 s for tokens
+    second 3  4000 tokens: send
+    second 4  100 tokens: send
+    second 4  100 tokens: send
+    second 4  100 tokens: send
+    second 4  100 tokens: send
+    second 4  100 tokens: send
+    a call with 12000 tokens after a long break: wait 2 s for tokens
+    ```
+
+    A **token bucket** fills up evenly and never above its capacity. Each call takes something out. (The name has nothing to do with the tokens of a model.) Here there are two:
+
+    | | Per second | Capacity |
+    |---|---|---|
+    | requests | 1 | 5 |
+    | model tokens | 1000 | 10,000 |
+
+    Second 0: 1000 + 1000 + 7000 leave 1000 tokens, but 4000 are needed. At 1000 per second, 3 seconds are missing. It takes from **both buckets or from none**. Otherwise, a refused call would use up requests without being sent.
+
+    **The last line:** after a long break, the bucket is full with 10,000. For 12,000 tokens, the program calculates 2 seconds, and after 2 seconds it says 2 seconds again. The caller waits for ever. Check first whether `size > capacity`, and refuse with a clear message.
+
+    Why limit yourself if the provider does it anyway? You decide **who** waits. The provider refuses any call, you can hold back the nightly job and let the customer through. And each 429 costs time.
+
+    The size must be known **before** the call. Estimate the input, add the expected output, and correct the bucket when the real `usage` arrives. How providers count differs: some count only fresh input, others also the cached part. Follow their rules, and read the headers with the remaining amount.
+
+    With several copies of the service, the two buckets belong in a common place, or each copy gets its share.
+  followUps:
+    - How would you correct the bucket after the call?
+    - Why is the capacity smaller than the limit for a whole minute?
+  mistakes:
+    - Limiting only the number of requests.
+    - Letting a call wait that can never fit.
+  docs: https://platform.claude.com/docs/en/api/rate-limits#about-rate-limits
+  tags: [rate-limits, token-bucket, limiter]
+
+- id: aiops-queue-without-end
+  level: hard
+  type: output
+  question: >-
+    Each second, 12 questions arrive and 10 are finished. One queue has no end, the other one has 30 places. What does the program print? Which one is better for the users?
+  code: |
+    import java.util.*;
+
+    class QueueWithAnEnd {
+        /** Each second, 12 questions arrive and 10 are finished. */
+        static void run(String name, int places) {
+            int waiting = 0, refused = 0;
+            for (int second = 1; second <= 300; second++) {
+                for (int i = 0; i < 12; i++) { if (waiting < places) waiting++; else refused++; }
+                waiting -= Math.min(10, waiting);
+                if (second == 10 || second == 60 || second == 300)
+                    System.out.println(name + " after " + second + " s: " + waiting + " waiting, a new one waits "
+                        + waiting / 10 + " s, refused " + refused);
+            }
+        }
+
+        public static void main(String[] args) {
+            run("no end   ", Integer.MAX_VALUE);
+            run("30 places", 30);
+        }
+    }
+  codeLang: java
+  short: >-
+    Without an end, 600 questions are waiting after five minutes, and a new one waits 60 seconds. Nobody is refused, but everybody waits too long. With 30 places, the wait stays at 2 seconds, and 580 of 3600 questions are refused. That's better, since five of six users get a quick answer.
+  answer: |
+    ```text
+    no end    after 10 s: 20 waiting, a new one waits 2 s, refused 0
+    no end    after 60 s: 120 waiting, a new one waits 12 s, refused 0
+    no end    after 300 s: 600 waiting, a new one waits 60 s, refused 0
+    30 places after 10 s: 20 waiting, a new one waits 2 s, refused 0
+    30 places after 60 s: 20 waiting, a new one waits 2 s, refused 100
+    30 places after 300 s: 20 waiting, a new one waits 2 s, refused 580
+    ```
+
+    Two questions too many per second sound harmless. But a queue doesn't solve a **lasting** overload, it only stores it. It grows for as long as the overload lasts.
+
+    And it gets worse in real life. After 20 seconds, people lose patience and click again. Their first question is still in the queue, though. Now 15 arrive per second instead of 12, and the service works on answers that nobody is waiting for.
+
+    A queue is good for **short** peaks. The right length comes from the time that people accept:
+
+    ```text
+    places = finished per second × acceptable wait
+           = 10 × 3 s = 30
+    ```
+
+    What to do with the refused ones:
+
+    - Status **429** or **503** with `Retry-After`, and in the page a sentence with a button.
+    - Or one level down: a small model, a saved answer, the search.
+
+    The signal must reach the front. That's **back pressure**. If the service refuses, but the gateway in front retries three times, the load grows again.
+
+    Two more ideas from Google's SRE book. First, look at the age when taking something out of the queue: a question older than the deadline is thrown away. Second, serve the newest first during an overload, because the oldest ones have probably given up.
+
+    And the cure for the cause: 12 per second need more limit, shorter answers, or fewer calls. The queue only buys time.
+  followUps:
+    - How long does the endless queue need to get empty when only 8 questions arrive per second?
+    - Why should the page not repeat the question by itself?
+  mistakes:
+    - Making the queue longer when questions are refused.
+    - Working on questions whose users have already left.
+  docs: https://sre.google/sre-book/addressing-cascading-failures/#xref_cascading-failure_queue-management
+  tags: [queue, back-pressure, overload]
+
+- id: aiops-write-a-limiter
+  level: hard
+  type: code
+  question: >-
+    Each request runs in its own virtual thread and calls the model directly. Write a class that allows at most 40 calls at once, lets at most 100 wait, for 300 ms at the longest, and counts what it refuses.
+  code: |
+    class ModelCalls {
+        String ask(String prompt) throws Exception {
+            return client.call(prompt);
+        }
+    }
+  codeLang: java
+  short: >-
+    Use one Semaphore for the calls and a second one for all who are inside, so 140. Whoever doesn't get a place there is refused at once. The others wait with tryAcquire for at most 300 ms. Every permit is given back in finally, and a counter shows the refusals on the dashboard.
+  answer: |
+    ```java
+    class ModelCalls {
+        static class BusyException extends RuntimeException {
+            BusyException(String why) { super(why); }
+        }
+
+        private final Semaphore calls = new Semaphore(40);
+        private final Semaphore inside = new Semaphore(40 + 100);      // running + waiting
+        private final LongAdder refused = new LongAdder();
+
+        <T> T run(Callable<T> call) throws Exception {
+            if (!inside.tryAcquire()) throw busy("queue is full");
+            try {
+                if (!calls.tryAcquire(300, TimeUnit.MILLISECONDS)) throw busy("waited too long");
+                try { return call.call(); }
+                finally { calls.release(); }
+            } finally { inside.release(); }
+        }
+
+        private BusyException busy(String why) { refused.increment(); return new BusyException(why); }
+
+        long refused() { return refused.sum(); }
+        int free() { return calls.availablePermits(); }
+    }
+    ```
+
+    What matters:
+
+    - **Each `release` belongs to exactly one successful `acquire`.** That's why there are two nested `try` blocks. A `Semaphore` doesn't check who gives back. One release too many, and the limit is 41.
+    - **`tryAcquire()` without a time** never waits. It's right for the outer place: full means full.
+    - **The outer limit** keeps the number of waiting threads small. Virtual threads are cheap, but each one holds its request, its prompt and a connection to the browser.
+    - **An exception of its own** lets the web layer answer with 503 and `Retry-After`. It isn't a failure of the model, so the circuit breaker must not count it.
+
+    **For streaming**, the permit must be held until the stream has ended, not only until the method returns. So the whole reading belongs into `call`.
+
+    **Test it without a model:** 141 threads call a fake that waits for a latch. Exactly one must be refused at once.
+
+    `free()` on the dashboard shows saturation. If it's often 0, the limit is too small or the answers have become longer. In real projects, Resilience4j offers the same as a *Bulkhead*.
+  followUps:
+    - Why may the circuit breaker not count this exception?
+    - How do you give people priority over jobs with this class?
+  mistakes:
+    - Releasing a permit that was never taken.
+    - Giving the permit back while the stream is still running.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/Semaphore.html
+  tags: [semaphore, virtual-threads, back-pressure]
+
+- id: aiops-ten-percent-more
+  level: hard
+  type: output
+  question: >-
+    The provider is down, and 1000 questions arrive. How many calls does the program count for four kinds of retries? Why is a budget better than a smaller number of tries?
+  code: |
+    class RetryBudget {
+        /** 1000 questions during an outage. Every call fails. */
+        static int calls(int tries, double budget) {
+            int first = 0, retries = 0;
+            for (int q = 0; q < 1000; q++) {
+                first++;
+                for (int t = 2; t <= tries; t++) {
+                    if (retries + 1 > budget * first) break;       // too many retries already
+                    retries++;
+                }
+            }
+            return first + retries;
+        }
+
+        public static void main(String[] args) {
+            System.out.println("no retries          " + calls(1, 0));
+            System.out.println("3 tries             " + calls(3, 1_000_000));
+            System.out.println("3 tries, 10% budget " + calls(3, 0.10));
+            System.out.println("3 layers of 3 tries " + 1000 * 3 * 3 * 3);
+        }
+    }
+  codeLang: java
+  short: >-
+    It counts 1000, 3000, 1100 and 27000 calls. A budget allows retries only as a share of the first calls, here 10%. On a normal day, single failures get their second try. During an outage, the budget is used up at once, and the load grows by a tenth instead of three times.
+  answer: |
+    ```text
+    no retries          1000
+    3 tries             3000
+    3 tries, 10% budget 1100
+    3 layers of 3 tries 27000
+    ```
+
+    Retries help against **single** failures, which come by chance. Against an outage, they do harm: the provider is struggling, and all its customers send three times as much. It then takes longer to recover.
+
+    A fixed number of tries can't tell the two apart. A **budget** can:
+
+    | | Normal day, 1% failures | Outage |
+    |---|---|---|
+    | 3 tries | about 1010 calls | 3000 |
+    | 3 tries, 10% budget | about 1010 | 1100 |
+    | no retries | 1000, and 10 users see an error | 1000 |
+
+    So on a good day, you notice nothing of the budget. Google's SRE book describes both together: at most three tries per request, and retries only while they make up less than 10% of the calls of this client.
+
+    The last line is the most expensive one. The SDK tries three times, your client tries three times, and the job queue too. Nobody decided that, it just happened. So decide on **one** layer, usually the one next to the provider, and switch the others off. Many SDKs retry by default. The Claude SDKs, for example, make two more tries.
+
+    In a real service, count over a moving window, for example the last minute, and not since the start. Otherwise, a quiet night saves up a large budget for the morning.
+
+    A circuit breaker works at the same place. It stops even the first calls when nearly everything fails. The budget helps earlier, while half of the calls still get through.
+  followUps:
+    - Why isn't it enough that each user gets only three tries?
+    - What does the user see when the budget is used up?
+  mistakes:
+    - Setting a high number of tries to be safe.
+    - Forgetting the retries that the SDK already makes.
+  docs: https://sre.google/sre-book/handling-overload/
+  tags: [retries, retry-budget, outage]
+
+- id: aiops-closed-open-half-open
+  level: hard
+  type: output
+  question: >-
+    A circuit breaker looks at the last 4 calls, opens at 2 failures, and allows a trial after 30 seconds. What does the program print for each line? Why does it open after a successful call?
+  code: |
+    import java.util.*;
+
+    class BreakerSteps {
+        enum State { CLOSED, OPEN, HALF_OPEN }
+
+        static class Breaker {
+            State state = State.CLOSED; long openedAt;
+            final Deque<Boolean> last = new ArrayDeque<>();                 // true = failed, the last 4 calls
+
+            boolean allows(long now) {
+                if (state == State.OPEN && now - openedAt >= 30) state = State.HALF_OPEN;
+                return state != State.OPEN;
+            }
+            void result(boolean failed, long now) {
+                if (state == State.HALF_OPEN) { if (failed) open(now); else { state = State.CLOSED; last.clear(); } return; }
+                last.addLast(failed);
+                if (last.size() > 4) last.removeFirst();
+                if (last.size() == 4 && last.stream().filter(f -> f).count() >= 2) open(now);
+            }
+            void open(long now) { state = State.OPEN; openedAt = now; last.clear(); }
+        }
+
+        public static void main(String[] args) {
+            Breaker b = new Breaker();
+            // second, does the fake model fail at that time?
+            Object[][] plan = { {0, true}, {1, true}, {2, false}, {3, false}, {4, false}, {20, false}, {33, true}, {40, false}, {63, false}, {64, false} };
+            for (Object[] p : plan) {
+                int now = (int) p[0]; boolean fails = (boolean) p[1];
+                String what = "not called";
+                if (b.allows(now)) { b.result(fails, now); what = fails ? "failed" : "ok"; }
+                System.out.printf("%3d s  %-10s  now %s%n", now, what, b.state);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    It opens in second 3, although that call was fine, because only then four results are known, and two of them are failures. Calls in seconds 4 and 20 aren't sent. The trial in second 33 fails, so it stays open for another 30 seconds. The trial in second 63 works, and the breaker closes.
+  answer: |
+    ```text
+      0 s  failed      now CLOSED
+      1 s  failed      now CLOSED
+      2 s  ok          now CLOSED
+      3 s  ok          now OPEN
+      4 s  not called  now OPEN
+     20 s  not called  now OPEN
+     33 s  failed      now OPEN
+     40 s  not called  now OPEN
+     63 s  ok          now CLOSED
+     64 s  ok          now CLOSED
+    ```
+
+    | State | Meaning |
+    |---|---|
+    | CLOSED | everything passes, results are counted |
+    | OPEN | nothing passes, the caller gets an answer at once |
+    | HALF_OPEN | a trial decides between the two |
+
+    **Second 3:** the rule needs at least four results. Without a minimum, a single failure after the start would be 100%, and the breaker would open at once. The price is that it reacts a little later.
+
+    **Seconds 4 and 20:** the fake model would have answered. The breaker doesn't know that. It gives up some good calls so that a hundred others don't wait for a timeout.
+
+    **Second 33:** one failed trial is enough to go back. The 30 seconds start again, so the next chance comes at 63.
+
+    What this small version leaves out:
+
+    - **Several threads.** The methods need a lock, and in the state HALF_OPEN only a few calls may pass at the same time. Here, all would.
+    - **Slow calls.** Models often get slow before they fail. Resilience4j opens for a share of slow calls too.
+    - **What counts as a failure.** 5xx, timeouts, lost connections. Not 400, not a refusal of the model, not your own full queue. For 429, it depends: a spent budget yes, a short peak rather not.
+
+    Without a **fallback**, a breaker only turns slow errors into quick ones. That's already worth something, since threads and users don't hang. But the useful part is what comes instead.
+
+    Use one per model and provider, and log each change of the state.
+  followUps:
+    - What goes wrong if a hundred calls pass at once in the state half-open?
+    - Should a 429 count as a failure?
+  mistakes:
+    - Counting requests that were wrong themselves.
+    - Using one breaker for all providers.
+  docs: https://learn.microsoft.com/en-us/azure/architecture/patterns/circuit-breaker
+  tags: [circuit-breaker, resilience, states]
+
+- id: aiops-one-end-for-all-tries
+  level: hard
+  type: output
+  question: >-
+    Users wait for at most 10 seconds. The program compares ways to use that time, with a simulated clock. What does it print? What do the last two lines say about the right timeout per call?
+  code: |
+    import java.util.*;
+
+    class OneDeadline {
+        static long clock;                                              // milliseconds, no real waiting
+
+        /** The fake model needs "needs" ms. Returns false when the timeout is over first. */
+        static boolean call(long needs, long timeout) {
+            clock += Math.min(needs, timeout);
+            return needs <= timeout;
+        }
+
+        static String run(long[] needs, long perCall, long total) {
+            clock = 0;
+            for (int i = 0; i < needs.length; i++) {
+                long left = total - clock;
+                if (left < 500) return "give up after " + clock + " ms, " + i + " calls";
+                if (call(needs[i], Math.min(perCall, left))) return "answer after " + clock + " ms, " + (i + 1) + " calls";
+                clock += Math.min(1000, Math.max(0, total - clock));    // pause before the next try
+            }
+            return "give up after " + clock + " ms, " + needs.length + " calls";
+        }
+
+        public static void main(String[] args) {
+            long[] slow = { 60_000, 60_000, 60_000 }, second = { 60_000, 3_000 }, late = { 7_500, 7_500 };
+            System.out.println("timeout per call only:  " + run(slow, 8_000, 1_000_000));
+            System.out.println("with a deadline of 10 s: " + run(slow, 8_000, 10_000));
+            System.out.println("shorter calls:           " + run(second, 4_000, 10_000));
+            System.out.println("too short calls:         " + run(late, 4_000, 10_000));
+        }
+    }
+  codeLang: java
+  short: >-
+    Without a deadline, the program works for 27 seconds, long after the user has left. With one, it gives up after 10. Shorter calls leave time for a second try, which succeeds after 8 seconds. But if healthy answers need 7.5 seconds, a timeout of 4 cuts off every one of them.
+  answer: |
+    ```text
+    timeout per call only:  give up after 27000 ms, 3 calls
+    with a deadline of 10 s: give up after 10000 ms, 2 calls
+    shorter calls:           answer after 8000 ms, 2 calls
+    too short calls:         give up after 10000 ms, 2 calls
+    ```
+
+    1. **Timeout per call only:** 3 × 8 seconds plus 3 pauses. The timeout is kept, and the user waits for 27 seconds all the same.
+    2. **Deadline:** the second call gets only the 1000 ms that are left after 8 seconds and the pause. That's hardly enough for anything, but the end is kept.
+    3. **Shorter calls:** the first one is given up after 4 seconds, and the second one has time.
+    4. **Too short calls:** the model isn't broken, it's just slow. Both tries are cut off, both are paid, and the user gets nothing.
+
+    A **deadline** is a point in time, not a length. It's set once when the request comes in, and each step asks: how much is left? If too little remains, don't start another call. Pass it on to other services as well, so that they don't work for somebody who has left.
+
+    For the **timeout per call**, look at measured values. A usual way is the p99 of healthy calls plus some room. If p99 is 7.5 seconds, two tries don't fit into 10 seconds. Then there are three honest choices:
+
+    - one try, then the answer without a model,
+    - a shorter answer, so that p99 falls,
+    - streaming, with a limit for the first piece. A second try is then possible early.
+
+    The third is the best for chats. You notice a dead call after 2 or 3 seconds without a first piece, not after 8.
+  followUps:
+    - How do you pass a deadline on to another service?
+    - Why should a try with only 300 ms left not be started?
+  mistakes:
+    - Giving each try the full timeout again.
+    - Setting a timeout below the time that healthy answers need.
+  docs: https://builder.aws.com/content/3EumjoZascWd1oZiEgL8ORlv3qE/timeouts-retries-and-backoff-with-jitter
+  tags: [deadline, timeouts, retries]
+
+- id: aiops-silence-not-length
+  level: hard
+  type: output
+  question: >-
+    Two rules decide when a streamed answer is given up. One limits the whole time, the other the first piece and the gaps. What does the program print for the four answers? Which rule is better, and what does it still miss?
+  code: |
+    import java.util.*;
+
+    class ThreeClocks {
+        /** at: the seconds in which the pieces of an answer arrive. The last one ends the answer. */
+        static String total(int[] at, int limit) {
+            return at[at.length - 1] <= limit ? "ok" : "cut off at " + limit + " s";
+        }
+
+        static String byGaps(int[] at, int first, int gap) {
+            if (at[0] > first) return "cut off at " + first + " s";
+            for (int i = 1; i < at.length; i++)
+                if (at[i] - at[i - 1] > gap) return "cut off at " + (at[i - 1] + gap) + " s";
+            return "ok";
+        }
+
+        public static void main(String[] args) {
+            Map<String, int[]> answers = new LinkedHashMap<>();
+            answers.put("short answer    ", new int[] { 1, 2, 3 });
+            answers.put("long and healthy", new int[] { 1, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40 });
+            answers.put("goes silent     ", new int[] { 1, 2, 300 });
+            answers.put("never starts    ", new int[] { 300 });
+            answers.forEach((name, at) -> System.out.println(name + "  total 30 s: " + total(at, 30)
+                + "  first 10 s, gap 5 s: " + byGaps(at, 10, 5)));
+        }
+    }
+  codeLang: java
+  short: >-
+    The limit of 30 seconds cuts off a healthy long answer and notices a silent one only after 30 seconds. The rule with gaps lets the long one pass, notices the silence after 7 seconds and the missing start after 10. It misses an answer that never ends, so it also needs a generous total limit.
+  answer: |
+    ```text
+    short answer      total 30 s: ok  first 10 s, gap 5 s: ok
+    long and healthy  total 30 s: cut off at 30 s  first 10 s, gap 5 s: ok
+    goes silent       total 30 s: cut off at 30 s  first 10 s, gap 5 s: cut off at 7 s
+    never starts      total 30 s: cut off at 30 s  first 10 s, gap 5 s: cut off at 10 s
+    ```
+
+    For a stream, the question isn't "how long?" but "**is it still alive?**". A piece every few seconds is a sign of life.
+
+    | Clock | Catches | Typical value |
+    |---|---|---|
+    | connect | wrong address, network | 1 to 5 s |
+    | first piece | full queue, broken model | from your p99, longer for models that think |
+    | gap | connection died in the middle | 5 to 30 s |
+    | total | answer without an end, loop | minutes |
+
+    The program checks only the middle two. An answer with one word every 4 seconds would run for hours. So keep a total limit, but make it so large that no healthy answer reaches it. The maximum of output tokens helps too.
+
+    **In Java**, this needs care. Until JDK 25, `HttpRequest.timeout` ends when the headers have arrived. A stream that goes silent after that isn't noticed. So a second thread or a `ScheduledExecutorService` watches the time since the last line and closes the stream.
+
+    **Pings count as life.** Providers send them while the model thinks. If you treat only text as life, you give up too early. If you treat pings as life, a model that hangs behind a healthy connection isn't noticed. A usual way: pings reset the gap, but not the clock for the first text.
+
+    And what happens after giving up? If nothing was shown yet, try again or take the fallback. If text is already visible, show honestly that the answer broke off.
+  followUps:
+    - What value would you choose for the first piece of a model that thinks for up to a minute?
+    - Why does the timeout of HttpRequest not help in the third case?
+  mistakes:
+    - Setting one short total time for all answers.
+    - Measuring the gap without a second thread, in the loop that hangs.
+  docs: https://platform.claude.com/docs/en/build-with-claude/streaming#ping-events
+  tags: [timeouts, streaming, sse]
+
+- id: aiops-second-provider-is-different
+  level: hard
+  type: scenario
+  question: >-
+    As a fallback, the team adds a second provider and only changes address, key and model name. In the first real outage, half of the answers are unusable. What did they forget? Make a list for the preparation.
+  code: |
+    primary:  { url: https://api.first.example,  model: big-1,   prompt: support-v12 }
+    fallback: { url: https://api.second.example, model: other-3, prompt: support-v12 }
+  codeLang: yaml
+  short: >-
+    The prompt was written and tested for the first model. The formats for schemas, tools and stop reasons differ, the cache is empty, the limit is still small, and perhaps the data may not go there at all. A fallback is a second product version, with its own prompt, tests, limits and a little traffic every day.
+  answer: |
+    **What's different:**
+
+    | Point | What happens |
+    |---|---|
+    | Prompt | another model reads the same text in another way |
+    | Schema, tools | other fields, other parts of JSON Schema supported |
+    | Stop reasons, errors | "cut off" has another name and isn't noticed |
+    | Tokens | another counting, so a long prompt no longer fits |
+    | History | thoughts and tool calls of the first model can't be read by the second |
+    | Cache | empty, so slower and dearer at first |
+    | Limits | a new account has a small limit, and all the traffic comes in one minute |
+    | Contract | data protection, region, storage time |
+
+    **Preparation:**
+
+    1. Own prompt version for the second model, tested with the same test set. Write down how much worse it is.
+    2. An adapter that translates both into **one** answer of your own: text, reason for the end, usage.
+    3. A list of tasks that may switch. Some only work with the first model, and for them, the next level is the answer without a model.
+    4. A higher limit at the second provider, ordered in time. A sudden rise can be refused even below the limit, so switch over in steps if possible.
+    5. Legal check before, not during the outage.
+    6. **1% of the traffic all the time.** This keeps the key valid, shows the quality and proves that the way works.
+
+    Before you do all this: is it worth it? A second region or the same model at a cloud provider is much closer to the original, with nearly the same prompt. And for many features, "currently not available" for an hour is acceptable.
+  followUps:
+    - Which tasks would you exclude from switching?
+    - Why does 1% of constant traffic help more than a test twice a year?
+  mistakes:
+    - Calling a configuration a fallback that was never used.
+    - Sending customer data to a provider without a contract.
+  docs: https://developers.openai.com/api/docs/guides/error-codes
+  tags: [fallback, providers, preparation]
+
+- id: aiops-always-the-same-side
+  level: hard
+  type: output
+  question: >-
+    A new prompt goes to 10%, then to 30% of the users. The side is calculated from a hash. What does the program print? Why does the name of the flag go into the hash?
+  code: |
+    import java.nio.charset.StandardCharsets;
+    import java.util.*;
+    import java.util.stream.*;
+    import java.util.zip.CRC32;
+
+    class SameUserSameSide {
+        /** A number from 0 to 99 that never changes for this pair of flag and user. */
+        static int bucket(String flag, String user) {
+            CRC32 c = new CRC32();
+            c.update((flag + ":" + user).getBytes(StandardCharsets.UTF_8));
+            return (int) (c.getValue() % 100);
+        }
+
+        static Set<String> on(String flag, int percent) {
+            return IntStream.range(0, 1000).mapToObj(i -> "user-" + i)
+                .filter(u -> bucket(flag, u) < percent).collect(Collectors.toCollection(TreeSet::new));
+        }
+
+        public static void main(String[] args) {
+            Set<String> ten = on("prompt-v8", 10), thirty = on("prompt-v8", 30), other = on("model-b", 10);
+            System.out.println("10 %: " + ten.size() + " users, 30 %: " + thirty.size() + " users");
+            System.out.println("all of the first group are still in: " + thirty.containsAll(ten));
+            Set<String> both = new TreeSet<>(ten);
+            both.retainAll(other);
+            System.out.println("also in the first 10 % of another flag: " + both.size());
+            System.out.println("0 %: " + on("prompt-v8", 0).size() + ", 100 %: " + on("prompt-v8", 100).size());
+        }
+    }
+  codeLang: java
+  short: >-
+    Of 1000 users, 97 are in at 10% and 285 at 30%, and the first 97 are still among them. Only 9 of them are also in the first tenth of the other flag. That's due to the flag name in the hash. Without it, the same people would get every experiment first.
+  answer: |
+    ```text
+    10 %: 97 users, 30 %: 285 users
+    all of the first group are still in: true
+    also in the first 10 % of another flag: 9
+    0 %: 0, 100 %: 1000
+    ```
+
+    **Same user, same side.** `Math.random()` would give a person the new prompt in one question and the old one in the next. In a chat, that's confusing, and votes couldn't be assigned to a version. The hash needs no table: the same text always gives the same number.
+
+    **Growing without swapping.** At 10%, the numbers 0 to 9 are in, at 30% the numbers 0 to 29. So nobody loses the new version while the share grows.
+
+    **The name of the flag.** About 10% of the 97 are also in the first tenth of the other flag, and that's what chance would give. Without the name, all 97 would be in both. Then you couldn't tell which change caused a difference, and the same people would always be the testers.
+
+    97 and 285 aren't exactly 100 and 300. A hash spreads evenly only on average.
+
+    What belongs to it in practice:
+
+    - **Write the side into the log** of each call, together with the version of the bundle.
+    - **Choose the unit.** By user for chats, by company if colleagues compare their answers, by document for jobs.
+    - **Leave some out.** Large customers with a contract perhaps come last.
+    - **0% must work at once.** It's the way back. So the value comes from a configuration that can be changed without a deployment.
+
+    A cache needs the version in its key as well. Otherwise, users of the old side see answers of the new one.
+
+    `CRC32` is fine here, since nobody gains anything from guessing the side. It isn't made for security.
+  followUps:
+    - What unit would you choose for a team that shares one inbox?
+    - What happens to a running chat when the flag goes back to 0?
+  mistakes:
+    - Throwing dice for each request.
+    - Using the user id alone for all experiments.
+  docs: https://openfeature.dev/docs/reference/intro/
+  tags: [rollout, feature-flags, hashing]
+
+- id: aiops-run-in-the-shadow
+  level: hard
+  type: scenario
+  question: >-
+    The new model should first run in the shadow, with real questions and invisible answers. The first evening brings three complaints. Which mistakes stand in this plan?
+  code: |
+    for each question:
+        answer = old.ask(question)
+        shadow = new.ask(question)      // same tools as the old one
+        log(question, answer, shadow)
+        return answer
+  codeLang: text
+  short: >-
+    The user waits for both models, because the shadow runs in the same flow. The shadow has real tools, so mails go out twice. And question and answers end up in the log. The shadow must run apart, with tools that do nothing, with its own limit and a sample, and texts belong in protected storage.
+  answer: |
+    | Complaint | Cause | Repair |
+    |---|---|---|
+    | "It takes twice as long." | the shadow runs before `return` | start it afterwards, in its own thread or queue |
+    | "I got the mail twice." | the shadow uses real tools | reading tools yes, writing tools only note what they would do |
+    | "Why is my question in the log?" | texts in the general log | separate store, masked, short lifetime |
+
+    There are two more that nobody has noticed yet:
+
+    - **An error of the shadow** hits the user, since there's no `try` around it.
+    - **Limits and money.** Each question costs two calls. If both share one limit, the shadow takes it away from the users. Give it its own small limit, drop calls when it's full, and take a sample of perhaps 5%.
+
+    Also check whether the data may go to the new provider at all. A shadow is a real transfer of real data.
+
+    **What the shadow can tell you:** time to the first token, length and cost of the answers, share of cut-off and refused ones, valid format, chosen tools. All with real questions, also the strange ones that no test set contains.
+
+    **What it can't tell you:** how people react. Nobody reads the answers, so nobody asks again. In a conversation, it's even wrong from the second question on, because the user reacts to the **old** answer.
+
+    So the next step is a canary with a few users. For the comparison of quality, judge pairs of answers, without knowing which one is new. The methods are explained in [Testing AI features](/ai/testing-ai-features).
+  followUps:
+    - Why is a shadow run of little use for the second question of a chat?
+    - What does a writing tool return in the shadow?
+  mistakes:
+    - Letting the shadow act on real systems.
+    - Skipping the canary because the shadow looked good.
+  docs: https://sre.google/workbook/canarying-releases/
+  tags: [shadow, rollout, side-effects]
+
+- id: aiops-two-of-forty
+  level: hard
+  type: output
+  question: >-
+    The old prompt has 2% bad answers. The new one runs as a canary. What does the program print for the four states? When may you decide?
+  code: |
+    import java.util.*;
+
+    class CanaryNoise {
+        static void compare(int badOld, int old, int badNew, int fresh) {
+            double a = (double) badOld / old, b = (double) badNew / fresh, all = (double) (badOld + badNew) / (old + fresh);
+            double noise = Math.sqrt(all * (1 - all) * (1.0 / old + 1.0 / fresh));      // standard error
+            double z = (b - a) / noise;
+            System.out.printf(Locale.ROOT, "old %.1f %%  new %.1f %%  z %.1f  %s%n", 100 * a, 100 * b, z,
+                z > 2 ? "worse, roll back" : z < -2 ? "better" : "can't tell yet");
+        }
+
+        public static void main(String[] args) {
+            compare(80, 4000, 2, 40);          // 40 answers of the new prompt so far
+            compare(80, 4000, 20, 400);
+            compare(80, 4000, 9, 400);
+            compare(800, 40_000, 90, 4000);
+        }
+    }
+  codeLang: java
+  short: >-
+    With 2 bad ones out of 40, the new prompt has 5% but nothing can be said yet. With 20 of 400, it's also 5%, and now it's clearly worse. The small difference between 2.0 and 2.3% can't be proven with 400 answers, and not with 4000 either. The number of cases decides what you can see.
+  answer: |
+    ```text
+    old 2.0 %  new 5.0 %  z 1.3  can't tell yet
+    old 2.0 %  new 5.0 %  z 3.8  worse, roll back
+    old 2.0 %  new 2.3 %  z 0.3  can't tell yet
+    old 2.0 %  new 2.3 %  z 1.1  can't tell yet
+    ```
+
+    `z` says how many times larger the difference is than what chance usually brings. Above about 2, chance is a poor explanation.
+
+    Lines 1 and 2 have the same percentages. The difference is the amount: with 40 answers, one bad one more or less is already 2.5 points.
+
+    What follows for the rollout:
+
+    - **Decide the number before the start.** "We look at 400 answers or 24 hours, whichever comes later." If you look every ten minutes and stop at the first good moment, chance decides.
+    - **Large damage shows early, small damage late.** To see a step from 2.0 to 2.3%, you need tens of thousands of answers. Ask whether this difference matters at all.
+    - **"Can't tell" isn't "equally good".** After the planned time, you may go on if the possible damage is small.
+    - **Some signs need no statistics.** One leaked address is enough to stop.
+
+    The test compares old and new **at the same time**. If you compare Tuesday's canary with last Friday, you also measure the difference between the days.
+
+    With few cases, for example fewer than 5 bad ones, this formula is only rough. For line 1, an exact test would be better, but the verdict would stay the same.
+
+    The hardest part comes before the calculation: who says that an answer is bad? Format errors can be counted. For the content, you need a sample with people, or a model as judge that was compared with people.
+  followUps:
+    - Why is looking every ten minutes a problem?
+    - Which signs would stop a canary at once?
+  mistakes:
+    - Rolling back or going on after a handful of answers.
+    - Reading "can't tell yet" as a proof that both are equal.
+  docs: https://sre.google/workbook/canarying-releases/
+  tags: [canary, statistics, rollout]
+
+- id: aiops-names-from-opentelemetry
+  level: hard
+  type: concept
+  question: >-
+    A colleague copies these names from an article of 2025 for the new dashboard. What's their state in December 2026, and how do you protect your code against the next change?
+  code: |
+    metric  gen_ai.client.operation.duration
+    metric  gen_ai.client.token.usage   with the attribute gen_ai.token.type
+    span    chat model-a
+    docs    opentelemetry.io/docs/specs/semconv/gen-ai/
+  codeLang: text
+  short: >-
+    The conventions have moved to a repository of their own, with the first release v0.1.0 in November 2026. For inference, both metrics were replaced by names with gen_ai.client.inference. The span name still follows the same pattern. The status is Development, so keep the names in one class and pin the version.
+  answer: |
+    | Copied | Now (v0.1.0) |
+    |---|---|
+    | `gen_ai.client.operation.duration` | for inference `gen_ai.client.inference.duration` |
+    | `gen_ai.client.token.usage` with `gen_ai.token.type` | two histograms, `gen_ai.client.inference.operation.input_tokens` and `….output_tokens` |
+    | `chat model-a` | unchanged: operation, then the requested model |
+    | page on opentelemetry.io | only a note that it has moved to `semantic-conventions-genai` on GitHub |
+
+    New are also counters such as `gen_ai.client.inference.usage.input_tokens`, for sums and cost, and `gen_ai.prompt.version` for the version of the prompt. The cached part has its own name: `gen_ai.usage.cache_read.input_tokens`.
+
+    **Development** means that a name can change with any release. For HTTP, the names are stable, for generative AI they aren't.
+
+    So don't write them all over the code:
+
+    - **One class** with constants. The rest of the program uses `Telemetry.modelCall(...)`.
+    - **Write down the version** that you follow, in this class and in the dashboard.
+    - **When updating,** send old and new names for a while, or rename them in the collector. Otherwise, all curves break off on one day, and the alarms stay silent. An alarm on a metric that no longer exists doesn't ring.
+    - **Look at what your library sends.** It may use an older version than your own code. Then there are two durations with different names.
+
+    Why follow an unfinished standard at all? Because its **thoughts** are good: which attributes you need, that input tokens include the cached ones, that one span covers all tries, and that texts stay out. And finished dashboards of many tools expect these names.
+  followUps:
+    - What happens to an alarm when its metric gets another name?
+    - Where would you put the cost, for which there's no name?
+  mistakes:
+    - Copying names from an article without looking at the version.
+    - Spreading the names over all services.
+  docs: https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/client-inference.md
+  tags: [opentelemetry, metrics, naming]
+
+- id: aiops-tokens-counted-three-times
+  level: hard
+  type: output
+  question: >-
+    One question produces this trace. An agent makes two model calls, and the gateway records them as well. What does the program print? Which number is right?
+  code: |
+    import java.util.*;
+    import java.util.stream.*;
+
+    class CountedTwice {
+        record Span(String service, String operation, String name, int inputTokens) { }
+
+        public static void main(String[] args) {
+            List<Span> trace = List.of(
+                new Span("shop", "invoke_agent", "helper", 900),
+                new Span("shop", "chat", "model-a", 300),
+                new Span("shop", "execute_tool", "read_order", 0),
+                new Span("shop", "chat", "model-a", 600),
+                new Span("gateway", "chat", "model-a", 300),
+                new Span("gateway", "chat", "model-a", 600));
+            System.out.println("all spans:            " + trace.stream().mapToInt(Span::inputTokens).sum());
+            System.out.println("only chat:            "
+                + trace.stream().filter(s -> s.operation().equals("chat")).mapToInt(Span::inputTokens).sum());
+            System.out.println("only chat, by service: " + trace.stream().filter(s -> s.operation().equals("chat"))
+                .collect(Collectors.groupingBy(Span::service, TreeMap::new, Collectors.summingInt(Span::inputTokens))));
+        }
+    }
+  codeLang: java
+  short: >-
+    All spans together give 2700, only chat gives 1800, and by service it's 900 each. 900 is right. The span of the agent already contains the sum of its calls, and the gateway saw the same two calls again. So filter by operation and count only one service.
+  answer: |
+    ```text
+    all spans:            2700
+    only chat:            1800
+    only chat, by service: {gateway=900, shop=900}
+    ```
+
+    The trace as a tree:
+
+    ```text
+    invoke_agent helper            900   sum of its own calls
+    ├── chat model-a (shop)        300
+    │   └── chat model-a (gateway) 300   the same call, seen by the gateway
+    ├── execute_tool read_order      0
+    └── chat model-a (shop)        600
+        └── chat model-a (gateway) 600   the same call
+    ```
+
+    The same 900 tokens stand in the trace three times: at the agent, at the calls of the shop, and at the gateway. None of the spans is wrong. They describe the same thing at different heights.
+
+    The OpenTelemetry convention warns about exactly this. Don't sum `gen_ai.usage.*` over all spans. Filter by `gen_ai.operation.name`, and break down by `service.name` if several services report the same calls.
+
+    For **cost**, a trace isn't the best source anyway:
+
+    - Traces are usually **sampled**. If only 10% are kept, 90% of the tokens are missing.
+    - Metrics count every call. The counters `gen_ai.client.inference.usage.input_tokens` and `….output_tokens` are made for this.
+
+    So take metrics for sums and alarms, and a trace to understand **one** question: which step was slow, which one read so many tokens?
+
+    Compare your own number with the bill of the provider once a month. If it's double, look for a second place that counts. If it's lower, look for cancelled calls, retries, and scripts that bypass the gateway.
+  followUps:
+    - Why does the gateway still record a span of its own?
+    - Which number changes if only every tenth trace is stored?
+  mistakes:
+    - Adding up all spans that have a token attribute.
+    - Calculating the monthly cost from sampled traces.
+  docs: https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/README.md#how-to-aggregate-token-usage
+  tags: [opentelemetry, tracing, tokens]
+
+- id: aiops-plan-the-busy-hour
+  level: advanced
+  type: output
+  question: >-
+    A plan for the busiest hour: 6 questions per second, 9 seconds each. The program compares the need with the limits of the provider. What does it print? Which limit decides, and what does the line "all input" mean?
+  code: |
+    import java.util.*;
+
+    class HowManyAtOnce {
+        public static void main(String[] args) {
+            // Plan for the busiest hour. All numbers are invented.
+            double perSecond = 6, seconds = 9;                     // arrivals, average time of a call
+            int freshInput = 1500, cachedInput = 3000, output = 400;
+            double reserve = 1.5;                                  // peaks inside of the hour, retries
+
+            System.out.printf(Locale.ROOT, "calls at the same time: %.0f, with reserve %.0f%n",
+                perSecond * seconds, perSecond * seconds * reserve);
+            Map<String, double[]> limits = new LinkedHashMap<>();  // need per minute, limit per minute
+            limits.put("requests    ", new double[] { perSecond * 60, 1000 });
+            limits.put("fresh input ", new double[] { perSecond * 60 * freshInput, 1_000_000 });
+            limits.put("all input   ", new double[] { perSecond * 60 * (freshInput + cachedInput), 1_000_000 });
+            limits.put("output      ", new double[] { perSecond * 60 * output, 200_000 });
+            limits.forEach((name, v) -> System.out.printf(Locale.ROOT, "%s %9.0f of %9.0f = %3.0f %%  %s%n",
+                name, v[0] * reserve, v[1], 100 * v[0] * reserve / v[1], v[0] * reserve <= v[1] ? "ok" : "TOO MUCH"));
+        }
+    }
+  codeLang: java
+  short: >-
+    54 calls run at once, 81 with reserve. Requests need 54% and fresh input 81% of their limits. Output needs 108%, so it's the first real limit. "All input" with 243% matters if the provider counts cached tokens too, or if the cache is empty. Then the plan fails by far.
+  answer: |
+    ```text
+    calls at the same time: 54, with reserve 81
+    requests           540 of      1000 =  54 %  ok
+    fresh input     810000 of   1000000 =  81 %  ok
+    all input      2430000 of   1000000 = 243 %  TOO MUCH
+    output          216000 of    200000 = 108 %  TOO MUCH
+    ```
+
+    **Little's law:** calls at once = arrivals per second × average duration. It holds for every system that is stable, no matter how the arrivals are spread. It gives the size of the `Semaphore`, the number of connections, and the memory for open requests.
+
+    The law also explains sudden trouble. If the provider gets slower and a call takes 18 seconds, there are 108 calls at once, with the same number of users. With 81 permits, a queue starts to grow. Nothing has changed on your side.
+
+    **The limits:** look at each line for itself. The first one that's full decides, and here it's the output, not the number of requests that everybody looks at.
+
+    What you can do about 108%:
+
+    | Measure | Effect |
+    |---|---|
+    | answers with 300 instead of 400 tokens | 81%, and faster too |
+    | move jobs into batches | removes their share |
+    | small model for a part of the tasks | often has a limit of its own |
+    | higher limit | order it weeks before |
+
+    **"All input":** providers count differently. At Claude, cached input doesn't count for the limit by default. At OpenAI, it does. The same traffic fits at one and not at the other.
+
+    And with an empty cache, fresh input is suddenly three times as much, for example after a new version of the prompt. So roll out new prompts in steps, not to everybody in one second.
+
+    The factor 1.5 is a guess for peaks within the hour. Replace it with the ratio of the busiest minute to the average minute from your own data.
+  followUps:
+    - What happens to the number of calls at once if answers become half as long?
+    - Why isn't the average day a good basis for this plan?
+  mistakes:
+    - Planning only with requests per minute.
+    - Forgetting that slower answers mean more calls at once.
+  docs: https://platform.claude.com/docs/en/api/rate-limits#cache-aware-itpm
+  tags: [capacity, littles-law, limits]
+
+- id: aiops-averages-of-percentiles
+  level: advanced
+  type: output
+  question: >-
+    Two servers report their p95, and the dashboard shows the average of both. What does the program print? How do you get the right number from many servers?
+  code: |
+    import java.util.*;
+    import java.util.stream.*;
+
+    class AverageOfP95 {
+        static int p95(int[] v) {
+            int[] s = v.clone(); Arrays.sort(s);
+            return s[(int) Math.ceil(0.95 * s.length) - 1];
+        }
+
+        static final int[] BOUNDS = { 1, 2, 5, 10, 30, 60 };
+
+        /** A histogram: how many values are at most this bound. Counts can be added. */
+        static int[] histogram(int[] v) {
+            return IntStream.of(BOUNDS).map(b -> (int) IntStream.of(v).filter(x -> x <= b).count()).toArray();
+        }
+
+        public static void main(String[] args) {
+            int[] busy = IntStream.range(0, 1000).map(i -> i < 980 ? 2 : 4).toArray();       // seconds
+            int[] quiet = IntStream.range(0, 20).map(i -> i < 10 ? 2 : 40).toArray();        // a sick server
+            int[] all = IntStream.concat(IntStream.of(busy), IntStream.of(quiet)).toArray();
+            System.out.println("p95 busy " + p95(busy) + ", quiet " + p95(quiet)
+                + ", average of both " + (p95(busy) + p95(quiet)) / 2 + ", true " + p95(all));
+
+            int[] a = histogram(busy), b = histogram(quiet);
+            int need = (int) Math.ceil(0.95 * all.length);
+            for (int i = 0; i < BOUNDS.length; i++)
+                if (a[i] + b[i] >= need) { System.out.println("from added histograms: at most " + BOUNDS[i] + " s"); break; }
+        }
+    }
+  codeLang: java
+  short: >-
+    The busy server has a p95 of 2, the sick one 40. The average says 21 seconds, but the true p95 of all calls is 2, since the sick server had only 20 of 1020. Percentiles can't be added or averaged. Histograms can, because they only contain counts, and the percentile is calculated after adding.
+  answer: |
+    ```text
+    p95 busy 2, quiet 40, average of both 21, true 2
+    from added histograms: at most 2 s
+    ```
+
+    A percentile is a **place in a sorted list**. If you only know the place of two lists, you can't know the place in the common one. The average ignores that one list has 1000 entries and the other one 20.
+
+    A weighted average would be 2.7 here. That's closer, but still not a percentile.
+
+    **Histograms** solve it. Each server counts how many calls took at most 1, 2, 5, 10, 30 and 60 seconds. Counts may be added. Then you look for the bound at which 95% are reached. The price is accuracy: the result is only as fine as the bounds.
+
+    So choose the bounds for model calls. Many libraries have defaults for web pages, which end at 10 seconds. A call of 45 seconds then only lands in "more". OpenTelemetry recommends bounds up to 60 seconds for the duration of a model call. If your answers take longer, add some.
+
+    Prometheus calculates it like this:
+
+    ```text
+    histogram_quantile(0.95, sum by (le) (rate(duration_seconds_bucket[5m])))
+    ```
+
+    First `sum`, then the quantile. The other way round is the mistake of the dashboard.
+
+    **The second lesson:** the true p95 is 2, and still a server is sick. In the total, its 20 calls disappear. So show the value for all users, and next to it the one per server, model and region. The first one tells you whether users suffer, the second one where to look.
+  followUps:
+    - What would the dashboard show if the sick server had taken half of the calls?
+    - Which bounds would you choose for the time to the first token?
+  mistakes:
+    - Averaging percentiles over servers or over hours.
+    - Keeping the default bounds of a web framework.
+  docs: https://prometheus.io/docs/practices/histograms/#quantiles
+  tags: [percentiles, histograms, metrics]
+
+- id: aiops-thirty-steps-long
+  level: advanced
+  type: output
+  question: >-
+    One of 100 calls is slow, and one of 200 fails. That sounds good. What does the program print for tasks with 1 to 30 steps? What does it mean for agents?
+  code: |
+    import java.util.*;
+
+    class ManySteps {
+        public static void main(String[] args) {
+            System.out.println("steps  hits a slow call  all steps succeed");
+            for (int steps : new int[] { 1, 5, 10, 30 }) {
+                double slow = 1 - Math.pow(0.99, steps);          // 1 of 100 calls is slow
+                double fine = Math.pow(0.995, steps);             // 1 of 200 calls fails
+                System.out.printf(Locale.ROOT, "%5d  %13.1f %%  %14.1f %%%n", steps, 100 * slow, 100 * fine);
+            }
+            double withRetry = 1 - 0.005 * 0.005;                 // a second try, independent of the first
+            System.out.printf(Locale.ROOT, "30 steps, each with one retry: %.2f %%%n", 100 * Math.pow(withRetry, 30));
+        }
+    }
+  codeLang: java
+  short: >-
+    With 30 steps, 26% of the tasks meet a slow call, and only 86% get through without a failure. With one retry for each step, it's 99.93% again. So rare events become normal in long chains. Agents need retries per step, saved intermediate states, and as few steps as possible.
+  answer: |
+    ```text
+    steps  hits a slow call  all steps succeed
+        1            1.0 %            99.5 %
+        5            4.9 %            97.5 %
+       10            9.6 %            95.1 %
+       30           26.0 %            86.0 %
+    30 steps, each with one retry: 99.93 %
+    ```
+
+    The chances are multiplied: 0.995 for one step, 0.995³⁰ = 0.86 for thirty. What is one failure in 200 for a single call is one in seven for a whole task.
+
+    The same goes for time. The p99 of one call becomes a usual event for the task. Google described this in *The Tail at Scale* for searches that ask many servers at once. For an agent, the steps come one after the other, so the slow times even **add up**.
+
+    What helps:
+
+    - **Retry the step, not the task.** The last line shows how much a single second try brings. It needs steps that may be repeated. A tool that sends mail needs a key against doubles.
+    - **Save after each step.** If the server restarts at step 24, the agent goes on there.
+    - **Fewer steps.** Load three orders with one call instead of three. Run independent steps in parallel.
+    - **One deadline and one budget** for the whole task, not only per call.
+    - **Measure the task.** "99.5% of the calls are fine" sounds good on the dashboard, while every seventh user sees an error.
+
+    The calculation assumes that failures are **independent**. During an outage, they aren't. Then the second try fails as well, and the 99.93% are gone. Against that, only another way helps, or a pause: save the state and continue later.
+
+    And it only counts technical failures. If each step makes a **wrong decision** in 1% of the cases, the same formula applies, but no retry notices it. That's a reason for checks between the steps.
+  followUps:
+    - What changes if the steps run in parallel instead of one after the other?
+    - How large may the failure rate of a step be so that 99% of the tasks with 30 steps get through?
+  mistakes:
+    - Reporting only the success rate of single calls.
+    - Starting the whole task again after a failure in step 24.
+  docs: https://research.google/pubs/the-tail-at-scale/
+  tags: [agents, tail-latency, reliability]
+
+- id: aiops-fifty-ask-the-same
+  level: advanced
+  type: output
+  question: >-
+    At nine o'clock, 50 users open the same page, and the saved answer has just expired. What does the program print for a good and for a failed call? What does putIfAbsent do here?
+  code: |
+    import java.util.concurrent.*;
+    import java.util.concurrent.atomic.*;
+
+    class OneCallForAll {
+        static final AtomicInteger calls = new AtomicInteger();
+        static CountDownLatch asked;                              // only for the test: everybody has arrived
+        static final ConcurrentHashMap<String, CompletableFuture<String>> running = new ConcurrentHashMap<>();
+
+        /** The first one asks the model. All others wait for the same result. */
+        static String ask(String question, Callable<String> model) throws Exception {
+            var mine = new CompletableFuture<String>();
+            var other = running.putIfAbsent(question, mine);
+            asked.countDown();
+            if (other != null) return other.get();
+            try { String a = model.call(); mine.complete(a); return a; }
+            catch (Exception e) { mine.completeExceptionally(e); throw e; }
+            finally { running.remove(question, mine); }
+        }
+
+        static void burst(boolean fails) throws Exception {
+            calls.set(0);
+            asked = new CountDownLatch(50);
+            var good = new AtomicInteger(); var bad = new AtomicInteger();
+            Callable<String> fake = () -> {                       // NOT A MODEL: waits for the crowd, then plays its part
+                calls.incrementAndGet();
+                asked.await();
+                if (fails) throw new IllegalStateException("529");
+                return "We open at 9.";
+            };
+            try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+                for (int i = 0; i < 50; i++) threads.submit(() -> {
+                    try { ask("When do you open?", fake); good.incrementAndGet(); } catch (Exception e) { bad.incrementAndGet(); }
+                });
+            }
+            System.out.println(calls + " call, " + good + " answers, " + bad + " errors, still running " + running.size());
+        }
+
+        public static void main(String[] args) throws Exception {
+            burst(false);
+            burst(true);
+        }
+    }
+  codeLang: java
+  short: >-
+    In both cases, there's only one call. In the first one, all 50 get the answer. In the second one, all 50 get the error, and nothing stays in the map, so the next question starts a new call. putIfAbsent decides without a race who is the first. The others wait for the first one's future.
+  answer: |
+    ```text
+    1 call, 50 answers, 0 errors, still running 0
+    1 call, 0 answers, 50 errors, still running 0
+    ```
+
+    Without this trick, an expired entry leads to 50 equal calls. For a database, that's annoying. Here, it costs 50 times the money, and perhaps the limit of the minute. The pattern is called **single flight** or request coalescing.
+
+    How it works:
+
+    1. Each thread brings an empty future and tries to put it in.
+    2. `putIfAbsent` is one indivisible step. One thread gets `null` back and is the first. The others get its future.
+    3. The first one calls the model and fills the future. All waiting ones continue.
+    4. `remove(question, mine)` clears the place, also after a failure. With the two arguments, it removes only its own entry.
+
+    Why not `computeIfAbsent` with the call inside? The map would hold a lock during the slow call, and other keys in the same part of the table would wait too.
+
+    **What's still open:**
+
+    - **The first user leaves.** If their call is cancelled, 49 others lose the answer. So the call must not hang on the request of the first one. Start it in a thread of its own.
+    - **A shared error.** One failure hits everybody. One retry inside of the common call is better than 50 outside.
+    - **A deadline for waiting:** `other.get(5, SECONDS)`.
+    - **The key** needs tenant and version, as in every cache.
+    - **Several servers** each have their own map. Ten servers make ten calls, and that's usually good enough.
+
+    To stop it from happening every day at nine: spread the lifetimes by chance, or renew popular answers shortly before they expire.
+
+    The latch `asked` is only for the test. It makes sure that all 50 have arrived before the fake model answers.
+  followUps:
+    - What happens to the 49 others if the thread of the first one is cancelled?
+    - Can several users share one streamed answer?
+  mistakes:
+    - Leaving a failed future in the map.
+    - Calling the model inside of computeIfAbsent.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ConcurrentHashMap.html
+  tags: [single-flight, cache, concurrency]
+
+- id: aiops-ten-copies-one-limit
+  level: advanced
+  type: scenario
+  question: >-
+    Each copy of the service allows 40 calls at once. In the evening, Kubernetes grows from 3 to 10 copies because the queue is getting longer. Then the 429s begin. Explain the circle and offer three solutions.
+  code: |
+    18:00   3 pods   120 calls   429: 0 %    queue: 10
+    18:10   5 pods   200 calls   429: 4 %    queue: 60
+    18:20  10 pods   400 calls   429: 55 %   queue: 300
+    limit of the provider: about 180 calls at once
+  codeLang: text
+  short: >-
+    The limit is per copy, but the provider counts all together. New copies bring more calls, but not more limit. So more fail, retries come on top, the queue grows, and the autoscaler starts even more. Divide the limit by the number of copies, count in a common place, or let one gateway hold it.
+  answer: |
+    The bottleneck is **outside**. An autoscaler assumes that more copies do more work. Here, each new one only knocks harder on a closed door.
+
+    **First, stop the circle:** a maximum of copies, and another signal than the length of the queue. CPU or open connections of your own service fit better. The queue in front of the provider is a reason for an alarm, not for new copies.
+
+    **Then share the limit:**
+
+    | Way | Good | Bad |
+    |---|---|---|
+    | **Divide:** 180 / number of copies | simple, no new part | the share must change with the number of copies, unequal load wastes some |
+    | **Common counter**, for example in Redis | exact | one more call each time, and a rule for its failure |
+    | **One gateway** with 2 or 3 copies | limits, priorities and numbers in one place | another service to run |
+    | **Adaptive:** each copy goes down after a 429 and slowly up again | no coordination needed | some refused calls are part of it |
+
+    For a start, division plus the adaptive way is often enough.
+
+    If the common counter fails: don't open the gates and don't close them. Fall back to the divided limit.
+
+    **Read the headers.** Many answers report how many requests and tokens are left in this minute. That's the only place where the count of **all** copies is visible, also of the script that a colleague has started with the same key. Give that script its own key and a limit of its own.
+
+    And during a rolling deployment, old and new copies run together. For some minutes, there are twice as many permits. Plan for that.
+  followUps:
+    - What does the limiter do when Redis can't be reached?
+    - Which signal would you use to scale this service?
+  mistakes:
+    - Scaling by the length of a queue whose bottleneck lies elsewhere.
+    - Setting the limit per copy and forgetting the number of copies.
+  docs: https://platform.claude.com/docs/en/api/rate-limits#response-headers
+  tags: [rate-limits, autoscaling, kubernetes]
+
+- id: aiops-let-everybody-have-a-turn
+  level: advanced
+  type: output
+  question: >-
+    An import puts 100 jobs into the queue, just before three questions of customers. What does the program print for one common queue and for taking turns? What does the import lose?
+  code: |
+    import java.util.*;
+
+    class FairTurn {
+        record Job(String tenant, int number) { }
+
+        static List<Job> arrivals() {
+            List<Job> all = new ArrayList<>();
+            for (int i = 1; i <= 100; i++) all.add(new Job("import", i));        // a nightly job started too early
+            all.add(new Job("asha", 1)); all.add(new Job("ben", 1)); all.add(new Job("asha", 2));
+            return all;
+        }
+
+        static List<Job> inTurn(List<Job> arrivals) {
+            Map<String, Deque<Job>> queues = new LinkedHashMap<>();
+            for (Job j : arrivals) queues.computeIfAbsent(j.tenant(), t -> new ArrayDeque<>()).add(j);
+            List<Job> order = new ArrayList<>();
+            while (order.size() < arrivals.size())
+                for (var q : queues.values()) if (!q.isEmpty()) order.add(q.poll());
+            return order;
+        }
+
+        static void show(String name, List<Job> order) {
+            // 5 calls at once, 2 seconds each
+            for (Job j : List.of(new Job("asha", 1), new Job("ben", 1), new Job("asha", 2), new Job("import", 100)))
+                System.out.println(name + " " + j.tenant() + " " + j.number() + ": done after " + (order.indexOf(j) / 5 + 1) * 2 + " s");
+        }
+
+        public static void main(String[] args) {
+            show("one queue   ", arrivals());
+            show("taking turns", inTurn(arrivals()));
+        }
+    }
+  codeLang: java
+  short: >-
+    In the common queue, the customers wait 42 seconds behind the import. When the tenants take turns, all three are finished after 2 seconds, and the last job of the import after 42 instead of 40. So the customers win 40 seconds and the import loses 2. The amount of work stays the same.
+  answer: |
+    ```text
+    one queue    asha 1: done after 42 s
+    one queue    ben 1: done after 42 s
+    one queue    asha 2: done after 42 s
+    one queue    import 100: done after 40 s
+    taking turns asha 1: done after 2 s
+    taking turns ben 1: done after 2 s
+    taking turns asha 2: done after 2 s
+    taking turns import 100: done after 42 s
+    ```
+
+    A common queue is fair to **jobs**. Whoever puts in 100 gets a hundred turns. Taking turns is fair to **tenants**. The one with much work waits for their own work, not everybody else.
+
+    ```text
+    one queue      import import import … import asha ben asha
+    taking turns   import asha ben import asha import import …
+    ```
+
+    This is called round robin, or fair queuing.
+
+    There's a second question: is somebody **waiting**? An import can run until tomorrow. So two lanes make sense: people before jobs. But with strict priority, the import never gets a turn on a busy day. It **starves**. Three cures:
+
+    - reserve a small part for it, for example 4 of 40 permits,
+    - let the priority rise with the waiting time,
+    - or take it out completely: a batch job at the provider has its own limit.
+
+    What the example leaves out: jobs have different sizes. A tenant with long documents takes far more with the same number of turns. Then count **tokens** instead of turns. Each tenant collects credit in tokens and may start when it's enough for the job.
+
+    Without a limit per tenant, there's also a way to block others on purpose. So combine it with a maximum of waiting jobs per tenant and a daily budget.
+
+    On the dashboard, one waiting time for all hides the problem. Show it per lane, and list the tenants with the most tokens of the last hour.
+  followUps:
+    - How would you take the size of the jobs into account?
+    - What happens to the import with strict priority on a day that is always busy?
+  mistakes:
+    - Giving every job the same priority because that seems fair.
+    - Giving jobs no reserved share at all.
+  docs: https://sre.google/sre-book/handling-overload/
+  tags: [fairness, queue, priority]
+
+- id: aiops-feel-for-the-limit
+  level: advanced
+  type: output
+  question: >-
+    A client doesn't know the limit. After each quiet second, it allows itself one more call at once, after a 429 only half. From second 15 on, the provider takes only 5 instead of 10. What does the program print? Why does it go up slowly and down quickly?
+  code: |
+    import java.util.*;
+
+    class FindTheLimit {
+        public static void main(String[] args) {
+            double limit = 4;                                         // calls at once that this client allows itself
+            List<String> line = new ArrayList<>();
+            for (int second = 1; second <= 24; second++) {
+                int providerTakes = second <= 14 ? 10 : 5;            // the fake provider gets slower after 14 s
+                boolean refused = (int) limit > providerTakes;        // a 429 came back
+                limit = refused ? Math.max(1, limit / 2) : limit + 1;
+                line.add((refused ? "!" : "") + (int) limit);
+            }
+            System.out.println(String.join(" ", line));
+        }
+    }
+  codeLang: java
+  short: >-
+    It prints a saw. The limit climbs to 11, falls to 5, and climbs again. After the provider gets slower, it moves between 3 and 6. Up in small steps, so that the overload stays small. Down by half, so that the provider recovers at once and several clients find a fair share.
+  answer: |
+    ```text
+    5 6 7 8 9 10 11 !5 6 7 8 9 10 11 !5 6 !3 4 5 6 !3 4 5 6
+    ```
+
+    A `!` marks a second with a 429. The rule is called **additive increase, multiplicative decrease (AIMD)**. TCP has used it for decades to share a line between many senders who know nothing of each other.
+
+    Read the row:
+
+    - From 4 up to 11. The provider takes 10, so 11 is too much.
+    - Half of it, 5, and up again.
+    - In second 15, the provider can do less. The client is at 11 and falls to 5. Its next step to 6 is too much as well, so it halves again.
+    - From then on, it moves between 3 and 6, without anybody changing a configuration.
+
+    **Why not just one step down?** During an overload, there may be a queue behind the 429 that has to be worked off. And if ten clients go down by only one call each, the provider stays overloaded for long.
+
+    What to add for real use:
+
+    - **A lower and an upper bound.** At least 1, so that it can recover. At most the value you would like to pay for.
+    - **Only one step down per round.** If 20 calls get a 429 at the same moment, that's one signal, not twenty halvings.
+    - **`Retry-After`** beats your own calculation.
+    - **Not every 429.** A spent budget has nothing to do with speed.
+    - **Latency as an early sign.** If the first token takes much longer than usual, stop climbing before the first refusal.
+
+    On average, this client uses less than the possible 10. That's the price for not knowing the limit. If the provider tells you the remaining amount in its headers, use that, and keep AIMD for surprises.
+  followUps:
+    - What happens if all clients start again at the same moment after an outage?
+    - Why should the limit never fall to 0?
+  mistakes:
+    - Halving once for each of many simultaneous refusals.
+    - Climbing by doubling until the end.
+  docs: https://sre.google/sre-book/handling-overload/
+  tags: [aimd, adaptive, rate-limits]
+
+- id: aiops-worse-without-a-change
+  level: advanced
+  type: output
+  question: >-
+    The share of good answers falls, although nobody has changed anything. What does the program print for the three weeks? Why do weeks 5 and 9 need different repairs?
+  code: |
+    import java.util.*;
+
+    class OtherMix {
+        record Group(String name, int asked, int good) { }
+
+        static void week(String name, List<Group> groups) {
+            int asked = 0, good = 0;
+            StringBuilder parts = new StringBuilder();
+            for (Group g : groups) {
+                asked += g.asked(); good += g.good();
+                parts.append("  ").append(g.name()).append(' ').append(100 * g.good() / g.asked()).append(" % of ").append(g.asked());
+            }
+            System.out.println(name + ": " + 100 * good / asked + " % good" + parts);
+        }
+
+        public static void main(String[] args) {
+            week("week 1", List.of(new Group("English", 900, 837), new Group("Tamil", 100, 60)));
+            week("week 5", List.of(new Group("English", 500, 465), new Group("Tamil", 500, 300)));
+            week("week 9", List.of(new Group("English", 900, 720), new Group("Tamil", 100, 60)));
+        }
+    }
+  codeLang: java
+  short: >-
+    89% in week 1, 76% in week 5, 78% in week 9. In week 5, both groups are as good as before, but there are many more questions in Tamil. In week 9, the mix is the old one, and the English answers have got worse. So once the questions changed, and once the system did.
+  answer: |
+    ```text
+    week 1: 89 % good  English 93 % of 900  Tamil 60 % of 100
+    week 5: 76 % good  English 93 % of 500  Tamil 60 % of 500
+    week 9: 78 % good  English 80 % of 900  Tamil 60 % of 100
+    ```
+
+    The total number alone tells nearly the same story twice. Only the groups show the difference:
+
+    | | Mix | Quality per group | Meaning |
+    |---|---|---|---|
+    | Week 5 | half Tamil instead of a tenth | same | **the questions** have changed |
+    | Week 9 | as at the start | English from 93 to 80% | **the system** has changed |
+
+    **Week 5** is perhaps even good news: new customers from Tamil Nadu. The weakness was always there, only hardly anybody met it. The repair: examples in Tamil for the test set, documents in Tamil, perhaps another model for this language.
+
+    **Week 9** needs a search for what is different although "nobody has changed anything":
+
+    1. Is the model that answers still the same? Look at `gen_ai.response.model`.
+    2. Were documents changed, deleted or indexed again?
+    3. Is the fallback answering more often than usual?
+    4. Did something change in front of the model, for example the search or the cutting of long texts?
+    5. Who judges? If a new person or a new judge model gives the votes, the scale has changed and not the answers.
+
+    A **fixed test set**, run each day, separates the two cases at once. In week 5, it stays the same. In week 9, it falls too, unless the documents of the live system are to blame.
+
+    So always split the number: by language, task, tenant, prompt version, and model. And look at the mix as well. A chart with the share of each group shows week 5 before the quality falls.
+
+    The numbers themselves need care. 60% of 100 answers can be 50 or 70 next week by chance.
+  followUps:
+    - Can the total fall although every single group gets better?
+    - Which groups would you look at first in a shop?
+  mistakes:
+    - Changing the prompt because the total has fallen.
+    - Watching quality without watching the mix of questions.
+  docs: https://arxiv.org/abs/2307.09009
+  tags: [drift, quality, monitoring]
+
+- id: aiops-model-ends-in-sixty-days
+  level: advanced
+  type: scenario
+  question: >-
+    A mail from the provider: the model behind four features will be shut down in 60 days. Make a plan by weeks. What can go wrong if you only change the name on the last day?
+  code: |
+    feature            calls/day   test set   owner
+    ticket labels         40,000   yes        team A
+    reply suggestions      9,000   yes        team A
+    contract check           150   no         team B
+    nightly report             1   no         nobody
+  codeLang: text
+  short: >-
+    First, search for all places that use the name, also scripts and fallbacks. Then build the missing test sets, run the old model against them while it's still there, adapt the prompts, and roll out feature by feature. Be finished two weeks early. On the last day, there's no comparison and no way back.
+  answer: |
+    **What breaks on the last day:** parameters that the new model refuses with 400, another length of the answers, another price, new token counts, an empty cache, a small limit for the new model. And the way back is closed, because the old model is gone.
+
+    | Week | Work |
+    |---|---|
+    | 1 | List all uses: code, configuration, jobs, fallbacks, notebooks. Compare with the usage report of the provider by key and model. |
+    | 1 to 2 | Test sets for contract check and report. Save answers of the **old** model for all four, since this isn't possible later. |
+    | 2 to 3 | Run the new model with the old prompt. Look at the differences, then adapt the prompt and settings. |
+    | 4 | Ticket labels: shadow run, then a canary. 40,000 calls a day give a clear result within hours. |
+    | 5 | Reply suggestions: canary, watch how often people change the text. |
+    | 5 to 6 | Contract check: 150 calls a day are too few for a canary. A lawyer compares 50 old and new results side by side. |
+    | 6 | Nightly report. Find an owner, or switch it off. |
+    | 7 to 8 | Reserve. Block the old name in the gateway, so that forgotten places show up **before** the date. |
+
+    The step in week 7 is worth the most. Whoever still calls the old model gets an error while the way back is open.
+
+    Think of what else hangs on the model: fine-tuned versions, saved prompts of users, price in the contract with customers, texts in the privacy notice.
+
+    **So that the next mail is boring:** all model names in one file with their end dates, a job that compares it weekly with the page of the provider, and an owner for each feature. In December 2026, notice periods range from 60 days to 6 months, and a cloud platform can have its own dates for the same model.
+  followUps:
+    - Why is the answer of the old model worth saving?
+    - What would you do if the new model is worse for the contract check?
+  mistakes:
+    - Forgetting the model in the fallback and in the nightly job.
+    - Planning the switch for the last week.
+  docs: https://platform.claude.com/docs/en/about-claude/model-deprecations
+  tags: [model-retirement, migration, planning]
+
+- id: aiops-bill-three-times-as-high
+  level: advanced
+  type: debug
+  question: >-
+    Since Thursday's release, the feature costs about three times as much. The number of users is the same. Find the cause in this table and the change. How do you prove it, and how do you stop it from coming back?
+  code: |
+    per call        Wednesday   Thursday
+    input tokens         6200       6240
+    from cache           5600          0
+    output tokens         250        255
+    first token        0.7 s      2.1 s
+    errors             0.4 %      0.4 %
+
+    - String system = RULES + TOOLS_HELP;
+    + String system = "Request " + requestId + "\n" + RULES + TOOLS_HELP;
+  codeLang: text
+  short: >-
+    The request id now stands at the very beginning, so no two prompts begin the same way, and the prompt cache never hits. All 6240 tokens are paid in full and read again, which also explains the later first token. Move the id into the log or a header, and add a test and an alarm for the cached share.
+  answer: |
+    The table leads there in four steps:
+
+    1. **Input and output** are nearly the same, so it's not longer texts.
+    2. **Users and errors** are the same, so it's not traffic and not retries.
+    3. **From cache: 0.** That's the only line that has fallen to nothing.
+    4. **The first token** comes three times later. It fits, because the whole prompt must be read again.
+
+    With invented prices of 2 for fresh, 0.2 for cached input and 10 for output, per token:
+
+    ```text
+    Wednesday   600 × 2 + 5600 × 0.2 + 250 × 10 =  4,820
+    Thursday   6240 × 2               + 255 × 10 = 15,030      about 3.1 times
+    ```
+
+    If the provider also charges more for writing to the cache, it gets even worse: each call then writes an entry that nobody will ever read.
+
+    **The proof:** switch back the version for some of the users. The cached share must return within minutes. Or build two prompts in a test and compare them from the front.
+
+    **The repair:** the model doesn't need the id. It belongs into the log and the trace. If the model needs something that changes, such as the date, it goes to the end.
+
+    **So that it doesn't come back:**
+
+    - A **unit test** builds the prompt for two different requests and demands that the first 5000 characters are equal. It needs no model.
+    - An **alarm** when the cached share falls below half of its usual value.
+    - **Cost per call** as a number of the canary. It would have stopped the rollout at 5%.
+
+    The change went through because it looked harmless and all tests for the content were green. The answers were as good as before. Nobody had tested the price.
+  followUps:
+    - Why does the test for the content not notice this mistake?
+    - Which other small changes have the same effect?
+  mistakes:
+    - Looking for the cause in the number of users first and stopping there.
+    - Moving the id to the end instead of asking whether the model needs it.
+  docs: https://platform.claude.com/docs/en/build-with-claude/prompt-caching#tracking-cache-performance
+  tags: [cost, prompt-cache, incident]
+
+- id: aiops-provider-is-down
+  level: advanced
+  type: scenario
+  question: >-
+    At 10:20, the model provider fails completely. Your service has a breaker, a second model at the same provider, and a page without a model. Write the runbook for the next two hours, and say what must be prepared today for it to work.
+  code: |
+    10:20  errors 100 %, all with status 503 or timeout
+    10:21  breaker of model-a: open
+    10:22  breaker of model-b: open
+    10:24  health check fails, Kubernetes restarts the pods
+  codeLang: text
+  short: >-
+    The page without a model takes over, jobs are stopped, and the users see an honest sentence. The restarts are a home-made mistake, because the health check depends on the provider. When it comes back, let the traffic rise in steps. Prepared must be switches, a tested fallback, a health check without the model, and texts for the users.
+  answer: |
+    **First the restarts.** The service itself is healthy. Each restart throws away open requests and warm connections, and the breaker forgets its state. The health check may only test what a restart can repair. The state of the provider belongs on the dashboard.
+
+    **Runbook:**
+
+    1. **Confirm (2 min).** Own monitoring, then the status page of the provider. Is it only one region, model, or key? Status 401 or 429 would mean another runbook.
+    2. **Name somebody who leads.** One person decides, another one writes to the outside.
+    3. **Reduce (5 min).** Jobs off. Switch the feature to "without a model" by hand, if the breaker doesn't do it cleanly.
+    4. **Tell the users.** "The assistant is currently not available. Here is your order status." Not "an unknown error".
+    5. **Look at what depends on it.** Does the support get more calls now?
+    6. **Wait actively.** Check every 15 minutes, and note the times.
+    7. **Return in steps.** 5%, 25%, 100% of the users, then the jobs. After an outage, everybody comes back at once, and a sudden rise can be refused.
+    8. **Clean up.** Which tasks were lost, and which have to be repeated without doing anything twice?
+
+    `model-b` didn't help, because it lives in the same house. That's fine for the failure of one model, but not for this one.
+
+    **Prepare today:**
+
+    - switches for feature, jobs and share of users, usable without a deployment,
+    - a health check without a call to the model,
+    - texts for the users,
+    - an exercise: block the address of the provider in the test environment, and read this page while you do it.
+
+    Then the meeting afterwards, without looking for a guilty person. The first question: how long did it take until the users got a useful page?
+  followUps:
+    - What should the health check of this service test?
+    - When is a second provider worth its effort?
+  mistakes:
+    - Connecting the liveness check to an outside service.
+    - Sending the whole traffic back at the first good answer.
+  docs: https://sre.google/sre-book/managing-incidents/
+  tags: [incident, runbook, outage]
+
+- id: aiops-client-with-seven-faults
+  level: advanced
+  type: debug
+  question: >-
+    Review this client before it goes live. Find at least six faults that would hurt in production, and say what each of them causes.
+  code: |
+    class Assistant {
+        static final String MODEL = "big-latest";
+        final HttpClient http = HttpClient.newHttpClient();
+
+        String ask(String userId, String question) throws Exception {
+            log.info("user {} asks {}", userId, question);
+            for (int i = 0; i < 10; i++) {
+                HttpRequest r = request(MODEL, "Now: " + Instant.now() + "\n" + RULES + question);
+                var a = http.send(r, HttpResponse.BodyHandlers.ofString());
+                if (a.statusCode() == 200) return textOf(a.body());
+                Thread.sleep(1000);
+            }
+            return "";
+        }
+    }
+  codeLang: java
+  short: >-
+    There's no timeout, ten tries for every status, always with the same pause, no limit for calls at once, a moving model name, a time that destroys the prompt cache, the question in the log, no look at the stop reason, and an empty text instead of an error. Usage and version aren't recorded either.
+  answer: |
+    | Fault | What it causes |
+    |---|---|
+    | no timeout | by default, `HttpClient` waits for ever, and threads pile up |
+    | retries for all statuses | a 400 or a spent budget is sent ten times |
+    | 10 tries, 1 s pause for all | tenfold load during an outage, and all come back in step |
+    | no limit for calls at once | with virtual threads, each peak turns into 429s |
+    | `big-latest` | the model changes without a test |
+    | time in the first line | no hit in the prompt cache |
+    | question in the log | personal data in the wrong place |
+    | stop reason ignored | half an answer counts as a whole one |
+    | `return ""` | the caller can't tell a failure from an empty answer |
+    | no usage, no version | cost and complaints can't be explained |
+    | no maximum of output tokens | one answer can be very long and dear |
+
+    In which order would you repair them? First what can do harm **now**: timeout, the log, retries. Then what costs money, then what makes searching easier.
+
+    The core afterwards, in short form:
+
+    ```java
+    Reply ask(Task task, String question, Instant deadline) throws Exception {
+        return limiter.run(() -> {                              // calls at once
+            Reply r = breaker.call(() -> client.send(           // one layer with 2 tries
+                    task.bundle(), question, deadline));        // pinned version, rules first
+            meter.record(task, r.usage(), r.stopReason(), r.times());   // numbers, no texts
+            if (r.stopReason() != Stop.COMPLETE) throw new IncompleteAnswer(r.stopReason());
+            return r;
+        });
+    }
+    ```
+
+    The official SDK of a provider already brings timeouts and sensible retries. So half of this class doesn't need to be written at all. What remains for you is the limit, the version, the numbers and the fallback.
+
+    In a review, ask one question at each line: what happens if this takes 60 seconds, fails, or is called a thousand times at once?
+  followUps:
+    - Which of these faults would a test with a fake server find?
+    - Why is an empty text worse than an exception?
+  mistakes:
+    - Finding only the missing timeout.
+    - Writing a retry loop around an SDK that already retries.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/api/java.net.http/java/net/http/HttpRequest.Builder.html#timeout(java.time.Duration)
+  tags: [code-review, resilience, logging]
+
+- id: aiops-reading-and-writing-speed
+  level: advanced
+  type: internals
+  question: >-
+    A prompt of 50,000 tokens delays the first word by seconds, and after that the text flows as usual. An answer of 2000 tokens starts quickly and takes long. Explain both from the inside of the model server. Why does the speed also depend on other customers?
+  code: |
+    call A   input 50,000   output   100   first token late, short text
+    call B   input    500   output 2,000   first token early, long text
+    call C   like A, but 49,500 tokens from the prompt cache
+  codeLang: text
+  short: >-
+    Reading the prompt happens for many tokens in parallel, but there are many of them. Writing goes one token after the other, since each one depends on the one before. A cache saves the reading, never the writing. A server works on many requests together, so its load decides how long yours waits.
+  answer: |
+    A model server works in two phases:
+
+    | | Reading (prefill) | Writing (decode) |
+    |---|---|---|
+    | Work | all input tokens, together | one token per step |
+    | Limited by | computing power | mostly the way to the memory |
+    | You see it as | time to first token | tokens per second |
+    | Grows with | length of the input | length of the output |
+
+    **Call A:** 50,000 tokens have to be read before the first word can be written. For each token, the model stores intermediate results, the **KV cache**. After that, a new token only needs one more step, and the stored results are looked up.
+
+    **Call B:** hardly any reading, but 2000 steps, one after the other. More hardware in parallel doesn't help a single answer much, because step 7 needs the result of step 6.
+
+    **Call C:** a prompt cache keeps exactly these stored results for the beginning. Only 500 tokens have to be read. The first word comes early, and the writing is as fast as in A.
+
+    **The other customers:** a server puts many requests into one step, because that uses the hardware better. This is called **batching**. When it's full, new requests wait, and long prompts of others can take computing time away from your writing. So the same call takes 0.6 seconds at night and 2 in the afternoon. It's not your code.
+
+    What follows for you:
+
+    - Long input, short output, for example sorting documents: shorten the input, or cache it.
+    - Short input, long output, for example writing: ask for less, and stream.
+    - Compare two versions **at the same time**, never today with yesterday.
+    - Several short answers in parallel are faster than one long one, if the task can be divided.
+
+    [How LLMs Work](/ai/how-llms-work) shows the KV cache in small numbers.
+  followUps:
+    - Why does a prompt cache not make the writing faster?
+    - Which of the two phases does a model that thinks first make longer?
+  mistakes:
+    - Hoping for a faster answer from a shorter prompt when the output is long.
+    - Measuring a change today against numbers from last week.
+  docs: https://developers.openai.com/api/docs/guides/prompt-caching#what-is-the-prompt-cache
+  tags: [internals, kv-cache, latency]
+
+- id: aiops-broken-in-mid-sentence
+  level: advanced
+  type: output
+  question: >-
+    The connection to the first model breaks, once before the first word and once in the middle of the answer. Two versions switch to a second model. What does the program print? What's the rule of the careful version, and what does it cost?
+  code: |
+    import java.util.*;
+    import java.util.function.*;
+
+    class SwitchInTheMiddle {
+        /** NOT A MODEL: plays back pieces. "BREAK" cuts the connection. */
+        static void stream(List<String> script, Consumer<String> out) {
+            for (String piece : script) {
+                if (piece.equals("BREAK")) throw new IllegalStateException("connection lost");
+                out.accept(piece);
+            }
+        }
+
+        static final List<String> FIRST = List.of("The ", "fee ", "is ", "5 ", "BREAK"), EARLY = List.of("BREAK");
+        static final List<String> SECOND = List.of("You ", "pay ", "5 ", "euros.");
+
+        static String naive(List<String> first) {
+            StringBuilder page = new StringBuilder();
+            try { stream(first, page::append); } catch (IllegalStateException e) { stream(SECOND, page::append); }
+            return page.toString();
+        }
+
+        static String careful(List<String> first) {
+            StringBuilder page = new StringBuilder();
+            try { stream(first, page::append); }
+            catch (IllegalStateException e) {
+                if (page.isEmpty()) stream(SECOND, page::append);             // nobody has seen anything yet
+                else page.append("[answer broken off, try again]");
+            }
+            return page.toString();
+        }
+
+        public static void main(String[] args) {
+            System.out.println("early, naive:   " + naive(EARLY));
+            System.out.println("early, careful: " + careful(EARLY));
+            System.out.println("late, naive:    " + naive(FIRST));
+            System.out.println("late, careful:  " + careful(FIRST));
+        }
+    }
+  codeLang: java
+  short: >-
+    Before the first word, both versions give a clean answer. In the middle, the naive one glues two answers together. The careful one switches only while nothing is visible yet, and otherwise shows that the answer broke off. The price is that a late failure isn't hidden from the user.
+  answer: |
+    ```text
+    early, naive:   You pay 5 euros.
+    early, careful: You pay 5 euros.
+    late, naive:    The fee is 5 You pay 5 euros.
+    late, careful:  The fee is 5 [answer broken off, try again]
+    ```
+
+    The second model doesn't know what the first one has written. It starts from the beginning, in its own words. Here, both answers say the same by luck. With "You pay 5" and "It's free", the page would contradict itself in one line.
+
+    The rule: **a silent switch only before the first visible piece.** After that, there are three honest ways:
+
+    - Show the break and offer a button. That's the careful version.
+    - **Replace** the whole text: the page gets an event `reset`, deletes what's there and starts again. The user sees the text jump, but the answer is clean.
+    - **Hold back** the first pieces, for example one sentence. That makes the time for a silent switch longer, but the first word comes later.
+
+    Letting the second model continue the sentence ("go on after *The fee is 5*") sounds elegant. But it needs the right to write the beginning of an answer, which some current models refuse, and the change of style can be seen. For code or JSON, the danger of a broken result is large.
+
+    **Tools make it worse.** If the first model has already called a tool before the break, starting again may do it twice. So the fallback needs the results so far, and every writing tool needs a key against doubles.
+
+    Two things for the operation:
+
+    - The first call has produced tokens that you pay, although nobody uses them. Record them.
+    - `source` in the log must show both models. Otherwise, you search for the strange sentence in the wrong prompt.
+
+    When the output is JSON for a program, none of this is needed. Don't stream it, wait for the end, and switch as you like.
+  followUps:
+    - How would the browser handle a reset event?
+    - What must the fallback know if a tool has already run?
+  mistakes:
+    - Appending the answer of the second model to the first one.
+    - Repeating a call with tools without looking at what they already did.
+  docs: https://platform.claude.com/docs/en/build-with-claude/streaming#error-events
+  tags: [streaming, fallback, failover]
+
+- id: aiops-design-in-the-interview
+  level: advanced
+  type: scenario
+  question: >-
+    Interview task. Design the operation of an assistant for a bank app. It explains bookings and answers questions about cards, for 2 million customers. The first text should be there within 2 seconds. What do you ask, what do you calculate, and what do you draw?
+  code: |
+    2,000,000 customers, 5 % ask per day, 3 questions each
+    20 % of the day's questions in the busiest hour
+    input 3000 tokens (2400 the same for all), output 250
+    average duration of a call 6 s
+  codeLang: text
+  short: >-
+    Ask for allowed data and regions, for the value of an answer, and for what happens without it. Calculate about 17 questions per second in the busy hour, so 100 calls at once and 250,000 output tokens per minute. Draw app, own service, gateway, model, fallback without a model, and the way of the numbers.
+  answer: |
+    **Ask first:** Which data may leave the bank, and to which region? What may the assistant do, only explain or also block a card? How bad is a wrong answer? What's the target for times and availability?
+
+    **Calculate, busiest hour:**
+
+    ```text
+    questions per day     2,000,000 × 5 % × 3   = 300,000
+    busiest hour          300,000 × 20 %        =  60,000   = about 17 per second
+    calls at once         17 × 6 s              = about 100
+    fresh input / min     1000 × 600            = 600,000
+    cached input / min    1000 × 2400           = 2,400,000
+    output / min          1000 × 250            = 250,000
+    ```
+
+    Double it for peaks, such as the day when salaries arrive. So order a limit for about 200 calls at once.
+
+    **Draw:**
+
+    ```text
+    app → assistant service → gateway → model A, model B
+              │                  └→ numbers, versions, cost
+              ├→ bookings and cards, with the rights of the customer
+              └→ page without a model
+    ```
+
+    **Decide, with a reason each:**
+
+    - **Stream** the answer, since the first text counts. Rules in front, customer data behind them, so 80% of the input can come from the cache.
+    - **Limit:** 200 permits, a queue for 2 seconds, then the page without a model.
+    - **Failures:** one retry before the first piece, a breaker per model, a second region.
+    - **Rights in code.** Blocking a card needs a button that the customer presses, not a sentence of the model.
+    - **No answer cache,** because the answers are personal. Frequent general questions get checked texts.
+    - **Rollout:** employees, 1%, 10%, all. Test set before each step.
+    - **Logs:** ids, versions, tokens, times. No bookings.
+
+    **Say what you'd measure:** first text under 2 seconds for 95% of the questions, a useful answer for 99.5%, cost per question, and the share of people who call the hotline afterwards.
+
+    Finish with the largest risk. Here, it isn't the load, but a wrong statement about money. So amounts come from the booking system, and the model only puts words around them.
+  followUps:
+    - Which number changes most if the assistant becomes an agent with four calls per question?
+    - What would you leave out in the first version?
+  mistakes:
+    - Drawing boxes without a single number.
+    - Leaving out what the customer sees when the model is down.
+  docs: https://sre.google/sre-book/service-level-objectives/
+  tags: [system-design, capacity, interview]
