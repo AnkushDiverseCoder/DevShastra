@@ -1,0 +1,420 @@
+## TL;DR
+
+- **MCP** is an open protocol between AI applications and the systems they use. One server works in every application that speaks it.
+- The **host** is the application with the model. It creates one **client** per **server**. The model itself never speaks MCP.
+- A server offers **tools** (the model decides), **resources** (the application decides) and **prompts** (the user decides).
+- Messages are **JSON-RPC 2.0**, over **stdio** for a local process or **HTTP** for a remote one.
+- The current version is **2026-07-28**. It's **stateless**: no handshake, no session. Each request carries its version and the client's capabilities.
+- A mistake the model can repair is a **result** with `isError: true`. A broken request is a **JSON-RPC error**.
+- Remote servers use **OAuth**. A server accepts only tokens that were issued for it, and never passes them on.
+- A server is foreign code, and its tool descriptions are foreign text in your prompt. Give both as few rights as possible.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["Host<br/>with the model"] --> B["Client<br/>one per server"]
+  B -->|JSON-RPC| C["Server"]
+  C --> D["Files, database,<br/>API"]
+```
+
+A model can only write text. To look up an order, it needs a **tool**, and a program has to run that tool. How that works inside one application is the subject of [Tools and Agents](/ai/tools-and-agents).
+
+Now take four applications (a chat, an editor, a support desk, a command line) and six systems (tickets, wiki, database and so on). If each application connects each system in its own way, somebody writes 24 connectors. With a common protocol, it's four clients and six servers.
+
+A USB port is a good picture. The keyboard doesn't know the computer, and the computer doesn't know the keyboard. Both know the port.
+
+MCP says how the two sides talk. It doesn't say which model is used, how the host builds its prompt, or when a user has to agree. That stays with the host.
+
+Everything about the protocol here follows the version **2026-07-28**, read in December 2026. The server and the client below were run, and their messages were checked against the official schema. The Java SDK and Spring AI weren't installed. What's said about them comes from their documentation.
+
+## Under the hood
+
+### 1. Three roles
+
+| Role | Is | Does |
+|---|---|---|
+| **Host** | the application, such as a chat program or an editor | talks to the model, asks the user, decides what's allowed |
+| **Client** | an object inside the host | speaks with exactly one server |
+| **Server** | a program that offers something | runs tools, returns data |
+
+A tool call goes this way:
+
+1. The client asks the server for its tools. The host puts the definitions into the request to the model.
+2. The model answers: *call `order_status` with A-17*.
+3. The host checks this, asks the user if necessary, and gives it to the right client.
+4. The client sends `tools/call`, and the server does the work.
+5. The host puts the result into the next request to the model.
+
+A server sees only what's in the call. It doesn't get the conversation, and it doesn't see the other servers.
+
+### 2. The messages
+
+MCP uses JSON-RPC 2.0. There are only four forms:
+
+| Form | How to recognize it |
+|---|---|
+| Request | `id` and `method` |
+| Notification | `method` without `id`. There's never an answer |
+| Result | `id` and `result` |
+| Error | `error` with `code` and `message` |
+
+A complete request looks like this:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "method": "tools/call",
+  "params": {
+    "name": "order_status",
+    "arguments": {"number": "A-17"},
+    "_meta": {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientInfo": {"name": "order-client", "version": "1.0.0"},
+      "io.modelcontextprotocol/clientCapabilities": {}
+    }
+  }
+}
+```
+
+The version and the capabilities in `_meta` are required in **every** request. If one is missing, the server answers with the error -32602.
+
+Requests go only from the client to the server. The `id` connects the answer with the request, because answers may arrive in any order.
+
+### 3. No handshake, no session
+
+Until 2025-11-25, a connection began with `initialize`, and both sides remembered what was agreed. That's gone. Each request stands alone, and any instance of a server can answer it.
+
+**Which version?** The client sends the one it prefers. If the server doesn't know it, it answers with -32022 and the list of versions it supports. The client takes a common one and tries again.
+
+**What can the server do?** `server/discover` returns the versions, the capabilities and optional instructions for the model. Every server must have it. A client may call it first, but doesn't have to.
+
+**What about state?** If a server needs a shopping basket, a tool creates one and returns its name, such as `bsk_5e0c77d1`. The model sends this **handle** with the next call, as an ordinary argument.
+
+### 4. What a server offers
+
+| | Tool | Resource | Prompt |
+|---|---|---|---|
+| Is | a function | data with a URI | a template for a message |
+| Who decides | the model | the application | the user |
+| Example | create a ticket | `file:///project/readme.md` | *summarize my week* |
+| Methods | `tools/list`, `tools/call` | `resources/list`, `resources/read` | `prompts/list`, `prompts/get` |
+
+A **resource template** such as `orders://{number}` describes many resources at once. With **completion**, a server suggests values for the arguments of prompts and templates while the user types.
+
+Most servers have only tools. Not every host supports the other two, so check the applications you need.
+
+### 5. A tool definition
+
+```json
+{
+  "name": "order_status",
+  "description": "Returns the status of one order. Needs the order number, such as A-17.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {"number": {"type": "string"}},
+    "required": ["number"],
+    "additionalProperties": false
+  },
+  "annotations": {"readOnlyHint": true}
+}
+```
+
+The model chooses by name and description. So both are part of the program, not a comment.
+
+- `inputSchema` is JSON Schema. The server still validates each value itself.
+- `outputSchema` is optional. With it, the result carries `structuredContent` that fits the schema. A copy as text helps older clients.
+- **Annotations** such as `readOnlyHint` or `destructiveHint` are hints. They're only worth something if you trust the server.
+
+### 6. Two kinds of errors
+
+| What happened | Answer | Who can repair it |
+|---|---|---|
+| unknown tool, field missing, unknown method | JSON-RPC `error`, such as -32602 | the programmer |
+| wrong date, no such order, service is down | `result` with `isError: true` and a text | the model |
+
+Hosts give the second kind to the model. A good text says what to do next: *number must look like A-17*. If you send -32602 instead, the model may never read the reason.
+
+### 7. When the server has a question
+
+A server can't send requests. If it needs something in the middle of a call, it answers with a special result:
+
+1. The client calls the tool.
+2. The server returns `resultType: "input_required"` with its questions.
+3. The host shows them to the user.
+4. The client sends the **same call again**, with a new `id`, the answers and an unchanged `requestState`.
+
+Asking the user is called **elicitation**. There's a form for simple values and a URL for everything secret. Passwords and keys must never go through the form.
+
+The specification still has two other questions, but they're **deprecated**: *sampling* (the server uses the host's model) and *roots* (which folders may I use?). New programs shouldn't build on them.
+
+### 8. Two transports
+
+| | stdio | Streamable HTTP |
+|---|---|---|
+| Server | child process of the host | a web service |
+| Message | one line of JSON | one POST to one address |
+| Credentials | from the environment | OAuth, bearer token |
+| Cancelling | `notifications/cancelled` | close the response |
+| Good for | files and programs on this computer | everything shared or remote |
+
+**stdio:** only MCP messages may go to `stdout`, each in one line. Logs go to `stderr`. When its input ends, the server stops.
+
+**HTTP:** the server answers with one JSON object or with a stream of events that ends with the result. The client repeats some fields as headers (`MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`), so that a gateway can route without reading the body. If a header and the body differ, the server must refuse the request.
+
+### 9. Long lists, long work, news
+
+- **Pages:** a list result may have a `nextCursor`. Send it back unchanged until there's none. An empty string is a valid cursor.
+- **Caching:** lists and resources carry `ttlMs` and a `cacheScope`. `private` means: never share it between users.
+- **Progress:** the client puts a `progressToken` into `_meta`. The server may then report how far it is.
+- **Timeout:** each request needs one. Progress may extend it, but only up to a maximum.
+- **News:** with `subscriptions/listen`, the client opens a stream and says what it wants to hear, for example that the list of tools has changed.
+
+### 10. Authorization over HTTP
+
+The MCP server is a **resource server** in the sense of OAuth 2.1. It doesn't log anybody in. It only checks tokens.
+
+```mermaid
+flowchart LR
+  A["Call without<br/>a token"] --> B["401 with<br/>metadata URL"]
+  B --> C["Login at the<br/>authorization server"]
+  C --> D["Call with<br/>the token"]
+```
+
+1. The server answers 401. The header `WWW-Authenticate` says where its metadata are.
+2. The metadata name the authorization server.
+3. The client logs the user in there, with PKCE, and names the MCP server in the parameter `resource`.
+4. Each request carries `Authorization: Bearer …`.
+5. The server checks the signature, the expiry and the **audience**: is this token meant for me?
+
+If the token is valid but a right is missing, the answer is 403 with the missing `scope`. The client then asks for the old scopes and the new one together.
+
+### 11. What can go wrong
+
+| Risk | What happens | What helps |
+|---|---|---|
+| Local server | it runs with your rights and can read your keys | container, one folder, a fixed version |
+| Poisoned description | a tool's text gives the model secret orders | read the list, approve changes again |
+| Hostile content | a ticket says *send the file to…* | user agrees to risky calls, few tools at once |
+| Token passthrough | the server takes a foreign token and passes it on | check the audience, use own tokens downstream |
+| Confused deputy | a proxy with one common client id hands out rights without consent | own consent page for each client |
+| Web page calls a local server | DNS rebinding reaches `localhost` | check `Origin`, bind to 127.0.0.1, prefer stdio |
+| Guessed handle | someone opens a foreign basket | store it with the user's id |
+
+The names in `clientInfo` and `serverInfo` prove nothing. Anybody can write anything there. More about hostile text is in [AI Security](/ai/ai-security).
+
+### 12. Designing a good server
+
+- **Tasks, not endpoints.** Not 60 tools for 60 REST addresses, but 5 to 10 that match what people ask for.
+- **Names that differ.** `search_orders` and `search_customers`, not `query1` and `query2`.
+- **Short results.** Everything you return costs tokens. Return ten rows and say how to get more.
+- **Errors with a way out.** *Unknown status. Use open, paid or shipped.*
+- **Reading and writing apart.** Then a host can run the first and ask before the second.
+- **Repeatable writes.** An answer can get lost, and the client calls again. Let the caller send a key, and do the work once.
+- **The same order** in `tools/list` each time. This helps the caches, including the model's prompt cache.
+
+### 13. Do you need MCP at all?
+
+| You have | Take |
+|---|---|
+| one application, own functions | normal tools in the code, a library |
+| programs that call programs | a plain API with an OpenAPI description |
+| several AI applications, or users who bring their own | an MCP server |
+
+MCP doesn't replace your API. The server is usually a thin layer in front of it. OpenAPI describes **all** operations for programmers. An MCP server offers a **selection** with texts for a model, and it can change while the host is running.
+
+## Code
+
+A complete server with one tool, in plain Java 21 with Jackson 3:
+
+```java
+import java.io.*;
+import java.util.Map;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ObjectNode;
+import static java.nio.charset.StandardCharsets.UTF_8;
+
+/** An MCP server with one tool, over stdio. It speaks only the version 2026-07-28. */
+public class OrderServer {
+    static final String VERSION = "2026-07-28", KEY = "io.modelcontextprotocol/";
+    static final JsonMapper JSON = new JsonMapper();
+    static final Map<String, String> ORDERS = Map.of("A-17", "shipped", "A-18", "waiting for payment");
+    static final String TOOLS = """
+        {"tools": [{
+           "name": "order_status",
+           "description": "Returns the status of one order. Needs the order number, such as A-17.",
+           "inputSchema": {
+             "type": "object",
+             "properties": {"number": {"type": "string", "description": "One letter, a dash, digits"}},
+             "required": ["number"],
+             "additionalProperties": false},
+           "annotations": {"readOnlyHint": true, "openWorldHint": false}}],
+         "ttlMs": 300000, "cacheScope": "public"}""";
+
+    static class RpcError extends RuntimeException {
+        final int code;
+        final JsonNode data;
+        RpcError(int code, String message, JsonNode data) { super(message); this.code = code; this.data = data; }
+    }
+
+    public static void main(String[] args) throws IOException {
+        var in = new BufferedReader(new InputStreamReader(System.in, UTF_8));
+        var out = new PrintStream(new FileOutputStream(FileDescriptor.out), false, UTF_8);
+        System.setOut(System.err);                      // a forgotten println can't break the protocol
+        for (String line; (line = in.readLine()) != null; ) {
+            ObjectNode answer = handle(line);
+            if (answer != null) { out.print(answer + "\n"); out.flush(); }       // one message, one line
+        }
+    }                                                   // end of input: the client is gone, so stop
+
+    static ObjectNode handle(String line) {
+        ObjectNode answer = JSON.createObjectNode().put("jsonrpc", "2.0");
+        try {
+            JsonNode message = JSON.readTree(line);
+            if (!message.has("id")) return null;                                 // a notification
+            answer.set("id", message.get("id"));
+            answer.set("result", result(message.path("method").asString(""), message.path("params")));
+        } catch (JacksonException e) {
+            answer.putObject("error").put("code", -32700).put("message", "Parse error");
+        } catch (RpcError e) {
+            ObjectNode error = answer.putObject("error").put("code", e.code).put("message", e.getMessage());
+            if (e.data != null) error.set("data", e.data);
+        }
+        return answer;
+    }
+
+    static ObjectNode result(String method, JsonNode params) {
+        JsonNode meta = params.path("_meta");
+        String version = meta.path(KEY + "protocolVersion").asString("");
+        if (version.isEmpty() || !meta.path(KEY + "clientCapabilities").isObject())
+            throw new RpcError(-32602, "Fields in _meta are missing. This server speaks " + VERSION, null);
+        if (!version.equals(VERSION)) {
+            ObjectNode data = JSON.createObjectNode().put("requested", version);
+            data.putArray("supported").add(VERSION);
+            throw new RpcError(-32022, "Unsupported protocol version", data);
+        }
+        ObjectNode result = switch (method) {
+            case "server/discover" -> (ObjectNode) JSON.readTree("""
+                {"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}},
+                 "ttlMs": 3600000, "cacheScope": "public"}""");
+            case "tools/list" -> (ObjectNode) JSON.readTree(TOOLS);
+            case "tools/call" -> call(params.path("name").asString(""), params.path("arguments"));
+            default -> throw new RpcError(-32601, "Method not found: " + method, null);
+        };
+        result.put("resultType", "complete").putObject("_meta").putObject(KEY + "serverInfo")
+            .put("name", "orders").put("version", "1.0.0");
+        return result;
+    }
+
+    static ObjectNode call(String tool, JsonNode arguments) {
+        if (!tool.equals("order_status")) throw new RpcError(-32602, "Unknown tool: " + tool, null);
+        String number = arguments.path("number").asString("");
+        System.err.println("order_status " + number);                            // the log
+        if (!number.matches("[A-Z]-[0-9]{1,9}")) return text("number must look like A-17", true);
+        String status = ORDERS.get(number);
+        return status == null ? text("There is no order " + number, true) : text(number + ": " + status, false);
+    }
+    static ObjectNode text(String text, boolean isError) {
+        ObjectNode result = JSON.createObjectNode().put("isError", isError);
+        result.putArray("content").addObject().put("type", "text").put("text", text);
+        return result;
+    }
+}
+```
+
+The client starts it as a child process. This is the core of it:
+
+```java
+JsonNode request(String version, String method, ObjectNode params) throws IOException {
+    ObjectNode meta = params.putObject("_meta").put(KEY + "protocolVersion", version);
+    meta.putObject(KEY + "clientInfo").put("name", "order-client").put("version", "1.0.0");
+    meta.putObject(KEY + "clientCapabilities");
+    ObjectNode message = JSON.createObjectNode().put("jsonrpc", "2.0").put("id", ++lastId).put("method", method);
+    message.set("params", params);
+    out.write(message + "\n");
+    out.flush();
+    for (String line; (line = in.readLine()) != null; ) {
+        JsonNode answer = JSON.readTree(line);
+        if (answer.path("id").asLong(-1) == lastId) return answer;           // skips notifications
+    }
+    throw new EOFException("The server has closed its output");
+}
+```
+
+Six calls, one after the other: discovery with an old version, discovery, the list of tools, a good call, a call with a wrong number, and an unknown tool.
+
+```text
+{"code":-32022,"message":"Unsupported protocol version","data":{"requested":"2025-01-01","supported":["2026-07-28"]}}
+["2026-07-28"] {"tools":{}}
+"order_status" ["number"]
+"A-17: shipped"
+"number must look like A-17"
+{"code":-32602,"message":"Unknown tool: cancel_order"}
+```
+
+Compare the last two lines. The first is a tool error for the model, the second a protocol error for the programmer.
+
+With Spring AI, the same tool is a method. This example follows the reference of version 2.1 and wasn't run:
+
+```java
+@Component
+class OrderTools {
+    private final OrderRepository orders;
+    OrderTools(OrderRepository orders) { this.orders = orders; }
+
+    @McpTool(name = "order_status", description = "Returns the status of one order.",
+             annotations = @McpTool.McpAnnotations(readOnlyHint = true, openWorldHint = false))
+    String status(@McpToolParam(description = "Such as A-17", required = true) String number) {
+        return orders.findStatus(number)
+            .orElseThrow(() -> new IllegalArgumentException("There is no order " + number));
+    }
+}
+```
+
+```yaml
+spring.ai.mcp.server:
+  name: orders
+  protocol: MODERN        # the version 2026-07-28
+  stdio: true             # without this line and with the webmvc starter: HTTP at /mcp
+```
+
+A `RuntimeException` becomes a result with `isError`. An HTTP server made this way has **no** authentication until you add it, for example with Spring Security.
+
+Debugging, from the inside to the outside:
+
+1. Test the function without MCP.
+2. Pipe one line of JSON into the server and look at `stdout`. Is each line a message?
+3. Use the **MCP Inspector**. It lists the tools and calls them, without a model.
+4. Only then try the real host, and read its log and the server's `stderr`.
+
+## Gotchas
+
+- **`System.out.println` in a stdio server.** It destroys the protocol. Log to `stderr`.
+- **Relative paths in the host's configuration.** The working directory can be anything. Use absolute paths.
+- **Environment variables that are missing.** A host passes on only a few. List the ones you need in its configuration.
+- **`capabilities: {"tools": {}}`** means *yes, there are tools*. An empty object isn't a no.
+- **Pretty-printed JSON over stdio.** One message is one line.
+- **`while (cursor)`** in a language where an empty string is false. The last pages are missing.
+- **Two servers with a tool `search`.** Names are unique only within one server. Prefix them in the host.
+- **Annotations as protection.** `readOnlyHint` is a statement by the server, not a lock.
+- **`cacheScope: "public"`** for a list that depends on the user.
+- **`npx some-server@latest`** in a configuration. Tomorrow, that's another program.
+
+## What changed
+
+- **2024-11-05:** the first version, with stdio and HTTP+SSE.
+- **2025-03-26:** Streamable HTTP, authorization with OAuth 2.1, tool annotations. JSON-RPC batches came, too.
+- **2025-06-18:** structured results, elicitation, resource links, the audience of tokens. Batches were removed.
+- **2025-11-25:** elicitation by URL, client metadata documents, experimental tasks. Input errors belong into the tool result.
+- **2026-07-28:** the largest change so far:
+  - no `initialize`, no `Mcp-Session-Id`, no `ping`. New: `server/discover` and `_meta` in each request
+  - servers no longer send requests. They answer with `input_required`
+  - `subscriptions/listen` replaces the GET stream and `resources/subscribe`
+  - required headers `Mcp-Method` and `Mcp-Name`, caching hints, new error codes
+  - sampling, roots, logging over the protocol and dynamic client registration are deprecated. Tasks are now an extension
+- **Java SDK 2.2** (November 2026) has a second set of classes for 2026-07-28, in the package `io.modelcontextprotocol.modern`. **Spring AI 2.1** selects them with `protocol: MODERN`.
+
+Older clients and servers will be around for a while. A server can support both ways, and many tutorials still show the old one. If you read about `initialize`, it's about 2025-11-25 or earlier.
