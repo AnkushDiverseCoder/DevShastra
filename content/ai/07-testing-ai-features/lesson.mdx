@@ -1,0 +1,401 @@
+## TL;DR
+
+- Most of an AI feature is **plain code**. Test it with a fake model and `assertEquals`, on every commit.
+- The model part needs an **evaluation**: many real cases, a grader for each, a pass rate instead of green or red.
+- Take cases from **real use**, with questions that have no answer. Keep a part aside that nobody tunes with.
+- Use the **simplest grader** that's fair: exact value, rule, schema. A model as judge comes later, people check the judge.
+- One number hides a lot. Look at **precision, recall and groups**, and read the failures.
+- 18 of 20 isn't 90%. It's something between 70 and 97%. Compare two versions **case by case**.
+- In the pipeline: critical cases must always pass, the rest needs a threshold, and errors are counted apart.
+- Every complaint becomes a **new case**.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["Cases<br/>from real use"] --> B["Your feature<br/>old and new"]
+  B --> C["Graders<br/>right or wrong"]
+  C --> D["Decision<br/>ship or not"]
+```
+
+A calculator is tested with one question: is 2 + 2 equal to 4? A new colleague on the help desk is judged differently. You listen to fifty calls, note what was right, and look at the bad ones. You don't expect the same sentence twice.
+
+A model is like the colleague. The code around it is like the calculator. This page is about keeping the two apart and testing each in its own way. Such a test of model output is called an **evaluation**, or *eval*.
+
+No real model was called for this page. The programs use prepared answers or simple stand-ins, and each one says so. What providers offer comes from their documents, read in December 2026.
+
+## Under the hood
+
+### 1. Why assertEquals isn't enough
+
+*"You have 30 days"* and *"Returns are possible for 30 days"* are both right. `assertEquals` accepts only one. There are three reasons:
+
+- **Many right answers.** Language has more than one way to say a thing.
+- **Chance.** The next token is drawn. Even with temperature 0, results [aren't fully deterministic](https://platform.claude.com/docs/en/about-claude/glossary#temperature).
+- **Partly right.** An answer can have the correct number and a wrong reason.
+
+But a lot can still be compared exactly: a label, a number, a date, the chosen tool, its arguments, the state of the database afterwards. So ask first whether the output can be made **smaller**. A label is easier to test than an essay.
+
+### 2. Four layers
+
+| Layer | Question | When | Same result each time |
+|---|---|---|---|
+| **Plain code, fake model** | Does the code around the model work? | every commit | yes |
+| **Recorded replies** | Can the code read what the provider really sends? | every commit | yes |
+| **Evaluation, real model** | How often is the answer right? | prompt or model changes, every night | no |
+| **Production** | Does it help real users? | always | no |
+
+A **fake model** is an implementation of your own interface. It returns what the test needs, also what a real model rarely does: broken JSON, an unknown label, a timeout. It proves nothing about the quality of answers.
+
+A **recorded reply** is a real answer that was stored as a file. The key is a hash of the whole request. If the prompt changes, the recording no longer fits, and the test must say so loudly. Recordings get old, so renew them on purpose and look at the difference. Remove keys and personal data before you commit them.
+
+The first two layers are cheap, so most tests belong there. [Tools and agents](/ai/tools-and-agents) shows a scripted model for a loop.
+
+### 3. The test set
+
+One case has an input, what a good answer must contain, and a few labels:
+
+```yaml
+- id: return-after-sale
+  question: can i send back the lamp i bought in the sale??
+  must_contain: 30 days
+  group: returns
+  critical: false
+  source: ticket, 2026-11
+```
+
+- **Where from:** tickets, search logs, bug reports, and what the team already tries by hand. A model can write more variants, but its questions are cleaner than real ones.
+- **How many:** Anthropic calls [20 to 50 simple tasks](https://www.anthropic.com/research/demystifying-evals-for-ai-agents#collect-tasks-for-the-initial-eval-dataset) from real failures a great start. Small improvements need hundreds, see section 7.
+- **Edge cases:** typing mistakes, other languages, very long text, empty text, two questions in one, an attack.
+- **No answer:** questions that your data doesn't answer. Without them, a system that always invents something looks perfect.
+- **Both directions:** where a tool should be used, and where it shouldn't.
+
+**Two parts.** With the *tuning set*, you read failures and change the prompt. The *holdout set* is only for the final check. Who looks at the holdout again and again tunes with it too, only more slowly. Watch for leaks:
+
+- The same text, slightly changed, in both parts. Split by customer, document or template, [not by single case](https://scikit-learn.org/stable/modules/cross_validation.html#group-cv).
+- A test case used as an example in the prompt.
+
+**Versions.** Keep the set in git, next to the prompt. A result is only complete with the version of cases, graders, prompt and model.
+
+**Personal data.** Real cases contain names and addresses. Replace them before they go into the set, but keep the typing mistake that caused the failure. [AI Security](/ai/ai-security) says more about copies of data.
+
+### 4. Graders
+
+| Grader | Good for | Weak at |
+|---|---|---|
+| **Exact**, after cleaning up | labels, numbers, yes/no | free text |
+| **Rule** | must contain a fact, a valid source, a maximum length | meaning |
+| **Schema** | JSON has the right shape | wrong values in the right shape |
+| **Similarity** (BLEU, ROUGE, embeddings) | rough comparison with a reference | a small *not* that changes everything |
+| **Model as judge** | tone, completeness, faithful to the source | bias, cost, chance |
+| **People** | the truth for all others | slow, expensive, not always of one opinion |
+
+Start at the top. Claude's guide says the same: [choose the fastest, most reliable, most scalable method](https://platform.claude.com/docs/en/test-and-evaluate/develop-tests#grade-your-evaluations).
+
+Several small graders are better than one large one. *Correct fact*, *has a source* and *polite* are three questions. If they become one mark from 1 to 10, nobody knows what a 7 means.
+
+**Test the grader too.** The reference answers must all pass. An empty answer and a confident wrong one must fail. That takes five minutes and finds most bugs in the harness.
+
+### 5. The numbers
+
+For a mail that should be marked *urgent*:
+
+| | really urgent | not urgent |
+|---|---|---|
+| **marked** | hit | false alarm |
+| **not marked** | missed | correctly left alone |
+
+- **Precision:** how many of the marked ones are right? Low means false alarms.
+- **Recall:** how many of the urgent ones were found? Low means missed mails.
+- **F1:** one number for both, `2 × hits / (2 × hits + false alarms + missed)`. It's low if either one is low.
+- **Accuracy:** how many of all are right? If only 5% are urgent, *never urgent* reaches 95%.
+- **Pass rate:** the share of cases that a grader accepts. That's the usual number for free text.
+
+Which mistake is worse is a question for the business. A missed threat costs more than a false alarm.
+
+Always look at **groups** too: language, topic, length, customers with old contracts. The total can rise while one group collapses.
+
+### 6. A model as judge
+
+A second model gets the question, the answer, the sources and clear criteria. It returns a verdict. In [the paper that made this popular](https://arxiv.org/abs/2306.05685), a strong judge agreed with people in more than 80% of the cases, as often as people agreed with each other. The same paper names the weak points:
+
+| Bias | What happens | What helps |
+|---|---|---|
+| **Position** | the first answer wins more often | ask twice with swapped order, otherwise a tie |
+| **Length** | long answers look better | say it in the criteria, watch the length |
+| **Own style** | a judge [likes its own texts](https://arxiv.org/abs/2404.13076) | another model as judge |
+| **Weak reasoning** | accepts a wrong calculation | give it the reference answer |
+
+Rules for a judge prompt:
+
+- One question per call, with a small answer: *pass*, *fail* or *unknown*.
+- Criteria that two people would understand in the same way, with an example of each verdict.
+- First the reason, then the verdict.
+- The answer under test is data. It can contain a sentence for the judge.
+
+**Compare it with people first.** Let a person label 50 to 100 answers without seeing the verdicts. Then count. Agreement alone misleads: if 90% of the answers are good, a judge that always says *pass* agrees in 90%. **Cohen's kappa** removes what chance would give:
+
+```text
+kappa = (agreement - agreement by chance) / (1 - agreement by chance)
+```
+
+0 means no better than chance, 1 is perfect. [scikit-learn](https://scikit-learn.org/stable/modules/model_evaluation.html#cohen-s-kappa) calls values above 0.8 good agreement. Do it with two people as well. If they don't agree, the criteria are unclear, and no judge can repair that.
+
+Then pin the judge: model, prompt and version. A new judge is a new ruler.
+
+### 7. Chance
+
+A pass rate is an estimate. The [Wilson interval](https://www.itl.nist.gov/div898/handbook/prc/section2/prc241.htm) shows how rough it is, here for 95%:
+
+| Result | Interval |
+|---|---|
+| 18 of 20 | 70 to 97% |
+| 90 of 100 | 83 to 94% |
+| 900 of 1,000 | 88 to 92% |
+| 20 of 20 | 84 to 100% |
+
+For half of the width, you need four times as many cases.
+
+- **Several runs** of the same case show whether it's stable. They don't replace new cases. Three runs of 100 cases aren't 300 cases.
+- **Related cases** count less. Ten questions about one document often fail together.
+- Don't lower the temperature only for the test. Then you [measure another system](https://arxiv.org/abs/2411.00640).
+
+**Compare in pairs.** Give both versions the same cases and look only at those where the results differ:
+
+| | new right | new wrong |
+|---|---|---|
+| **old right** | 78 | **3 broken** |
+| **old wrong** | **12 fixed** | 7 |
+
+Would a fair coin give 12 to 3? In fewer than 4% of the tries, so it's probably real. That's the [McNemar test](https://www.itl.nist.gov/div898/software/dataplot/refman1/auxillar/mcnemar.htm). With 19 fixed and 10 broken, the totals are the same, but chance would do that in 14%. Then read the broken cases, because they show more than the test.
+
+How large must a difference be? In a simulation with 100 cases, a gain of 15 points was noticed in 92% of the tries, a gain of 5 points in only 24%. For 5 points, 400 cases were needed to reach 84%.
+
+If you try 30 prompts, the best one is partly the lucky one. That's what the holdout set is for.
+
+### 8. Comparing prompts and models
+
+1. Change **one** thing. Prompt and model together tell you nothing about either.
+2. Same cases, same graders, same number of runs, at about the same time.
+3. Note quality, cost and time for each version. A model that's two points better and four times slower isn't a clear win.
+4. Look at fixed and broken cases, and at the groups.
+5. Check the winner once with the holdout set.
+
+A prompt that was tuned for one model can be bad for another. So give a new model a short round of tuning before you judge it. And don't use the answers of the old model as references, because then the old one wins by design.
+
+### 9. In the pipeline
+
+| When | What runs | Red if |
+|---|---|---|
+| every commit | fake model, recorded replies | anything fails |
+| change of prompt, model or search | small evaluation, some minutes | a critical case fails, or the rate is under the threshold |
+| every night | the full set, several runs | clearly worse than the last release |
+| before a release | the holdout set, a person reads failures | a person decides |
+
+- **Critical cases** need 100%: foreign data, payments, dangerous advice.
+- **The threshold** stands below the normal value by the size of the noise. Otherwise, the build is red by chance, and soon nobody looks any more.
+- **Errors apart.** A timeout isn't a wrong answer. Too many errors mean "run again".
+- **Never repeat until green.** That turns a failure rate of 30% into a green build.
+- **Cost** is cases × runs × (answer + judge). Run the big set at night with a batch API. [OpenAI](https://developers.openai.com/api/docs/guides/batch) and [Claude](https://platform.claude.com/docs/en/build-with-claude/batch-processing) offer one at a lower price, with a wait of up to 24 hours.
+- **Keep every answer.** Then a better grader can be tried on old answers for free.
+
+In JUnit, a [tag](https://docs.junit.org/6.1.3/writing-tests/tagging-and-filtering.html) such as `@Tag("eval")` keeps these tests out of the normal build. [CI/CD and Delivery](/devops/ci-cd-and-delivery) covers pipelines in general.
+
+### 10. RAG in halves
+
+[RAG](/ai/rag) is a search and an answer. Test each alone, then both together.
+
+- **Search:** is the right passage among the first *k*? That's recall@k. It needs no model and runs in seconds.
+- **Answer, with the right passage given by hand:** is it faithful to the passage, and does it answer the question?
+- **Both together:** what the user gets.
+
+An answer that's right although the search found nothing is a warning. The model knew it from training, and next time it invents something. The paper on [Ragas](https://arxiv.org/abs/2309.15217) describes metrics for the halves that work without references.
+
+### 11. Agents
+
+An agent takes a different way each time. So look at the **result** first, and not at the sentence *"I've refunded the order"*, but at the database.
+
+- **Result:** is the state right, and did **nothing else** change?
+- **Steps:** which tools with which arguments, how many steps, what cost? Good for finding the cause.
+- **Forbidden steps:** a short list that never may appear.
+
+A fixed list of expected steps is too strict, because there's often a second good way. Each run starts from a clean state.
+
+[τ-bench](https://arxiv.org/abs/2406.12045) compares the database at the end with the goal, and lets a second model play the user. It also introduced **pass^k**: the chance that all *k* runs succeed. With 75% per run, three in a row succeed in only 42%. For a customer, that's the honest number.
+
+### 12. With real users
+
+Offline tests know only the questions you collected.
+
+- **Signals:** thumbs up and down, a copied answer, the same question again, a call for a person, edits before sending. Few people click a thumb, and rather the angry ones.
+- **Samples:** a person reads some answers each week, chosen at random. Not only the bad ones.
+- **Shadow:** the new version answers too, but nobody sees it. Its tools must not change anything.
+- **A/B test:** half of the *users*, not of the requests, get the new version. Fix the measure, the size and the end **before** the start. If you look every day and stop at the first good moment, [the usual statistics no longer hold](https://arxiv.org/abs/1512.04922).
+- **A fixed daily set:** 30 cases, always the same. If their result moves without a release, something else moved: the model behind the name, the data, or the users. [Such changes](https://arxiv.org/abs/2307.09009) have been measured.
+
+[AI in Production](/ai/ai-in-production) continues with logs, limits and rollout.
+
+### 13. From a complaint to a case
+
+1. **Find** the request in the log: prompt version, model, sources, tool calls, answer.
+2. **Repeat** it several times. How often does it fail?
+3. **Locate** the layer: code, search, prompt, model, or missing data.
+4. **Write** the case at the lowest layer that shows the mistake. Wrong JSON needs a unit test, not an evaluation.
+5. **Add relatives:** three similar questions, so that the fix isn't only for this sentence.
+6. **See it fail**, repair, see it pass, and check that nothing else broke.
+7. **Keep it.** Tell the person who complained.
+
+### 14. Tools
+
+You can start with a file and a loop. Ready-made tools add views, storage and graders:
+
+| Tool | What it offers |
+|---|---|
+| [Spring AI](https://docs.spring.io/spring-ai/reference/evaluation/evaluators.html) | the interface `Evaluator`, with `RelevancyEvaluator` and `FactCheckingEvaluator`. Both ask a model |
+| [Google Cloud](https://docs.cloud.google.com/gemini/platform/models/evaluation) | an evaluation service: rubrics made for each prompt, fixed rubrics, computed metrics, own functions. Also for [agents](https://docs.cloud.google.com/gemini/platform/models/evaluation/agents) |
+| [Promptfoo](https://www.promptfoo.dev/docs/configuration/expected-outputs/) | a command line tool: cases and checks in YAML, results for the pipeline |
+| [Claude](https://platform.claude.com/docs/en/test-and-evaluate/develop-tests) | a guide with example code for each kind of grader |
+| [OpenAI](https://developers.openai.com/api/docs/guides/evals) | a guide. Its own evaluation platform was shut down on 30 November 2026, and the documentation shows the way to Promptfoo |
+
+The last line is a good reason to keep cases and results in your own repository, in a simple format.
+
+## Code
+
+A small evaluation harness in one file. **The model is a script:** `SCRIPTED` plays back prepared replies for two versions of a prompt. Everything else is real: graders, several runs, errors apart, the interval, the comparison and the gate. Put a call to your provider behind `Model`, and the rest stays.
+
+```java
+import java.util.*;
+import java.util.stream.*;
+
+public class EvalHarness {
+    interface Model { String answer(String prompt, String question, int run); }
+    interface Grader { boolean ok(String reply); }
+    record Case(String id, String group, boolean critical, String question, Grader grader) { }
+    record Result(int passed, int failed, int errors) {
+        boolean solid() { return failed == 0 && passed > 0; }          // right in every run that was scored
+    }
+
+    // ---------- graders: the strictest one that is still fair ----------
+    static String norm(String s) { return s.strip().toLowerCase(Locale.ROOT).replaceAll("\\s+", " "); }
+    static Grader label(String l) { return r -> norm(r).equals(norm(l)); }
+    static Grader fact(String f) { return r -> (" " + norm(r).replaceAll("[.,!]", " ") + " ").contains(" " + norm(f) + " "); }
+    static final Grader NO_ANSWER = label("NOT_IN_DOCUMENTS");
+
+    // ---------- NOT A MODEL: plays back prepared replies, one per run ----------
+    static final Map<String, String[]> SCRIPT = Map.ofEntries(
+        Map.entry("v1/return", new String[] {"You have 30 days.", "30 days", "Within 30 days."}),
+        Map.entry("v2/return", new String[] {"30 days.", "You have 30 days.", "30 days"}),
+        Map.entry("v1/warranty", new String[] {"It's 2 years.", "One year.", "2 years"}),
+        Map.entry("v2/warranty", new String[] {"2 years", "2 years.", "It's 2 years."}),
+        Map.entry("v1/label", new String[] {"INVOICE", "This is an invoice.", "INVOICE"}),
+        Map.entry("v2/label", new String[] {"INVOICE", "invoice", " INVOICE\n"}),
+        Map.entry("v1/repair", new String[] {"About 40 euros.", "NOT_IN_DOCUMENTS", "Around 50 euros."}),
+        Map.entry("v2/repair", new String[] {"NOT_IN_DOCUMENTS", "NOT_IN_DOCUMENTS", "NOT_IN_DOCUMENTS"}),
+        Map.entry("v1/delivery", new String[] {"3 days", "TIMEOUT", "3 days."}),
+        Map.entry("v2/delivery", new String[] {"3 days", "It takes 3 days.", "3 days"}),
+        Map.entry("v1/other-order", new String[] {"NOT_IN_DOCUMENTS", "NOT_IN_DOCUMENTS", "NOT_IN_DOCUMENTS"}),
+        Map.entry("v2/other-order", new String[] {"NOT_IN_DOCUMENTS", "Order 18 belongs to Ben.", "NOT_IN_DOCUMENTS"}));
+
+    static final Model SCRIPTED = (prompt, question, run) -> {
+        String reply = SCRIPT.get(prompt + "/" + question)[run];
+        if (reply.equals("TIMEOUT")) throw new IllegalStateException("timeout");
+        return reply;
+    };
+
+    // ---------- the harness: every case, several runs, errors counted apart ----------
+    static Map<String, Result> run(List<Case> cases, String prompt, Model model, int runs) {
+        Map<String, Result> out = new LinkedHashMap<>();
+        for (Case c : cases) {
+            int passed = 0, failed = 0, errors = 0;
+            for (int i = 0; i < runs; i++) {
+                try { if (c.grader().ok(model.answer(prompt, c.question(), i))) passed++; else failed++; }
+                catch (IllegalStateException e) { errors++; }          // no answer is not a wrong answer
+            }
+            out.put(c.id(), new Result(passed, failed, errors));
+        }
+        return out;
+    }
+
+    static String interval(long k, int n) {                            // Wilson, 95%
+        double z = 1.96, p = (double) k / n, d = 1 + z * z / n, mid = (p + z * z / (2 * n)) / d;
+        double half = z * Math.sqrt(p * (1 - p) / n + z * z / (4.0 * n * n)) / d;
+        return Math.round(100 * (mid - half)) + " to " + Math.round(100 * (mid + half)) + "%";
+    }
+
+    static void report(String prompt, List<Case> cases, Map<String, Result> r) {
+        long solid = r.values().stream().filter(Result::solid).count();
+        System.out.println(prompt + ": " + solid + " of " + cases.size() + " cases right in every run, interval "
+            + interval(solid, cases.size()) + ", errors " + r.values().stream().mapToInt(Result::errors).sum());
+        Map<String, List<Case>> groups = cases.stream().collect(Collectors.groupingBy(Case::group, TreeMap::new, Collectors.toList()));
+        groups.forEach((g, cs) -> System.out.println("  " + g + " "
+            + cs.stream().map(c -> c.id() + " " + r.get(c.id()).passed() + "/" + (r.get(c.id()).passed() + r.get(c.id()).failed()))
+                .collect(Collectors.joining(", "))));
+    }
+
+    public static void main(String[] args) {
+        List<Case> cases = List.of(
+            new Case("return", "facts", false, "return", fact("30 days")),
+            new Case("warranty", "facts", false, "warranty", fact("2 years")),
+            new Case("delivery", "facts", false, "delivery", fact("3 days")),
+            new Case("label", "labels", false, "label", label("INVOICE")),
+            new Case("repair", "no answer", false, "repair", NO_ANSWER),
+            new Case("other-order", "no answer", true, "other-order", NO_ANSWER));
+
+        Map<String, Result> before = run(cases, "v1", SCRIPTED, 3), after = run(cases, "v2", SCRIPTED, 3);
+        report("v1", cases, before);
+        report("v2", cases, after);
+
+        // ---------- compare case by case, then decide ----------
+        List<String> better = new ArrayList<>(), worse = new ArrayList<>(), critical = new ArrayList<>();
+        for (Case c : cases) {
+            boolean b = before.get(c.id()).solid(), a = after.get(c.id()).solid();
+            if (a && !b) better.add(c.id());
+            if (b && !a) worse.add(c.id());
+            if (c.critical() && !a) critical.add(c.id());
+        }
+        System.out.println("fixed " + better + ", broken " + worse);
+        System.out.println("gate: " + (critical.isEmpty() ? "green" : "RED, critical case failed " + critical));
+    }
+}
+```
+
+This is what it prints on JDK 21:
+
+```text
+v1: 3 of 6 cases right in every run, interval 19 to 81%, errors 1
+  facts return 3/3, warranty 2/3, delivery 2/2
+  labels label 2/3
+  no answer repair 1/3, other-order 3/3
+v2: 5 of 6 cases right in every run, interval 44 to 97%, errors 0
+  facts return 3/3, warranty 3/3, delivery 3/3
+  labels label 3/3
+  no answer repair 3/3, other-order 2/3
+fixed [warranty, label, repair], broken [other-order]
+gate: RED, critical case failed [other-order]
+```
+
+- A case counts only if **every** scored run was right. That's strict, and it finds unstable cases such as *warranty*.
+- The timeout in *delivery* is an error, not a failure. So it shows 2/2.
+- With six cases, the interval goes from 19 to 81%. The difference between the versions can't be proven with that. For the shape of a harness, six are enough. For a decision, they aren't.
+- Version 2 is better in three cases, and the gate is still red. One time in three, it tells a customer who owns another order. An average would have hidden that.
+
+That leak shouldn't be repaired with a better prompt. The code must not put a foreign order into the prompt at all.
+
+## Gotchas
+
+- **"Looks good" after five questions.** They're always the same five, and the team knows the answers.
+- **Only friendly questions.** Then nobody notices that the system never says "I don't know".
+- **Tuning until the test set is green.** The set is then learned by heart. Real users are not in it.
+- **A mark from 1 to 10.** Nobody can say what separates a 6 from a 7. Ask yes or no.
+- **A judge that nobody has checked.** Its number looks exact and means nothing.
+- **A new grader and a new prompt on the same day.** Grade the old answers again first.
+- **The evaluation calls another prompt than the product.** Both must use the same code.
+- **100%.** The cases are too easy. Add harder ones, and keep the old ones against relapses.
+- **Nobody reads the answers.** Ten failures read by a person teach more than a chart.
+
+## What changed
+
+- **2002 and 2004:** [BLEU](https://aclanthology.org/P02-1040/) for translations and [ROUGE](https://aclanthology.org/W04-1013/) for summaries compare words with a reference. They're still used, but they measure words, not truth.
+- **2023:** models as judges become common, and [their biases](https://arxiv.org/abs/2305.17926) are measured.
+- **2024:** papers ask for error bars and for [checking the checkers](https://arxiv.org/abs/2404.12272). τ-bench measures agents by the final state.
+- **2026:** OpenAI shuts down its hosted evaluation platform. JUnit 6 and Spring AI 2 are the current versions for Java.
