@@ -1,0 +1,2988 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Commands were run with Helm 4.3.3 and kubectl 1.37 (Kustomize 5.8.1) on a small local cluster made with kind.
+# Each script starts in an empty folder and an empty namespace, with helm and kubectl pointing at that namespace.
+# Argo CD, Flux and the tools for secrets were not run. Those facts come from their documentation, read in December 2026.
+
+- id: helm-nearly-equal-files
+  level: medium
+  type: concept
+  question: A service has a Deployment, a Service and a ConfigMap, and it runs in test, staging and production. The team has copied the files into three folders. What goes wrong with that after some months, and what does Helm change?
+  short: >-
+    The copies drift apart. A fix lands in two folders and not in the third, and nobody can see which differences are wanted. With Helm, the manifests exist once as templates, and each environment has a short file with only its differences.
+  answer: |
+    Out of about 150 lines, perhaps six differ: the number of copies, the image tag, a host name, the log level, memory. The other 144 are the same three times.
+
+    - A new probe is added in test and staging, and forgotten in production.
+    - A comparison of the folders shows twenty differences. Which ones are intended?
+    - A second service copies the folder again, with all its mistakes.
+
+    | | Copies | Helm |
+    |---|---|---|
+    | The manifests | three times | once, in a **chart** |
+    | The differences | hidden among the lines | in a short **values** file for each environment |
+    | What belongs together | you know it | a **release** with a name |
+    | Files that were removed | stay in the cluster | are deleted at the next upgrade |
+    | The way back | find the old files | `helm rollback` |
+    | Software of others | copy the YAML | install a chart, with a version |
+
+    ```bash
+    helm upgrade --install shop ./shop -f staging.yaml --namespace staging
+    helm upgrade --install shop ./shop -f prod.yaml    --namespace production
+    ```
+
+    What it costs: YAML with a template language inside is hard to read, and a mistake in it often shows up only in the result. For one service with two environments, Kustomize or even plain files can be the better choice.
+
+    Helm doesn't make the application better. Without probes and requests in the template, they're missing in all environments, now evenly.
+  followUps:
+    - Which differences between staging and production should not exist at all?
+    - When is a copy better than an abstraction?
+  mistakes:
+    - Making every single field a value, just in case. Then the chart is as long as the manifests, and harder to read.
+    - Calling Helm a tool for running containers. Kubernetes does that.
+  docs: https://helm.sh/docs/intro/using_helm/
+  tags: [helm, manifests, environments]
+
+- id: helm-chart-release-revision
+  level: medium
+  type: concept
+  question: Explain the words chart, release, revision and values. And what's the difference between version and appVersion in Chart.yaml?
+  short: >-
+    A chart is the package with templates. Values are the settings for it. A release is one installation of a chart under a name in a namespace, and each change to it gets a new revision number. The field version belongs to the chart, appVersion names the application inside it.
+  answer: |
+    | Word | Meaning | Compare it with |
+    |---|---|---|
+    | **Chart** | a folder or an archive with templates and defaults | a class |
+    | **Values** | the settings, from a file or the command line | the arguments of the constructor |
+    | **Release** | one installation, with a name, in a namespace | an object |
+    | **Revision** | the state of a release after one install, upgrade or rollback. 1, 2, 3 … | an entry in its history |
+
+    So you can install one chart many times. Two databases from the same chart are two releases, `orders-db` and `users-db`, and one is upgraded without the other.
+
+    The name of a release is unique in its **namespace**, not in the cluster. `shop` can exist in `staging` and in `production`.
+
+    The two versions:
+
+    ```yaml
+    apiVersion: v2          # the format of this file
+    name: shop
+    version: 0.4.0          # the chart. Goes up with each change to the templates
+    appVersion: "1.4.2"     # the application. Only information
+    ```
+
+    - `version` must follow SemVer. It's the version that registries, dependencies and `--version` use.
+    - `appVersion` has no effect of its own. Many charts use it as the default for the image tag, but that's written in the template and not a rule of Helm.
+    - If you repair a template and the application stays the same, only `version` changes.
+
+    The quotes around `appVersion` matter. Without them, YAML reads `1.10` as the number 1.1.
+  followUps:
+    - Two teams install the same chart into the same namespace. What must the templates do?
+    - Which number do you give to helm rollback?
+  mistakes:
+    - Mixing up the revision of a release and the version of a chart.
+    - Raising only appVersion after a change to the templates.
+  docs: https://helm.sh/docs/topics/charts/#the-chartyaml-file
+  tags: [helm, chart, release, versions]
+
+- id: helm-first-render
+  level: medium
+  type: output
+  question: A chart with one template is rendered, not installed. What does it print?
+  code: |
+    mkdir -p shop/templates
+    cat > shop/Chart.yaml <<'E'
+    apiVersion: v2
+    name: shop
+    version: 0.3.0
+    appVersion: "1.4.2"
+    E
+    cat > shop/values.yaml <<'E'
+    replicas: 1
+    image:
+      repository: ghcr.io/acme/shop
+      tag: ""
+    E
+    cat > shop/templates/info.yaml <<'E'
+    name: {{ .Release.Name }}-{{ .Chart.Name }}
+    replicas: {{ .Values.replicas }}
+    image: {{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}
+    level: {{ .Values.level | default "info" | upper | quote }}
+    E
+
+    helm template blue shop --set replicas=3
+  codeLang: bash
+  short: >-
+    The name blue-shop, three replicas from the command line, the image tag 1.4.2 from the appVersion, since the tag in the values is empty, and the level as "INFO" in capital letters with quotes.
+  answer: |
+    ```text
+    ---
+    # Source: shop/templates/info.yaml
+    name: blue-shop
+    replicas: 3
+    image: ghcr.io/acme/shop:1.4.2
+    level: "INFO"
+    ```
+
+    Everything between the double curly braces is replaced. The rest is copied as it is.
+
+    | Expression | Where the value comes from |
+    |---|---|
+    | `.Release.Name` | the first argument, `blue` |
+    | `.Chart.Name`, `.Chart.AppVersion` | the file `Chart.yaml` |
+    | `.Values.replicas` | `--set` beats `values.yaml` |
+    | `.Values.level` | exists nowhere, so `default` steps in |
+
+    A **pipeline** hands the result to the next function, as in a shell: take the level, or `info`, make it upper case, put quotes around it.
+
+    `default` also steps in if the value is there but **empty**. That's why an empty `tag` leads to the `appVersion`. The same rule is a trap for `false` and `0`.
+
+    Two more things you can see here:
+
+    - Helm doesn't care what the text means. `name:` and `level:` aren't a Kubernetes object, and `helm template` prints them anyway.
+    - No cluster was needed. So this command is good for trying things out, for reviews and for tests in a pipeline.
+  followUps:
+    - How do you see only one of many templates?
+    - What would be printed for the image if the tag were set to 1.10 without quotes?
+  mistakes:
+    - Expecting an error for the missing level. A missing value is simply empty.
+    - Writing Values.replicas without the dot in front.
+  docs: https://helm.sh/docs/chart_template_guide/functions_and_pipelines/
+  tags: [templates, pipelines, default]
+
+- id: helm-parts-of-a-chart
+  level: medium
+  type: concept
+  question: You open a chart that somebody else has written. Which files and folders do you find, what is each one for, and in which order do you read them?
+  short: >-
+    Chart.yaml names the chart and its dependencies, values.yaml holds the defaults, templates holds the manifests, _helpers.tpl the shared pieces, charts the dependencies, and crds the custom resource definitions. Read Chart.yaml, then values.yaml, then the rendered result.
+  answer: |
+    ```text
+    shop/
+      Chart.yaml            name, version, dependencies
+      Chart.lock            the exact versions of the dependencies
+      values.yaml           the defaults
+      values.schema.json    rules for the values, optional
+      charts/               the dependencies themselves
+      crds/                 custom resource definitions, plain YAML
+      templates/
+        deployment.yaml     becomes a manifest
+        _helpers.tpl        shared pieces, prints nothing itself
+        NOTES.txt           the text after an install
+        tests/              pods for helm test
+    ```
+
+    The way through an unknown chart:
+
+    1. `helm show chart` and `helm show values`: what is it, and what can be set?
+    2. `helm template demo ./shop -f my.yaml`: what comes out **for you**? That's shorter than all the templates, since the switched-off parts are gone.
+    3. Search the result for `kind:`. Is there a `ClusterRole`, a `hostPath`, a hook? Somebody else's chart runs with **your** rights at install.
+    4. Read a template only when you don't understand a line in the result.
+
+    Three details:
+
+    - A file whose name begins with `_` isn't sent to the cluster. It only holds definitions for others.
+    - `values.yaml` is the interface of the chart, and its comments are the manual.
+    - Files in `crds/` aren't templates. Curly braces stay curly braces there.
+  followUps:
+    - Where does a file go that a template should read as a whole, such as a configuration?
+    - What does .helmignore do?
+  mistakes:
+    - Installing a chart from the internet without looking at the result.
+    - Changing files in the folder charts. The next update of the dependencies overwrites them.
+  docs: https://helm.sh/docs/topics/charts/#the-chart-file-structure
+  tags: [chart, structure, review]
+
+- id: helm-which-value-wins
+  level: medium
+  type: output
+  question: The same value is set in four places. Which one wins, and what happens to the object db and to the list hosts?
+  code: |
+    mkdir -p shop/templates
+    printf 'apiVersion: v2\nname: shop\nversion: 0.1.0\n' > shop/Chart.yaml
+    echo '{{ .Values | toYaml }}' > shop/templates/all.yaml
+
+    cat > shop/values.yaml <<'E'
+    replicas: 1
+    db: { host: localhost, pool: 5 }
+    hosts: [a.example, b.example]
+    E
+    cat > prod.yaml <<'E'
+    replicas: 3
+    db: { host: db.prod }
+    hosts: [shop.example]
+    E
+    cat > extra.yaml <<'E'
+    replicas: 4
+    E
+
+    helm template demo shop --set replicas=5 -f prod.yaml -f extra.yaml
+  codeLang: bash
+  short: >-
+    The number from --set wins, although it's written first on the command line. The objects are merged, so the pool of 5 survives next to the new host. The list isn't merged. It's replaced as a whole.
+  answer: |
+    ```text
+    ---
+    # Source: shop/templates/all.yaml
+    db:
+      host: db.prod
+      pool: 5
+    hosts:
+    - shop.example
+    replicas: 5
+    ```
+
+    From weak to strong:
+
+    1. `values.yaml` in the chart
+    2. the files with `-f`, **from left to right**. The last one wins
+    3. `--set` and its relatives, wherever they stand on the command line
+
+    So `replicas` goes 1, 3, 4, 5.
+
+    | Kind | What happens |
+    |---|---|
+    | Single value | the stronger one replaces it |
+    | Object | merged, key by key, at every depth |
+    | **List** | replaced completely |
+
+    The list is the trap. If you want to add one host in production, you must write down all of them. And `--set 'hosts[1]=…'` for one entry is hard to read and breaks as soon as the order changes.
+
+    That's why good charts use an object where users will add something:
+
+    ```yaml
+    env:                     # easy to add to and to override
+      LOG_LEVEL: info
+      ZONE: eu
+    ```
+
+    What a release was really started with is shown by `helm get values shop`. With `--all`, the defaults are included.
+  followUps:
+    - How do you remove a key that values.yaml has set?
+    - Why do few teams use --set in production?
+  mistakes:
+    - Expecting that a list from the second file is added to the first.
+    - Thinking that the position of --set matters.
+  docs: https://helm.sh/docs/chart_template_guide/values_files/
+  tags: [values, precedence, merge]
+
+- id: helm-version-one-ten
+  level: medium
+  type: output
+  question: The image tag is 1.10. Which tag comes out in each of the three calls, and what's the difference between plain and quoted?
+  code: |
+    mkdir -p shop/templates
+    printf 'apiVersion: v2\nname: shop\nversion: 0.1.0\n' > shop/Chart.yaml
+    cat > shop/values.yaml <<'E'
+    tag: 1.10
+    debug: "true"
+    E
+    cat > shop/templates/a.yaml <<'E'
+    tag: {{ .Values.tag }}
+    plain: {{ .Values.debug }}
+    quoted: {{ .Values.debug | quote }}
+    E
+
+    helm template demo shop
+    helm template demo shop --set tag=1.20 | grep tag
+    helm template demo shop --set-string tag=1.20 | grep tag
+  codeLang: bash
+  short: >-
+    From the file comes 1.1, since YAML reads 1.10 as a number. From the command line, it's 1.20 both times. The value plain loses its quotes and is a boolean again in the result, quoted stays a string.
+  answer: |
+    ```text
+    ---
+    # Source: shop/templates/a.yaml
+    tag: 1.1
+    plain: true
+    quoted: "true"
+    tag: 1.20
+    tag: 1.20
+    ```
+
+    Two steps read YAML here, and each can change a type.
+
+    **Step 1, the values.** `tag: 1.10` without quotes is a number, and the number 1.10 is 1.1. The information is gone before the template sees it. No function can bring it back. The cure is in the file: `tag: "1.10"`.
+
+    **Step 2, the result.** The value `"true"` arrives as a string, and Helm prints it without quotes. Kubernetes reads the result again and sees a boolean. For an environment variable or an annotation, it then refuses the object, because it wants a string.
+
+    So the rule for templates: put strings through `quote`, and leave numbers for fields such as `replicas` or `port` as they are.
+
+    ```yaml
+    env:
+      - name: PORT
+        value: {{ .Values.port | quote }}      # a string, always
+    ports:
+      - containerPort: {{ .Values.port }}      # a number
+    ```
+
+    On the command line, `--set` turns whole numbers and `true` into their types, but `1.20` stayed a string here. With `--set-string`, everything stays a string. A pipeline that sets a tag should use it, because a commit hash can consist of digits only.
+  followUps:
+    - Which other values does YAML change without asking?
+    - What happens with a commit hash such as 1234e10?
+  mistakes:
+    - Looking for the error in the registry when version 1.1 can't be found.
+    - Putting quote on everything, also on replicas.
+  docs: https://helm.sh/docs/howto/charts_tips_and_tricks/#quote-strings-dont-quote-integers
+  tags: [yaml, types, quote]
+
+- id: helm-required-or-empty
+  level: medium
+  type: output
+  question: Two values are missing in turn. One of them is only used, the other one goes through required. What happens in each case?
+  code: |
+    mkdir -p shop/templates
+    printf 'apiVersion: v2\nname: shop\nversion: 0.1.0\n' > shop/Chart.yaml
+    cat > shop/templates/a.yaml <<'E'
+    host: {{ .Values.dbHost }}
+    name: {{ required "set dbName to the name of the database" .Values.dbName }}
+    E
+
+    helm template demo shop --set dbName=orders
+    echo "exit $?"
+    helm template demo shop --set dbHost=db 2>&1
+    echo "exit $?"
+  codeLang: bash
+  short: >-
+    The missing dbHost becomes an empty string, and the command succeeds with exit code 0. The missing dbName stops the rendering with the text from the template and exit code 1.
+  answer: |
+    ```text
+    ---
+    # Source: shop/templates/a.yaml
+    host:
+    name: orders
+    exit 0
+    Error: execution error at (shop/templates/a.yaml:2:9): set dbName to the name of the database
+
+    Use --debug flag to render out invalid YAML
+    exit 1
+    ```
+
+    A missing value isn't an error in Helm. It becomes nothing, and `host:` with nothing behind it is valid YAML. The application then starts with an empty host name, and the search begins at the wrong end.
+
+    `required` turns this around: no value, no result. The text is yours, so write what the reader should **do**, and not only "missing".
+
+    | What | For |
+    |---|---|
+    | `default` in the template or a line in `values.yaml` | there's a value that suits most people |
+    | `required` | there's no sensible default: a host name, the name of a Secret |
+    | `values.schema.json` | types, allowed values, typing mistakes |
+    | `fail` | combinations, such as "with TLS, a certificate is needed" |
+
+    A bad default is worse than none. `password: changeme` in `values.yaml` runs in production sooner or later.
+
+    There's one difference in the depth: `.Values.db.name` with no `db` at all **does** give an error, a nil pointer, which nobody understands. So declare the object in `values.yaml`, even if it's empty: `db: {}`.
+  followUps:
+    - Does required accept an empty string or a zero?
+    - What do users see if two required values are missing?
+  mistakes:
+    - Trusting that helm template would report missing values.
+    - Giving a password a default value.
+  docs: https://helm.sh/docs/howto/charts_tips_and_tricks/#using-the-required-function
+  tags: [required, values, errors]
+
+- id: helm-empty-lines
+  level: medium
+  type: output
+  question: The same condition is written twice, once with and once without the dash. The script replaces each space by a dot, so that you can see them. What does it print?
+  code: |
+    mkdir -p shop/templates
+    printf 'apiVersion: v2\nname: shop\nversion: 0.1.0\n' > shop/Chart.yaml
+    cat > shop/templates/a.yaml <<'E'
+    a:
+      {{ if true }}
+      x: 1
+      {{ end }}
+      y: 2
+    b:
+      {{- if true }}
+      x: 1
+      {{- end }}
+      y: 2
+    E
+
+    helm template demo shop | tail -n +3 | tr ' ' '.'
+  codeLang: bash
+  short: >-
+    Without the dash, the line of the if and the line of the end stay as lines with two spaces. With the dash on the left, everything before it up to the last visible character is cut, including the line break, and only the two entries remain.
+  answer: |
+    ```text
+    a:
+    ..
+    ..x:.1
+    ..
+    ..y:.2
+    b:
+    ..x:.1
+    ..y:.2
+    ```
+
+    An action such as `if` prints nothing. But the line on which it stands still has its spaces and its line break, and they're printed.
+
+    | Written | Removes |
+    |---|---|
+    | `{{- …` | all white space **before** it, also line breaks |
+    | `… -}}` | all white space **after** it, also line breaks |
+
+    The space after the first dash belongs to it. `{{-3 }}` is the number minus three.
+
+    Empty lines are ugly, but YAML doesn't mind. The danger is the other direction. With one dash too many, two lines grow together:
+
+    ```yaml
+    a: 1
+    {{- if true -}}
+    b: 2
+    {{- end }}
+    ```
+
+    This gives `a: 1b: 2`, which is a different value and here not even valid.
+
+    A habit that works nearly always: a dash on the **left** of `if`, `else`, `range`, `with` and `end`, and none on the right. For blocks that are inserted, use `{{- … | nindent 4 }}`, which brings its own line break.
+  followUps:
+    - Why does nindent begin with a line break, and indent doesn't?
+    - Where does the dash on the right make sense?
+  mistakes:
+    - Setting dashes on both sides everywhere.
+    - Repairing indentation by trying out spaces in front of an if. They don't count for the lines inside.
+  docs: https://helm.sh/docs/chart_template_guide/control_structures/#controlling-whitespace
+  tags: [templates, whitespace, yaml]
+
+- id: helm-back-is-a-new-revision
+  level: medium
+  type: output
+  question: A release is installed, upgraded twice and then rolled back to revision 2. Which color is in the cluster, and how many revisions does the history have?
+  code: |
+    mkdir -p shop/templates
+    printf 'apiVersion: v2\nname: shop\nversion: 0.1.0\n' > shop/Chart.yaml
+    echo 'color: red' > shop/values.yaml
+    cat > shop/templates/cm.yaml <<'E'
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: {{ .Release.Name }}
+    data:
+      color: {{ .Values.color }}
+    E
+
+    helm install demo shop > /dev/null
+    helm upgrade demo shop --set color=green > /dev/null
+    helm upgrade demo shop --set color=blue > /dev/null
+    helm rollback demo 2 > /dev/null
+
+    kubectl get configmap demo -o jsonpath='{.data.color}{"\n"}'
+    helm history demo -o json | python3 -c '
+    import json, sys
+    for r in json.load(sys.stdin): print(r["revision"], r["status"], "|", r["description"])'
+  codeLang: bash
+  short: >-
+    Green, the color of revision 2. The history has four entries, not two. The rollback is a new revision with the content of the old one, and only the last entry is deployed.
+  answer: |
+    ```text
+    green
+    1 superseded | Install complete
+    2 superseded | Upgrade complete
+    3 superseded | Upgrade complete
+    4 deployed | Rollback to 2
+    ```
+
+    The number never goes down. `helm rollback demo 2` takes the stored manifests of revision 2 and applies them as revision 4. So you can also undo a rollback: back to 3.
+
+    | Command | What it does |
+    |---|---|
+    | `helm rollback demo` | back to the one before |
+    | `helm rollback demo 2` | to a certain one |
+    | `helm history demo` | what's there |
+    | `helm get manifest demo --revision 2` | what was applied then |
+
+    What a rollback brings back: the objects of the chart, with the values and templates of that time. The chart itself doesn't have to be there. Helm has stored everything in the cluster.
+
+    What it does **not** bring back:
+
+    - the database. A migration that ran is still there
+    - objects that a hook created
+    - CRDs
+    - revisions that are too old. By default, Helm keeps the last **10**
+
+    In a pipeline, going back by hand is the second line of defence. The first is `--rollback-on-failure`, which does it by itself when the new pods don't get ready.
+  followUps:
+    - What happens to the history after helm uninstall?
+    - Why is helm rollback a bad idea if a GitOps tool looks after the cluster?
+  mistakes:
+    - Counting back from the end. The number is the one from the history.
+    - Expecting that revisions 3 and 4 are deleted.
+  docs: https://helm.sh/docs/intro/using_helm/#helm-upgrade-and-helm-rollback-upgrading-a-release-and-recovering-on-failure
+  tags: [rollback, revision, history]
+
+- id: helm-name-still-in-use
+  level: medium
+  type: debug
+  question: A pipeline installs a release. The first run worked, the second one fails. A colleague suggests a new release name for each run, and that fails too. Explain both messages and repair the pipeline.
+  code: |
+    helm install shop ./shop
+    # Error: INSTALLATION FAILED: release name check failed: cannot reuse a name that is still in use
+
+    helm install shop-2 ./shop
+    # Error: INSTALLATION FAILED: unable to continue with install: ConfigMap "settings" in namespace "staging"
+    # exists and cannot be imported into the current release: invalid ownership metadata; annotation
+    # validation error: key "meta.helm.sh/release-name" must equal "shop-2": current value is "shop"
+  codeLang: bash
+  short: >-
+    The first message says that the release already exists, so it needs an upgrade and not an install. The second says that an object with a fixed name already belongs to another release. The repair is helm upgrade --install, which does the right thing in both cases.
+  answer: |
+    ```bash
+    helm upgrade --install shop ./shop -f staging.yaml \
+      --namespace staging --create-namespace
+    ```
+
+    `upgrade --install` installs if there's nothing yet, and upgrades otherwise. So the same line works for the first run and for the hundredth.
+
+    **The first message:** `install` is only for new names. A release that failed counts as existing, too.
+
+    **The second message** protects you. Helm marks every object with two annotations, `meta.helm.sh/release-name` and `release-namespace`. If an object is there and carries another name, or none, Helm doesn't touch it. Otherwise two releases would overwrite each other in turn.
+
+    The chart has a weakness here: the name `settings` is fixed. If a chart should be installed twice in a namespace, the release name belongs into every object name and every selector:
+
+    ```yaml
+    metadata:
+      name: {{ .Release.Name }}-settings
+    ```
+
+    There's a case in which the object really should change hands: it was made with `kubectl apply`, and from now on Helm looks after it. For that, there's `--take-ownership`. Compare the manifest with the live object first, since the values of the chart replace it.
+  followUps:
+    - What happens to the objects if the namespace is forgotten in the second call?
+    - How do you move an object from one release to another?
+  mistakes:
+    - Running helm uninstall before each install. That's an outage at every deployment, and it can delete the volumes.
+    - Using --take-ownership to silence the message.
+  docs: https://helm.sh/docs/topics/advanced/#allow-helm-to-take-ownership-of-existing-resources
+  tags: [install, upgrade, ownership, pipeline]
+
+- id: helm-chart-for-spring-boot
+  level: medium
+  type: code
+  question: Turn the Deployment of a Spring Boot service into a template. Which fields become values, which stay fixed, and how can users add their own environment variables?
+  short: >-
+    Replicas, image, resources and the settings of the application become values. Ports, probes and labels stay in the template, since they belong to the program and not to the environment. A range over an object writes the environment variables.
+  answer: |
+    ```yaml
+    # values.yaml
+    replicas: 1
+    image:
+      repository: ghcr.io/acme/shop
+      tag: ""                    # empty: the appVersion of the chart
+    env:
+      LOGGING_LEVEL_ROOT: info
+    resources:
+      requests: { cpu: 250m, memory: 512Mi }
+      limits: { memory: 512Mi }
+    ```
+
+    ```yaml
+    # templates/deployment.yaml
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: {{ .Release.Name }}
+    spec:
+      replicas: {{ .Values.replicas }}
+      selector:
+        matchLabels:
+          app.kubernetes.io/instance: {{ .Release.Name }}
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/instance: {{ .Release.Name }}
+        spec:
+          containers:
+            - name: shop
+              image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+              ports:
+                - { name: http, containerPort: 8080 }
+              env:
+                {{- range $name, $value := .Values.env }}
+                - name: {{ $name }}
+                  value: {{ $value | quote }}
+                {{- end }}
+              readinessProbe:
+                httpGet: { path: /actuator/health/readiness, port: http }
+              resources: {{- toYaml .Values.resources | nindent 12 }}
+    ```
+
+    | Question | Then it's a … |
+    |---|---|
+    | Does it differ between two environments **today**? | value |
+    | Does it follow from the program, such as port and probe path? | fixed line in the template |
+    | Is it a password? | the name of a Secret as a value, never the password |
+
+    - `env` is an object and not a list. So production can change one entry without repeating the rest. `range` sorts the keys, and the result is the same each time.
+    - `quote` makes every value a string, as Kubernetes demands.
+    - `toYaml` with `nindent` inserts a whole block. Users can add a CPU limit without a change to the chart.
+
+    Start with few values. Adding one later is easy. Removing one breaks everybody who uses it.
+  followUps:
+    - How would you allow variables that come from a Secret?
+    - What belongs into the chart so that a changed setting restarts the pods?
+  mistakes:
+    - Setting replicas in the template although an autoscaler is used.
+    - Building the image name from five values, so that nobody can search for it.
+  docs: https://helm.sh/docs/chart_best_practices/values/
+  tags: [chart, spring-boot, values, range]
+
+- id: helm-overlay-for-production
+  level: medium
+  type: output
+  question: Kustomize makes the production variant from a base. What does the finished Deployment look like, and what happens to the two environment variables?
+  code: |
+    mkdir -p base prod
+    cat > base/deployment.yaml <<'E'
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata: { name: shop }
+    spec:
+      replicas: 1
+      selector: { matchLabels: { app: shop } }
+      template:
+        metadata: { labels: { app: shop } }
+        spec:
+          containers:
+            - name: shop
+              image: ghcr.io/acme/shop:dev
+              env: [{ name: LOG, value: debug }, { name: ZONE, value: eu }]
+    E
+    echo 'resources: [deployment.yaml]' > base/kustomization.yaml
+    cat > prod/kustomization.yaml <<'E'
+    resources: [../base]
+    namespace: shop-prod
+    images:
+      - { name: ghcr.io/acme/shop, newTag: 1.4.2 }
+    replicas:
+      - { name: shop, count: 3 }
+    patches:
+      - patch: |
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata: { name: shop }
+          spec:
+            template:
+              spec:
+                containers:
+                  - name: shop
+                    env: [{ name: LOG, value: warn }]
+    E
+
+    kubectl kustomize prod
+  codeLang: bash
+  short: >-
+    It has the namespace shop-prod, three replicas and the tag 1.4.2. LOG is warn, and ZONE is still there, because containers and variables are merged by their names.
+  answer: |
+    ```text
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: shop
+      namespace: shop-prod
+    spec:
+      replicas: 3
+      selector:
+        matchLabels:
+          app: shop
+      template:
+        metadata:
+          labels:
+            app: shop
+        spec:
+          containers:
+          - env:
+            - name: LOG
+              value: warn
+            - name: ZONE
+              value: eu
+            image: ghcr.io/acme/shop:1.4.2
+            name: shop
+    ```
+
+    There are no templates and no placeholders here. The **base** is a normal manifest that you could apply as it is. The **overlay** describes only what should be different:
+
+    | Field | Does |
+    |---|---|
+    | `resources` | takes in files or other folders |
+    | `namespace` | sets it on all objects |
+    | `images` | changes tag, name or digest, wherever the image occurs |
+    | `replicas` | the number of copies, by name |
+    | `patches` | everything else |
+
+    The patch looks like a small piece of the object. Kustomize puts it over the original. In a Deployment, it knows that containers and variables are told apart by `name`. So it changes one variable, and the other one stays.
+
+    Kustomize is part of kubectl:
+
+    ```bash
+    kubectl kustomize prod        # only show it
+    kubectl diff -k prod          # compare it with the cluster
+    kubectl apply -k prod         # do it
+    ```
+
+    The version inside kubectl can be older than the separate program `kustomize`. `kubectl version --client` shows it.
+  followUps:
+    - What would happen to ZONE if this weren't a Deployment, but an object of your own type?
+    - How do you add a label to all objects without touching the selectors?
+  mistakes:
+    - Copying the base into each overlay.
+    - Writing environment names into the base. It doesn't know who uses it.
+  docs: https://kubernetes.io/docs/tasks/manage-kubernetes-objects/kustomization/#bases-and-overlays
+  tags: [kustomize, overlay, patches]
+
+- id: helm-or-kustomize
+  level: medium
+  type: concept
+  question: Compare Helm and Kustomize. For your own service in three environments, for a database made by others, and for a product that customers install themselves, which one do you take?
+  short: >-
+    Helm fills templates with values and manages releases. Kustomize patches normal YAML and does nothing else. For your own few environments, Kustomize is often enough. For other people's software and for a product, take Helm, as it has versions, packages and an interface of values.
+  answer: |
+    | | Helm | Kustomize |
+    |---|---|---|
+    | Idea | template + values | base + changes |
+    | The source is | text with placeholders | valid YAML |
+    | What can be changed | what the author has provided | **every** field |
+    | Conditions, loops | yes | no |
+    | Package with a version | yes, in a registry | no, a folder in Git |
+    | Knows what it installed | yes, the release | no |
+    | Deletes what was removed | yes | not with `kubectl apply -k` alone |
+    | Hooks, tests, rollback | yes | no |
+    | Install | a program of its own | part of kubectl |
+
+    The three cases:
+
+    - **Own service, three environments:** Kustomize, if the differences are small. The files stay readable, and a reviewer sees real manifests. With ten similar services, a shared chart is better.
+    - **Database made by others:** Helm, if they offer a chart. You get upgrades with a version number and don't have to copy 800 lines.
+    - **Product for customers:** Helm. The values are a documented interface. A customer who must patch your YAML breaks at your next change.
+
+    Both together also work. A common way: Helm renders a chart from outside, and Kustomize changes the one field for which the author had no value.
+
+    If a GitOps tool applies the result, some advantages of Helm disappear, since the tool itself takes care of deleting and going back.
+  followUps:
+    - What speaks against a chart with 300 values?
+    - Which of the two shows a mistake earlier?
+  mistakes:
+    - Making it a question of belief. Many clusters use both.
+    - Saying that Kustomize has releases.
+  docs: https://kubernetes.io/docs/tasks/manage-kubernetes-objects/kustomization/#overview-of-kustomize
+  tags: [helm, kustomize, decisions]
+
+- id: helm-four-principles-of-gitops
+  level: medium
+  type: concept
+  question: What are the four principles of GitOps, and what does each one forbid in daily work? Is a pipeline that runs kubectl apply after each merge already GitOps?
+  short: >-
+    The desired state is declarative, versioned and immutable, pulled automatically, and continuously reconciled. A pipeline with kubectl apply fulfils the first two at best. It pushes once and then doesn't look any more.
+  answer: |
+    The OpenGitOps project has written them down:
+
+    | Principle | Means | Rules out |
+    |---|---|---|
+    | **Declarative** | the wanted result is described | a script with fifteen steps |
+    | **Versioned and immutable** | every state is kept, with its history | overwriting a file on a server, a tag that moves |
+    | **Pulled automatically** | an agent fetches it by itself | somebody must press a button to deliver it |
+    | **Continuously reconciled** | the agent compares and repairs all the time | a change by hand that stays unnoticed |
+
+    The pipeline with `kubectl apply`:
+
+    - Declarative: yes, if the files are.
+    - Versioned: yes, in Git.
+    - Pulled: **no**. The pipeline pushes from outside, and it needs a key to the cluster.
+    - Reconciled: **no**. It runs once per merge. What somebody changes an hour later stays until the next merge, or for ever.
+
+    It's still a good pipeline. Many teams need nothing more. But the sentence "what's in Git is what's running" is a hope there, not a fact.
+
+    The word Git doesn't appear in the principles. Another store that keeps versions and can't be changed afterwards also fits, for example a registry with OCI artifacts. In practice, the review happens in Git nearly always.
+
+    The well-known agents for Kubernetes are **Argo CD** and **Flux**.
+  followUps:
+    - What gives you the audit log, and what does it not show?
+    - Can the idea be used for things outside Kubernetes?
+  mistakes:
+    - Defining GitOps as "YAML in Git".
+    - Thinking that nobody may ever touch the cluster. It's about noticing it and bringing the change into Git.
+  docs: https://opengitops.dev/
+  tags: [gitops, principles, pipeline]
+
+- id: helm-push-or-pull
+  level: medium
+  type: concept
+  question: Compare the two ways into the cluster. The pipeline pushes with helm upgrade, or an agent in the cluster pulls from Git. Where are the keys, who notices a failed rollout, and when is push good enough?
+  short: >-
+    With push, the pipeline holds a key to the cluster and sees at once whether the rollout worked. With pull, the key stays in the cluster and drift is repaired, but the pipeline is finished before anything has been rolled out. For one cluster and a small team, push is often enough.
+  answer: |
+    ```mermaid
+    flowchart LR
+      A["Pipeline<br/>builds the image"] --> B["Git<br/>new tag"]
+      C["Agent<br/>in the cluster"] -->|"reads"| B
+      C --> D["Cluster"]
+    ```
+
+    | | Push | Pull |
+    |---|---|---|
+    | Key to the cluster | in the pipeline system | in the cluster |
+    | The cluster must be reachable from outside | yes | no, it only reads |
+    | Change by hand | stays | is reported or undone |
+    | Result of the rollout | in the log of the job | in the agent. It needs its own **notification** |
+    | Ten clusters | ten logins, a loop | each one fetches for itself |
+    | New cluster | run all pipelines again | point the agent at Git |
+    | Extra software | none | the agent, with updates and rights |
+
+    The most important gain is the first line. Whoever takes over the pipeline system with push has production. With pull, they can write to Git, and there a review stands in between, if you demand one.
+
+    But the agent has far-reaching rights in the cluster, and whoever may write to the configuration repository decides what runs. So protect the branch as you'd protect the cluster.
+
+    Push is good enough with one or two clusters, a few services and a short-lived login through OIDC, as in [CI/CD and delivery](/devops/ci-cd-and-delivery). Then use `--rollback-on-failure`, so that a failed rollout ends in red.
+  followUps:
+    - How does the author of a commit learn that the rollout has failed?
+    - What happens to production if Git can't be reached for an hour?
+  mistakes:
+    - Giving the pipeline administrator rights, "because it's only the pipeline".
+    - Introducing pull and leaving the old key in the pipeline.
+  docs: https://argo-cd.readthedocs.io/en/stable/user-guide/auto_sync/
+  tags: [gitops, push, pull, security]
+
+- id: helm-lost-dot
+  level: hard
+  type: output
+  question: A list of hosts is written with range, and each line should also contain the name of the release. Why does the first template fail, and what does the second one print?
+  code: |
+    mkdir -p shop/templates
+    printf 'apiVersion: v2\nname: shop\nversion: 0.1.0\n' > shop/Chart.yaml
+    echo 'hosts: [a.example, b.example]' > shop/values.yaml
+
+    cat > shop/templates/a.yaml <<'E'
+    hosts:
+    {{- range .Values.hosts }}
+      - {{ . }}/{{ .Release.Name }}
+    {{- end }}
+    E
+    helm template demo shop 2>&1
+
+    cat > shop/templates/a.yaml <<'E'
+    hosts:
+    {{- range $i, $host := .Values.hosts }}
+      - {{ $i }}-{{ $host }}/{{ $.Release.Name }}
+    {{- end }}
+    E
+    helm template demo shop
+  codeLang: bash
+  short: >-
+    Inside range, the dot is the current element, here a string, and a string has no field Release. The dollar sign always means the outermost scope, so the second template works. It prints the index, the host and the release name.
+  answer: |
+    ```text
+    Error: shop/templates/a.yaml:3:23
+      executing "shop/templates/a.yaml" at <.Release.Name>:
+        can't evaluate field Release in type interface {}
+
+    Use --debug flag to render out invalid YAML
+    ---
+    # Source: shop/templates/a.yaml
+    hosts:
+      - 0-a.example/demo
+      - 1-b.example/demo
+    ```
+
+    The dot is "where you're standing". At the start of a template, it's the root with `.Values`, `.Release`, `.Chart` and so on. Two actions move it:
+
+    | Action | The dot inside |
+    |---|---|
+    | `range .Values.hosts` | the current element |
+    | `with .Values.db` | the object `db`. And the block is skipped if it's empty |
+    | `if …` | unchanged |
+
+    `$` is set to the root at the start of the template and stays there. So `$.Release.Name` works everywhere.
+
+    With names for the index and the element, the text gets easier to read, and with nested loops it's the only sensible way.
+
+    There's the same trap in named templates. `include "shop.labels" .` hands over the dot, and inside, `$` is what **you** handed over. If you call it within a `range`, then hand over `$`:
+
+    ```yaml
+    {{- range .Values.workers }}
+    labels: {{- include "shop.labels" $ | nindent 2 }}
+    {{- end }}
+    ```
+
+    Does the helper need both, the root and the element? Then pack them: `include "shop.worker" (dict "root" $ "worker" .)`.
+  followUps:
+    - What does range do with an object instead of a list?
+    - What comes out if the list is empty?
+  mistakes:
+    - Declaring the variable for the release name in front of each loop. The dollar sign is already there.
+    - Reading the message "can't evaluate field Release" as a problem with the release.
+  docs: https://helm.sh/docs/chart_template_guide/variables/
+  tags: [templates, range, scope]
+
+- id: helm-block-under-a-key
+  level: hard
+  type: output
+  question: A whole object from the values should appear under the key resources. Four ways are tried. Which of them give correct YAML?
+  code: |
+    mkdir -p shop/templates
+    printf 'apiVersion: v2\nname: shop\nversion: 0.1.0\n' > shop/Chart.yaml
+    echo 'resources: { limits: { memory: 512Mi }, requests: { cpu: 250m } }' > shop/values.yaml
+    cat > shop/templates/a.yaml <<'E'
+    one:
+      resources: {{ .Values.resources | toYaml | nindent 4 }}
+    two:
+      resources:
+        {{- toYaml .Values.resources | nindent 4 }}
+    three:
+      resources: {{ .Values.resources | toJson }}
+    E
+
+    helm template demo shop
+    echo 'four: {{ .Values.resources }}' > shop/templates/a.yaml
+    helm template demo shop
+  codeLang: bash
+  short: >-
+    The first three give the same object. The first leaves a harmless space behind the colon, and the third writes JSON, which is valid YAML. The fourth prints Go's own notation with map and square brackets, which isn't what anybody wants.
+  answer: |
+    ```text
+    ---
+    # Source: shop/templates/a.yaml
+    one:
+      resources:
+        limits:
+          memory: 512Mi
+        requests:
+          cpu: 250m
+    two:
+      resources:
+        limits:
+          memory: 512Mi
+        requests:
+          cpu: 250m
+    three:
+      resources: {"limits":{"memory":"512Mi"},"requests":{"cpu":"250m"}}
+    ---
+    # Source: shop/templates/a.yaml
+    four: map[limits:map[memory:512Mi] requests:map[cpu:250m]]
+    ```
+
+    | Way | Result |
+    |---|---|
+    | `key: {{ … \| nindent 4 }}` | right, with one space at the end of the line |
+    | `{{- toYaml … \| nindent 4 }}` on its own line | right, without the space |
+    | `toJson` | right, on one line. The indentation doesn't matter |
+    | the object without a function | **wrong**, and without any error at this point |
+
+    The fourth line is even valid YAML: `four` is then a text that begins with `map[`. Only Kubernetes complains, about a type that doesn't fit.
+
+    How the usual way works:
+
+    1. `toYaml` turns the object into lines, beginning at column 0.
+    2. `nindent 4` puts a **new line** in front, and then four spaces before each line. The `n` stands for that new line.
+    3. The dash cuts the line break and the spaces that were there before.
+
+    The number is counted from the left edge of the file, not from the key. So a block that moves two columns needs a new number. That's the most frequent reason for "the limits have no effect": they've landed one level too high.
+
+    Look at the result instead of counting:
+
+    ```bash
+    helm template demo ./shop --show-only templates/deployment.yaml
+    ```
+
+    `include` returns text, so it can go into `nindent`. The older action `template` can't be used in a pipeline.
+  followUps:
+    - What does toYaml print for an empty object?
+    - When is toJson the better choice?
+  mistakes:
+    - Using indent instead of nindent behind a key. Then the first line stands behind the colon.
+    - Writing every field of resources one by one with its own if.
+  docs: https://helm.sh/docs/chart_template_guide/yaml_techniques/#indenting-and-templates
+  tags: [templates, toyaml, nindent]
+
+- id: helm-default-swallows-false
+  level: hard
+  type: output
+  question: Somebody switches off the metrics and sets the retries to zero. What comes out of the template, and how should it be written?
+  code: |
+    mkdir -p shop/templates
+    printf 'apiVersion: v2\nname: shop\nversion: 0.1.0\n' > shop/Chart.yaml
+    cat > shop/values.yaml <<'E'
+    metrics: false
+    retries: 0
+    E
+    cat > shop/templates/a.yaml <<'E'
+    metrics: {{ .Values.metrics | default true }}
+    retries: {{ .Values.retries | default 3 }}
+    timeout: {{ .Values.timeout | default 10 }}
+    {{- if hasKey .Values "retries" }}
+    retriesAsWritten: {{ .Values.retries }}
+    {{- end }}
+    E
+
+    helm template demo shop
+  codeLang: bash
+  short: >-
+    Metrics are true and the retries are 3, so both settings have no effect. The function default replaces every empty value, and false and 0 count as empty. Put the default into values.yaml, and the template can use the value as it is.
+  answer: |
+    ```text
+    ---
+    # Source: shop/templates/a.yaml
+    metrics: true
+    retries: 3
+    timeout: 10
+    retriesAsWritten: 0
+    ```
+
+    For `default`, these are empty: `false`, `0`, `""`, an empty list, an empty object, and nothing at all. It can't tell "switched off" from "not mentioned". `if` uses the same rule.
+
+    The bug is nasty, because there's no message, and because the values file looks right.
+
+    **The best cure** is not to use `default` for such values. Write the default where it belongs:
+
+    ```yaml
+    # values.yaml
+    metrics: true
+    retries: 3
+    ```
+
+    ```yaml
+    # template
+    metrics: {{ .Values.metrics }}
+    retries: {{ .Values.retries }}
+    ```
+
+    A `false` from the user then replaces the `true`, as with every other value. And whoever reads `values.yaml` sees the default.
+
+    **If it must be in the template**, ask whether the key exists, as the last lines of the script do with `hasKey`.
+
+    `default` is right for texts for which "empty" and "missing" mean the same: a tag, a name.
+
+    The same trap waits in `{{- if .Values.replicas }}`. With `replicas: 0`, the whole line disappears, and Kubernetes takes its own default, which is 1. Somebody wanted to stop the service, and one copy runs.
+  followUps:
+    - How do you find such places in a foreign chart?
+    - What does the function coalesce do?
+  mistakes:
+    - Turning the switch around, to disableMetrics, only because of this.
+    - Setting the value as the string "false". A string that isn't empty counts as true.
+  docs: https://helm.sh/docs/chart_template_guide/functions_and_pipelines/#using-the-default-function
+  tags: [default, booleans, values]
+
+- id: helm-two-probes-at-once
+  level: hard
+  type: output
+  question: A chart checks the health over HTTP. Your program needs a command instead, so you override the probe. What reaches the template with the first file, and what does null change in the second?
+  code: |
+    mkdir -p shop/templates
+    printf 'apiVersion: v2\nname: shop\nversion: 0.1.0\n' > shop/Chart.yaml
+    echo '{{ .Values.livenessProbe | toJson }}' > shop/templates/a.yaml
+    cat > shop/values.yaml <<'E'
+    livenessProbe:
+      httpGet: { path: /health, port: 8080 }
+      periodSeconds: 5
+    E
+    show() { helm template demo shop -f "$1" | tail -n 1; }
+
+    echo 'livenessProbe: { exec: { command: [check] } }'                > a.yaml
+    echo 'livenessProbe: { exec: { command: [check] }, httpGet: null }' > b.yaml
+    show a.yaml
+    show b.yaml
+  codeLang: bash
+  short: >-
+    With the first file, both checks are there, because objects are merged and the old key stays. Kubernetes would refuse that. With null, the key is removed from the defaults, and only the command and the period remain.
+  answer: |
+    ```text
+    {"exec":{"command":["check"]},"httpGet":{"path":"/health","port":8080},"periodSeconds":5}
+    {"exec":{"command":["check"]},"periodSeconds":5}
+    ```
+
+    Helm merges objects key by key. Your file says "there's also `exec`", but it doesn't say "and `httpGet` is gone". Nothing in YAML can say that, except by agreement: in Helm, `null` **deletes** a default.
+
+    The API server refuses a probe with two kinds of checks, so at least you get an error. It's worse where two settings are allowed next to each other and only one was wanted: a `nodeSelector` with an extra label, for example. The pod then stays `Pending`.
+
+    It works on the command line, too:
+
+    ```bash
+    helm upgrade shop ./shop --set livenessProbe.httpGet=null \
+      --set 'livenessProbe.exec.command={check}'
+    ```
+
+    What can authors of charts do? A switch that replaces the block as a whole:
+
+    ```yaml
+    livenessProbe:
+      {{- if .Values.customLivenessProbe }}
+      {{- toYaml .Values.customLivenessProbe | nindent 2 }}
+      {{- else }}
+      httpGet: { path: /health, port: http }
+      {{- end }}
+    ```
+
+    Lists are the opposite. There, nothing is merged, and an empty list `[]` is enough to get rid of the defaults.
+  followUps:
+    - How would you see the merged values of a release that's running?
+    - Why is an empty object not enough to delete the default?
+  mistakes:
+    - Writing an empty object and expecting that the defaults disappear.
+    - Copying the chart to remove one line.
+  docs: https://helm.sh/docs/chart_template_guide/values_files/#deleting-a-default-key
+  tags: [values, merge, overrides]
+
+- id: helm-silent-typo
+  level: hard
+  type: output
+  question: A colleague writes replica instead of replicas and wonders why nothing happens. What does the script print before and after the schema is added?
+  code: |
+    mkdir -p shop/templates
+    printf 'apiVersion: v2\nname: shop\nversion: 0.1.0\n' > shop/Chart.yaml
+    echo 'replicas: 1' > shop/values.yaml
+    echo 'replicas: {{ .Values.replicas }}' > shop/templates/a.yaml
+
+    helm template demo shop --set replica=5 | grep replicas
+    echo "exit $?"
+
+    cat > shop/values.schema.json <<'E'
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "replicas": { "type": "integer", "minimum": 1 }
+      }
+    }
+    E
+    helm template demo shop --set replica=5 2>&1
+    helm template demo shop --set-string replicas=5 2>&1
+  codeLang: bash
+  short: >-
+    Without a schema, the unknown value is ignored, one replica remains, and the exit code is 0. With the schema, the same call stops with "additional properties not allowed", and a number written as a string is refused as well.
+  answer: |
+    ```text
+    replicas: 1
+    exit 0
+    Error: values don't meet the specifications of the schema(s) in the following chart(s):
+    shop:
+    - at '': additional properties 'replica' not allowed
+
+    Error: values don't meet the specifications of the schema(s) in the following chart(s):
+    shop:
+    - at '/replicas': got string, want integer
+    ```
+
+    Helm puts all values into one big object. If a template asks for one of them, it's used. If nobody asks, it just lies there. Helm can't know that it was meant differently.
+
+    A file named `values.schema.json` in the chart changes that. It's a normal JSON Schema, and it's checked by `lint`, `template`, `install` and `upgrade`, against the **merged** values.
+
+    | In the schema | Finds |
+    |---|---|
+    | `"additionalProperties": false` | typing mistakes. Without this line, unknown keys are fine |
+    | `"type": "integer"` | `"5"` instead of `5` |
+    | `"enum": ["debug", "info", "warn"]` | values that don't exist |
+    | `"required": ["dbSecret"]` | missing ones |
+    | `"pattern"` | a tag called `latest`, if you forbid it |
+
+    Two points when you're strict:
+
+    - Set `additionalProperties` at each level at which mistakes happen. It doesn't go down by itself.
+    - Allow `global`, or else the chart can't be used as a dependency. And leave blocks open that are passed on to Kubernetes, such as `resources`.
+
+    Editors can use the schema, too. With a comment at the top of the values file, many of them mark the mistake while it's typed.
+
+    A chart without a schema can still be checked: compare the results. If `helm template` gives the same with and without your setting, it has no effect.
+  followUps:
+    - How do you write into the schema that a certificate is needed only with TLS?
+    - Which mistakes can't a schema find?
+  mistakes:
+    - Writing a schema without additionalProperties and feeling safe.
+    - Using --skip-schema-validation in the pipeline, because the check is a nuisance.
+  docs: https://helm.sh/docs/topics/charts/#schema-files
+  tags: [schema, values, validation]
+
+- id: helm-four-checks
+  level: hard
+  type: output
+  question: Three mistakes and four checks, each with its exit code. Which check finds which mistake?
+  code: |
+    mkdir -p shop/templates
+    printf 'apiVersion: v2\nname: shop\nversion: 0.1.0\n' > shop/Chart.yaml
+    code() { "$@" > /dev/null 2>&1; echo $?; }
+    try() {
+      echo "$1"
+      printf 'apiVersion: v1\nkind: ConfigMap\n%s\n' "$2" > shop/templates/a.yaml
+      echo "  helm lint                        $(code helm lint shop)"
+      echo "  helm template                    $(code helm template demo shop)"
+      echo "  helm install --dry-run=server    $(code helm install demo shop --dry-run=server)"
+      helm template demo shop > all.yaml 2> /dev/null &&
+      echo "  kubectl apply --dry-run=server   $(code kubectl apply --dry-run=server -f all.yaml)"
+    }
+
+    try "bracket missing"      'metadata: { name: app'
+    try "date instead of data" 'metadata: { name: app }
+    date: { port: "80" }'
+    try "forbidden name"       'metadata: { name: My_App }'
+  codeLang: bash
+  short: >-
+    The missing bracket is found by all. The wrong field and the forbidden name pass lint, template and even Helm's own dry run on the server. Only kubectl with a server-side dry run sends the objects to the API server, and it refuses both.
+  answer: |
+    ```text
+    bracket missing
+      helm lint                        1
+      helm template                    1
+      helm install --dry-run=server    1
+    date instead of data
+      helm lint                        0
+      helm template                    0
+      helm install --dry-run=server    0
+      kubectl apply --dry-run=server   1
+    forbidden name
+      helm lint                        0
+      helm template                    0
+      helm install --dry-run=server    0
+      kubectl apply --dry-run=server   1
+    ```
+
+    | Check | Knows | Needs a cluster |
+    |---|---|---|
+    | `helm lint` | the layout of a chart, the schema, whether the result is YAML | no |
+    | `helm template` | whether the templates can be calculated | no |
+    | `helm … --dry-run=server` | in addition, `lookup` and the real versions of the APIs | yes |
+    | `kubectl apply --dry-run=server` | **everything** the API server checks: fields, names, webhooks, permissions | yes |
+
+    The name `--dry-run=server` promises more than it does in Helm 4.3. It connects to the cluster while rendering, but in this run, it didn't let the server judge the objects. The real installation of both would have failed.
+
+    So a pipeline needs the fourth line:
+
+    ```bash
+    helm lint ./shop --strict -f prod.yaml
+    helm template shop ./shop -f prod.yaml > all.yaml
+    kubectl apply --dry-run=server -f all.yaml     # does the server take it?
+    kubectl diff -f all.yaml                       # what would change?
+    ```
+
+    `kubectl diff` ends with 1 if there's a difference, and with a higher number for an error. It's a stand-in for `helm diff`, which is a plugin and not a part of Helm.
+
+    Without a cluster in the pipeline, a separate program that knows the schemas of Kubernetes finds the wrong field, but not what your webhooks demand.
+
+    And do it for **every** values file. The mistake is usually in the branch of an `if` that only production uses.
+  followUps:
+    - What do none of the four checks find?
+    - Why can the third line fail for a chart that brings its own CRDs?
+  mistakes:
+    - Being satisfied with a green helm lint.
+    - Checking only with the default values.
+  docs: https://helm.sh/docs/chart_template_guide/debugging/
+  tags: [lint, dry-run, validation, pipeline]
+
+- id: helm-new-config-old-pod
+  level: hard
+  type: output
+  question: The color comes from a ConfigMap and reaches the container as an environment variable. Four upgrades are made, the last two with a checksum in the pod template. Which color does the running container see each time?
+  code: |
+    mkdir -p shop/templates
+    printf 'apiVersion: v2\nname: shop\nversion: 0.1.0\n' > shop/Chart.yaml
+    printf 'color: red\nchecksum: false\n' > shop/values.yaml
+    cat > shop/templates/configmap.yaml <<'E'
+    apiVersion: v1
+    kind: ConfigMap
+    metadata: { name: web }
+    data: { COLOR: "{{ .Values.color }}" }
+    E
+    cat > shop/templates/deployment.yaml <<'E'
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata: { name: web }
+    spec:
+      selector: { matchLabels: { app: web } }
+      template:
+        metadata:
+          labels: { app: web }
+          {{- if .Values.checksum }}
+          annotations:
+            checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+          {{- end }}
+        spec:
+          terminationGracePeriodSeconds: 0
+          containers:
+            - name: web
+              image: busybox:1.37
+              command: [sleep, "600"]
+              envFrom: [{ configMapRef: { name: web } }]
+    E
+    step() {
+      helm upgrade --install demo shop --wait "$@" > /dev/null
+      echo "$*: $(kubectl exec deploy/web -- printenv COLOR), ReplicaSets: $(kubectl get rs -o name | grep -c .)"
+    }
+
+    step --set color=red
+    step --set color=blue
+    step --set color=blue,checksum=true
+    step --set color=green,checksum=true
+  codeLang: bash
+  short: >-
+    Red, red, blue, green. The second upgrade changes only the ConfigMap, so the pod isn't replaced and keeps the old value. With the hash of the ConfigMap in the pod template, each change of the settings also changes the Deployment and starts a rollout.
+  answer: |
+    ```text
+    --set color=red: red, ReplicaSets: 1
+    --set color=blue: red, ReplicaSets: 1
+    --set color=blue,checksum=true: blue, ReplicaSets: 2
+    --set color=green,checksum=true: green, ReplicaSets: 3
+    ```
+
+    The second line is a classic of everyday work. The upgrade succeeds, the ConfigMap is new, and the program runs with the old setting. Weeks later, a pod is replaced for another reason, and suddenly the change has an effect.
+
+    The reason is in Kubernetes and not in Helm: a Deployment starts a rollout only if its **pod template** changes, and environment variables are read only at the start. More about that in [Kubernetes Core](/devops/kubernetes-core).
+
+    The trick with the hash:
+
+    ```yaml
+    annotations:
+      checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    ```
+
+    1. `include` renders the file of the ConfigMap with the current values.
+    2. `sha256sum` makes a fixed text out of it.
+    3. A different setting gives a different hash, so a different pod template, so a rollout.
+    4. The same setting gives the same hash, and nothing is restarted.
+
+    It works only for what the **chart** itself renders. If the Secret comes from elsewhere, Helm knows nothing of its content.
+
+    | Way | Restarts |
+    |---|---|
+    | Hash in the pod template | only after a change |
+    | `randAlphaNum` in the pod template | at **every** upgrade |
+    | Name with a hash, as Kustomize does it | only after a change, and the old settings stay for the old pods |
+    | `kubectl rollout restart` | when somebody thinks of it |
+  followUps:
+    - During the rollout, which settings does an old pod get that is restarted just then?
+    - How do you do it with a Secret that a different tool creates?
+  mistakes:
+    - Hashing all values. Then a change of the replicas restarts everything.
+    - Mounting the ConfigMap as a file and assuming that the program reads it again.
+  docs: https://helm.sh/docs/howto/charts_tips_and_tricks/#automatically-roll-deployments
+  tags: [configmap, rollout, checksum]
+
+- id: helm-values-forgotten
+  level: hard
+  type: output
+  question: Somebody installs with five copies and later only wants a new tag. Follow the values through the upgrades. When do the five copies disappear, and when is the new default log missing?
+  code: |
+    mkdir -p shop/templates
+    printf 'apiVersion: v2\nname: shop\nversion: 0.1.0\n' > shop/Chart.yaml
+    printf 'copies: 1\ntag: "1"\n' > shop/values.yaml
+    cat > shop/templates/cm.yaml <<'E'
+    apiVersion: v1
+    kind: ConfigMap
+    metadata: { name: demo }
+    data: { all: "copies={{ .Values.copies }} tag={{ .Values.tag }} log={{ .Values.log }}" }
+    E
+    up() { helm upgrade --install demo shop "$@" > /dev/null; kubectl get configmap demo -o jsonpath='{.data.all}{"\n"}'; }
+
+    up --set copies=5
+    up
+    up --set tag=2
+    echo ==
+    up --set copies=5
+    echo 'log: info' >> shop/values.yaml      # the next version of the chart has one more value
+    up --set tag=3 --reuse-values
+    up --set tag=4 --reset-then-reuse-values
+  codeLang: bash
+  short: >-
+    An upgrade without any values keeps the five copies. As soon as one value is given, all earlier ones are forgotten, and there is one copy again. With --reuse-values, the five survive, but the new default of the chart is missing. Only --reset-then-reuse-values has both.
+  answer: |
+    ```text
+    copies=5 tag=1 log=
+    copies=5 tag=1 log=
+    copies=1 tag=2 log=
+    ==
+    copies=5 tag=1 log=
+    copies=5 tag=3 log=
+    copies=5 tag=4 log=info
+    ```
+
+    | You write | Old values of the release | New defaults of the chart |
+    |---|---|---|
+    | nothing | kept | yes |
+    | `--set` or `-f` | **forgotten** | yes |
+    | `--reuse-values` | kept | **no**, the old defaults are taken along |
+    | `--reset-then-reuse-values` | kept | yes |
+
+    Line 3 surprises most people. "Change only the tag" also means "and back to one copy". Usually this is noticed under load.
+
+    Line 5 is the opposite trap. The template already uses `log`, but the value comes from the old set of defaults, where it doesn't exist. The result is an empty string or a nil pointer, and only for those who upgrade. A fresh installation works.
+
+    The way out isn't one of the four flags. It's a file:
+
+    ```bash
+    helm upgrade --install shop ./shop -f prod.yaml --set-string image.tag="$TAG"
+    ```
+
+    The complete settings are in Git and are given **each time**. Then it doesn't matter what the release remembers, and the same call leads to the same result in an empty cluster.
+
+    To find out what has gathered in an old release:
+
+    ```bash
+    helm get values shop > found.yaml
+    ```
+  followUps:
+    - How do you compare found.yaml with the file in Git in a pipeline?
+    - Why does --reuse-values look fine in most tests?
+  mistakes:
+    - Setting --reuse-values everywhere as a habit.
+    - Changing a value on the command line during an incident and not writing it into the file.
+  docs: https://helm.sh/docs/helm/helm_upgrade/
+  tags: [upgrade, values, reuse-values]
+
+- id: helm-deployed-but-broken
+  level: hard
+  type: output
+  question: The second image doesn't exist. What does Helm report after each of the four commands, and which image does the Deployment want in the end?
+  code: |
+    mkdir -p shop/templates
+    printf 'apiVersion: v2\nname: shop\nversion: 0.1.0\n' > shop/Chart.yaml
+    echo 'image: nginx:alpine' > shop/values.yaml
+    cat > shop/templates/deployment.yaml <<'E'
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata: { name: web }
+    spec:
+      selector: { matchLabels: { app: web } }
+      template:
+        metadata: { labels: { app: web } }
+        spec:
+          containers: [{ name: web, image: "{{ .Values.image }}" }]
+    E
+    BAD=registry.invalid/web:2
+    state() {
+      echo "exit $?, $(helm status demo -o json | python3 -c '
+    import json, sys
+    r = json.load(sys.stdin); print("revision", r["version"], r["info"]["status"])'), wants $(
+      kubectl get deployment web -o jsonpath='{.spec.template.spec.containers[0].image}')"
+    }
+
+    helm install demo shop --wait > /dev/null; state
+    helm upgrade demo shop --set image=$BAD > /dev/null; state
+    helm rollback demo 1 --wait > /dev/null; state
+    helm upgrade demo shop --set image=$BAD --rollback-on-failure --timeout 8s > /dev/null 2>&1; state
+  codeLang: bash
+  short: >-
+    The plain upgrade to the broken image ends with exit code 0 and the status deployed. With --rollback-on-failure, Helm waits, gives up after eight seconds, goes back and ends with 1. The release is then at revision 5, and the good image is wanted again.
+  answer: |
+    ```text
+    exit 0, revision 1 deployed, wants nginx:alpine
+    exit 0, revision 2 deployed, wants registry.invalid/web:2
+    exit 0, revision 3 deployed, wants nginx:alpine
+    exit 1, revision 5 deployed, wants nginx:alpine
+    ```
+
+    Line 2 is the important one. By default, `deployed` means "the API server has taken the objects". Whether a pod starts, Helm doesn't look at. The pipeline is green, and the rollout hangs.
+
+    | Flag | Waits for pods | On failure |
+    |---|---|---|
+    | none | no, only for hooks | |
+    | `--wait` | yes, up to `--timeout`, 5 minutes by default | the release is `failed`, the new state stays |
+    | `--rollback-on-failure` | yes, it includes `--wait` | goes back to the last good revision |
+
+    Line 4 shows revision 5: number 4 was the failed try, and 5 the way back.
+
+    **The names changed in Helm 4.** What's called `--rollback-on-failure` now was `--atomic` in Helm 3. The old name still works in 4.3 and prints a warning. `--force` has become `--force-replace`. And `--wait` now accepts a strategy, `watcher` by default, and the older way is called `legacy`.
+
+    Three things to think of:
+
+    - Without a readiness probe, "ready" means only that the process runs. Then waiting proves little.
+    - The timeout must be longer than the slowest normal rollout. A Java service with six copies easily needs more than five minutes.
+    - The way back doesn't undo a migration of the database.
+
+    When searching for the reason, the evidence is gone after a rollback. So let the pipeline print `kubectl get events` when it fails.
+  followUps:
+    - When would you use --wait without the automatic way back?
+    - What does --rollback-on-failure do at the very first install?
+  mistakes:
+    - Reading STATUS deployed as "it works".
+    - Repeating the pipeline until it's green.
+  docs: https://helm.sh/docs/helm/helm_upgrade/
+  tags: [wait, rollback, pipeline, helm-4]
+
+- id: helm-operation-in-progress
+  level: hard
+  type: debug
+  question: A pipeline job was cancelled in the middle of an upgrade. Since then, every deployment fails with the message below, although nothing is running any more. What has happened, and how do you get out of it?
+  code: |
+    helm upgrade shop ./shop -f prod.yaml
+    # Error: UPGRADE FAILED: another operation (install/upgrade/rollback) is in progress
+
+    helm history shop
+    # REVISION  …  STATUS           …  DESCRIPTION
+    # 41        …  deployed         …  Upgrade complete
+    # 42        …  pending-upgrade  …  Preparing upgrade
+  codeLang: bash
+  short: >-
+    Helm writes the new revision with the status pending-upgrade before it begins, and corrects the status at the end. The process was killed in between, so the mark stayed. Make sure that nobody is really at work, then roll back to the last good revision, and the next upgrade works again.
+  answer: |
+    Helm has no server. The only thing that knows about an operation is the entry in the cluster. The order is:
+
+    1. Save revision 42 as `pending-upgrade`.
+    2. Change the objects, and wait if that's asked for.
+    3. Mark 42 as `deployed`, and 41 as `superseded`.
+
+    If the process dies in step 2, nobody does step 3. The mark works as a lock whose owner is dead.
+
+    ```bash
+    helm list --pending --all-namespaces     # which releases hang?
+    helm rollback shop 41 --wait             # becomes revision 43
+    helm upgrade shop ./shop -f prod.yaml    # 44
+    ```
+
+    This was tried with a process that got `kill -9`: the message appears, and after the rollback, the upgrade goes through. With the milder signal `TERM`, Helm still had time to write `failed`, and nothing was blocked.
+
+    First make sure that no other job is still working on it. Otherwise you take away its lock, and two of them change the same objects.
+
+    If the very **first** install hangs (`pending-install`), there's no revision to go back to. Then `helm uninstall` is the way, but look first at what it would delete.
+
+    So that it doesn't happen again:
+
+    - Only one job at a time for each environment, and **don't cancel** a running deployment. In [GitHub Actions](/devops/github-actions), that's a concurrency group without `cancel-in-progress`.
+    - The time limit of the job must be longer than `--timeout`. Otherwise the pipeline kills Helm just before Helm would have given up cleanly.
+  followUps:
+    - What state are the objects in after such an abort?
+    - Why does a normal Ctrl+C often do less damage than kill -9?
+  mistakes:
+    - Deleting the newest Secret of the release by hand as the first step. It works, but then the history doesn't tell what was applied.
+    - Uninstalling and installing again in production.
+  docs: https://helm.sh/docs/helm/helm_rollback/
+  tags: [upgrade, pending, pipeline, concurrency]
+
+- id: helm-hooks-stay-behind
+  level: hard
+  type: output
+  question: A chart has a normal ConfigMap and two hooks. Which objects are there after the installation, and what's left after helm uninstall?
+  code: |
+    mkdir -p shop/templates
+    printf 'apiVersion: v2\nname: shop\nversion: 0.1.0\n' > shop/Chart.yaml
+    cat > shop/templates/all.yaml <<'E'
+    apiVersion: v1
+    kind: ConfigMap
+    metadata: { name: app }
+    ---
+    apiVersion: v1
+    kind: ConfigMap
+    metadata: { name: before, annotations: { helm.sh/hook: pre-install } }
+    ---
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: tidy
+      annotations: { helm.sh/hook: pre-install, helm.sh/hook-delete-policy: hook-succeeded }
+    E
+    show() { echo "$1: $(kubectl get configmaps -o name | grep -v kube-root | cut -d/ -f2 | xargs)"; }
+
+    helm install demo shop > /dev/null; show "after install"
+    echo "in the manifest: $(helm get manifest demo | grep -c 'kind: ConfigMap')"
+    helm uninstall demo > /dev/null;    show "after uninstall"
+  codeLang: bash
+  short: >-
+    After the installation, app and before exist. The hook tidy has already been deleted by its policy. Uninstall removes only app, because hooks don't belong to the release. The object before stays behind.
+  answer: |
+    ```text
+    after install: app before
+    in the manifest: 1
+    after uninstall: before
+    ```
+
+    A hook is a normal manifest with the annotation `helm.sh/hook`. It's taken out of the normal set and applied at a certain moment: before or after an install, an upgrade, a rollback or a deletion.
+
+    What you pay for that: Helm creates it and then **forgets** it. It isn't in the manifest of the release, `rollback` doesn't change it, and `uninstall` doesn't delete it.
+
+    | `hook-delete-policy` | Deleted |
+    |---|---|
+    | `before-hook-creation`, the default | right before the same hook runs the next time |
+    | `hook-succeeded` | after success |
+    | `hook-failed` | after a failure |
+
+    Several can be combined. For a migration, `before-hook-creation,hook-succeeded` is sensible: after a failure, the Job stays, and its log can be read.
+
+    So don't put anything into a hook that the application needs permanently. A typical mistake is a Secret as a `pre-install` hook, because the migration needs it. After that, no upgrade changes it any more.
+
+    The order within one moment:
+
+    1. by `helm.sh/hook-weight`, from small to large. The weight is a **string**: `"-5"`
+    2. then by kind and by name
+
+    For a Job or a pod, Helm waits until it has ended. If it fails, the whole operation fails.
+  followUps:
+    - What does --no-hooks do, and when do you need it?
+    - How do you find objects that old hooks have left?
+  mistakes:
+    - Using hooks to start services in a certain order. The programs should be able to wait for each other.
+    - Forgetting that hooks of a dependency run, too.
+  docs: https://helm.sh/docs/topics/charts_hooks/#hook-resources-are-not-managed-with-corresponding-releases
+  tags: [hooks, uninstall, lifecycle]
+
+- id: helm-removed-from-the-files
+  level: hard
+  type: output
+  question: Two ConfigMaps are delivered, then one of them is removed from the files and it's delivered again. Once with Helm, once with Kustomize and kubectl apply. What's left in the cluster?
+  code: |
+    mkdir -p shop/templates
+    printf 'apiVersion: v2\nname: shop\nversion: 0.1.0\n' > shop/Chart.yaml
+    cm() { printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: { name: %s }\n' "$1"; }
+    left() { echo "$1: $(kubectl get configmaps -o name | grep "$2" | cut -d/ -f2 | xargs)"; }
+
+    cm h-one > shop/templates/one.yaml; cm h-two > shop/templates/two.yaml
+    helm install demo shop > /dev/null
+    rm shop/templates/two.yaml
+    helm upgrade demo shop > /dev/null
+    left helm h-
+
+    mkdir k; cm k-one > k/one.yaml; cm k-two > k/two.yaml
+    echo 'resources: [one.yaml, two.yaml]' > k/kustomization.yaml
+    kubectl apply -k k > /dev/null
+    echo 'resources: [one.yaml]' > k/kustomization.yaml
+    kubectl apply -k k > /dev/null
+    left kustomize k-
+  codeLang: bash
+  short: >-
+    With Helm, only one is left, because it compares the new manifest with the stored one and deletes what's missing. With kubectl apply, both are left. It only sees the files that it gets now, and it doesn't know that there was ever a second one.
+  answer: |
+    ```text
+    helm: h-one
+    kustomize: k-one k-two
+    ```
+
+    To delete something, you need a **memory**. Helm has one: the manifest of the last revision is in the cluster. What was in it and isn't in the new one is deleted.
+
+    `kubectl apply` has no list. It creates and changes, and it never concludes "this is no longer wanted". So leftovers gather: an old Ingress that still leads to a service, a CronJob that still sends mails.
+
+    | Tool | How it remembers |
+    |---|---|
+    | Helm | the stored release |
+    | Argo CD | a mark on each object. It deletes only with `prune` |
+    | Flux | an inventory in the status. It deletes only with `prune: true` |
+    | `kubectl apply --prune` | a label that you name. Still marked as an alpha feature |
+    | `kubectl apply` | not at all |
+
+    With Kustomize alone, you have to delete by hand, and think of it in the same change:
+
+    ```bash
+    kubectl delete configmap k-two
+    ```
+
+    Helm's memory has a downside. If you rename an object in the chart, for Helm that's one deletion and one creation. With a ConfigMap, nobody cares. With a **PersistentVolumeClaim**, the data is gone. The annotation `helm.sh/resource-policy: keep` protects it: Helm then leaves the object alone, also at an uninstall.
+  followUps:
+    - How would you find objects in the cluster that no file describes?
+    - What happens to an object with the policy keep if the release is installed again?
+  mistakes:
+    - Thinking that kubectl apply -k synchronises a folder.
+    - Renaming a volume in a chart without reading the diff.
+  docs: https://helm.sh/docs/howto/charts_tips_and_tricks/#tell-helm-not-to-uninstall-a-resource
+  tags: [prune, kustomize, delete, state]
+
+- id: helm-selector-with-version
+  level: hard
+  type: debug
+  question: A chart was installed without problems. The first upgrade to a new chart version fails. Find the mistake in the template, and say how you repair it in a cluster in which the chart is already running.
+  code: |
+    # templates/deployment.yaml
+    spec:
+      selector:
+        matchLabels: { app: web, version: "{{ .Chart.Version }}" }
+      template:
+        metadata:
+          labels: { app: web, version: "{{ .Chart.Version }}" }
+
+    # helm upgrade:
+    # Error: UPGRADE FAILED: server-side apply failed for object … Kind=Deployment:
+    # Deployment.apps "web" is invalid: spec.selector: Invalid value:
+    # {"matchLabels":{"app":"web","version":"0.2.0"}}: field is immutable
+  codeLang: yaml
+  short: >-
+    The selector contains the version of the chart, so it changes with each release, and Kubernetes doesn't allow a change of the selector. Only labels that never change belong there. Existing Deployments must be deleted once and created again, without their pods if possible.
+  answer: |
+    The selector is how a Deployment recognises its pods. If it could change, it would lose the old ones. So the field is fixed after creation.
+
+    The repair in the chart: two helpers, one for each purpose.
+
+    ```yaml
+    {{- define "web.selector" -}}
+    app.kubernetes.io/name: {{ .Chart.Name }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    {{- end }}
+
+    {{- define "web.labels" -}}
+    {{ include "web.selector" . }}
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
+    {{- end }}
+    ```
+
+    `web.selector` goes into `matchLabels` and into the selector of the Service. `web.labels` goes to all `metadata.labels`, and there the version may change.
+
+    The repair in the cluster: the Deployment that exists has the wrong selector and must go. Without an outage:
+
+    ```bash
+    kubectl delete deployment web --cascade=orphan     # the pods go on running
+    helm upgrade demo ./web                            # creates it again
+    kubectl delete replicaset,pod -l app=web,version=0.1.0      # later, when the new ones are ready
+    ```
+
+    With `--cascade=orphan`, only the Deployment is deleted. Its old ReplicaSet keeps the pods, and as long as the selector of the Service fits them, they get requests.
+
+    A side effect of `helm.sh/chart` on the **pods**: each new version of the chart restarts them, even if nothing else has changed. Many leave it out there.
+  followUps:
+    - Which other fields can't be changed after creation?
+    - Why isn't --force-replace a good answer in production?
+  mistakes:
+    - Uninstalling the release, and with it the volumes.
+    - Putting the image tag into the selector, "so that the Service finds the new version".
+  docs: https://helm.sh/docs/chart_best_practices/labels/#standard-labels
+  tags: [labels, selector, immutable, upgrade]
+
+- id: helm-lock-file
+  level: hard
+  type: output
+  question: A chart depends on another one, with the range ^1.0.0. Then a new version of the dependency appears. What do build and update do, and what happens after the range itself is changed?
+  code: |
+    mkdir -p db/templates shop
+    version() { printf 'apiVersion: v2\nname: db\nversion: %s\n' "$1" > db/Chart.yaml; }
+    version 1.2.0
+    cat > shop/Chart.yaml <<'E'
+    apiVersion: v2
+    name: shop
+    version: 0.1.0
+    dependencies: [{ name: db, version: ^1.0.0, repository: "file://../db" }]
+    E
+    lock() { grep version shop/Chart.lock; }
+
+    helm dependency update shop > /dev/null; ls shop/charts; lock
+    version 1.3.0
+    helm dependency build shop > /dev/null 2>&1;  echo "exit $?"; ls shop/charts; lock
+    helm dependency update shop > /dev/null; ls shop/charts; lock
+    sed -i.bak 's/\^1.0.0/^1.1.0/' shop/Chart.yaml
+    helm dependency build shop 2>&1
+  codeLang: bash
+  short: >-
+    Update resolves the range and writes the result into Chart.lock. Build wants exactly the version in the lock file. Here it fails, since the folder now contains only 1.3.0. The next update takes 1.3.0. If the range no longer fits the lock file, build refuses to work.
+  answer: |
+    ```text
+    db-1.2.0.tgz
+      version: 1.2.0
+    exit 1
+    db-1.2.0.tgz
+      version: 1.2.0
+    db-1.3.0.tgz
+      version: 1.3.0
+    Error: the lock file (Chart.lock) is out of sync with the dependencies file (Chart.yaml). Please update the dependencies with 'helm dependency update'
+    ```
+
+    | Command | Reads | Does |
+    |---|---|---|
+    | `helm dependency update` | the range in `Chart.yaml` | looks for the newest fitting version, writes `Chart.lock` |
+    | `helm dependency build` | `Chart.lock` | fetches exactly that. It never decides anew |
+
+    It's the same pair as `npm install` and `npm ci`. So a **pipeline** uses `build`, and a person uses `update` in a change that can be reviewed.
+
+    In a registry, 1.2.0 would still be there, and `build` would fetch it. Here the source is a local folder that has only one version, so it fails. That's the honest result: the exact version can't be had any more.
+
+    `Chart.lock` belongs in Git. The archives in `charts/` usually don't, unless you want to be able to build without the registry.
+
+    How the values reach the dependency:
+
+    ```yaml
+    # values.yaml of the parent
+    global: { zone: eu }        # visible to all as .Values.global.zone
+    db:                         # the name of the dependency
+      user: shop                # arrives there as .Values.user
+    ```
+
+    - The child sees only its own part and `global`, never the values of the parent.
+    - `condition: db.enabled` in `Chart.yaml` lets users switch it off.
+    - All charts together make **one** release. An upgrade of the application is also an upgrade of the database chart.
+
+    That last point speaks against databases as a dependency. A `helm uninstall shop` would then also remove the database.
+  followUps:
+    - What is in the digest at the end of Chart.lock?
+    - How do you use the same chart twice as a dependency?
+  mistakes:
+    - Running dependency update in the pipeline. Then the same commit gives a different result next week.
+    - Writing a range such as "*" for a chart made by others.
+  docs: https://helm.sh/docs/helm/helm_dependency_build/
+  tags: [dependencies, lock-file, reproducible]
+
+- id: helm-name-with-a-hash
+  level: hard
+  type: output
+  question: Kustomize generates a ConfigMap from a setting. The setting is changed, and then the generator gets an extra option. What do the names look like, and what's the point of it?
+  code: |
+    mkdir app
+    cat > app/deployment.yaml <<'E'
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata: { name: web }
+    spec:
+      selector: { matchLabels: { app: web } }
+      template:
+        metadata: { labels: { app: web } }
+        spec:
+          containers:
+            - name: web
+              image: nginx:alpine
+              envFrom: [{ configMapRef: { name: web } }]
+    E
+    cat > app/kustomization.yaml <<'E'
+    resources: [deployment.yaml]
+    configMapGenerator:
+      - { name: web, literals: [COLOR=red] }
+    E
+    names() { kubectl kustomize app | grep 'name: web-'; }
+
+    names
+    sed -i.bak 's/red/blue/' app/kustomization.yaml
+    names
+    echo 'generatorOptions: { disableNameSuffixHash: true }' >> app/kustomization.yaml
+    kubectl kustomize app | grep -c 'name: web-'
+  codeLang: bash
+  short: >-
+    Kustomize appends a hash of the content to the name, and also changes the name in the Deployment. A new setting gives a new name, so the pod template changes and a rollout starts. With the option disableNameSuffixHash, the hash is gone, and with it the rollout.
+  answer: |
+    ```text
+      name: web-m87bfthtd5
+                name: web-m87bfthtd5
+      name: web-9cf89bh562
+                name: web-9cf89bh562
+    0
+    ```
+
+    In each pair, the first line is the ConfigMap itself, and the second one, further to the right, is the place in the Deployment. Kustomize knows the places at which a ConfigMap is mentioned, and replaces the name there.
+
+    What happens at a change:
+
+    1. The content is new, so there's a new hash, and a **new ConfigMap** next to the old one.
+    2. The Deployment names the new one, so its pod template has changed.
+    3. The rollout starts. Old pods still have the old ConfigMap, new pods the new one.
+
+    That's cleaner than the hash as an annotation, which is usual with Helm. There, the ConfigMap is changed in place. If an **old** pod is restarted in the middle of the rollout, it already gets the new setting, and after a rollback of only the Deployment, the settings don't fit.
+
+    | | Annotation with a hash | Name with a hash |
+    |---|---|---|
+    | Rollout after a change | yes | yes |
+    | Old pods keep their settings | no | **yes** |
+    | `kubectl rollout undo` brings the settings back | no | yes, if the old object is still there |
+    | Leftovers | none | old ConfigMaps gather |
+
+    Somebody must clear up the leftovers. `kubectl apply -k` doesn't do it. A GitOps agent with `prune` does.
+
+    Switch the hash off only if something outside the folder needs the fixed name.
+  followUps:
+    - What does Kustomize do if the ConfigMap is mentioned in an object of your own type?
+    - Does it work for Secrets, too, and where would the content come from?
+  mistakes:
+    - Writing the name with the hash by hand into the Deployment.
+    - Deleting the old ConfigMap at once, while old pods still need it.
+  docs: https://kubernetes.io/docs/tasks/manage-kubernetes-objects/kustomization/#generating-resources
+  tags: [kustomize, configmap, rollout]
+
+- id: helm-merge-or-replace-a-list
+  level: hard
+  type: output
+  question: The same patch is applied to a Service and to an object of a type that Kustomize doesn't know. Which ports do the two have afterwards?
+  code: |
+    mkdir -p base over
+    cat > base/all.yaml <<'E'
+    apiVersion: v1
+    kind: Service
+    metadata: { name: shop }
+    spec:
+      ports: [{ name: http, port: 80 }, { name: admin, port: 81 }]
+    ---
+    apiVersion: example.com/v1
+    kind: Site
+    metadata: { name: shop }
+    spec:
+      ports: [{ name: http, port: 80 }, { name: admin, port: 81 }]
+    E
+    echo 'resources: [all.yaml]' > base/kustomization.yaml
+    cat > over/kustomization.yaml <<'E'
+    resources: [../base]
+    patches:
+      - patch: |
+          apiVersion: v1
+          kind: Service
+          metadata: { name: shop }
+          spec: { ports: [{ name: metrics, port: 90 }] }
+      - patch: |
+          apiVersion: example.com/v1
+          kind: Site
+          metadata: { name: shop }
+          spec: { ports: [{ name: metrics, port: 90 }] }
+    E
+
+    kubectl kustomize over | grep -E 'kind|port:'
+  codeLang: bash
+  short: >-
+    The Service has all three ports, since Kustomize knows for the built-in types how their lists are merged. The unknown type has only the port from the patch. Its list is replaced as a whole.
+  answer: |
+    ```text
+    kind: Service
+        port: 90
+        port: 80
+        port: 81
+    kind: Site
+        port: 90
+    ```
+
+    A **strategic merge patch** looks like a piece of the object. For objects, "merge" is clear: key by key. For lists, somebody has to say by which field two entries belong together. Kubernetes says so in the description of its own types:
+
+    | List | Entries are told apart by |
+    |---|---|
+    | containers, `env`, volumes | `name` |
+    | ports of a Service | `port` |
+    | `args`, `command` | nothing. They're replaced |
+
+    For your own types, that description is missing. So the list is replaced, without a warning. The patch looks right, and two ports are gone.
+
+    What helps:
+
+    - Read the result, `kubectl kustomize prod`, and not only the patch.
+    - Hand Kustomize the description through the field `openapi`.
+    - Or use the second kind of patch, **JSON 6902**, which names the place exactly:
+
+    ```yaml
+    patches:
+      - target: { kind: Site, name: shop }
+        patch: |
+          - { op: add, path: /spec/ports/-, value: { name: metrics, port: 90 } }
+          - { op: replace, path: /spec/ports/0/port, value: 8080 }
+    ```
+
+    | | Strategic merge | JSON 6902 |
+    |---|---|---|
+    | Reads like | the object | a list of commands |
+    | Lists | by name, if the type is known | by **position** |
+    | Breaks if | the name changes | the order changes |
+
+    The position is the weak point. If somebody adds a port at the front of the base, `/0/` hits the wrong one.
+  followUps:
+    - How do you delete a container from the base in a patch?
+    - What does kubectl patch use by default for your own types?
+  mistakes:
+    - Assuming that a patch behaves the same for all kinds.
+    - Copying the whole list into the patch. Then changes in the base no longer arrive.
+  docs: https://kubectl.docs.kubernetes.io/references/kustomize/kustomization/patches/
+  tags: [kustomize, patches, lists]
+
+- id: helm-chart-into-a-registry
+  level: hard
+  type: code
+  question: Ten teams should use your chart. Write the steps with which a pipeline checks it, packs it and puts it into a registry, and show how others install exactly that version.
+  short: >-
+    Lint, render, package, then push to an address that starts with oci. The name and the tag come from Chart.yaml. Others install with the version number or, stricter, with the digest that the push has printed.
+  answer: |
+    ```bash
+    set -euo pipefail
+
+    helm lint ./shop --strict -f ci/values.yaml
+    helm template test ./shop -f ci/values.yaml > /dev/null
+
+    helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
+    helm package ./shop --destination dist
+    helm push dist/shop-0.4.0.tgz oci://ghcr.io/acme/charts
+    # Pushed: ghcr.io/acme/charts/shop:0.4.0
+    # Digest: sha256:…
+    ```
+
+    ```bash
+    # the others
+    helm show values oci://ghcr.io/acme/charts/shop --version 0.4.0
+    helm upgrade --install shop oci://ghcr.io/acme/charts/shop --version 0.4.0 -f prod.yaml
+
+    # exactly these bytes
+    helm upgrade --install shop oci://ghcr.io/acme/charts/shop@sha256:… -f prod.yaml
+    ```
+
+    A chart lives in the same kind of registry as your images, with the same login. No server of its own is needed. The older way, an HTTP server with an `index.yaml` and `helm repo add`, still exists, and many public charts use it.
+
+    Watch out for:
+
+    - `push` gets the address **without** the name of the chart. Helm adds the name and the tag itself. If you write `…/charts/shop`, the chart ends up at `charts/shop/shop`.
+    - `login` gets only the host, without `oci://` and without a path. That's new in Helm 4.
+    - Without `--version`, you get the newest version, a different one every week.
+    - A version that was published isn't overwritten. Some registries allow it, but others have already installed it. Raise the number instead.
+    - What `helm package` writes contains file times. With `SOURCE_DATE_EPOCH`, the same source gives the same archive.
+
+    The commands with `package`, `push`, `show` and the digest were tried with a small registry on the same computer. The login to a real one was not.
+  followUps:
+    - When do you raise the first digit of the chart version?
+    - How does a team learn about a new version of the chart?
+  mistakes:
+    - Publishing from a laptop.
+    - Giving out the folder in Git as the way to install. Then nobody can say which version is running.
+  docs: https://helm.sh/docs/topics/registries/
+  tags: [oci, registry, package, versions]
+
+- id: helm-two-repositories
+  level: hard
+  type: scenario
+  question: Where do the manifests live, in the repository of the application or in one of their own? Give reasons, and sketch the folders for two services and three environments.
+  short: >-
+    A repository of its own for the wanted state is the usual recommendation. The history shows only deliveries, the rights can differ, and a new number of copies doesn't start a build. The chart can stay with the code, and the values for each environment go into the other one.
+  answer: |
+    What speaks for a **separate** configuration repository, according to the documentation of Argo CD:
+
+    - A change to the settings doesn't build the application again.
+    - The history is a clean record of what was delivered, without a hundred code commits in between.
+    - Not everybody who writes code must be able to change production.
+    - If the pipeline writes the new tag into its own repository, it can start **itself**, again and again.
+    - A product of several services has one place in which the whole is described.
+
+    ```text
+    shop/                     application, Java
+      src/
+      chart/                  the chart, versioned with the code
+    cart/
+    platform-config/          what should be running where
+      shop/
+        staging/values.yaml
+        production/values.yaml
+      cart/
+        staging/values.yaml
+        production/values.yaml
+    ```
+
+    One **folder** for each environment, all in the same branch. Branches for environments look tempting, but the differences between them are of two kinds: some are wanted (three copies), some are on their way (the new tag). A merge can't tell them apart, and sooner or later the settings of staging land in production.
+
+    What the separation costs: a new feature that needs a new variable now touches two repositories. Do it in the order in which nothing breaks. First the setting, which the old version ignores, and then the version that reads it.
+
+    With one team, one service and no agent, keeping everything in the repository of the application is fine. Then a filter on the paths prevents the endless loop.
+  followUps:
+    - Who must agree to a change in the folder production, and how do you enforce it?
+    - What speaks for a repository of its own only for production?
+  mistakes:
+    - One branch for each environment.
+    - Copying the chart into each environment folder. Then the copies are back.
+  docs: https://argo-cd.readthedocs.io/en/stable/user-guide/best_practices/
+  tags: [gitops, repositories, structure]
+
+- id: helm-tag-into-git
+  level: hard
+  type: scenario
+  question: The pipeline has built and pushed the image with the tag 8f3c2ab. With GitOps, it isn't allowed to touch the cluster. How does the new tag get into the configuration repository? Compare two ways and show the first one.
+  short: >-
+    Either the pipeline commits the new tag into the configuration repository, directly for staging and as a pull request for production. Or an agent in the cluster watches the registry and makes the commit itself. In both cases, the tag ends up in Git, and never only in the cluster.
+  answer: |
+    **Way 1: the pipeline commits.** It's easiest if the tag is alone in a small file, which a program may overwrite:
+
+    ```bash
+    git clone --depth 1 https://github.com/acme/platform-config.git
+    cd platform-config
+    printf 'image: { tag: "%s" }\n' "$TAG" > shop/staging/image.yaml
+    git commit -am "shop $TAG to staging"
+    git push
+    ```
+
+    The agent then gets both files, `values.yaml` and after it `image.yaml`. With Kustomize, `kustomize edit set image` does the same in the `kustomization.yaml`. That command is only in the separate program and not in kubectl.
+
+    **Way 2: an agent watches the registry.** Flux has controllers for that. A rule says which tags count, such as `>=1.4.0 <2.0.0`, and a comment in the file marks the place that may be changed. The commit comes from the cluster.
+
+    | | Pipeline commits | Agent commits |
+    |---|---|---|
+    | Needs the right to write to | Git, from the pipeline | Git, from the cluster |
+    | Knows whether the tests were green | **yes** | only through the name of the tag |
+    | Link from the commit to the build | in the message | must be searched for |
+    | Works for images made by others | no | yes |
+
+    For production, both should open a **pull request** instead of pushing. The review is then the approval, and the merge is the delivery.
+
+    - The credential of the pipeline should be able to write only to this repository. It's now a key to production, too, if nobody looks at the commits.
+    - Two pipelines at the same moment collide at the push. So plan for a second try.
+    - The tag must be unique and never change. With `latest`, the file in Git stays the same, and the agent sees nothing to do.
+  followUps:
+    - Why is a tag with only the commit hash not enough for way 2?
+    - Who tells the developer that version 8f3c2ab is really running?
+  mistakes:
+    - Setting the tag with a command in the agent, past Git. After a rebuild of the cluster, it's gone.
+    - Changing values.yaml with a search and replace that also hits other lines.
+  docs: https://argo-cd.readthedocs.io/en/stable/user-guide/ci_automation/
+  tags: [gitops, image-tag, pipeline, flux]
+
+- id: helm-write-an-application
+  level: hard
+  type: code
+  question: Write the object with which Argo CD delivers the shop chart to production. Then explain what automated, prune and selfHeal do, and what happens if you leave them out.
+  short: >-
+    An Application names a source, which is repository, revision and path, and a destination, which is cluster and namespace. Without automated, Argo CD only reports differences. Prune allows deleting, selfHeal repairs changes made by hand. Both are off by default.
+  answer: |
+    ```yaml
+    apiVersion: argoproj.io/v1alpha1
+    kind: Application
+    metadata:
+      name: shop-production
+      namespace: argocd                  # where Argo CD itself runs
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+    spec:
+      project: default
+      source:
+        repoURL: https://github.com/acme/platform-config.git
+        targetRevision: main
+        path: shop/production            # a folder with a chart, or with Kustomize
+        helm:
+          releaseName: shop
+          valueFiles: [values.yaml, image.yaml]
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: shop
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+    ```
+
+    | Setting | Missing | Set |
+    |---|---|---|
+    | `automated` | the difference is shown as `OutOfSync`. Somebody presses the button | a new commit is applied by itself |
+    | `prune` | what was removed from Git stays in the cluster | it's deleted |
+    | `selfHeal` | a change by hand stays until the next commit | it's undone after a few seconds |
+    | the finalizer | deleting the Application leaves its objects alone | they're deleted, too |
+
+    Two words that sound alike: **sync** says whether the cluster equals Git. **Health** says whether it works. An application can be `Synced` and `Degraded` at the same time: exactly what's in Git is running, and it crashes.
+
+    Argo CD looks at Git every three minutes by default. A webhook makes it faster.
+
+    A careful start: first without `automated`, and read the differences. Then switch it on, then `selfHeal`, and `prune` last. As a brake, an automatic sync with `prune` doesn't empty an application completely, unless you set `allowEmpty`.
+
+    This object follows the documentation. It was not run. The Application itself belongs in Git as well. Otherwise the way to the wanted state is the one thing that isn't written down.
+  followUps:
+    - How do you deliver forty services without writing forty such files?
+    - What changes in targetRevision if production should follow a tag?
+  mistakes:
+    - Forgetting prune and wondering about an old CronJob that still runs.
+    - Taking Synced for "the application works".
+  docs: https://argo-cd.readthedocs.io/en/stable/user-guide/auto_sync/
+  tags: [argo-cd, application, sync, prune]
+
+- id: helm-password-in-the-history
+  level: advanced
+  type: output
+  question: A password is given with --set and then changed by an upgrade. Which Secrets are in the namespace, what's inside the first release Secret, and what does that mean for the old password?
+  code: |
+    mkdir -p shop/templates
+    printf 'apiVersion: v2\nname: shop\nversion: 0.1.0\n' > shop/Chart.yaml
+    cat > shop/templates/secret.yaml <<'E'
+    apiVersion: v1
+    kind: Secret
+    metadata: { name: db }
+    stringData: { password: "{{ .Values.password }}" }
+    E
+
+    helm install demo shop --set password=first > /dev/null
+    helm upgrade demo shop --set password=second > /dev/null
+
+    kubectl get secrets -o name
+    kubectl get secret sh.helm.release.v1.demo.v1 -o jsonpath='{.data.release}' |
+      base64 -d | base64 -d | gunzip |
+      python3 -c 'import json, sys; r = json.load(sys.stdin); print(sorted(r)); print(r["config"])'
+  codeLang: bash
+  short: >-
+    There are three Secrets, the one of the application and one for each revision. A release Secret holds the chart, the values, the finished manifest and more, only packed and not encrypted. The first password is still readable in revision 1.
+  answer: |
+    ```text
+    secret/db
+    secret/sh.helm.release.v1.demo.v1
+    secret/sh.helm.release.v1.demo.v2
+    ['apply_method', 'chart', 'config', 'info', 'manifest', 'name', 'namespace', 'version']
+    {'password': 'first'}
+    ```
+
+    Helm has no database and no server. Its whole memory is one Secret per revision, in the namespace of the release, named `sh.helm.release.v1.<release>.v<revision>`.
+
+    What's in it, packed as JSON, then gzip, then Base64. Kubernetes adds the second Base64:
+
+    | Field | Content |
+    |---|---|
+    | `chart` | all templates and defaults |
+    | `config` | the values that **you** gave |
+    | `manifest` | the finished objects, Secrets included |
+    | `info` | status, times, description |
+
+    Four consequences:
+
+    - **Passwords in values** are stored at least twice: in `config` and in `manifest`. And they stay for up to 10 revisions, also after you've changed them.
+    - `helm get values` shows them to everybody who may read Secrets in the namespace. With `HELM_DRIVER=configmap`, even more people can.
+    - **Who may run Helm** must be allowed to read and write Secrets. There's no "may deploy, but may not see Secrets".
+    - A Secret can hold about 1 MB. A very large chart with long files hits that limit, and then the installation fails, although the objects would be fine.
+
+    So a chart should get the **name** of a Secret, and not the password. The Secret comes from somewhere else. Then Helm never sees it.
+
+    If it has already happened: change the password. Afterwards, the old revisions no longer matter. Deleting them alone isn't enough, since backups of etcd contain them, too.
+  followUps:
+    - Why does helm rollback work even if the chart no longer exists anywhere?
+    - What does --history-max change here?
+  mistakes:
+    - Thinking that --set is safe, because no file is written.
+    - Deleting the release Secrets to tidy up. Then Helm knows nothing of the release any more.
+  docs: https://helm.sh/docs/topics/advanced/#storage-backends
+  tags: [secrets, release, storage, security]
+
+- id: helm-new-password-each-time
+  level: advanced
+  type: output
+  question: A chart makes its own passwords. One Secret uses a random function, the other one looks first whether there's already a password. What happens at an upgrade, and what does helm template show?
+  code: |
+    mkdir -p shop/templates
+    printf 'apiVersion: v2\nname: shop\nversion: 0.1.0\n' > shop/Chart.yaml
+    cat > shop/templates/secrets.yaml <<'E'
+    apiVersion: v1
+    kind: Secret
+    metadata: { name: fresh }
+    data: { password: {{ randAlphaNum 20 | b64enc }} }
+    ---
+    {{- $old := lookup "v1" "Secret" .Release.Namespace "kept" }}
+    apiVersion: v1
+    kind: Secret
+    metadata: { name: kept }
+    data: { password: {{ if $old }}{{ $old.data.password }}{{ else }}{{ randAlphaNum 20 | b64enc }}{{ end }} }
+    E
+    get()  { kubectl get secret "$1" -o jsonpath='{.data.password}'; }
+    same() { [ "$1" = "$2" ] && echo same || echo different; }
+
+    helm install demo shop > /dev/null
+    fresh=$(get fresh); kept=$(get kept)
+    helm upgrade demo shop > /dev/null
+    echo "fresh after an upgrade:  $(same "$fresh" "$(get fresh)")"
+    echo "kept after an upgrade:   $(same "$kept" "$(get kept)")"
+
+    rendered=$(helm template demo shop | grep password: | tail -n 1 | cut -d' ' -f4)
+    echo "kept in helm template:   $(same "$kept" "$rendered")"
+  codeLang: bash
+  short: >-
+    The first password is new at every upgrade, so the application and the database no longer agree. The second one stays, because lookup finds the old Secret. In helm template, lookup has no cluster and returns nothing, so even the second one is random there.
+  answer: |
+    ```text
+    fresh after an upgrade:  different
+    kept after an upgrade:   same
+    kept in helm template:   different
+    ```
+
+    Templates are calculated anew at **each** upgrade. A random function then gives a new value. For a database, that's fatal: the Secret has the new password, and the database keeps the old one, which it took from its first start.
+
+    `lookup` asks the cluster during rendering. If the Secret exists, its value is taken over.
+
+    Where it breaks:
+
+    | Situation | lookup returns |
+    |---|---|
+    | `helm install`, `helm upgrade` | the object, or empty |
+    | `helm template`, `--dry-run=client` | always **empty** |
+    | `--dry-run=server` | the object |
+    | Argo CD | empty, since it uses `helm template` |
+    | the account may not read Secrets | an error |
+
+    With Argo CD, this chart would show a difference at every look, and with automatic sync, it would change the password again and again.
+
+    Other ways, from weak to strong:
+
+    1. `helm.sh/resource-policy: keep` and a check. It still depends on `lookup`.
+    2. A Job as a hook that creates the Secret only if it's missing. That's outside of the rendering.
+    3. **The password isn't made by the chart.** An operator, External Secrets or a person creates it, and the chart gets its name.
+
+    The rule behind it: a template should be a **pure function**. The same values give the same text, today and tomorrow. Random numbers, the current time and `lookup` break that, and with it every comparison.
+  followUps:
+    - What else in a template isn't the same each time?
+    - How do you find such places in a chart from others before you use it?
+  mistakes:
+    - Testing only the installation and not a second upgrade.
+    - Using the current date as a label.
+  docs: https://helm.sh/docs/chart_template_guide/functions_and_pipelines/#using-the-lookup-function
+  tags: [random, lookup, secrets, rendering]
+
+- id: helm-same-name-in-two-charts
+  level: advanced
+  type: output
+  question: The chart shop contains the chart db. Both have a helper with the name fullname. What do the two templates print, and what changes with longer names?
+  code: |
+    mkdir -p shop/templates shop/charts/db/templates
+    printf 'apiVersion: v2\nname: shop\nversion: 0.1.0\n' > shop/Chart.yaml
+    printf 'apiVersion: v2\nname: db\nversion: 1.0.0\n' > shop/charts/db/Chart.yaml
+
+    write() {      # the names of the two helpers
+      echo "{{ define \"$1\" }}{{ .Release.Name }}-shop{{ end }}" > shop/templates/_helpers.tpl
+      echo "{{ define \"$2\" }}{{ .Release.Name }}-db{{ end }}"   > shop/charts/db/templates/_helpers.tpl
+      echo "shop: {{ include \"$1\" . }}" > shop/templates/a.yaml
+      echo "db: {{ include \"$2\" . }}"   > shop/charts/db/templates/a.yaml
+      helm template demo shop | grep '^[a-z]*: demo'
+    }
+
+    write fullname fullname
+    echo ==
+    write shop.fullname db.fullname
+  codeLang: bash
+  short: >-
+    Both print demo-shop, because the names of helpers are global and only one definition survives. Here, the one of the parent has won. With the chart name in front, each template gets its own.
+  answer: |
+    ```text
+    db: demo-shop
+    shop: demo-shop
+    ==
+    db: demo-db
+    shop: demo-shop
+    ```
+
+    Helm loads all templates of the chart **and** its dependencies into one common set. `define` puts a name into it. If the name comes twice, the one that's loaded last replaces the other, everywhere.
+
+    Nobody gets a message. The dependency suddenly uses a helper that its author has never seen. In the example, the objects of the database now have the name of the shop. In a real chart, both would then have the same labels, and the Service of the shop would send requests to the database.
+
+    | Fix | For |
+    |---|---|
+    | the name of the chart in front, `shop.fullname` | every helper, from the first day |
+    | no short names like `labels` or `name` | charts that others include |
+    | `helm template` with all dependencies | noticing it |
+
+    The same effect can be used on purpose. A **library chart** (`type: library`) contains only helpers and creates nothing itself. Ten service charts include it as a dependency and call `include "platform.deployment" .`. Because the set is common, that works without an import.
+
+    What stays separate are the **values**. In a helper that's called by the dependency, `.Values` is the part for the dependency, and `.Chart` is its `Chart.yaml`. So the name of the helper is global, and its input isn't.
+  followUps:
+    - What happens if two dependencies bring two versions of the same library chart?
+    - Can the parent replace a helper of a dependency on purpose, and is that a good idea?
+  mistakes:
+    - Looking for the mistake in the dependency, which works fine alone.
+    - Relying on which of the two definitions wins.
+  docs: https://helm.sh/docs/chart_template_guide/named_templates/
+  tags: [named-templates, dependencies, scope]
+
+- id: helm-changed-by-hand
+  level: advanced
+  type: output
+  question: Somebody scales the Deployment, adds an annotation and later sets another image, all with kubectl. Between that, Helm makes upgrades. What does it overwrite, what does it leave alone, and where does it stop?
+  code: |
+    mkdir -p shop/templates
+    printf 'apiVersion: v2\nname: shop\nversion: 0.1.0\n' > shop/Chart.yaml
+    printf 'color: red\n' > shop/values.yaml
+    cat > shop/templates/deployment.yaml <<'E'
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata: { name: web, annotations: { color: "{{ .Values.color }}" } }
+    spec:
+      replicas: 1
+      selector: { matchLabels: { app: web } }
+      template:
+        metadata: { labels: { app: web } }
+        spec:
+          containers: [{ name: web, image: "nginx:alpine" }]
+    E
+    up() {
+      helm upgrade --install demo shop "$@" 2>&1 | grep '^Error' | grep -o 'conflict with "[a-z-]*"'
+      kubectl get deployment web -o json | python3 -c '
+    import json, sys
+    d = json.load(sys.stdin); a = d["metadata"]["annotations"]
+    print(" ", a["color"], d["spec"]["replicas"], d["spec"]["template"]["spec"]["containers"][0]["image"], a.get("team"))'
+    }
+
+    up
+    kubectl scale deployment web --replicas=0 > /dev/null
+    kubectl annotate deployment web team=blue > /dev/null
+    up --set color=green
+    kubectl set image deployment/web web=busybox:1.37 > /dev/null
+    up --set color=blue
+    up --set color=blue --force-conflicts
+  codeLang: bash
+  short: >-
+    The number of copies is overwritten without a word, and the foreign annotation stays. After kubectl set image, the upgrade stops with a conflict, since the field now belongs to somebody else. With --force-conflicts, Helm takes it back.
+  answer: |
+    ```text
+      red 1 nginx:alpine None
+      green 1 nginx:alpine blue
+    conflict with "kubectl-set"
+      green 1 busybox:1.37 blue
+      blue 1 nginx:alpine blue
+    ```
+
+    The columns are color, copies, image and the annotation `team`.
+
+    Since version 4, Helm uses **server-side apply** for new releases. The API server writes down for each field who has set it last. Helm says "I want these fields to have these values", and the server compares:
+
+    | Field | Owner before the upgrade | Result |
+    |---|---|---|
+    | `team` | kubectl. It isn't in the chart | stays |
+    | `image` | `kubectl-set`, with a different value | **conflict**, the whole upgrade fails |
+    | `replicas` after `kubectl scale` | nobody, in this run | is set to the value of the chart |
+
+    `kubectl scale` goes a side way, the *scale* subresource. After it, the field had no owner in this cluster, so there's nobody to be in conflict with. An autoscaler uses the same way. So with an autoscaler, leave `replicas` out of the manifest, or each upgrade throws away its work:
+
+    ```yaml
+    {{- if not .Values.autoscaling.enabled }}
+    replicas: {{ .Values.replicas }}
+    {{- end }}
+    ```
+
+    The conflict is good news. Up to Helm 3, the change by hand was simply overwritten or, if the chart hadn't changed at that place, survived for months. Now somebody has to decide:
+
+    - The change was right: bring it into the values.
+    - It was a leftover of an incident: `--force-conflicts`.
+
+    Releases that were created with Helm 3 keep the old method, also after the change to Helm 4, until you switch with `--server-side=true`.
+  followUps:
+    - How do you show who owns which field?
+    - What happens if two releases want to own the same field?
+  mistakes:
+    - Writing --force-conflicts into the pipeline for good.
+    - Mixing it up with --force-replace, which replaces the whole object.
+  docs: https://helm.sh/docs/overview/#server-side-apply
+  tags: [server-side-apply, conflict, drift, helm-4]
+
+- id: helm-migration-in-a-hook
+  level: advanced
+  type: scenario
+  question: The database migration should run as a Helm hook before each upgrade. Write the important part of the Job, and name the traps, from the very first install to the rollback.
+  short: >-
+    A Job with pre-install and pre-upgrade, no retries, and a delete policy that keeps a failed one. The traps are that the chart's own Secret doesn't exist yet at the first install, that the default timeout is five minutes, that a rollback doesn't undo the migration, and that the old version runs on the new schema.
+  answer: |
+    ```yaml
+    apiVersion: batch/v1
+    kind: Job
+    metadata:
+      name: {{ .Release.Name }}-migrate
+      annotations:
+        helm.sh/hook: pre-install,pre-upgrade
+        helm.sh/hook-weight: "0"
+        helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    spec:
+      backoffLimit: 0                    # a person looks at it
+      activeDeadlineSeconds: 1500
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: migrate
+              image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+              args: ["--app.migrate-only=true"]
+              envFrom:
+                - secretRef: { name: {{ .Values.dbSecret }} }
+    ```
+
+    `app.migrate-only` stands for a switch of your own program.
+
+    What's good about it: if the Job fails, the upgrade fails, and the application hasn't been touched. This was tried with a Job that ends with 1. The ConfigMap of the chart still had the content of the revision before.
+
+    The traps:
+
+    1. **First install.** A `pre-install` hook runs before all normal objects. A Secret or ConfigMap from the same chart doesn't exist yet, and the pod hangs in `CreateContainerConfigError`. So the Secret must come from outside.
+    2. **A database in the same chart** isn't there yet, either. Then only `post-install` works.
+    3. **Time.** Helm waits five minutes for it by default. A longer migration needs `--timeout 30m`, and the job in the pipeline more than that.
+    4. **Rollback.** `helm rollback` runs no `pre-upgrade` hook and brings back no table. Old pods run on the new schema, during each normal rollout, too. So a migration must fit both versions, as described in [CI/CD and delivery](/devops/ci-cd-and-delivery).
+    5. **GitOps.** Argo CD turns the hook into `PreSync` and can't tell install from upgrade. It runs at **every** sync, also for a change of the replicas. Flyway doesn't mind, a script of your own must be able to bear it.
+
+    An alternative is a Job as a normal object with the version in its name. Then it's a part of the release, but nothing waits for it.
+  followUps:
+    - Why is hook-failed as a delete policy a bad idea here?
+    - What does the application do if somebody uses --no-hooks?
+  mistakes:
+    - Starting the migration in a post-upgrade hook, although the new version needs the column.
+    - Letting the Job try six times on a half-finished migration.
+  docs: https://helm.sh/docs/topics/charts_hooks/
+  tags: [hooks, migrations, flyway, rollback]
+
+- id: helm-crd-never-upgraded
+  level: advanced
+  type: internals
+  question: An operator is installed as a chart, with its CRDs in the folder crds. Months later, you upgrade to the next version, and the new field in your object is refused. What does Helm do with CRDs at install, upgrade and uninstall, and how do you organise it better?
+  code: |
+    helm upgrade backup-operator oci://registry.example/charts/backup-operator --version 2.0.0
+    # works
+
+    kubectl apply -f my-backup.yaml
+    # refused, because the field spec.encryption is unknown
+  codeLang: bash
+  short: >-
+    Helm creates the files from crds only at the first install, and only if they don't exist yet. An upgrade ignores them, and an uninstall leaves them there. So the operator is new and the CRD is old. Upgrade CRDs as a step of their own, before the operator.
+  answer: |
+    | Operation | What happens to `crds/` |
+    |---|---|
+    | `helm install` | created first, if they don't exist. Existing ones are skipped, whatever their version |
+    | `helm upgrade`, `helm rollback` | **nothing** |
+    | `helm uninstall` | **nothing** |
+    | `helm template` | left out, unless you say `--include-crds` |
+
+    It's on purpose. A CRD belongs to the whole cluster. If Helm deleted it, Kubernetes would delete **all** objects of this type, in all namespaces. That would be every backup definition of every team, because one release was removed.
+
+    The files there aren't templates, either. `{{ .Release.Name }}` in them stays as it is. Rendering a chart with `--include-crds` shows it.
+
+    How to organise it:
+
+    ```bash
+    helm show crds oci://registry.example/charts/backup-operator --version 2.0.0 > crds.yaml
+    kubectl diff -f crds.yaml
+    kubectl apply --server-side -f crds.yaml     # first the CRDs
+    helm upgrade backup-operator …               # then the operator
+    ```
+
+    | Way | Good | Bad |
+    |---|---|---|
+    | By hand, as above | you see each change | somebody must think of it |
+    | A chart of its own for the CRDs, as templates | they're upgraded like everything else | `uninstall` deletes them, with all the data. Protect them with `resource-policy: keep` |
+    | Flux with `crds: CreateReplace` | automatic | replaces without asking |
+
+    Many operators offer the second way with a switch such as `crds.enabled`. Read their notes before the upgrade. The order matters, too: a new CRD must still understand the old objects.
+
+    CRDs and operators were not installed for this topic. The behaviour is documented by Helm.
+  followUps:
+    - Why does --server-side help with large CRDs?
+    - Who should be allowed to change CRDs in a cluster with many teams?
+  mistakes:
+    - Uninstalling and installing the operator again to get new CRDs. They're still the old ones.
+    - Deleting the CRD by hand first.
+  docs: https://helm.sh/docs/topics/charts/#limitations-on-crds
+  tags: [crd, operator, upgrade]
+
+- id: helm-two-pipelines-one-repository
+  level: advanced
+  type: output
+  question: Two pipelines write their new tag into the same configuration repository at nearly the same time. What does the script print, and why is the loop safe here?
+  code: |
+    git init -q --bare config.git
+    git clone -q config.git seed 2> /dev/null
+    mkdir seed/staging
+    echo 'tag: "1"' > seed/staging/shop.yaml; echo 'tag: "1"' > seed/staging/cart.yaml
+    git -C seed add -A; git -C seed commit -qm start; git -C seed push -q origin HEAD
+
+    git clone -q config.git shop; git clone -q config.git cart      # two pipelines start together
+
+    release() {
+      echo "tag: \"$2\"" > "$1/staging/$1.yaml"
+      git -C "$1" commit -qam "$1 $2"
+      for try in 1 2 3; do
+        if git -C "$1" push -q origin HEAD 2> /dev/null; then echo "$1: pushed at try $try"; return; fi
+        git -C "$1" pull -q --rebase origin main
+      done
+      return 1
+    }
+    release shop 42
+    release cart 17
+    git -C seed pull -q origin main
+    git -C seed log --format=%s
+    grep -h tag seed/staging/*.yaml
+  codeLang: bash
+  short: >-
+    The first push works at once. The second is refused, since the branch has moved on. It fetches the new commit, puts its own on top and pushes again. Both tags arrive, because the two pipelines change different files.
+  answer: |
+    ```text
+    shop: pushed at try 1
+    cart: pushed at try 2
+    cart 17
+    shop 42
+    start
+    tag: "17"
+    tag: "42"
+    ```
+
+    Git accepts a push only if it continues the branch. The clone of `cart` doesn't know the commit of `shop`. So the push fails, and that's good: otherwise the tag of `shop` would be lost.
+
+    `pull --rebase` places the own commit on top of the new state. There's no merge commit, and the history remains one line per delivery.
+
+    Why it's safe:
+
+    - Each pipeline writes only **its own small file**. Two changes in the same file at neighbouring lines would be a conflict, and the loop would end in a mess.
+    - The number of tries is limited. If it fails three times, the job is red.
+    - Nobody uses `--force`. It would silently delete the delivery of the other one.
+
+    What's still open: two runs of the **same** service. An older build that was slow comes last and writes the older tag over the newer one. Rebase doesn't help there. The same line conflicts, or a fresh clone simply writes the older tag on top. Against that:
+
+    - only one delivery job at a time for each service and environment
+    - before writing, check whether the own commit is newer than the one in the file
+
+    With many services, dozens of pushes per hour hit one branch. Then the second way is worth it: one agent, such as Flux's image automation, collects the new tags and makes one commit.
+  followUps:
+    - How do you check with Git whether one commit is an ancestor of another?
+    - What does the agent in the cluster see if three commits arrive within a minute?
+  mistakes:
+    - Repeating the job by hand until it works.
+    - Keeping all tags of all services in one file.
+  docs: https://argo-cd.readthedocs.io/en/stable/user-guide/ci_automation/
+  tags: [gitops, concurrency, git, pipeline]
+
+- id: helm-small-gitops-agent
+  level: advanced
+  type: output
+  question: A function plays the agent. It fetches the repository, compares it with the cluster and applies the difference. What does it print after each of the five steps?
+  code: |
+    git init -q --bare config.git
+    git clone -q config.git me 2> /dev/null; git clone -q config.git agent 2> /dev/null
+
+    cm()   { printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: { name: %s, labels: { app: shop } }\ndata: { color: %s }\n' "$1" "$2"; }
+    save() { git -C me add -A; git -C me commit -qm "$1"; git -C me push -q origin HEAD; }
+
+    reconcile() {
+      git -C agent pull -q origin main
+      flags="-f agent -l app=shop --prune"
+      if kubectl diff $flags > /dev/null 2>&1; then echo "$1: nothing to do"; return; fi
+      kubectl apply $flags --prune-allowlist=core/v1/ConfigMap > /dev/null 2>&1
+      echo "$1: $(kubectl get cm -l app=shop -o jsonpath='{range .items[*]}{.metadata.name}={.data.color} {end}')"
+    }
+
+    cm web green > me/web.yaml; cm old gray > me/old.yaml; save "first version"
+    reconcile "1 commit"
+    reconcile "2 again"
+    kubectl patch configmap web -p '{"data":{"color":"pink"}}' > /dev/null
+    reconcile "3 by hand"
+    cm web blue > me/web.yaml; git -C me rm -q old.yaml; save "blue, no old"
+    reconcile "4 commit"
+    git -C me revert --no-edit HEAD > /dev/null; git -C me push -q origin HEAD
+    reconcile "5 revert"
+    git -C me log --format='  %s'
+  codeLang: bash
+  short: >-
+    The first commit is applied, then there's nothing to do. The change by hand is undone, the object removed from Git is deleted, and the revert brings back the old state together with the deleted object.
+  answer: |
+    ```text
+    1 commit: old=gray web=green
+    2 again: nothing to do
+    3 by hand: old=gray web=green
+    4 commit: web=blue
+    5 revert: old=gray web=green
+      Revert "blue, no old"
+      blue, no old
+      first version
+    ```
+
+    The whole idea of GitOps is in these few lines. The real agents add much, but the core is the same:
+
+    1. **Fetch** the wanted state.
+    2. **Compare** it with the cluster. `kubectl diff` ends with 0 if there's no difference.
+    3. **Repair** the difference, and begin again.
+
+    What the five steps show:
+
+    | Step | Principle |
+    |---|---|
+    | 1 | a commit is the delivery. Nobody has called the agent |
+    | 2 | without a difference, nothing happens. It may run as often as you like |
+    | 3 | *continuously reconciled*: Git wins against the hand |
+    | 4 | deleting is a part of it, but only with `--prune` |
+    | 5 | the way back is a new commit. The history remains |
+
+    The function never asks **why** something is different. A new commit and a change by hand look the same to it. That makes it simple and robust: after a failure, it just begins again.
+
+    What's missing here, and what you'd use Argo CD or Flux for:
+
+    - It runs by itself, at intervals and through webhooks.
+    - It knows whether the new pods are **healthy**, and reports it.
+    - It renders Helm and Kustomize, and applies things in an order.
+    - It has rights, users and a view of the state.
+    - It remembers what it has created. `--prune` with a label is an alpha feature in kubectl: a wrong label, and it deletes too much.
+  followUps:
+    - What happens in step 3 if the change by hand saved the shop at two in the morning?
+    - What does the agent do when Git isn't reachable?
+  mistakes:
+    - Believing that the agent looks at the commits. It compares states.
+    - Rewriting the history with a forced push in order to go back.
+  docs: https://opengitops.dev/
+  tags: [gitops, reconcile, drift, prune]
+
+- id: helm-out-of-sync-for-ever
+  level: advanced
+  type: debug
+  question: Three applications in Argo CD never get out of the state OutOfSync, although nobody changes anything. One uses an autoscaler, one a chart with a generated password, one runs in a cluster with a service mesh. Find the reason for each and a cure.
+  code: |
+    # shop:     Deployment  spec.replicas                 Git 2       cluster 7
+    # reports:  Secret      data.password                 Git …kQ9x   cluster …Zt2v   (different at each look)
+    # cart:     Deployment  spec.template.spec.containers  Git 1       cluster 2
+  codeLang: bash
+  short: >-
+    In each case, somebody else also writes. The autoscaler changes the number of copies, the random function gives a new password at each rendering, and the mesh adds a container. Take the field out of Git, make the rendering stable, or tell Argo CD to ignore exactly this field.
+  answer: |
+    The agent compares two texts: what Git gives, and what the cluster has. "For ever" means that one of them is always changed again.
+
+    | Case | Who changes it | Cure |
+    |---|---|---|
+    | shop | the autoscaler | leave `replicas` **out of the manifest** |
+    | reports | the chart itself, at each rendering | give the password from outside, as the name of a Secret |
+    | cart | a webhook of the mesh, when the object is stored | ignore the added container |
+
+    ```yaml
+    spec:
+      ignoreDifferences:
+        - group: apps
+          kind: Deployment
+          name: cart
+          jqPathExpressions:
+            - .spec.template.spec.containers[] | select(.name == "mesh-proxy")
+    ```
+
+    With `selfHeal`, it gets worse than a yellow mark: Argo CD sets 2 copies, the autoscaler 7, and so on in turn. Under load, that's an outage which the tool itself causes.
+
+    Other common reasons, from the documentation of Argo CD:
+
+    - A field that doesn't exist, through a typing mistake. The cluster throws it away, and it's missing again.
+    - Something was removed from Git, and `prune` is off.
+    - A list that a controller sorts differently.
+
+    Another classic, mostly in objects of your own types, is a value in a different notation: `1000m` instead of `1`. Write it the way the cluster shows it.
+
+    How to look for it: read the difference, and ask **who** wrote the field. The cluster knows it.
+
+    ```bash
+    kubectl get deployment cart -o yaml --show-managed-fields
+    ```
+
+    Ignore as little as possible, and by name. A rule for all Deployments hides the next real change.
+  followUps:
+    - Why does a permanent OutOfSync do harm, even if everything works?
+    - How does the same rule look in Flux?
+  mistakes:
+    - Switching off selfHeal for everything.
+    - Copying the value from the cluster into Git. Tomorrow it's a different one.
+  docs: https://argo-cd.readthedocs.io/en/stable/user-guide/diffing/
+  tags: [argo-cd, drift, autoscaling, debugging]
+
+- id: helm-chart-under-argo
+  level: advanced
+  type: internals
+  question: A chart that has worked with helm upgrade for years is moved to Argo CD. Which features of Helm are no longer there or behave differently? And what's different with Flux?
+  short: >-
+    Argo CD uses Helm only to render the templates and applies the result itself. There's no release, no helm rollback, no lookup and no helm test, and install and upgrade hooks both run at each sync. Flux uses Helm itself, so there are real releases with a history.
+  answer: |
+    | | `helm upgrade` | Argo CD | Flux, `HelmRelease` |
+    |---|---|---|---|
+    | Who applies | Helm | Argo CD | Helm, called by the controller |
+    | `helm list` shows it | yes | **no** | yes |
+    | Way back after a failure | flag | `git revert` | `remediation`, a rollback by itself |
+    | `lookup` | works | **empty** | works |
+    | Random values | new at each upgrade | new at **each comparison** | new at each upgrade |
+    | Hooks | all | translated | all |
+    | `helm test` | yes | no | yes, if you switch it on |
+    | Drift | not noticed | noticed | only with `driftDetection` |
+
+    The hooks at Argo CD in detail:
+
+    - `pre-install` **and** `pre-upgrade` become `PreSync`. It doesn't know which of the two it is, so a chart with a hook for each runs both, every time.
+    - The hooks for a rollback don't exist there.
+    - If a chart has even one hook of Argo CD's own, all Helm hooks are ignored.
+    - The weight becomes a *sync wave*.
+
+    A trap of its own: the name of the release is the name of the application, unless you say otherwise. If it was `shop` before and is `shop-production` now, all objects get new names. The old ones stay, and the volumes are empty.
+
+    The move, step by step:
+
+    1. Render with both names and compare: `helm template shop …` with `helm get manifest shop`.
+    2. Create the application **without** automatic sync, with the right `releaseName`.
+    3. Read the difference. It should be nearly empty.
+    4. Sync, then switch on the automatic.
+    5. Remove the job in the pipeline **and its key**. Delete the old release Secrets only after some time. Never use `helm uninstall`, since it deletes the running objects.
+
+    Neither tool was run for this topic. The table follows their documentation, read in December 2026.
+  followUps:
+    - What does a chart look like that behaves the same everywhere?
+    - Which of the two would you choose if you depend on Helm tests?
+  mistakes:
+    - Running helm upgrade in parallel, "only for emergencies".
+    - Assuming that --rollback-on-failure has an equivalent in every tool.
+  docs: https://argo-cd.readthedocs.io/en/stable/user-guide/helm/#helm-hooks
+  tags: [argo-cd, flux, hooks, migration]
+
+- id: helm-secrets-in-git
+  level: advanced
+  type: scenario
+  question: Everything should be in Git, but a password may not. Compare Sealed Secrets, SOPS and External Secrets. What's in Git in each case, who holds the key, and what happens when the cluster is lost?
+  short: >-
+    With Sealed Secrets and SOPS, the encrypted value is in Git, and the key is in the cluster or in a key service. With External Secrets, Git holds only a reference, and the value is in a secret manager. If you already have one, take the last. With the first, the backup of the key decides everything.
+  answer: |
+    | | Sealed Secrets | SOPS | External Secrets |
+    |---|---|---|---|
+    | In Git | an encrypted object | a file with encrypted values, the names stay readable | a **reference** |
+    | Decrypted by | its controller in the cluster | the agent (Flux can do it itself) or a person | nobody. The operator fetches the value |
+    | The key | a private key in the cluster | KMS of a cloud, age or PGP | the access to the secret manager |
+    | Change a password | seal again, commit | edit, commit | change it in the manager. No commit |
+    | Extra system | none | a key service, ideally | a secret manager |
+    | Cluster lost | without a backup of the key, **everything is unreadable** | nothing lost, if the key is elsewhere | nothing lost |
+
+    All three end the same way: in the cluster, there's a normal `Secret` in Base64. They solve the way through Git, and not who may read it there. That question is in [Kubernetes Core](/devops/kubernetes-core).
+
+    What to know about each:
+
+    - **Sealed Secrets:** by default, the encryption is bound to the name **and** the namespace. A copy into another namespace can't be decrypted. A new key is made every 30 days, and the old ones are kept. So the backup must be repeated.
+    - **SOPS:** the difference in a review shows which entry has changed, but not to what.
+    - **External Secrets:** the history of the value isn't in Git. A `git revert` doesn't bring back the old password, and usually that's right.
+
+    And encrypted isn't deleted. An old version in Git remains there for ever. If the key gets out in three years, all old values are readable. So passwords must be **changed** now and then, with every one of these ways.
+
+    **Recommendation:** with a cloud, External Secrets with the identity of the ServiceAccount, so no key at all. Without a secret manager and with Flux, SOPS with age. Argo CD's documentation advises against decrypting during rendering, since the finished manifests are then in its cache in plain text.
+  followUps:
+    - How do pods notice that a password has changed?
+    - How does the very first key get into a new cluster?
+  mistakes:
+    - Taking Base64 for encryption.
+    - Encrypting the values and committing the unencrypted file next to them, "only on a branch".
+  docs: https://argo-cd.readthedocs.io/en/stable/operator-manual/secret-management/
+  tags: [secrets, sops, sealed-secrets, external-secrets]
+
+- id: helm-night-of-the-rollback
+  level: advanced
+  type: scenario
+  question: Two in the morning, and the new version throws errors. The cluster is managed by an agent with automatic sync and self-healing. A colleague runs helm rollback or kubectl rollout undo, and a minute later the bad version is back. Why, and what's the right way?
+  short: >-
+    The agent undoes every change that isn't in Git, and the bad tag is still there. So the way back goes through Git. Revert the commit, or set the old tag, and push. If Git isn't available, pause the agent first, then act by hand, and bring the change into Git afterwards.
+  answer: |
+    The agent did what it's there for. To it, the rescue looks like any other drift.
+
+    ```bash
+    git log --oneline -5 -- shop/production       # what was delivered last?
+    git revert --no-edit 4c1e77a
+    git push
+    ```
+
+    Then trigger the agent, instead of waiting for its next look: a webhook does it by itself, or `argocd app sync`, or `flux reconcile`.
+
+    | Way | With automatic sync |
+    |---|---|
+    | `git revert` | right. Works, and is in the history |
+    | `helm rollback`, `kubectl rollout undo` | undone by the agent. With Argo CD, there isn't even a release |
+    | the rollback of Argo CD | not possible while automated sync is on, says its documentation |
+    | pause the agent, then by hand | for emergencies, with a note |
+
+    What makes it fast enough at night, prepared by day:
+
+    - The configuration repository has **small commits**, one per delivery. A revert then takes back one thing and not five.
+    - The branch protection has a way for emergencies: one approval, no build that takes twenty minutes.
+    - If an **image automation** is running, it writes the newest tag into Git again right after the revert. So pause it first, or limit the range. Flux describes this for incidents.
+    - Everybody on call has pushed a revert there at least once.
+
+    If Git itself is down, the cluster goes on running with the last state. Changes are then only possible by hand, with the agent paused. Afterwards, bring them into Git **before** you switch it on again.
+
+    A revert of the tag also doesn't bring back the schema of the database. If the old version can't work with it, only the way forward is left.
+  followUps:
+    - Who is allowed to pause the agent, and how is it noticed that it's still paused?
+    - What would you write into the message of the revert?
+  mistakes:
+    - Removing the commit with a forced push. Then nobody sees what happened.
+    - Leaving the agent switched off for weeks after the incident.
+  docs: https://argo-cd.readthedocs.io/en/stable/user-guide/auto_sync/#automated-sync-semantics
+  tags: [gitops, incident, rollback, git]
+
+- id: helm-from-staging-to-production
+  level: advanced
+  type: scenario
+  question: A version has run in staging for a day. How does it get to production with GitOps, so that exactly what was tested arrives? Which differences slip through, and how do you notice them?
+  short: >-
+    Copy the tag or, better, the digest and the chart version from the folder of staging into that of production, as a pull request. Nothing is built again. Differences in the values, in secrets and in the data remain, so show the finished manifests of both in the request.
+  answer: |
+    ```bash
+    # promote.sh shop
+    set -euo pipefail
+    git switch -c "promote-$1"
+    cp "$1/staging/image.yaml" "$1/production/image.yaml"
+    git commit -am "$1 to production: $(cat "$1/staging/image.yaml")"
+    git push -u origin "promote-$1"          # then open a pull request
+    ```
+
+    Only one small file is copied, not the folder. The number of copies, the host names and the memory are different on purpose.
+
+    What belongs together and must move together:
+
+    | Part | Where it's written |
+    |---|---|
+    | the image, best with a digest | `image.yaml` |
+    | the version of the chart | `Chart.yaml` of the folder, or the application |
+    | a new setting that the version needs | `values.yaml` of **each** environment |
+
+    The third line is what slips through. In staging, somebody added `PAYMENT_URL`, and in production nobody did. The new version starts and fails. Two protections:
+
+    - `required` in the template or a schema. Then rendering for production fails already in the pull request.
+    - Show the **result** in the pull request: render the old and the new state for production and post the difference. A change of one line in the values can change forty lines in the manifests.
+
+    ```bash
+    helm template shop ./chart -f production/values.yaml -f production/image.yaml > new.yaml
+    diff old.yaml new.yaml
+    ```
+
+    What no difference shows: another amount of data, other permissions in the cloud, a webhook in the production cluster, real load. For these, staging is only a hint. So begin in production with a small part, as with a canary.
+
+    **How long may staging be ahead?** The more changes gather, the riskier the step becomes. A daily promotion of two changes is safer than a monthly one of forty.
+  followUps:
+    - What do you do if version 41 is in staging, 42 is being tested, and 41 has a mistake that production already has?
+    - Which checks can approve the pull request automatically?
+  mistakes:
+    - Building a new image for production from the same commit.
+    - Merging the branch of staging into the branch of production.
+  docs: https://fluxcd.io/flux/guides/repository-structure/
+  tags: [gitops, promotion, environments, review]
+
+- id: helm-cluster-is-gone
+  level: advanced
+  type: scenario
+  question: The boss has read that with GitOps, a lost cluster is back in ten minutes, because everything is in Git. Check that claim. What isn't in Git, and in which order do you rebuild?
+  short: >-
+    The wishes are in Git, the data isn't. Volumes, databases, the keys for encrypted secrets, addresses, certificates and the images in the registry come from elsewhere. The order is cluster, agent, keys, CRDs and operators, data, applications, and last the traffic. Only a rehearsal shows how long it takes.
+  answer: |
+    | Is it in Git? | What | Where it must come from |
+    |---|---|---|
+    | yes | Deployments, Services, settings, permissions | the repository |
+    | perhaps | the cluster itself, network, DNS | [Terraform](/devops/terraform), if somebody has written it |
+    | perhaps | the agent and its settings | if it manages itself |
+    | **no** | contents of the volumes and databases | backup, tested |
+    | **no** | the private key for Sealed Secrets, or the access to KMS | a safe place outside |
+    | **no** | the images | the registry. Is it in the same cluster? |
+    | **no** | IP address of the load balancer | is new, so DNS must follow |
+    | **no** | what was changed by hand and never noticed | nowhere |
+
+    The order:
+
+    1. Make the cluster, with nodes and network.
+    2. Install the agent, and give it access to Git. That's the one step from outside.
+    3. Restore the keys for the secrets **before** the agent starts to decrypt.
+    4. CRDs, then operators, then what uses them. Applying everything at once ends in "no matches for kind". Argo CD has *sync waves* for that, Flux `dependsOn`.
+    5. Restore the data. The applications should start only after that, or else they create an empty schema.
+    6. Applications, checks, and then the traffic.
+
+    Ten minutes is realistic for step 6. The time for all of it is decided by the data.
+
+    A circle that's easily overlooked: Git, the registry or the login run **in the same cluster**, or the DNS for them does. Then nothing can start. So everything needed for the rebuild must be reachable without the cluster.
+
+    A sensible answer to the boss: "GitOps makes the part that used to take days fast and reliable, namely the settings. For the rest, there must be a backup and a rehearsal." Twice a year, build a second cluster from the repository, and note what was missing. The first try always finds something.
+  followUps:
+    - What is a good size for the first rehearsal?
+    - Which of these points can you check automatically every week?
+  mistakes:
+    - Taking a green agent as proof that the backup works.
+    - Restoring the applications before the data.
+  docs: https://argo-cd.readthedocs.io/en/stable/operator-manual/declarative-setup/
+  tags: [disaster-recovery, gitops, backup, order]
+
+- id: helm-one-chart-for-twelve
+  level: advanced
+  type: scenario
+  question: Twelve Spring Boot services have twelve charts that are 90 percent the same. The platform team wants one common chart. Compare the possible ways, and say how you roll out a change to it without breaking twelve services at once.
+  short: >-
+    Either one generic chart that all install with their own values, or a library chart with helpers that each service chart uses. Start with the generic one, keep its values few, give it versions, and let each service move to a new version by itself, with the rendered difference in the review.
+  answer: |
+    | Way | Good | Bad |
+    |---|---|---|
+    | Twelve charts | each is free | a new probe means twelve changes |
+    | **Generic chart**, one values file per service | very little for a service to write | grows with every special wish |
+    | **Library chart**, helpers for all | common parts, own freedom | each service still has a chart, and people must understand templates |
+    | No chart, a platform with its own object type | developers write ten lines | an operator to build and look after |
+
+    For twelve services that are alike, the generic chart is the best start:
+
+    ```yaml
+    # orders/production/values.yaml, all that the team writes
+    image: { repository: ghcr.io/acme/orders }
+    replicas: 3
+    host: orders.shop.example
+    dbSecret: orders-db
+    ```
+
+    Port, probes, a clean end, labels, limits for permissions: those are fixed in the chart. That's the real gain. A good default reaches all twelve.
+
+    **So that it doesn't grow into a monster:**
+
+    - A new value only if a second service needs it.
+    - For the thirteenth, quite different service: a chart of its own, or a Kustomize patch on top. Not twenty more `if`.
+    - A schema, so that typing mistakes are noticed.
+
+    **A change to the chart:**
+
+    1. In the pipeline of the chart, render the values of **all twelve** services with the old and the new version, and show the difference. This finds the change of a selector or a name before it does harm.
+    2. Raise the version by the rules: a new optional value is a minor one, a removed or renamed value a major one.
+    3. Every service pins its version. A bot opens the pull request for the next one.
+    4. First a service that few people use, then the rest over some days.
+
+    If all of them follow "the newest", then one mistake in the chart is an outage of twelve services in the same minute.
+
+    What must not happen: a rename of objects. The name of a Deployment or a volume is a part of the promise, just like an API.
+  followUps:
+    - Who decides about a wish that only one team has?
+    - How do you find out which services still use the old major version?
+  mistakes:
+    - Making a value of every line in the Deployment.
+    - Changing the chart in the main branch, from which all services read directly.
+  docs: https://helm.sh/docs/topics/library_charts/
+  tags: [platform, library-chart, versions, design]
