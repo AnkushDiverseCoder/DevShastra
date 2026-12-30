@@ -141,7 +141,10 @@ Rendering and reconciliation · Hooks internals · State management · Performan
 Filesystem · Permissions · Users/groups · Processes and signals · systemd · apt · Networking commands · `journalctl` · Shell scripting · SSH and keys · Cron
 
 ### 9 — Docker
-Images vs containers · Layers and caching · Multi-stage Dockerfiles for Spring Boot and Next.js · Volumes · Networking · Compose · Image security and size · Debugging
+1. Images and containers: layers, volumes, networks, limits, signals
+2. Dockerfiles for Spring Boot and Next.js: multi-stage builds, cache, size
+3. Compose, networks and data
+4. Security and debugging
 
 ### 10 — AWS
 IAM · EC2 · VPC · S3 · RDS · ECR + ECS/Fargate · ALB · Route 53 · CloudFront · Lambda · CloudWatch · Cost control
