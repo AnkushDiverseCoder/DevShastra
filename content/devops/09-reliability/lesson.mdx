@@ -1,0 +1,321 @@
+## TL;DR
+
+- Reliable means that users can do what they came for. Not that the server is up.
+- Measure **good events ÷ all events**, set a target (SLO), and spend the rest, the **error budget**, on changes.
+- 99.9 % is 43 minutes a month. 100 % is the wrong target.
+- Alert on how fast the budget **burns**, not on each error.
+- Every call needs a **timeout**. Retries need a limit, a pause, some chance, and a request that's safe twice.
+- Overload kills more systems than broken hardware. Refuse early what's too much.
+- Copies help only if they fail **independently**. A bad release reaches all of them.
+- A backup is one when it has been **restored**.
+- In an incident, stop the damage first. The cause can wait.
+- A postmortem changes the system. It doesn't look for a guilty person.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["Target<br/>99.9 % work"] --> B["Budget<br/>0.1 % may fail"]
+  B --> C["Something left:<br/>ship features"]
+  B --> D["Used up:<br/>repair first"]
+```
+
+Everything fails at some time: disks, networks, partners, and most of all the last change. So there are three questions, and this page follows them:
+
+1. **How good is good enough?** Targets and budgets.
+2. **How does a small failure stay small?** Timeouts, limits, spare capacity, backups.
+3. **What do people do when it happens?** Incidents, postmortems, on-call.
+
+How to measure and how to write an alert is in [Monitoring with Prometheus and Grafana](/devops/monitoring). How to find the reason is in [Logs and Traces](/devops/logs-and-traces).
+
+The Java programs, the rules and the PostgreSQL scripts in this topic were run. The programs are small models with fixed random numbers. What's said about clouds, Resilience4j and Spring follows their documentation, read in December 2026.
+
+## Under the hood
+
+### 1. SLI, SLO, SLA
+
+| | Is | Example |
+|---|---|---|
+| **SLI** | a measurement | share of checkouts that worked within 3 s |
+| **SLO** | the target for it | 99.9 %, over 28 days |
+| **SLA** | a contract | below 99.5 %, the customer gets 10 % back |
+| **Error budget** | 100 % − SLO | 1 checkout in 1000 may fail |
+
+Good SLIs are few, three to five for a product. Each is about something that users wait for:
+
+- requests: did they work, and were they fast enough?
+- queues: how old is the oldest entry?
+- reports and data: are they there, complete, fresh?
+
+CPU and memory are causes, not SLIs. For the first target, measure four weeks and take a bit less than what you had. A rolling window of four weeks always contains the same number of weekends.
+
+### 2. The arithmetic
+
+| Target | In 30 days | Of a million requests |
+|---|---|---|
+| 99 % | 7.2 hours | 10,000 |
+| 99.9 % | 43 minutes | 1,000 |
+| 99.99 % | 4.3 minutes | 100 |
+
+A person needs some minutes only to get to the computer. So from 99.99 % on, the system must repair itself.
+
+- **In a row**, multiply: five services at 99.9 % make 99.5 %. All of them must work.
+- **Copies**, multiply the failures: two at 99.9 % make 99.9999 %, if they fail independently. They rarely do.
+
+So a service can't be better than what it can't do without. Turn hard dependencies into **soft** ones: without reviews, the product page still works.
+
+### 3. Budget and burn rate
+
+As long as budget is left, the team releases. If it's gone, only repairs and security fixes go out. This is agreed **before**, on one page, with the name of the person who may make an exception.
+
+**Burn rate** = error rate ÷ budget. With 99.9 %, an error rate of 1 % is a burn rate of 10. The budget for 30 days is then gone after 3.
+
+| Alert | Both windows above | Budget used | Then |
+|---|---|---|---|
+| fast | 14.4 over 1 h and 5 min | 2 % | call somebody |
+| medium | 6 over 6 h and 30 min | 5 % | call somebody |
+| slow | 1 over 3 days and 6 h | 10 % | a ticket |
+
+The long window says that it matters. The short one says that it's still going on. These are the [starting values](https://sre.google/workbook/alerting-on-slos/#6-multiwindow-multi-burn-rate-alerts) from Google's workbook. For a service with ten requests an hour, they don't fit: one single failure would call somebody.
+
+### 4. Timeouts and deadlines
+
+A slow partner is worse than a dead one. It holds your threads:
+
+```text
+busy threads = requests per second × seconds per request        (Little's law)
+200 per second × 0.05 s =  10
+200 per second × 2 s    = 400     you have 100
+```
+
+- Set a limit for connecting **and** for the answer. Many libraries wait for ever by default.
+- Take a value a bit above the slowest normal answer (p99.9), not 30 seconds.
+- Better than a timeout at each step is one **deadline** for the whole request. Each service passes on the time that's left. Otherwise three services still work after the user has gone.
+
+A timeout doesn't tell you whether the work was done.
+
+### 5. Retries
+
+A retry hides rare, short failures. In an overload, it makes things worse.
+
+| Rule | Because |
+|---|---|
+| Only if it's safe twice: reading, or with an **idempotency key** | the first try may have worked |
+| Only what can pass: 503, connection refused. Not 400 | it'll fail again |
+| Pauses that grow, up to a cap | the partner needs time |
+| **Jitter**: a random part in the pause | otherwise all come back at the same moment |
+| At **one** layer | four attempts in three layers are 64 calls |
+| A **budget**: at most 10 % retries | then a failure doesn't turn into four times the load |
+
+### 6. Walls between the parts
+
+- **Bulkhead:** at most 5 calls at the same time to this partner. The sixth is refused at once. So a slow partner can't take all threads.
+- **Circuit breaker:** after too many failures, it's **open** and refuses all calls. After a while, a few trial calls decide (**half-open**). It protects threads and partner, but it recovers later than the partner does.
+- **Graceful degradation:** an old value, an empty list, a sentence. Decide with the business what may be missing.
+- **Fallback, with care:** if the cache fails and everybody asks the database, the database fails too. A replacement must need **less** than the normal way.
+
+The order of importance is timeout, limit, breaker. Try all three with a partner that sleeps for 20 seconds. The defaults of a library often don't react to that.
+
+### 7. Overload
+
+```mermaid
+flowchart LR
+  A["Too much load"] --> B["Slower"]
+  B --> C["Timeouts"]
+  C --> D["Retries"]
+  D --> A
+```
+
+If 120 requests come and 100 can be done, an endless queue means that after a few seconds **nobody** gets an answer in time. The server is fully busy with work for people who've left.
+
+- **Short queue, early no.** 503 for 20, and quick answers for 100. That's **load shedding**.
+- **Look at the clock** when you take something out of the queue. Too old? Away with it.
+- **Refuse the right ones:** the report before the checkout.
+- **Backpressure:** whoever produces gets slowed down, instead of an ever longer queue.
+
+What it can grow into:
+
+| | |
+|---|---|
+| **Thundering herd** | an entry in the cache expires, and 1000 requests load it at the same time. One should load, the others wait |
+| **Cascade** | one server crashes, the others get its load and crash too |
+| **Metastable failure** | the trigger is gone, but the retries keep the system down |
+
+To get out of the last two, you have to **cut the load** hard, wait until it runs, and let the users back slowly.
+
+### 8. Room to breathe
+
+A worker that's 50 % busy needs twice the pure working time per request. At 90 %, it's ten times, at 95 % twenty times. So the last 10 % aren't a reserve. Plan for 60 to 70 % in the busiest hour, minus what may fail:
+
+- Three zones may be at most 67 % busy, if one of them may fail. Two zones, 50 %.
+- The reserve is **already running**. During a failure of a zone, you can't count on new servers.
+- After an hour without a consumer, a queue needs double the normal capacity for another hour.
+
+A load test finds the bend. It must send at a **fixed rate**. A tool that waits for each answer stops sending exactly when the server gets slow. And it goes on until something breaks, then back to normal: does the system recover by itself?
+
+### 9. Copies, zones, regions
+
+A **single point of failure** is what takes everything down alone. Usually it isn't the web server, but the database, DNS, a certificate, a configuration, or the person with the password.
+
+**Correlated failures** make copies worthless: the same version, the same setting, the same overload. So more copies help up to a point. After that, only smaller steps in changes help, or **cells**, complete copies of the system for a part of the customers.
+
+An SLA of a provider is a promise of money, often a small part of the bill, on request. It doesn't say how long you'll be down.
+
+### 10. Safe changes
+
+Most incidents begin with a change, so make it small, gradual and easy to undo:
+
+- first one instance or 1 % of the users, compare, then more
+- a **flag** separates "installed" from "switched on"
+- the way back takes minutes and has been tried
+- settings, flags and data lists take the **same** path as code
+
+A freeze before the most important week is fine. As a permanent state, it only collects changes for one large, dangerous release. The strategies are in [CI/CD and delivery](/devops/ci-cd-and-delivery).
+
+### 11. Backup and restore
+
+| | Question |
+|---|---|
+| **RPO** | how much data may be lost? |
+| **RTO** | how long may it take? |
+
+A dump each night means up to 24 hours of loss. With the log of all changes (WAL) as well, it's minutes, and you can go back to any second, also to the one before the wrong `DELETE`. A replica can't do that, since it copies the mistake.
+
+Three rules: another place, another account, and a **restore test** that runs by itself and looks at the data.
+
+A second region comes in steps: only backups there, a running copy of the database, a small complete copy, both active. Each step costs much more. Calculate first what an hour of failure costs.
+
+### 12. An incident
+
+| Role | Does |
+|---|---|
+| **Commander** | decides, hands out work, keeps the overview. Doesn't repair |
+| **Operations** | changes the system. Nobody else does |
+| **Communication** | tells support and customers, at fixed times |
+
+The order that has proved itself:
+
+1. Declare it. Early.
+2. Who's affected, and how badly? That gives the severity.
+3. **Stop the damage:** roll back, switch off, turn traffic away. What changed last?
+4. Tell people what they notice, what still works and when the next message comes.
+5. Users are fine again? Now look for the cause, in peace.
+
+Write every step with its time into one channel.
+
+### 13. Afterwards
+
+A **postmortem** has the damage, the timeline, the causes, what went well, where there was luck, and three to five actions with an owner and a date. "Human error" isn't a cause. Ask why it was so easy to do, and why it was noticed so late.
+
+**On-call** works if it's quiet. Every alert needs a person now and has a **runbook**: check, stop the damage, whom to call. Google aims at no more than two incidents in a shift of twelve hours. With two people, a duty around the clock isn't sustainable.
+
+**Toil** is repeated work by hand that grows with the number of customers. Repair the cause, or automate it.
+
+A **game day** is an experiment on purpose: a normal state, an expectation, a small damage, a limit at which it stops. The first one is a conversation at a table.
+
+### 14. For one person or a small team
+
+Do this: a backup elsewhere with a tested restore, a check from outside each minute, timeouts, a rollback with one command, a page with instructions, and a promise that you can keep while you sleep.
+
+Leave out: several regions, five nines, a duty around the clock, four windows of burn rates.
+
+## Code
+
+A call that can't hurt you: with a timeout, few retries, jitter, a limit of calls at the same time, and one deadline for everything.
+
+```java
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+
+class SafeCall {
+    static final Semaphore places = new Semaphore(5);                   // bulkhead
+    static final ExecutorService threads = Executors.newVirtualThreadPerTaskExecutor();
+
+    static <T> T call(Callable<T> partner, int attempts, long totalMillis) throws Exception {
+        long deadline = System.nanoTime() + totalMillis * 1_000_000;
+        if (!places.tryAcquire()) throw new RejectedExecutionException("partner is busy");
+        try {
+            for (int attempt = 1; ; attempt++) {
+                long left = (deadline - System.nanoTime()) / 1_000_000;
+                if (left <= 0) throw new TimeoutException("no time left");
+                Future<T> running = threads.submit(partner);
+                try {
+                    return running.get(Math.min(left, 300), TimeUnit.MILLISECONDS);
+                } catch (TimeoutException | ExecutionException e) {     // real code: only errors that can pass
+                    running.cancel(true);
+                    System.out.println("attempt " + attempt + ": " + e.getClass().getSimpleName());
+                    if (attempt == attempts) throw e;
+                }
+                Thread.sleep(ThreadLocalRandom.current().nextLong(50L << attempt));     // full jitter
+            }
+        } finally {
+            places.release();
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        var calls = new AtomicInteger();
+        String price = call(() -> switch (calls.incrementAndGet()) {
+            case 1 -> { Thread.sleep(10_000); yield "too late"; }       // silent
+            case 2 -> throw new IllegalStateException("503");
+            default -> "49.00";
+        }, 3, 800);
+        System.out.println("price " + price);
+        threads.shutdownNow();
+    }
+}
+```
+
+```text
+attempt 1: TimeoutException
+attempt 2: ExecutionException
+price 49.00
+```
+
+The partner failed twice, and the third try worked. All of it had to fit into 800 milliseconds. The random pauses aren't printed, since they differ each time.
+
+With Spring Framework 7, `@Retryable` and `@ConcurrencyLimit` do parts of this, switched on by `@EnableResilientMethods`. Resilience4j adds a circuit breaker. Read the defaults of both before you trust them.
+
+The heart of an alert on the burn rate, for 99.9 %:
+
+```yaml
+- alert: ErrorBudgetBurnsFast
+  expr: |
+    job:slo_errors:ratio_rate1h > 14.4 * 0.001
+      and
+    job:slo_errors:ratio_rate5m > 14.4 * 0.001
+  labels:
+    severity: page
+```
+
+A restore test, to run each night:
+
+```bash
+set -euo pipefail
+createdb restore_check
+pg_restore --exit-on-error --no-owner --dbname=restore_check "$1"
+psql -d restore_check -c "select count(*), max(created_at) from orders"
+dropdb restore_check
+```
+
+The full versions, with tests, are in the questions.
+
+## Gotchas
+
+- **`pg_dump … | gzip`** without `pipefail` is green when the dump fails. The file is empty.
+- **Thread pools:** `newFixedThreadPool` has a queue without a limit.
+- **A key made inside the retry loop** protects against nothing.
+- **Health checks** that need the database take all servers away at once.
+- **The status page** on the same server is down together with the shop.
+- **The average duration** gets better when many requests fail quickly.
+- **Alerts at night** often mean few requests, not many errors.
+- **MTTR** is decided by one long incident. Look at the list.
+- **An empty configuration** may be valid. Compare it with the last one.
+- **A restart** also empties the caches. Not all servers at once.
+
+## What changed
+
+- **Spring Framework 7** has [retries and limits](https://docs.spring.io/spring-framework/reference/core/resilience.html) in its core. Before, that needed another library.
+- **Virtual threads** (Java 21) make waiting cheap. The limit moves from the thread pool to the partner, so a semaphore gets more important.
+- **`Idempotency-Key`** is a [draft for an HTTP header](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/) at the IETF, still not a standard in December 2026. Many payment services have had it for years.
+- **Metastable failures** got their name in 2021. A [study from 2022](https://www.usenix.org/conference/osdi22/presentation/huang-lexiang) found 22 of them in public incident reports.
