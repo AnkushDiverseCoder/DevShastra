@@ -1,0 +1,2820 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# PromQL was run with promtool 3.17 ("promtool test rules"). The notation "load" and "eval" is that of Prometheus's own tests.
+# Other programs were run with JDK 21, Micrometer 1.18 and Python 3.9. Rule and configuration files were checked with promtool.
+# Alertmanager, Grafana, Spring Boot and the Prometheus Operator were not run. These parts follow their documentation, read in December 2026.
+
+- id: mon-metrics-logs-traces
+  level: medium
+  type: concept
+  question: An application already writes logs. Why does it need metrics as well? Which question does each of metrics, logs and traces answer, and what does each one cost?
+  short: >-
+    Metrics say that something is wrong and since when. They're numbers, so they're cheap, and you can keep them for months and alert on them. Traces show where in the chain of services the time was spent. Logs say what happened in one case. You usually go through them in this order.
+  answer: |
+    | | Metrics | Traces | Logs |
+    |---|---|---|---|
+    | What it is | a number with a time and a few labels | the way of **one** request through all services | a text or a record about **one** event |
+    | Question | is it broken, how much, since when? | where was the time spent? | what exactly happened? |
+    | Costs grow with | the number of time series | the requests that you record | the number of events |
+    | Alerts | yes | rarely | only if there's no metric |
+
+    A counter costs the same for one request a day and for a million an hour. It's always one number. That's why a metric can count **everything**, while traces are often sampled and logs get deleted after some weeks.
+
+    The price for it: a metric has forgotten the single case. "2 % of the orders fail" doesn't tell you **whose** order. Don't put the customer number into a label for that. It belongs in the log.
+
+    A typical evening:
+
+    1. An alert from a metric: the error rate of the shop is 5 %.
+    2. A dashboard: only `POST /orders`, since 18:04, only the new version.
+    3. A trace of one such request: the call to the payment service takes 10 seconds and is cut off.
+    4. The log lines with the same trace id: the certificate has expired.
+
+    So the three need something in common: the same names for services, and a trace id in every log line.
+  followUps:
+    - Can you make metrics out of logs, and when is that a good idea?
+    - What's an exemplar?
+  mistakes:
+    - Searching the logs in order to find out whether there's a problem at all.
+    - Using Prometheus for single events, such as orders with their number.
+  docs: https://opentelemetry.io/docs/concepts/observability-primer/
+  tags: [basics, logs, traces]
+
+- id: mon-measure-first
+  level: medium
+  type: scenario
+  question: A shop runs as a Spring Boot application with PostgreSQL on two servers. Nothing is measured yet. What do you measure first? Use the four golden signals, RED and USE.
+  short: >-
+    Start with what users feel. For each service, measure rate, errors and duration, that's RED. For each resource, such as CPU, disk and connection pool, measure utilization, saturation and errors, that's USE. The four golden signals are RED plus saturation. Alerts come from the first group, and the second one helps to find the cause.
+  answer: |
+    | Method | For | Measures |
+    |---|---|---|
+    | **Four golden signals** | a system with users | latency, traffic, errors, saturation |
+    | **RED** | each service | rate, errors, duration |
+    | **USE** | each resource | utilization, saturation, errors |
+
+    For the shop:
+
+    | What | Metric |
+    |---|---|
+    | Rate | requests per second, by path and method |
+    | Errors | share of answers with status 5xx, and orders that failed with status 200 |
+    | Duration | p50 and p99, successful and failed requests apart |
+    | Connection pool | connections in use, **threads that wait** for one |
+    | JVM | heap after a garbage collection, time spent in it |
+    | Servers | CPU, memory, and free disk space in particular |
+    | PostgreSQL | connections, longest transaction, disk |
+
+    Saturation is the one that's forgotten. A pool with 10 of 10 connections in use may be fine. If 40 threads wait for one, it's too small or the queries are too slow. The waiting line grows **before** the errors come.
+
+    Why failed requests need their own duration: an error after 3 milliseconds makes the average look better. On a bad day, the service seems faster than ever.
+
+    And one number from the business: orders per minute. If everything is green and nobody orders, something is broken that no technical number shows.
+  followUps:
+    - What's the saturation of a queue, and what's its utilization?
+    - Which of these numbers would wake somebody up at night?
+  mistakes:
+    - Starting with CPU and memory because they come for free, and leaving out the requests.
+    - Measuring everything and looking at nothing.
+  docs: https://sre.google/sre-book/monitoring-distributed-systems/
+  tags: [golden-signals, red, use]
+
+- id: mon-why-pull
+  level: medium
+  type: concept
+  question: Prometheus fetches the numbers itself. How does that work, how does it know where, and what's the advantage over programs that send their numbers?
+  short: >-
+    Every program offers its current numbers as text under a URL, usually /metrics. Prometheus knows a list of targets, from its configuration or from service discovery, and reads each of them, for example every 15 seconds. If a target doesn't answer, that's already a finding, stored as up = 0.
+  answer: |
+    1. The program counts in its own memory. Nothing is sent.
+    2. Prometheus calls `GET /metrics` at each target, at a fixed interval. That's a **scrape**.
+    3. It adds the labels `job` and `instance` and stores every number with the time.
+    4. It writes one more: `up`, with 1 if the scrape worked and 0 if not.
+
+    | | Pull | Push |
+    |---|---|---|
+    | A program is dead | `up` is 0 at once | silence. Dead, or nothing to say? |
+    | Who must know whom | Prometheus knows the targets | every program knows the server |
+    | Prometheus is down | the programs don't notice | they must wait or throw away |
+    | For a test | open the URL in the browser | needs a server |
+    | Short jobs, targets behind a firewall | difficult | easy |
+
+    The list of targets comes from **service discovery**: Kubernetes, cloud providers, DNS, or simply files that another program writes. Prometheus reads changes by itself.
+
+    Programs that you can't change get an **exporter** beside them. It asks PostgreSQL, Linux or nginx in their own language and offers the answer in the format of Prometheus.
+
+    The documentation itself says that pulling is only slightly better, and that it shouldn't decide on the choice of a system. Prometheus can also **receive** data, by remote write or OpenTelemetry. Then `up` doesn't exist, and you need another check for silence.
+  followUps:
+    - What happens to the numbers if a scrape fails?
+    - Where would you put Prometheus if the targets are behind a firewall?
+  mistakes:
+    - Thinking that a counter must be read very often, or requests get lost. The counter goes on in the program.
+    - Confusing up with "the application works". It only says that the metrics could be read.
+  docs: https://prometheus.io/docs/introduction/faq/#why-do-you-pull-rather-than-push
+  tags: [pull, scrape, targets]
+
+- id: mon-read-the-page
+  level: medium
+  type: output
+  question: This is what a program offers under /metrics. How many time series does Prometheus get from it for each of the three metrics, and how many in all?
+  code: |
+    cat > metrics.txt <<'END'
+    # HELP http_requests_total Requests that have been answered.
+    # TYPE http_requests_total counter
+    http_requests_total{method="GET",status="200"} 1027
+    http_requests_total{method="GET",status="404"} 31
+    http_requests_total{method="POST",status="200"} 240
+    # HELP queue_size Mails that wait now.
+    # TYPE queue_size gauge
+    queue_size 12
+    # HELP http_seconds Duration of the requests.
+    # TYPE http_seconds histogram
+    http_seconds_bucket{le="0.1"} 1100
+    http_seconds_bucket{le="0.5"} 1290
+    http_seconds_bucket{le="+Inf"} 1298
+    http_seconds_sum 96.2
+    http_seconds_count 1298
+    END
+    promtool check metrics --extended < metrics.txt
+    echo "exit $?"
+  codeLang: bash
+  short: >-
+    Nine. Three for the counter, one for the gauge and five for the histogram. Each line without a hash is one series, since each combination of name and labels counts. A histogram has one series for each bucket, and two more for the sum and the count.
+  answer: |
+    ```text
+    Metric                 Cardinality    Percentage
+    http_seconds           5              55.56%
+    http_requests_total    3              33.33%
+    queue_size             1              11.11%
+    Total                  9              100%
+    exit 0
+    ```
+
+    How to read the format:
+
+    | Line | Meaning |
+    |---|---|
+    | `# HELP` | a sentence for people |
+    | `# TYPE` | counter, gauge, histogram, summary or untyped |
+    | `name{label="value"} 1027` | one series with its current value |
+
+    There's no time in it. Prometheus takes the time of the scrape.
+
+    The histogram, read line by line: 1100 requests took at most 0.1 seconds. 1290 took at most 0.5 seconds, and the 1100 are **among them**. `+Inf` is all of them, so it's the same as `_count`. The average is `_sum / _count`, here 96.2 / 1298 = 0.074 seconds.
+
+    With two values for `method` and three for `status`, there could be six series of the counter. Only those that have happened exist. This saves space, and later it causes surprises: a series that doesn't exist isn't 0.
+
+    `promtool check metrics` also finds bad names. For a counter `orders`, it says that the name should end with `_total`. You can put it into a pipeline:
+
+    ```bash
+    curl -s localhost:8081/actuator/prometheus | promtool check metrics
+    ```
+  followUps:
+    - How many series does the histogram have if it gets a label with 50 values?
+    - Which three facts can't you get from this page, although they'd be useful?
+  mistakes:
+    - Reading the buckets as separate drawers. They're cumulative.
+    - Counting metrics and not series.
+  docs: https://prometheus.io/docs/instrumenting/exposition_formats/
+  tags: [exposition-format, histogram, series]
+
+- id: mon-raw-counter
+  level: medium
+  type: output
+  question: Two instances of a program. The first starts at 6000 and gets 60 requests per minute, the second starts at 100 and gets 90. "6000+60x10" means 6000 and then ten more values, each 60 higher. What do the three queries give, and which one belongs on a dashboard?
+  code: |
+    load 1m
+      http_requests_total{instance="a"}  6000+60x10
+      http_requests_total{instance="b"}  100+90x10
+
+    eval instant at 10m  http_requests_total
+    eval instant at 10m  rate(http_requests_total[5m])
+    eval instant at 10m  increase(http_requests_total[5m])
+  codeLang: text
+  short: >-
+    The raw values are 6600 and 1000, the rates 1 and 1.5 per second, the increases 300 and 450 in five minutes. The raw value only shows how long the program has been running. The rate shows that the second instance is busier.
+  answer: |
+    ```text
+    http_requests_total
+      http_requests_total{instance="a"}  6600
+      http_requests_total{instance="b"}  1000
+    rate(http_requests_total[5m])
+      {instance="a"}  1
+      {instance="b"}  1.5
+    increase(http_requests_total[5m])
+      {instance="a"}  300
+      {instance="b"}  450
+    ```
+
+    A counter only goes up, and begins at 0 after a restart. So its value says nothing about **now**. By the raw numbers, instance `a` has done six times as much. In fact it has only been running longer.
+
+    | Function | Gives | Good for |
+    |---|---|---|
+    | `rate(x[5m])` | per second, average of the last 5 minutes | dashboards, alerts |
+    | `increase(x[5m])` | the same, times 300 seconds | sentences for people, "300 in 5 minutes" |
+
+    `[5m]` makes a **range** out of a single value: all samples of the last five minutes. `rate` needs a range, since it compares the first with the last sample. A range alone can't be drawn.
+
+    The result has no metric name any more. A rate of requests is something else than a number of requests.
+
+    Why programs publish counters and not "requests per second": then the program would have to choose the time span. And if a scrape is missed, the number for that time is gone. With a counter, the next scrape contains everything.
+  followUps:
+    - What does rate give for a gauge, such as the size of a queue?
+    - What's the unit of the result if the counter counts seconds of CPU time?
+  mistakes:
+    - Drawing a counter without rate. It's always a line that goes up.
+    - Alerting on a counter above 1000. After a week, that's always true.
+  docs: https://prometheus.io/docs/prometheus/latest/querying/functions/#rate
+  tags: [counter, rate, promql]
+
+- id: mon-which-type
+  level: medium
+  type: scenario
+  question: Which type of metric do you take for each of these? Orders so far, mails that wait, duration of requests, money earned, free disk space, the time of the last backup, and the version of the program.
+  short: >-
+    Counter for orders and money. Gauge for waiting mails, free space and the time of the last backup. Histogram for durations. The version is a gauge that's always 1, with the version in a label. The simple rule is that something that can go down is a gauge.
+  answer: |
+    | What | Type | Name |
+    |---|---|---|
+    | Orders | counter | `shop_orders_total` |
+    | Money earned | counter, if refunds are counted apart | `shop_revenue_euros_total` |
+    | Mails that wait | gauge | `mail_queue_size` |
+    | Free disk space | gauge | `node_filesystem_avail_bytes` |
+    | Duration of requests | histogram | `http_request_duration_seconds` |
+    | Last backup | gauge with a **point in time** | `backup_last_success_timestamp_seconds` |
+    | Version | gauge, always 1 | `shop_build_info{version="1.4.2"} 1` |
+
+    - **Point in time, not age.** The query computes the age: `time() - backup_last_success_timestamp_seconds`. If the program hangs, the age still grows. An age that the program itself computes would stand still.
+    - **Base units**: seconds and bytes, never milliseconds or megabytes. Then nobody has to guess. Grafana makes "250 ms" out of 0.25.
+    - **The name says the unit**, and `_total` marks a counter.
+
+    A **summary** is the fourth type. It computes percentiles in the program. They're exact, but you can't add them up over several instances. So take a histogram for durations.
+
+    Two gauges are better than one ratio. Publish *used* and *maximum* of the pool. The query divides, and you can still add up several instances.
+  followUps:
+    - Why shouldn't a counter have refunds with a minus sign?
+    - Which type would you use for the number of users who are logged in?
+  mistakes:
+    - Taking a gauge for requests and setting it back to 0 every minute.
+    - Writing the unit only into the documentation.
+  docs: https://prometheus.io/docs/practices/naming/
+  tags: [metric-types, naming, units]
+
+- id: mon-pick-series
+  level: medium
+  type: output
+  question: Four series, one of them without the label status. What do the four queries return? Look closely at the second and the last one.
+  code: |
+    load 1m
+      http_requests_total{method="GET", status="200"}   900
+      http_requests_total{method="GET", status="404"}   30
+      http_requests_total{method="POST", status="500"}  7
+      http_requests_total{method="POST"}                1
+
+    eval instant at 0m  http_requests_total{method="GET", status!="200"}
+    eval instant at 0m  http_requests_total{status=~"5"}
+    eval instant at 0m  http_requests_total{status=~"5.."}
+    eval instant at 0m  http_requests_total{status!~"[45].."}
+  codeLang: text
+  short: >-
+    The first gives the 404 of GET. The second gives nothing, since a pattern must fit the whole value and "5" isn't "500". The third gives the 500 of POST. The last one gives the 200 and also the series that has no status at all.
+  answer: |
+    ```text
+    http_requests_total{method="GET", status!="200"}
+      http_requests_total{method="GET",status="404"}  30
+    http_requests_total{status=~"5"}
+      (nothing)
+    http_requests_total{status=~"5.."}
+      http_requests_total{method="POST",status="500"}  7
+    http_requests_total{status!~"[45].."}
+      http_requests_total{method="GET",status="200"}  900
+      http_requests_total{method="POST"}              1
+    ```
+
+    | Operator | Fits if the value |
+    |---|---|
+    | `=` | is equal |
+    | `!=` | is different |
+    | `=~` | fits the pattern, **as a whole** |
+    | `!~` | doesn't fit the pattern |
+
+    `status=~"5"` is read as `^5$`. Write `5..` for three characters, or `5.*`. An error like this gives no message. The alert on 5xx is then quiet for ever, and everybody is pleased.
+
+    A label that's missing is the same as an empty one. The empty text doesn't fit `[45]..`, so the last query takes the series without a status. If you want only series that have the label, add `status!=""`.
+
+    Several conditions are connected with "and". For "or", there's the pattern: `method=~"GET|HEAD"`.
+
+    A test with a query that must return something is worth the minute:
+
+    ```promql
+    http_requests_total{status=~"2.."}
+    ```
+
+    If this gives results and the same with `5..` doesn't, then there really are no errors. Then the pattern itself is right.
+  followUps:
+    - How do you select all metrics whose name begins with http_?
+    - Why does Prometheus refuse a selector that could fit everything?
+  mistakes:
+    - Trusting an empty result without checking the selector.
+    - Writing status>=500. Label values are text, and there's no greater or less for them.
+  docs: https://prometheus.io/docs/prometheus/latest/querying/basics/#instant-vector-selectors
+  tags: [selectors, labels, regex]
+
+- id: mon-sum-by-without
+  level: medium
+  type: output
+  question: Four series with three labels. What do the five queries return, and what's the difference between "by" and "without"?
+  code: |
+    load 1m
+      jobs_running{app="shop", instance="a", queue="mail"}    3
+      jobs_running{app="shop", instance="b", queue="mail"}    5
+      jobs_running{app="shop", instance="a", queue="report"}  1
+      jobs_running{app="blog", instance="c", queue="mail"}    2
+
+    eval instant at 0m  sum(jobs_running)
+    eval instant at 0m  sum by (app) (jobs_running)
+    eval instant at 0m  sum without (instance) (jobs_running)
+    eval instant at 0m  count by (queue) (jobs_running)
+    eval instant at 0m  topk(1, jobs_running)
+  codeLang: text
+  short: >-
+    11 in all. By app it's 2 and 9. Without instance, the labels app and queue stay, so there are three results. count gives the number of series, 3 and 1. topk returns the original series with all its labels. "by" names the labels that stay, "without" those that go.
+  answer: |
+    ```text
+    sum(jobs_running)
+      {}  11
+    sum by (app) (jobs_running)
+      {app="blog"}  2
+      {app="shop"}  9
+    sum without (instance) (jobs_running)
+      {app="blog",queue="mail"}    2
+      {app="shop",queue="mail"}    8
+      {app="shop",queue="report"}  1
+    count by (queue) (jobs_running)
+      {queue="mail"}    3
+      {queue="report"}  1
+    topk(1, jobs_running)
+      jobs_running{app="shop",instance="b",queue="mail"}  5
+    ```
+
+    | Form | Keeps | Good for |
+    |---|---|---|
+    | `sum(x)` | nothing | one number for a large display |
+    | `sum by (app) (x)` | only `app` | a panel with one line for each app |
+    | `sum without (instance) (x)` | everything except `instance` | rules, since new labels survive |
+
+    It's `GROUP BY` from SQL. `by` is the usual one. `without` is safer in rules that others build on: if somebody adds a label `region` later, `by (app)` throws it away silently, and `without (instance)` keeps it.
+
+    `sum`, `avg`, `min`, `max` and `count` make **one** value for each group. `topk` is different: it **picks** series and leaves them as they are. In a graph, it picks again at each point, so more than one line can appear for `topk(1, …)`.
+
+    The other direction is a different family. `sum` adds up **across series** at one moment. `sum_over_time(x[5m])` adds up **one series** over time.
+  followUps:
+    - What does "sum by (tier) (jobs_running)" return, although there's no such label?
+    - How do you get the number of apps with this data?
+  mistakes:
+    - Adding up a gauge like a temperature. The sum of two temperatures means nothing.
+    - Leaving out the label that you need in the next step, such as le for a histogram.
+  docs: https://prometheus.io/docs/prometheus/latest/querying/operators/#aggregation-operators
+  tags: [aggregation, labels, promql]
+
+- id: mon-first-config
+  level: medium
+  type: code
+  question: Write a prometheus.yml for two instances of a Spring Boot application and for the Linux servers below them. Which parts does the file have, and how do you check it before the restart?
+  short: >-
+    global sets how often to scrape and to evaluate rules. scrape_configs contains one job for each kind of target, with its addresses and its path. rule_files and alerting connect the rules and the Alertmanager. promtool check config finds mistakes, also in the rule files.
+  answer: |
+    ```yaml
+    global:
+      scrape_interval: 15s          # how often to fetch. The default is 1m
+      evaluation_interval: 15s      # how often to compute the rules
+      external_labels:
+        cluster: prod               # added to alerts and to data that leaves this server
+
+    rule_files:
+      - rules/*.yml
+
+    alerting:
+      alertmanagers:
+        - static_configs:
+            - targets: [alertmanager:9093]
+
+    scrape_configs:
+      - job_name: shop              # becomes the label job
+        metrics_path: /actuator/prometheus      # the default is /metrics
+        static_configs:
+          - targets: [shop-1:8081, shop-2:8081] # becomes the label instance
+            labels:
+              env: prod
+
+      - job_name: linux             # node_exporter runs on each server
+        file_sd_configs:
+          - files: [targets/linux-*.yml]
+    ```
+
+    ```yaml
+    # targets/linux-shop.yml, read again after each change
+    - targets: [shop-1:9100, shop-2:9100]
+      labels:
+        env: prod
+    ```
+
+    ```bash
+    promtool check config prometheus.yml && kill -HUP "$(pgrep -x prometheus)"
+    ```
+
+    `SIGHUP` makes Prometheus read its files again, without a restart. If the new configuration is wrong, it keeps the old one and writes that into its log. So check first, or you believe that the change is active.
+
+    Then look at the page *Status, Target health*. Each target shows its last scrape and, if there is one, the error.
+
+    A job is a group of **equal** things. Two instances of the shop are one job, and the shop and its database are two. Most queries begin with `job="…"`, so choose the names with care.
+  followUps:
+    - How do the addresses get into the file if servers come and go?
+    - What do you lose if you raise the interval from 15 seconds to one minute?
+  mistakes:
+    - Making one job for each instance.
+    - Different scrape intervals for many jobs. Then every rate needs its own window.
+  docs: https://prometheus.io/docs/prometheus/latest/configuration/configuration/
+  tags: [configuration, scrape, service-discovery]
+
+- id: mon-spring-boot-metrics
+  level: medium
+  type: code
+  question: A Spring Boot application should offer its metrics to Prometheus, with a counter for orders and the time of the payment call. What do you add, and what do you get without writing any code?
+  short: >-
+    Add the actuator and micrometer-registry-prometheus, and expose the endpoint prometheus. JVM, HTTP requests, connection pool and log events are then measured without any code. Your own numbers go through the MeterRegistry, as a Counter and a Timer.
+  answer: |
+    ```xml
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-actuator</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>io.micrometer</groupId>
+      <artifactId>micrometer-registry-prometheus</artifactId>
+      <scope>runtime</scope>
+    </dependency>
+    ```
+
+    ```yaml
+    management:
+      server:
+        port: 8081                    # not the port of the users
+      endpoints:
+        web:
+          exposure:
+            include: health,prometheus
+      metrics:
+        distribution:
+          percentiles-histogram:
+            http.server.requests: true  # buckets, for percentiles
+    ```
+
+    ```java
+    @Service
+    class Orders {
+        private final Counter paid, declined;
+        private final Timer payment;
+        private final PaymentGateway gateway;
+
+        Orders(MeterRegistry registry, PaymentGateway gateway) {
+            this.gateway = gateway;
+            paid = registry.counter("shop.orders", "result", "paid");
+            declined = registry.counter("shop.orders", "result", "declined");
+            payment = registry.timer("shop.payment");
+        }
+
+        void place(Order order) {
+            boolean ok = payment.record(() -> gateway.pay(order));
+            (ok ? paid : declined).increment();
+        }
+    }
+    ```
+
+    Micrometer is for metrics what SLF4J is for logs: one interface, many systems behind it. For Prometheus, it changes the names:
+
+    | In Java | In Prometheus |
+    |---|---|
+    | `shop.orders` | `shop_orders_total{result="paid"}` |
+    | `shop.payment` | `shop_payment_seconds_count`, `_sum`, `_max` |
+    | `http.server.requests` | `http_server_requests_seconds_count{method, status, uri, …}` |
+
+    Creating the counters in the constructor has a reason. So both exist with the value 0 from the start. If `declined` appeared only with the first failure, the first failure would be invisible.
+
+    `uri` contains the pattern `/orders/{id}` and not the real path. Otherwise, each order would make new series.
+  followUps:
+    - Why isn't the endpoint reachable without the setting under exposure?
+    - What does percentiles-histogram cost?
+  mistakes:
+    - Using the order number or the user as a tag.
+    - Giving the same name with different tag keys in two places.
+  docs: https://docs.spring.io/spring-boot/reference/actuator/metrics.html#actuator.metrics.export.prometheus
+  tags: [spring-boot, micrometer, actuator]
+
+- id: mon-is-it-up
+  level: medium
+  type: output
+  question: Three instances of the shop, and b is down. What do the six queries return? Why isn't "up == 0" simply true or false?
+  code: |
+    load 1m
+      up{job="shop", instance="a"}  1
+      up{job="shop", instance="b"}  0
+      up{job="shop", instance="c"}  1
+
+    eval instant at 0m  up == 0
+    eval instant at 0m  up == bool 0
+    eval instant at 0m  sum(up)
+    eval instant at 0m  count(up == 0)
+    eval instant at 0m  count(up == 2)
+    eval instant at 0m  avg(up)
+  codeLang: text
+  short: >-
+    A comparison is a filter. up == 0 returns the series for which it's true, with its old value 0. With bool, every series gets 1 or 0. Two are up, one is down. count over an empty result isn't 0, it's nothing. The average is two thirds, so the share of healthy instances.
+  answer: |
+    ```text
+    up == 0
+      up{instance="b",job="shop"}  0
+    up == bool 0
+      {instance="a",job="shop"}  0
+      {instance="b",job="shop"}  1
+      {instance="c",job="shop"}  0
+    sum(up)
+      {}  2
+    count(up == 0)
+      {}  1
+    count(up == 2)
+      (nothing)
+    avg(up)
+      {}  0.666667
+    ```
+
+    | Form | Returns |
+    |---|---|
+    | `up == 0` | the series that fit, with their value |
+    | `up == bool 0` | all series, with 1 for true and 0 for false |
+
+    The filter is what makes alerts so short. The rule `expr: up == 0` fires for **each series that's left**. No result means no alert. The alert carries the labels of the series, so it says which instance.
+
+    The value of the first line is 0 and not 1. An alert with the value 0 looks strange, but it's right.
+
+    The trap is in the fifth line. `count` of nothing is **nothing**. A display for "instances that are down" stays empty on good days, and a rule such as `count(up == 0) < 1` never fires. For a real 0, turn it round:
+
+    ```promql
+    sum(up == bool 0)
+    ```
+
+    `avg(up)` is a nice trick. As `up` is 0 or 1, the average is the share. "Less than half of the instances are up" is `avg by (job) (up) < 0.5`.
+  followUps:
+    - What does "up" say about an application that answers every request with an error?
+    - What do you get if the instance has been taken out of the configuration?
+  mistakes:
+    - Expecting 0 where there's no series.
+    - Writing "up != 1" and thinking that it also finds instances that have disappeared.
+  docs: https://prometheus.io/docs/prometheus/latest/querying/operators/#comparison-binary-operators
+  tags: [up, comparison, promql]
+
+- id: mon-average-hides
+  level: medium
+  type: output
+  question: 970 of 1000 requests take 50 milliseconds, 30 take four seconds. What do the average, p50, p95 and p99 show? And how many pages are affected if a page sends 20 requests?
+  code: |
+    import java.util.Arrays;
+
+    public class Average {
+        public static void main(String[] args) {
+            double[] millis = new double[1000];
+            Arrays.fill(millis, 0, 970, 50);        // 970 fast requests
+            Arrays.fill(millis, 970, 1000, 4000);   // 30 slow ones
+
+            System.out.println("average " + Math.round(Arrays.stream(millis).average().orElseThrow()) + " ms");
+            for (double q : new double[] {0.5, 0.95, 0.99}) {
+                System.out.println("p" + Math.round(q * 100) + "     " + Math.round(millis[(int) (q * millis.length)]) + " ms");
+            }
+
+            // one page of the shop sends 20 requests
+            double allFast = Math.pow(0.97, 20);
+            System.out.println("pages with a slow request: " + Math.round((1 - allFast) * 100) + " %");
+        }
+    }
+  codeLang: java
+  short: >-
+    The average is 169 ms, a duration that no request has had. p50 and p95 are 50 ms, p99 is 4000 ms. With 20 requests for each page, 46 percent of the pages contain at least one slow one.
+  answer: |
+    ```text
+    average 169 ms
+    p50     50 ms
+    p95     50 ms
+    p99     4000 ms
+    pages with a slow request: 46 %
+    ```
+
+    A **percentile** is a place in the sorted list. p99 = 4 seconds means that 99 % of the requests are faster and 1 % are slower.
+
+    | Number | Says |
+    |---|---|
+    | Average | nothing about a single request. 169 ms doesn't exist here |
+    | p50, the median | the normal case |
+    | p95 | fine here. The problem begins at p97 |
+    | p99 | here you see it |
+
+    So one number isn't enough. Show p50 and p99 on the same panel. If only p99 goes up, a part of the requests has a problem: one instance, one customer with a lot of data, or a lock. If both go up, everything is slow.
+
+    The last line is why rare cases matter. "Only 3 % are slow" sounds harmless. But a page needs 20 requests, and it's as slow as its slowest one. So nearly every second page is slow. The same holds for a service that calls 20 others.
+
+    p100, the maximum, is a bad target. There's always a single request that hits a restart. It's useful only for a look at the worst case.
+  followUps:
+    - Why can't you compute p99 from the average and the number of requests?
+    - How many requests do you need so that p99 means something?
+  mistakes:
+    - Promising customers an average.
+    - Looking at p99 for a service with 20 requests an hour.
+  docs: https://sre.google/sre-book/monitoring-distributed-systems/
+  tags: [percentiles, latency, average]
+
+- id: mon-first-alert
+  level: medium
+  type: output
+  question: The comments show the data, one value per minute, and a query that shows the alert at each minute. In which minutes is the alert pending, in which is it firing, and when is somebody called?
+  code: |
+    # load 1m
+    #   up{job="shop", instance="a"}  1 1 0 0 0 0 0 0 1 1
+    # eval range from 0m to 9m step 1m  ALERTS
+    groups:
+      - name: shop
+        rules:
+          - alert: ShopInstanceDown
+            expr: up{job="shop"} == 0
+            for: 3m
+            labels:
+              severity: page
+            annotations:
+              summary: "{{ $labels.instance }} has been down for 3 minutes"
+  codeLang: yaml
+  short: >-
+    Pending in the minutes 2, 3 and 4, firing in the minutes 5, 6 and 7. The first bad value comes at minute 2, and the condition must hold for three minutes. Only at minute 5 does Prometheus tell the Alertmanager, which then notifies a person.
+  answer: |
+    ```text
+    ALERTS
+      ALERTS{alertname="ShopInstanceDown",alertstate="firing",instance="a",job="shop",severity="page"}   _ _ _ _ _ 1 1 1 _ _
+      ALERTS{alertname="ShopInstanceDown",alertstate="pending",instance="a",job="shop",severity="page"}  _ _ 1 1 1 _ _ _ _ _
+    ```
+
+    | State | Means |
+    |---|---|
+    | inactive | the expression returns nothing |
+    | **pending** | it returns something, but not for long enough |
+    | **firing** | it has returned something at **every** evaluation for the time in `for` |
+
+    Prometheus evaluates the rule again and again, here once a minute. Each series in the result is its own alert, with its own clock. If instance `b` fails too, that's a second one.
+
+    `for` protects against short disturbances, such as a restart or a lost scrape. It also delays every real alert. A few minutes are usual. An alert without `for` fires at the first bad value.
+
+    - **labels** say where the message goes and how urgent it is: `severity: page`.
+    - **annotations** are text for people: what's wrong, a link to the instructions. They may contain values.
+
+    `ALERTS` is a normal time series that Prometheus writes itself. With it, you can see later which alerts were active last night.
+
+    Prometheus only finds out that the alert exists. Mails and calls come from the **Alertmanager**.
+  followUps:
+    - What happens if the instance is up for one single scrape at minute 4?
+    - How long does it take from the failure to the call, all steps together?
+  mistakes:
+    - Expecting the call at the first bad value.
+    - Leaving out the "for", and being called for each deployment.
+  docs: https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/
+  tags: [alerting, pending, rules]
+
+- id: mon-job-of-the-alertmanager
+  level: medium
+  type: concept
+  question: Prometheus already knows which alerts are firing. Why is there a separate Alertmanager? Explain grouping, inhibition, silences and routing with one example each.
+  short: >-
+    Prometheus decides whether something is wrong. The Alertmanager decides who gets a message, when, and how many. It puts related alerts into one message, leaves out those that follow from a bigger problem, respects planned maintenance, and sends each team its own.
+  answer: |
+    A database is lost at night, and 40 services report errors. Without an Alertmanager, that's 40 calls, repeated every minute.
+
+    | Idea | What it does | Example |
+    |---|---|---|
+    | **Grouping** | one message for alerts with the same labels | 40 instances with `ShopManyErrors` are one message with a list |
+    | **Inhibition** | an alert is held back while a bigger one is firing | the whole cluster is down, so no message for each service in it |
+    | **Silence** | somebody mutes certain labels for a limited time | maintenance from 22:00 to 23:00 |
+    | **Routing** | labels decide on the receiver | `severity: page` calls the phone, the rest goes to a chat |
+
+    Three times belong to the grouping:
+
+    - `group_wait`: how long to collect before the first message, for example 30 seconds.
+    - `group_interval`: how long until a message about **new** alerts in the same group.
+    - `repeat_interval`: how long until a reminder if nothing has changed, for example 4 hours.
+
+    It also removes duplicates. Two Prometheus servers that watch the same things send the same alert, and only one message goes out.
+
+    A silence is made in the web interface or with `amtool`, always with an end and a reason. It mutes the **message**. The alert is still firing, and Prometheus still shows it. That's better than switching off the rule, which nobody switches on again.
+  followUps:
+    - What's the difference between a silence and a mute time interval?
+    - What happens to a group if one of its alerts is resolved?
+  mistakes:
+    - Repeating a message every five minutes, so that everybody ignores it.
+    - Letting Prometheus send its alerts through a load balancer to one of two Alertmanagers. It must know them all.
+  docs: https://prometheus.io/docs/alerting/latest/alertmanager/
+  tags: [alertmanager, grouping, silences]
+
+- id: mon-good-dashboard
+  level: medium
+  type: concept
+  question: A team has 60 dashboards in Grafana, and during a failure nobody knows which one to open. What belongs on the first page of a service, what does a variable do, and where should dashboards be stored?
+  short: >-
+    One page for each service, with the same layout everywhere, that answers "are the users fine?" at the top. Rate, errors and duration first, then saturation, then details. Variables make one dashboard for all services and environments. The definition belongs in Git, not only in Grafana.
+  answer: |
+    A page that works, from top to bottom:
+
+    1. **Users**: requests per second, share of errors, p50 and p99.
+    2. **Limits**: connection pool, threads, memory, queue.
+    3. **Neighbours**: calls to the database and to other services, seen from here.
+    4. **Changes**: a line in the graph for each deployment. Many failures begin there.
+
+    Every alert links to its page. Then nobody has to search.
+
+    A **variable** is a menu at the top. Its values come from the data:
+
+    ```promql
+    rate(http_server_requests_seconds_count{job=~"$job", env="$env"}[$__rate_interval])
+    ```
+
+    If several values can be chosen, Grafana puts `shop|blog` in the place. So it needs `=~` and not `=`. One dashboard with the variable `job` replaces 20 copies that slowly become different.
+
+    What makes a page hard to read:
+
+    - 40 panels, among them all that an exporter offers
+    - one line for each of 200 pods
+    - axes without a unit, or two graphs of the same kind with different scales
+    - colours without a meaning. Red should mean "act"
+
+    **Dashboards as code:** a dashboard is a JSON document. Keep it in Git and load it by provisioning from files, with Git Sync, Terraform or the Grafana Operator. Only one of them may own a dashboard. Changes in the browser are then experiments, and a review decides what stays.
+  followUps:
+    - What would you do with the 60 dashboards that exist?
+    - Why is a wall of screens no replacement for alerts?
+  mistakes:
+    - Building the dashboard along the metrics that exist, and not along the questions.
+    - Editing a provisioned dashboard in the browser and losing the change.
+  docs: https://grafana.com/docs/grafana/latest/visualizations/dashboards/build-dashboards/best-practices/
+  tags: [grafana, dashboards, variables]
+
+- id: mon-counter-after-restart
+  level: hard
+  type: output
+  question: One request per second, and the program restarts between minute 4 and 5. What do delta, increase, resets and irate give at minute 6? About 250 requests have really come in these five minutes. Why isn't the result exactly that?
+  code: |
+    load 1m
+      # the program restarts between minute 4 and minute 5
+      http_requests_total  0 60 120 180 240 10 70 130 190 250 310
+
+    eval instant at 6m  delta(http_requests_total[5m])
+    eval instant at 6m  increase(http_requests_total[5m])
+    eval instant at 6m  resets(http_requests_total[5m])
+    eval instant at 6m  irate(http_requests_total[5m])
+    eval instant at 10m  increase(http_requests_total[5m])
+  codeLang: text
+  short: >-
+    delta gives minus 62.5, which is nonsense for a counter. increase gives 237.5. It sees that the value got smaller, takes that as a restart and adds the old value. What happened between the last scrape and the restart is lost. resets says 1, irate 1 per second.
+  answer: |
+    ```text
+    delta(http_requests_total[5m])
+      {}  -62.5
+    increase(http_requests_total[5m])
+      {}  237.5
+    resets(http_requests_total[5m])
+      {}  1
+    irate(http_requests_total[5m])
+      {}  1
+    increase(http_requests_total[5m])
+      {}  300
+    ```
+
+    At minute 6, the window contains the samples of the minutes 2 to 6: 120, 180, 240, 10, 70.
+
+    1. Last minus first: 70 − 120 = −50.
+    2. The value got smaller once, from 240 to 10. A counter never does that. So the program was restarted, and the 240 from before are added: 190.
+    3. These samples cover four minutes, the window has five. So the result is stretched: 190 × 5 / 4 = **237.5**.
+
+    What came after the scrape at minute 4 and before the restart is in no sample. Nobody can know it. That's the usual loss, and it's small if you scrape often.
+
+    | Function | For | Looks at |
+    |---|---|---|
+    | `rate`, `increase` | counters | all samples in the window |
+    | `irate` | counters | only the last two |
+    | `delta`, `deriv` | gauges | nothing is corrected |
+    | `resets` | counters | how often the value fell |
+
+    `resets(…[1h])` is also a cheap way to see that a program keeps restarting.
+
+    From this comes a rule: Prometheus takes **any** decrease for a restart. If a "counter" really goes down by one, `rate` adds the whole old value, and you see a huge peak.
+  followUps:
+    - What does increase give if the program restarts and reaches a higher value than before within one interval?
+    - When would you use irate?
+  mistakes:
+    - Using delta or a simple subtraction for a counter.
+    - Storing the counter in a database so that it survives the restart. It isn't necessary.
+  docs: https://prometheus.io/docs/prometheus/latest/querying/functions/#increase
+  tags: [counter, reset, increase]
+
+- id: mon-one-order-is-more
+  level: hard
+  type: output
+  question: Exactly one order came in the last five minutes. What does increase say, and why? What do the other three forms give?
+  code: |
+    load 1m
+      # exactly one more order, at minute 8
+      orders_total  20 20 20 20 20 20 20 20 21 21 21
+
+    eval instant at 10m  increase(orders_total[5m])
+    eval instant at 10m  increase(orders_total[5m] anchored)
+    eval instant at 10m  round(increase(orders_total[5m]))
+    eval instant at 10m  orders_total - orders_total offset 5m
+  codeLang: text
+  short: >-
+    increase says 1.25. The five samples in the window cover only four minutes, and Prometheus stretches the result to five. anchored takes the last sample before the window and computes exactly 1. Rounding and a subtraction with offset give 1 as well, but the subtraction breaks at a restart.
+  answer: |
+    ```text
+    increase(orders_total[5m])
+      {}  1.25
+    increase(orders_total[5m] anchored)
+      {}  1
+    round(increase(orders_total[5m]))
+      {}  1
+    orders_total - orders_total offset 5m
+      {}  1
+    ```
+
+    The window goes from minute 5 to minute 10. The sample at minute 5 lies exactly on the left border and doesn't belong to it. There remain the minutes 6 to 10. That's a distance of **four** minutes.
+
+    Prometheus assumes that it went on like this at the edges: 1 × 300 / 240 = 1.25.
+
+    For 10,000 requests, that's a good estimate. With single events, it looks wrong. It isn't a bug: `increase` is `rate` times the length of the window, and a rate is an average.
+
+    | Way | Result | Restart |
+    |---|---|---|
+    | `increase(x[5m])` | estimated, with fractions | corrected |
+    | `increase(x[5m] anchored)` | whole numbers | corrected |
+    | `x - x offset 5m` | exact | **wrong**, can be negative |
+
+    `anchored` takes the last value from before the window as the beginning and stretches nothing.
+
+    What follows for alerts: don't write `increase(x[5m]) == 1`. Write `> 0`. And for invoices, take the database, not Prometheus. It's made for trends, and a missed scrape is no accident there.
+  followUps:
+    - What would a window of 10 minutes give here?
+    - Which other modifier exists beside anchored, and what does it need?
+  mistakes:
+    - Comparing the result of increase with the number of rows in a table and looking for a bug.
+    - Testing for equality with a rate.
+  docs: https://prometheus.io/docs/prometheus/latest/querying/basics/#extended-range-selectors
+  tags: [increase, extrapolation, anchored]
+
+- id: mon-rate-then-sum
+  level: hard
+  type: output
+  question: Two instances, each with one request per second. Instance b restarts. What do the two queries give for "requests per second of both together", and why is one of them so wrong?
+  code: |
+    load 1m
+      # each instance serves one request per second. b restarts after minute 5
+      http_requests_total{instance="a"}  90000+60x10
+      http_requests_total{instance="b"}  0+60x5 0+60x4
+
+    eval instant at 10m  sum(rate(http_requests_total[10m]))
+    eval instant at 10m  rate(sum(http_requests_total)[10m:1m])
+    eval range from 4m to 8m step 1m  sum(http_requests_total)
+  codeLang: text
+  short: >-
+    First rate and then sum gives 1.89, nearly 2. First sum and then rate gives 169. In the sum, the restart of b is a small decrease of a large number. Prometheus takes that for a restart of the sum and adds the whole old value, more than 90,000 requests.
+  answer: |
+    ```text
+    sum(rate(http_requests_total[10m]))
+      {}  1.88889
+    rate(sum(http_requests_total)[10m:1m])
+      {}  169.111
+    sum(http_requests_total)
+      {}  90480 90600 90360 90480 90600
+    ```
+
+    **rate first:** each series is looked at alone. In `b`, the value falls from 300 to 0, and that's repaired. What's missing to 2 is the minute of the restart.
+
+    **sum first:** the third query shows what `rate` then gets to see. The sum falls from 90600 to 90360. `rate` can't know that only one part began again. It thinks that the **whole** counter began at 0, and adds 90600.
+
+    The rule is therefore: *rate, then sum*. Never the other way round.
+
+    The first form can also be written shorter by mistake:
+
+    ```promql
+    rate(sum(http_requests_total)[10m:1m])     # wrong, but valid
+    sum(rate(http_requests_total[10m]))        # right
+    ```
+
+    `[10m:1m]` is a subquery. Prometheus needs the colon here, since the result of `sum` has no stored samples. So if you find yourself writing `rate` around `sum(…)[…:…]`, stop.
+
+    The same mistake hides in a **recording rule**: if the rule stores `sum(http_requests_total)`, then every `rate` over it is wrong at each deployment. Record rates, not sums of counters.
+  followUps:
+    - Is "sum first" right for a gauge?
+    - Does "histogram_quantile, then sum" have the same problem?
+  mistakes:
+    - Explaining the peak in the graph with a rush of customers.
+    - Recording the sum of a counter to save space.
+  docs: https://prometheus.io/docs/prometheus/latest/querying/functions/#rate
+  tags: [rate, sum, subquery]
+
+- id: mon-window-too-short
+  level: hard
+  type: output
+  question: The scrape interval is one minute. What do the queries return? Two of them are the same and still have different results. Which window would you choose?
+  code: |
+    load 1m
+      http_requests_total  0+60x20
+
+    eval instant at 10m     rate(http_requests_total[1m])
+    eval instant at 10m     rate(http_requests_total[90s])
+    eval instant at 10m50s  rate(http_requests_total[90s])
+    eval instant at 10m     rate(http_requests_total[4m])
+    eval instant at 10m     count_over_time(http_requests_total[5m])
+  codeLang: text
+  short: >-
+    With one minute there's only one sample in the window, so there's no result. With 90 seconds it depends on the moment. With four minutes it's always right. rate needs at least two samples. Four times the scrape interval is the usual choice, and Grafana's $__rate_interval does exactly that.
+  answer: |
+    ```text
+    rate(http_requests_total[1m])
+      (nothing)
+    rate(http_requests_total[90s])
+      {}  1
+    rate(http_requests_total[90s])
+      (nothing)
+    rate(http_requests_total[4m])
+      {}  1
+    count_over_time(http_requests_total[5m])
+      {}  5
+    ```
+
+    `rate` compares the first with the last sample in the window. With one sample, there's nothing to compare, and the result is **empty**, without an error.
+
+    | Window | Samples in it |
+    |---|---|
+    | 1 minute | always one, since the left border is excluded |
+    | 90 seconds | one or two. The graph has gaps |
+    | 2 minutes | two, but only one after a lost scrape |
+    | 4 minutes | four. Two may be missing |
+
+    The last line of the output shows the border: five minutes contain five samples, not six. Before version 3.0 it could be six, if the query hit a sample exactly. A window of exactly one interval worked then by chance.
+
+    In Grafana, write `rate(x[$__rate_interval])`. It's at least four scrape intervals, and grows if you look at a whole week. It depends on the scrape interval that's set in the data source. If it says 15 seconds and you scrape once a minute, the window is one minute, and the panel is empty.
+
+    In rules, write a fixed window, such as `[5m]`. A longer window is smoother and reacts later.
+  followUps:
+    - What happens to an alert if its expression has gaps like that?
+    - Why is a very long window dangerous for an alert?
+  mistakes:
+    - Setting the window equal to the scrape interval.
+    - Repairing an empty panel by drawing the raw counter.
+  docs: https://grafana.com/docs/grafana/latest/datasources/prometheus/template-variables/
+  tags: [rate, scrape-interval, grafana]
+
+- id: mon-gone-or-late
+  level: hard
+  type: output
+  question: Two series with the size of a queue, and both end after minute 2. Pod b was removed, and Prometheus has marked its series as stale. The values of a come with their own timestamps from an exporter, so there's no such mark. What do the two queries show, minute by minute?
+  code: |
+    load 1m
+      queue_size{pod="a"}  5 5 5 _x9
+      queue_size{pod="b"}  7 7 7 stale
+
+    eval range from 0m to 9m step 1m  queue_size
+    eval range from 0m to 9m step 1m  sum(queue_size)
+  codeLang: text
+  short: >-
+    b disappears at once at minute 3. The last value of a goes on until minute 6, for nearly five minutes, and disappears then. The sum therefore falls in two steps. The stale marker says "this series has ended". Without it, Prometheus only knows that nothing has come.
+  answer: |
+    ```text
+    queue_size
+      queue_size{pod="a"}  5 5 5 5 5 5 5 _ _ _
+      queue_size{pod="b"}  7 7 7 _ _ _ _ _ _ _
+    sum(queue_size)
+      {}  12 12 12 5 5 5 5 _ _ _
+    ```
+
+    A query at minute 5 asks for the value at minute 5. Usually there's none at exactly this moment. So Prometheus takes the newest one that's **less than five minutes** old. That's the lookback.
+
+    | Case | What Prometheus writes | The series disappears |
+    |---|---|---|
+    | The scrape fails | stale marker for all its series, and `up` = 0 | at once |
+    | A series is no longer on the page | stale marker for this one | at once |
+    | The target is removed | stale marker | soon after |
+    | Prometheus itself was off | nothing | after 5 minutes |
+    | Values with their own timestamp | nothing, by default | after 5 minutes |
+
+    So the normal case is `b`: a dead program disappears from the graphs at once, and only `up` remains with 0.
+
+    What follows:
+
+    - An alert on `queue_size > 100` goes **out** when the program dies. The worst case looks like the solution. That's why you need a second one on `up`.
+    - A scrape interval above about two minutes makes gaps after a single lost scrape. More than four minutes are asking for trouble.
+    - `last_over_time(x[1h])` brings back the last value if you really want that, for example for a job that runs once an hour.
+  followUps:
+    - What does rate do with a stale marker inside its window?
+    - Why does a metric from the Pushgateway never disappear?
+  mistakes:
+    - Reading "no value" as 0.
+    - Raising the lookback for the whole server because of one rare metric.
+  docs: https://prometheus.io/docs/prometheus/latest/querying/basics/#staleness
+  tags: [staleness, lookback, scrape]
+
+- id: mon-no-errors-no-line
+  level: hard
+  type: output
+  question: The blog has never had an error. What's its error rate by the first query? Compare the two repairs.
+  code: |
+    load 1m
+      app:requests:rate5m{app="shop"}         40
+      app:requests:rate5m{app="blog"}         10
+      # the blog has never had an error, so nobody has published this series
+      app:request_errors:rate5m{app="shop"}   2
+
+    eval instant at 0m  app:request_errors:rate5m / app:requests:rate5m
+    eval instant at 0m  sum(app:request_errors:rate5m{app="blog"}) or vector(0)
+    eval instant at 0m  (app:request_errors:rate5m or 0 * app:requests:rate5m) / app:requests:rate5m
+  codeLang: text
+  short: >-
+    By the first query, the blog doesn't exist. A division only gives a result where both sides have a series. "or vector(0)" helps for one number without labels. For a result with labels, take the requests times 0 as the replacement. Then the blog has an error rate of 0.
+  answer: |
+    ```text
+    app:request_errors:rate5m / app:requests:rate5m
+      {app="shop"}  0.05
+    sum(app:request_errors:rate5m{app="blog"}) or vector(0)
+      {}  0
+    (app:request_errors:rate5m or 0 * app:requests:rate5m) / app:requests:rate5m
+      {app="blog"}  0
+      {app="shop"}  0.05
+    ```
+
+    The label `status="500"` appears with the first error. Before, there's no series with it. No series isn't 0. It's nothing, and nothing divided by 10 is nothing.
+
+    | Repair | Works for |
+    |---|---|
+    | `… or vector(0)` | a result **without** labels, such as one large number |
+    | `… or 0 * requests` | a result **with** labels. Each app that has requests gets a 0 |
+    | Publish the series with 0 at the start | everything, but only if you know all the labels |
+
+    `a or b` means: everything from `a`, and from `b` what has no partner in `a`. `vector(0)` has no labels, so beside results with `app` it only adds one more line that belongs to nobody.
+
+    For a simple alert "more than 2 % errors", the gap does no harm. No result, no alert. It hurts in other places:
+
+    - a panel that says *No data*, and nobody knows whether that's good or bad
+    - an average or a minimum over all apps, in which the best ones are missing
+    - an alert that asks for the **opposite**, for example "success below 99 %", computed from errors
+
+    What the denominator does is a different matter. At night there may be 0 requests. Then it's 0 / 0 = `NaN`, and every comparison with it is false.
+  followUps:
+    - What does "a unless b" return?
+    - Why does "or vector(0)" not help in a graph with one line for each app?
+  mistakes:
+    - Adding "or vector(0)" everywhere, until a missing metric looks like a healthy 0.
+    - Taking No data for good news.
+  docs: https://prometheus.io/docs/prometheus/latest/querying/operators/#logicalset-binary-operators
+  tags: [missing-series, error-rate, or]
+
+- id: mon-first-error-invisible
+  level: hard
+  type: output
+  question: Both counters count the same error at minute 6. One appears only then, the other has been there with 0 from the start. What does increase say two minutes later? Would an alert on "greater than 0" fire?
+  code: |
+    load 1m
+      # the label status="500" appears with the first error, at minute 6
+      http_requests_total{status="500"}  _ _ _ _ _ _ 1 1 1 1 1
+      # the same errors, but the program has published a 0 from the start
+      mail_errors_total                  0 0 0 0 0 0 1 1 1 1 1
+
+    eval instant at 8m  increase(http_requests_total{status="500"}[5m])
+    eval instant at 8m  increase(mail_errors_total[5m])
+    eval instant at 6m  increase(http_requests_total{status="500"}[5m])
+  codeLang: text
+  short: >-
+    0 for the first counter and 1 for the second. When a series begins with the value 1, Prometheus has never seen the step from 0 to 1. So the first error after each start is invisible, and an alert on it never fires. Publish the counter with 0 at the start.
+  answer: |
+    ```text
+    increase(http_requests_total{status="500"}[5m])
+      {status="500"}  0
+    increase(mail_errors_total[5m])
+      {}  1
+    increase(http_requests_total{status="500"}[5m])
+      (nothing)
+    ```
+
+    `increase` compares samples. In the window of the first series, there are 1, 1, 1. Nothing has changed. Whether the 1 came from 0 or from an older history that wasn't scraped, Prometheus can't know. So it doesn't guess.
+
+    The rarer the event, the worse it is. A counter for "payment lost" that comes once a month always begins anew after a deployment. Each time, its first event is invisible. And it was the only one.
+
+    The repair belongs into the program. Create the series before the event:
+
+    ```java
+    enum Reason { TIMEOUT, DECLINED, FRAUD }
+
+    PaymentMetrics(MeterRegistry registry) {
+        for (Reason r : Reason.values()) {
+            failed.put(r, registry.counter("payment.failed", "reason", r.name()));   // publishes 0
+        }
+    }
+    ```
+
+    That works if the values are known. An `enum` is a good sign for it.
+
+    If you can't change the program, ask for the case separately. "There's a series now that wasn't there ten minutes ago":
+
+    ```promql
+    increase(payment_failed_total[10m]) > 0
+      or (payment_failed_total unless payment_failed_total offset 10m)
+    ```
+
+    Prometheus is working on a real solution: programs can send the start time of a counter as well. Using it in `rate` is still behind a feature flag in December 2026.
+  followUps:
+    - Why is it harmless for a counter with many events?
+    - What does the second query do after each deployment?
+  mistakes:
+    - Testing the alert with ten errors and not with one.
+    - Creating counters lazily, in the catch block.
+  docs: https://prometheus.io/docs/practices/instrumentation/#avoid-missing-metrics
+  tags: [missing-series, increase, alerting]
+
+- id: mon-divide-two-vectors
+  level: hard
+  type: output
+  question: Errors have the labels method and code, requests only method. Which of the five divisions give a result, and which one ends with an error?
+  code: |
+    load 1m
+      errors{method="GET", code="500"}   24
+      errors{method="GET", code="503"}   6
+      errors{method="POST", code="500"}  5
+      requests{method="GET"}             600
+      requests{method="POST"}            100
+      requests{method="PUT"}             50
+
+    eval instant at 0m  errors / requests
+    eval instant at 0m  errors{code="500"} / ignoring(code) requests
+    eval instant at 0m  errors / ignoring(code) requests
+    eval instant at 0m  errors / ignoring(code) group_left requests
+    eval instant at 0m  sum by (method) (errors) / requests
+  codeLang: text
+  short: >-
+    The first gives nothing, since no two series have the same labels. The second works, because code is ignored and there's one partner each. The third is an error, two series from the left want the same partner. group_left allows that. The last one adds up first, so both sides have the same labels.
+  answer: |
+    ```text
+    errors / requests
+      (nothing)
+    errors{code="500"} / ignoring(code) requests
+      {method="GET"}   0.04
+      {method="POST"}  0.05
+    errors / ignoring(code) requests
+      error: multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)
+    errors / ignoring(code) group_left requests
+      {code="500",method="GET"}   0.04
+      {code="500",method="POST"}  0.05
+      {code="503",method="GET"}   0.01
+    sum by (method) (errors) / requests
+      {method="GET"}   0.05
+      {method="POST"}  0.05
+    ```
+
+    For every operation between two vectors, Prometheus looks for pairs with **exactly the same labels**. Series without a partner drop out, without a message.
+
+    | Addition | Means |
+    |---|---|
+    | `ignoring(code)` | compare all labels except these |
+    | `on(method)` | compare only these |
+    | `group_left` | **several** on the left may share one on the right |
+    | `group_left(version)` | and take the label `version` over from the right |
+
+    It's a `JOIN`. `on` names the key, and `group_left` says on which side the many are. "Many to many" doesn't exist for arithmetic.
+
+    `PUT` has requests and no errors. It appears in none of the results, since it has no partner on the left.
+
+    The last form is usually the best: bring both sides to the same labels first, and then divide. It's easy to read, and it goes on working if somebody adds a label.
+
+    ```promql
+    sum by (method) (rate(errors_total[5m]))
+      / sum by (method) (rate(requests_total[5m]))
+    ```
+
+    If a division returns nothing, look at both sides alone and compare the labels. Often it's `instance` or `job`, because the two come from different targets.
+  followUps:
+    - What does "errors / on(method) requests" do?
+    - Why is group_left not simply the default?
+  mistakes:
+    - Adding group_left until the error goes away, without knowing which side has more.
+    - Not noticing that a part of the series has disappeared.
+  docs: https://prometheus.io/docs/prometheus/latest/querying/operators/#vector-matching
+  tags: [vector-matching, group-left, promql]
+
+- id: mon-quantile-is-a-guess
+  level: hard
+  type: output
+  question: Every request takes 220 milliseconds. The histogram has buckets up to 0.1, 0.2 and 0.3 seconds. Which p50 and which p95 does Prometheus compute, and where do the numbers come from?
+  code: |
+    load 1m
+      # 100 requests per minute, each of them takes 220 milliseconds
+      http_seconds_bucket{le="0.1"}   0+0x10
+      http_seconds_bucket{le="0.2"}   0+0x10
+      http_seconds_bucket{le="0.3"}   0+100x10
+      http_seconds_bucket{le="+Inf"}  0+100x10
+
+    eval instant at 10m  histogram_quantile(0.5, rate(http_seconds_bucket[5m]))
+    eval instant at 10m  histogram_quantile(0.95, rate(http_seconds_bucket[5m]))
+  codeLang: text
+  short: >-
+    0.25 and 0.295 seconds. Prometheus only knows that all requests lie between 0.2 and 0.3. It assumes that they're spread evenly there, so the middle is 0.25 and 95 percent of the way is 0.295. The error can be as large as the bucket is wide.
+  answer: |
+    ```text
+    histogram_quantile(0.5, rate(http_seconds_bucket[5m]))
+      {}  0.25
+    histogram_quantile(0.95, rate(http_seconds_bucket[5m]))
+      {}  0.295
+    ```
+
+    How it computes:
+
+    1. There are 100 requests, so p95 is the one with rank 95.
+    2. The buckets are cumulative: 0 up to 0.1, 0 up to 0.2, 100 up to 0.3. So rank 95 is in the last one.
+    3. A straight line within the bucket: 0.2 + (0.3 − 0.2) × 95 / 100 = **0.295**.
+
+    The truth is 0.22. If the promise to the customer is "p95 below 0.3 seconds", this looks like just about reached, and in fact there's a lot of room.
+
+    What helps:
+
+    | Way | Gives |
+    |---|---|
+    | A bucket **at** the limit that matters | an exact share: `rate(…_bucket{le="0.3"}[5m]) / rate(…_count[5m])` |
+    | Narrow buckets around the usual values | a smaller error, but more series |
+    | **Native histogram** | many narrow buckets in one series |
+
+    The first line is the best for alerts. "99 % of the requests are faster than 0.3 seconds" doesn't need a percentile. It counts, and counting is exact.
+
+    In Micrometer, `management.metrics.distribution.slo.http.server.requests=300ms` adds such a bucket.
+  followUps:
+    - What does it return if the rank falls into the bucket +Inf?
+    - Why is p99 often a smooth horizontal line that suddenly jumps?
+  mistakes:
+    - Reporting "p95 = 295 ms" with three digits.
+    - Comparing the p95 of two services with different buckets.
+  docs: https://prometheus.io/docs/practices/histograms/#errors-of-quantile-estimation
+  tags: [histogram, percentiles, interpolation]
+
+- id: mon-average-of-percentiles
+  level: hard
+  type: output
+  question: Instance a answers 99 percent of all requests, and fast. Instance b answers one percent, and slowly. What's the p95 of the service? Compare the four queries.
+  code: |
+    load 1m
+      # a: 990 requests per minute, all below 0.1 s. b: 10 per minute, all between 1 and 2 s
+      http_seconds_bucket{instance="a", le="0.1"}   0+990x10
+      http_seconds_bucket{instance="a", le="1"}     0+990x10
+      http_seconds_bucket{instance="a", le="2"}     0+990x10
+      http_seconds_bucket{instance="a", le="+Inf"}  0+990x10
+      http_seconds_bucket{instance="b", le="0.1"}   0+0x10
+      http_seconds_bucket{instance="b", le="1"}     0+0x10
+      http_seconds_bucket{instance="b", le="2"}     0+10x10
+      http_seconds_bucket{instance="b", le="+Inf"}  0+10x10
+
+    eval instant at 10m  histogram_quantile(0.95, rate(http_seconds_bucket[5m]))
+    eval instant at 10m  avg(histogram_quantile(0.95, rate(http_seconds_bucket[5m])))
+    eval instant at 10m  histogram_quantile(0.95, sum by (le) (rate(http_seconds_bucket[5m])))
+    eval instant at 10m  histogram_quantile(0.95, sum(rate(http_seconds_bucket[5m])))
+  codeLang: text
+  short: >-
+    The right answer is 0.096 seconds, from the third query. The average of the two percentiles is 1.02 seconds and means nothing. The fourth query returns nothing, since the label le was lost in the sum. Buckets can be added up, percentiles can't.
+  answer: |
+    ```text
+    histogram_quantile(0.95, rate(http_seconds_bucket[5m]))
+      {instance="a"}  0.095
+      {instance="b"}  1.95
+    avg(histogram_quantile(0.95, rate(http_seconds_bucket[5m])))
+      {}  1.0225
+    histogram_quantile(0.95, sum by (le) (rate(http_seconds_bucket[5m])))
+      {}  0.0959596
+    histogram_quantile(0.95, sum(rate(http_seconds_bucket[5m])))
+      (nothing)
+    ```
+
+    Of 1000 requests, 990 are fast. So the 950th is a fast one, and p95 is below 0.1 seconds.
+
+    The average of 0.095 and 1.95 gives instance `b` half of the weight, although it has only a hundredth of the requests. It would be wrong with equal weights too: a percentile is a place in a sorted list, and you can't compute the place in the joint list from two places.
+
+    The way that works:
+
+    ```promql
+    histogram_quantile(0.95, sum by (le) (rate(http_seconds_bucket[5m])))
+    #                  3.       2.          1.
+    ```
+
+    1. `rate` for each bucket, because buckets are counters.
+    2. `sum by (le)` over all instances. `le` must **stay**, or nobody knows which bucket is which. To keep `job` too, write `sum by (le, job)`.
+    3. The percentile at the very end.
+
+    The same trap has other clothes:
+
+    - the mean of p99 over the day, from values that were computed every minute
+    - a **summary**, whose `quantile="0.95"` was computed in the program. It can't be added up at all
+    - Micrometer's `percentiles`, in contrast to `percentiles-histogram`
+
+    The slow instance is a real problem, and p95 of the service doesn't show it. The first query does. You need both views.
+  followUps:
+    - Can you build a correct maximum from the maxima of the instances?
+    - What must be the same in all instances for step 2?
+  mistakes:
+    - Using avg over a quantile label in a dashboard.
+    - Forgetting le and looking for the error in the program.
+  docs: https://prometheus.io/docs/practices/histograms/#quantiles
+  tags: [percentiles, histogram, aggregation]
+
+- id: mon-series-multiply
+  level: hard
+  type: output
+  question: A histogram for HTTP requests gets one label after the other. How many series are there after each step, and what does a label with the customer do?
+  code: |
+    # one histogram for the requests, on 6 instances
+    instances, buckets = 6, 12
+    per_combination = buckets + 2                    # and _sum and _count
+
+    labels = {"method": 4, "uri": 50, "status": 5}
+    series = instances * per_combination
+    print("no labels        ", f"{series:>13,}")
+    for name, values in labels.items():
+        series *= values
+        print(f"+ {name:<15}", f"{series:>13,}")
+    print("+ customer_id    ", f"{series * 20_000:>13,}")
+
+    samples = series * (86_400 // 15)                # one sample every 15 seconds, for a day
+    print("samples per day  ", f"{samples:>13,}")
+    print("GB for 15 days   ", f"{samples * 15 * 2 / 1e9:>13.1f}")   # 2 bytes per sample
+  codeLang: python
+  short: >-
+    84 without labels, 336 with the method, 16,800 with the path, 84,000 with the status. With 20,000 customers it would be 1.68 billion. Labels multiply, they don't add up. That's why a label may only have a few values that are known beforehand.
+  answer: |
+    ```text
+    no labels                    84
+    + method                    336
+    + uri                    16,800
+    + status                 84,000
+    + customer_id     1,680,000,000
+    samples per day     483,840,000
+    GB for 15 days             14.5
+    ```
+
+    The number of series of a metric is its **cardinality**. It's the product of all label values that occur together. The calculation is the worst case, since not every path has every method and every status.
+
+    What a series costs:
+
+    | Resource | Why |
+    |---|---|
+    | **Memory** | each active series is kept in memory with its labels. That's usually the limit |
+    | Disk | one or two bytes per sample. Harmless, as you see: 14.5 GB |
+    | Queries | "all requests" has to read 84,000 series |
+
+    A deployment counts double. The new pods have new names, so all their series are new. The old ones stay in memory for some hours. This is called **churn**.
+
+    What helps, in this order:
+
+    1. No labels with an open number of values: user, order, e-mail, session, full URL, error text.
+    2. Not every label on the histogram. A counter with `status`, and a histogram without it.
+    3. Fewer buckets, or a native histogram. That's one series instead of 14.
+    4. `sample_limit` for each job as a fuse.
+
+    As a rough rule, the documentation recommends fewer than 10 values for a metric, and few metrics above that.
+  followUps:
+    - Where do you store the information about the customer instead?
+    - Does it help to scrape half as often?
+  mistakes:
+    - Estimating the cost by the number of requests. Traffic doesn't matter here.
+    - Trying a label with an e-mail address "only for a day".
+  docs: https://prometheus.io/docs/practices/instrumentation/#do-not-overuse-labels
+  tags: [cardinality, labels, cost]
+
+- id: mon-memory-grows
+  level: hard
+  type: debug
+  question: Since yesterday's release, Prometheus has been using more and more memory and is killed again and again. This is a part of what the shop publishes. How do you find the cause, what do you do in the next ten minutes, and what tomorrow?
+  code: |
+    shop_delivery_seconds_count{customer="81723",result="ok"} 1
+    shop_delivery_seconds_count{customer="81724",result="ok"} 1
+    shop_delivery_seconds_count{customer="81729",result="ok"} 3
+    # … 61,000 more lines
+  codeLang: text
+  short: >-
+    The number of the customer is a label, so every customer makes new series. The page TSDB status names the metric. At once, drop this metric with metric_relabel_configs. Tomorrow, take the label out of the program and set a sample_limit.
+  answer: |
+    **Find it.** In the web interface, *Status, TSDB status* lists the metrics with the most series and the labels with the most values. Or by query, if the server still answers:
+
+    ```promql
+    topk(10, count by (__name__) ({__name__=~".+"}))
+    topk(10, scrape_samples_scraped)
+    topk(10, scrape_series_added)
+    ```
+
+    The last one shows which target brings the **new** series.
+
+    **In ten minutes.** Throw the metric away before it's stored:
+
+    ```yaml
+    scrape_configs:
+      - job_name: shop
+        metric_relabel_configs:
+          - source_labels: [__name__]
+            regex: shop_delivery_seconds.*
+            action: drop
+    ```
+
+    Don't use `labeldrop` for `customer`. Then 61,000 lines have the same name and labels. In a small test with 30 such lines, one was kept, the target was still `up`, and the number was simply wrong.
+
+    **Tomorrow.** Take the label out of the program. The customer belongs in the log line, where one more value costs nothing special:
+
+    ```java
+    registry.timer("shop.delivery", "customer", id, "result", "ok")     // new series for each customer
+    registry.timer("shop.delivery", "result", "ok")                     // one, for everybody
+    log.info("delivered customer={} millis={}", id, millis);
+    ```
+
+    A URL with a number in it is the same mistake. For its own HTTP metrics, Spring Boot uses the pattern `/customers/{id}`, and it ignores further values of `uri` after the first 100.
+
+    **As a fuse:** `sample_limit: 20000` in the job. Know what it does: above the limit, the **whole** scrape is thrown away and `up` becomes 0. That was the result of the same test: *sample limit exceeded*. One target is lost instead of the monitoring of everybody.
+
+    An alert on `prometheus_tsdb_head_series` shows the growth earlier.
+  followUps:
+    - Why does the memory not fall at once after the metric has been dropped?
+    - Who should be told if a target runs into its limit?
+  mistakes:
+    - Giving Prometheus more memory, and again next week.
+    - Deleting old data. The problem is in memory, in the newest hours.
+  docs: https://prometheus.io/docs/prometheus/latest/configuration/configuration/#metric_relabel_configs
+  tags: [cardinality, relabeling, memory]
+
+- id: mon-target-vanished
+  level: hard
+  type: output
+  question: The shop disappears completely, for example since somebody has deleted its entry or its Service. Two alerts watch it. Which one fires, and why does the other one stay quiet?
+  code: |
+    # load 1m
+    #   up{job="shop", instance="a"}  1 1 1 stale
+    # eval range from 0m to 9m step 1m  up
+    # eval range from 0m to 9m step 1m  ALERTS
+    groups:
+      - name: shop
+        rules:
+          - alert: ShopDown
+            expr: up{job="shop"} == 0
+            for: 2m
+          - alert: ShopMissing
+            expr: absent(up{job="shop"})
+            for: 2m
+  codeLang: yaml
+  short: >-
+    Only ShopMissing fires, from minute 5 on. When the target is gone, there's no series "up" any more, not even one with 0. A comparison with nothing returns nothing. absent turns it round. It returns 1 exactly when there's no series.
+  answer: |
+    ```text
+    up
+      up{instance="a",job="shop"}  1 1 1 _ _ _ _ _ _ _
+    ALERTS
+      ALERTS{alertname="ShopMissing",alertstate="firing",job="shop"}   _ _ _ _ _ 1 1 1 1 1
+      ALERTS{alertname="ShopMissing",alertstate="pending",job="shop"}  _ _ _ 1 1 _ _ _ _ _
+    ```
+
+    `up` is 0 if Prometheus **wants** to scrape and can't. If the target isn't in the list any more, it doesn't want to. Then the number doesn't exist, and `up == 0` finds nothing to complain about.
+
+    | What happened | `up == 0` | `absent(up{…})` |
+    |---|---|---|
+    | The program has crashed | fires | quiet |
+    | The target was removed, a label was renamed | quiet | fires |
+    | One of three instances is gone | quiet | **quiet** too |
+
+    For the last case, count:
+
+    ```promql
+    count(up{job="shop"}) < 3
+    ```
+
+    `absent` has an odd way with labels: it takes them from the conditions with `=` in the selector. So the alert has `job="shop"`, but no `instance`. It can't know which one is missing. And it works for **one** selector. `absent(up)` is only true if there's nothing at all.
+
+    Therefore write one such rule for each important job. With many jobs, create the rules from a list.
+
+    The same holds for every alert. If a metric is renamed with a new version of a library, the alert on it goes quiet, and nobody notices. A pipeline should check with a rule test, or at least by query, that the metrics in the rules exist.
+  followUps:
+    - What does absent return if you write a sum inside?
+    - What's absent_over_time good for?
+  mistakes:
+    - Taking a missing alert as proof that all is well.
+    - Watching only with up.
+  docs: https://prometheus.io/docs/prometheus/latest/querying/functions/#absent
+  tags: [absent, up, alerting]
+
+- id: mon-flapping
+  level: hard
+  type: output
+  question: The error rate is bad most of the time, but now and then there's a single good value. Both rules wait two minutes. In which minutes does each of them fire?
+  code: |
+    # load 1m
+    #   error_ratio{app="shop"}  0 9 9 1 9 9 9 9 1 9 1 1 1 1 1
+    # eval range from 0m to 14m step 1m  ALERTS{alertstate="firing"}
+    groups:
+      - name: shop
+        rules:
+          - alert: Plain
+            expr: error_ratio > 5
+            for: 2m
+          - alert: Patient
+            expr: error_ratio > 5
+            for: 2m
+            keep_firing_for: 3m
+  codeLang: yaml
+  short: >-
+    Plain fires only in the minutes 6 and 7. One good value ends it, and the two minutes of "for" begin again. Patient fires from 6 to 12, since it goes on for three minutes after the last bad value. keep_firing_for only helps an alert that's already firing.
+  answer: |
+    ```text
+    ALERTS{alertstate="firing"}
+      ALERTS{alertname="Patient",alertstate="firing",app="shop"}  _ _ _ _ _ _ 1 1 1 1 1 1 1 _ _
+      ALERTS{alertname="Plain",alertstate="firing",app="shop"}    _ _ _ _ _ _ 1 1 _ _ _ _ _ _ _
+    ```
+
+    | Minute | Value | Plain | Patient |
+    |---|---|---|---|
+    | 1, 2 | 9 | pending | pending |
+    | 3 | **1** | back to the start | back to the start |
+    | 4, 5 | 9 | pending | pending |
+    | 6, 7 | 9 | **firing** | **firing** |
+    | 8 | **1** | ends | goes on |
+    | 9 | 9 | pending again | goes on |
+    | 10 to 12 | 1 | | goes on |
+    | 13 | 1 | | ends |
+
+    `for` demands an unbroken row. One good evaluation is enough to begin again. With a condition that jumps around its limit, such an alert may never fire, or it fires and ends every few minutes, with a message each time.
+
+    Three ways to make it calmer:
+
+    - **A longer window** in the expression: `rate(…[10m])` and not `[1m]`. The single value then hardly matters. This is the best one.
+    - **`keep_firing_for`** against alerts that end too early. It also helps if data is missing for a moment.
+    - **`max_over_time(x[5m])`** or `min_over_time`, if you want to decide yourself.
+
+    The price is the same every time: the message "resolved" comes later.
+  followUps:
+    - What would the table look like with "for" of three minutes?
+    - What does irate do in an alert with "for"?
+  mistakes:
+    - Lowering "for" to 0, so that the alert comes at last.
+    - Expecting keep_firing_for to bridge the pending time.
+  docs: https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/#defining-alerting-rules
+  tags: [alerting, keep-firing-for, flapping]
+
+- id: mon-cron-job
+  level: hard
+  type: scenario
+  question: A backup runs every night for eight minutes. How does Prometheus find out whether it worked? Compare the Pushgateway with two other ways, and write the alert.
+  short: >-
+    Store the time of the last success and alert if it's too long ago. A job for the whole service pushes this number to the Pushgateway. A job that belongs to a machine writes it into a file for the node_exporter. The Pushgateway never forgets, so don't use it for normal programs.
+  answer: |
+    A program that lives for eight minutes is hard to scrape. What you want to know isn't how it's doing, but whether it was successful.
+
+    ```bash
+    set -euo pipefail
+    ./backup.sh
+    # only reached if the backup worked
+    echo "backup_last_success_timestamp_seconds $(date +%s)" |
+      curl --fail --data-binary @- http://pushgateway:9091/metrics/job/backup
+    ```
+
+    ```yaml
+    - alert: BackupTooOld
+      expr: time() - backup_last_success_timestamp_seconds > 50 * 3600
+      labels: { severity: ticket }
+    - alert: BackupUnknown
+      expr: absent(backup_last_success_timestamp_seconds{job="backup"})
+      for: 1h
+      labels: { severity: ticket }
+    ```
+
+    50 hours are two runs and a little. One failure alone needn't wake anybody.
+
+    | Way | For |
+    |---|---|
+    | **Pushgateway** | a job of the whole service, no matter on which machine |
+    | **Textfile collector** of the node_exporter | a job that belongs to a machine: it writes a `.prom` file |
+    | **kube-state-metrics** | a CronJob in Kubernetes. It knows the result without any code |
+    | Scrape it directly | jobs that run for longer than a few minutes |
+
+    Why the Pushgateway isn't a way to turn pull into push:
+
+    - It keeps every value **for ever**, until somebody deletes it. A server that was switched off looks healthy for years.
+    - `up` tells you whether the Pushgateway is alive, not the program.
+    - It's one place where everything can break.
+
+    Scrape it with `honor_labels: true`. Otherwise `job="backup"` becomes `exported_job`.
+  followUps:
+    - What does the alert do if the job is successful but the backup is empty?
+    - Why is a timestamp better than a metric backup_ok with 1 or 0?
+  mistakes:
+    - Pushing from ten web servers to one Pushgateway.
+    - Alerting on the message "failed". If the job never starts, there's no message.
+  docs: https://prometheus.io/docs/practices/pushing/
+  tags: [pushgateway, batch, cron]
+
+- id: mon-value-in-a-label
+  level: hard
+  type: debug
+  question: The queue has been too long for six minutes, and the alert waits only three. Still nobody has been called. Prometheus shows it as pending the whole time. What's wrong with the rule?
+  code: |
+    # load 1m
+    #   queue_size{queue="mail"}  900 1100 1200 1300 1400 1500 1600 1700
+    # eval range from 0m to 7m step 1m  ALERTS
+    groups:
+      - name: queues
+        rules:
+          - alert: QueueTooLong
+            expr: queue_size > 1000
+            for: 3m
+            labels:
+              size: "{{ $value }}"
+  codeLang: yaml
+  short: >-
+    The value stands in a label. Labels are the identity of an alert. If the value changes from 1100 to 1200, it's a new alert, whose three minutes begin again. So no alert ever gets old enough. Values belong into the annotations.
+  answer: |
+    ```text
+    ALERTS
+      ALERTS{alertname="QueueTooLong",alertstate="pending",queue="mail",size="1100"}  _ 1 _ _ _ _ _ _
+      ALERTS{alertname="QueueTooLong",alertstate="pending",queue="mail",size="1200"}  _ _ 1 _ _ _ _ _
+      ALERTS{alertname="QueueTooLong",alertstate="pending",queue="mail",size="1300"}  _ _ _ 1 _ _ _ _
+      ALERTS{alertname="QueueTooLong",alertstate="pending",queue="mail",size="1400"}  _ _ _ _ 1 _ _ _
+      ALERTS{alertname="QueueTooLong",alertstate="pending",queue="mail",size="1500"}  _ _ _ _ _ 1 _ _
+      ALERTS{alertname="QueueTooLong",alertstate="pending",queue="mail",size="1600"}  _ _ _ _ _ _ 1 _
+      ALERTS{alertname="QueueTooLong",alertstate="pending",queue="mail",size="1700"}  _ _ _ _ _ _ _ 1
+    ```
+
+    Every minute there's a **different** alert, and each one lives for one minute.
+
+    | | Labels | Annotations |
+    |---|---|---|
+    | Purpose | identity, routing, grouping, silences | text for people |
+    | May change while it's firing | no | yes |
+    | Example | `severity`, `team`, `queue` | current value, link to the instructions |
+
+    The repair:
+
+    ```yaml
+        for: 3m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.queue }}: {{ $value }} mails are waiting"
+    ```
+
+    Without `for`, the mistake would look different: a new alert every minute, a new message every minute, and a "resolved" for the one before. A silence wouldn't help either, as it fits certain labels.
+
+    The same happens less obviously if the **expression** brings a label that changes, such as the name of a pod that's restarted again and again. Then each new pod has its own clock. Add up first: `sum by (queue) (…)`.
+
+    A rule test would have found it. `promtool test rules` with this data and `exp_alerts` at minute 5 fails at once.
+  followUps:
+    - Why does the Alertmanager need stable labels, too?
+    - Which labels does an alert have that aren't in the rule?
+  mistakes:
+    - Shortening the "for" and thinking that it's solved.
+    - Writing a time or a random id into a label.
+  docs: https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/#templating
+  tags: [alerting, labels, annotations]
+
+- id: mon-route-the-alerts
+  level: hard
+  type: code
+  question: Write an Alertmanager configuration. Urgent alerts call the phone of the team, all others go to a chat. If the cluster can't be reached, only this one message should come. Passwords don't belong in the file.
+  short: >-
+    A route with a default receiver and branches by labels. group_by puts related alerts together, the three times control how often a message comes. An inhibit rule holds back everything with the same cluster label. Secrets are read from files.
+  answer: |
+    ```yaml
+    route:
+      receiver: chat                       # everything that no branch below takes
+      group_by: [alertname, cluster, job]
+      group_wait: 30s                      # collect before the first message
+      group_interval: 5m                   # then for new alerts in the same group
+      repeat_interval: 4h                  # a reminder if nothing has changed
+      routes:
+        - matchers: [alertname="Watchdog"]
+          receiver: heartbeat
+          group_wait: 0s
+          repeat_interval: 5m
+        - matchers: [severity="page", team="payments"]
+          receiver: payments-phone
+        - matchers: [severity="page"]
+          receiver: shop-phone
+
+    inhibit_rules:
+      - source_matchers: [alertname="ClusterUnreachable"]
+        target_matchers: [severity=~"page|ticket", alertname!="ClusterUnreachable"]
+        equal: [cluster]
+
+    receivers:
+      - name: chat
+        slack_configs:
+          - api_url_file: /etc/alertmanager/secrets/slack
+            channel: '#shop-alerts'
+            send_resolved: true
+      - name: shop-phone
+        pagerduty_configs:
+          - routing_key_file: /etc/alertmanager/secrets/pagerduty-shop
+      - name: payments-phone
+        pagerduty_configs:
+          - routing_key_file: /etc/alertmanager/secrets/pagerduty-payments
+      - name: heartbeat
+        webhook_configs:
+          - url_file: /etc/alertmanager/secrets/heartbeat
+    ```
+
+    How it's read:
+
+    - An alert goes through the branches from top to bottom and takes the **first** one that fits, unless it says `continue: true`. So the special case `payments` stands above the general one.
+    - What fits nowhere goes to `chat`. So nothing is lost because of a typing mistake in a label.
+    - A child inherits all times and `group_by` from its parent.
+
+    The inhibition: while `ClusterUnreachable` is firing with `cluster="prod"`, alerts with the same `cluster` aren't sent. `equal` is the important line. Without it, a failure in the test cluster would mute production. And one detail: a label that's missing on both sides counts as equal.
+
+    The labels `team` and `severity` come from the rules. So routing begins there. Agree on a few values, such as `page` and `ticket`.
+
+    ```bash
+    amtool check-config alertmanager.yml
+    amtool config routes test --config.file=alertmanager.yml severity=page team=payments
+    ```
+
+    The second line prints the receiver. That's a good test for a pipeline. This file follows the documentation and wasn't run here.
+  followUps:
+    - How would you send alerts to the phone only outside office hours, and to the chat during the day?
+    - What does group_by with three dots do?
+  mistakes:
+    - Grouping by instance. Then 40 broken instances are 40 messages.
+    - Setting repeat_interval to a few minutes.
+  docs: https://prometheus.io/docs/alerting/latest/configuration/#route
+  tags: [alertmanager, routing, inhibition]
+
+- id: mon-record-and-test
+  level: hard
+  type: code
+  question: The dashboard computes the error rate of all services each time it's opened, and an alert does the same. Write recording rules and the alert, and a test that proves that it fires at 5 percent errors but not right away.
+  short: >-
+    One rule records the requests, one the errors, and the alert divides the two. The names follow level, metric, operation. The test gives made-up series and says which alerts must be firing at which minute. promtool runs it without a server.
+  answer: |
+    ```yaml
+    # rules/shop.yml
+    groups:
+      - name: shop
+        rules:
+          - record: job:http_requests:rate5m
+            expr: sum by (job) (rate(http_server_requests_seconds_count[5m]))
+
+          - record: job:http_request_errors:rate5m
+            expr: |
+              sum by (job) (rate(http_server_requests_seconds_count{status=~"5.."}[5m]))
+              or 0 * job:http_requests:rate5m
+
+          - alert: ShopManyErrors
+            expr: job:http_request_errors:rate5m / job:http_requests:rate5m > 0.02
+            for: 5m
+            keep_firing_for: 5m
+            labels:
+              severity: page
+            annotations:
+              summary: "{{ $labels.job }}: {{ $value | humanizePercentage }} of the requests fail"
+              runbook: https://wiki.example.com/shop/errors
+    ```
+
+    The name `job:http_requests:rate5m` says: per `job`, the metric `http_requests`, as a rate over 5 minutes. The colons are reserved for recorded series. So everybody sees that it was computed.
+
+    ```yaml
+    # rules_test.yml
+    rule_files: [rules/shop.yml]
+    evaluation_interval: 1m
+
+    tests:
+      - interval: 1m
+        input_series:
+          - series: 'http_server_requests_seconds_count{job="shop", status="200"}'
+            values: '0+95x30'
+          - series: 'http_server_requests_seconds_count{job="shop", status="500"}'
+            values: '0+0x10 5+5x19'          # from minute 11 on, 5 of 100 fail
+        promql_expr_test:
+          - expr: job:http_request_errors:rate5m / job:http_requests:rate5m
+            eval_time: 20m
+            exp_samples:
+              - labels: '{job="shop"}'
+                value: 0.05
+        alert_rule_test:
+          - eval_time: 12m                   # too early
+            alertname: ShopManyErrors
+          - eval_time: 20m
+            alertname: ShopManyErrors
+            exp_alerts:
+              - exp_labels: { job: shop, severity: page }
+                exp_annotations:
+                  summary: "shop: 5% of the requests fail"
+                  runbook: https://wiki.example.com/shop/errors
+    ```
+
+    ```bash
+    promtool check rules rules/*.yml
+    promtool test rules rules_test.yml     # prints SUCCESS
+    ```
+
+    | Why a recording rule | |
+    |---|---|
+    | Speed | computed once for each interval, and not for each viewer |
+    | One truth | dashboard and alert use the same number |
+    | Longer times | `avg_over_time(job:http_requests:rate5m[30d])` reads one series and not thousands |
+
+    Things to know:
+
+    - The rules of a group run **one after the other**. So the second one may use the result of the first.
+    - A new rule has no past. It begins when it's loaded.
+    - Record the errors and the requests, not only the ratio. Two ratios can't be added up later.
+    - Test the quiet case too. An `alert_rule_test` without `exp_alerts` means that nothing may fire.
+  followUps:
+    - Why does the second rule contain "or 0 * …"?
+    - How would you add a test for "no requests at all"?
+  mistakes:
+    - Recording everything, just in case. Each rule makes new series.
+    - Testing the rules only by causing an error in production.
+  docs: https://prometheus.io/docs/prometheus/latest/configuration/unit_testing_rules/
+  tags: [recording-rules, promtool, testing]
+
+- id: mon-service-monitor-ignored
+  level: hard
+  type: debug
+  question: In Kubernetes, the Prometheus Operator is installed. A ServiceMonitor for the shop has been created, and there was no error. But the shop doesn't appear in the list of targets. Which connections do you check, and what's wrong here?
+  code: |
+    kind: Prometheus                # by the platform team, shortened
+    spec:
+      serviceMonitorSelector:
+        matchLabels: { release: monitoring }
+    ---
+    kind: Service
+    metadata:
+      name: shop
+      labels: { app: shop }
+    spec:
+      selector: { app: shop }
+      ports:
+        - port: 8081
+    ---
+    kind: ServiceMonitor
+    metadata:
+      name: shop
+      labels: { team: shop }
+    spec:
+      selector:
+        matchLabels: { app: shop }
+      endpoints:
+        - port: http-metrics
+          path: /actuator/prometheus
+  codeLang: yaml
+  short: >-
+    Two mistakes. The Prometheus only takes ServiceMonitors with the label release monitoring, and this one doesn't have it. And the endpoint names a port http-metrics, but the port of the Service has no name. Each link in this chain is a label or a name, and none of them gives an error.
+  answer: |
+    ```mermaid
+    flowchart LR
+      A["Prometheus<br/>selects by label"] --> B["ServiceMonitor<br/>selects by label"]
+      B --> C["Service<br/>named port"]
+      C --> D["Pods"]
+    ```
+
+    | Link | Must fit | Here |
+    |---|---|---|
+    | Prometheus → ServiceMonitor | `serviceMonitorSelector`, and the namespace | `release: monitoring` is missing |
+    | ServiceMonitor → Service | `spec.selector` with the labels **of the Service** | fine |
+    | Which port | the **name** of the port in the Service | the port has no name |
+    | Service → pods | the selector of the Service | fine |
+    | Permission | the ServiceAccount of Prometheus may read Services and endpoints in this namespace | to be checked |
+
+    ```yaml
+    # Service
+    ports:
+      - { name: http-metrics, port: 8081 }
+    # ServiceMonitor
+    metadata:
+      labels: { team: shop, release: monitoring }
+    ```
+
+    Search from the back to the front:
+
+    ```bash
+    kubectl get servicemonitors -A --show-labels
+    kubectl get prometheus -A -o yaml | grep -A4 -i monitorselector
+    kubectl get endpointslices -l kubernetes.io/service-name=shop
+    kubectl get events -n shop | grep -i servicemonitor       # was it rejected?
+    ```
+
+    Then look into the web interface of Prometheus. If the job is missing in the configuration, the first link is broken. If it's there without targets, it's the second or the third. If the target is there and red, it's the network, the port or the path.
+
+    An empty selector `{}` takes everything. If the field is missing, it takes nothing. That's an easy one to get wrong. If a pod has no Service, use a **PodMonitor**.
+  followUps:
+    - What does the operator do with these objects?
+    - Which metrics come from kube-state-metrics, and which ones from the kubelet?
+  mistakes:
+    - Writing the labels of the pods into the selector of the ServiceMonitor.
+    - Using the number of the port under port.
+  docs: https://prometheus-operator.dev/docs/platform/troubleshooting/#troubleshooting-servicemonitor-changes
+  tags: [kubernetes, operator, service-monitor]
+
+- id: mon-gauge-that-stands-still
+  level: hard
+  type: output
+  question: A program wants to publish the number of open orders with Micrometer, and later the length of a queue. What do the two lines print? micrometer-core is on the class path.
+  code: |
+    import io.micrometer.core.instrument.Gauge;
+    import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+    import java.util.List;
+    import java.util.concurrent.ConcurrentLinkedQueue;
+
+    public class GaugeTwice {
+        public static void main(String[] args) {
+            var registry = new SimpleMeterRegistry();
+
+            for (int open : List.of(3, 7, 5)) {
+                registry.gauge("orders.open", open);             // "set the value"
+            }
+            System.out.println("orders.open " + registry.get("orders.open").gauge().value());
+
+            var queue = new ConcurrentLinkedQueue<String>();
+            Gauge.builder("mails.waiting", queue, q -> q.size()).register(registry);
+            queue.addAll(List.of("a", "b", "c"));
+            queue.poll();
+            System.out.println("mails.waiting " + registry.get("mails.waiting").gauge().value());
+        }
+    }
+  codeLang: java
+  short: >-
+    3.0 and 2.0. A gauge isn't a box into which you write. It's a question that's asked at each scrape. The second and third registration under the same name are ignored, so the first number stays. The queue is asked when needed, and then it has two elements.
+  answer: |
+    ```text
+    orders.open 3.0
+    mails.waiting 2.0
+    ```
+
+    Micrometer also writes a warning into the log: the gauge is already registered, and the registration is ignored.
+
+    | | Counter, Timer | Gauge |
+    |---|---|---|
+    | The program | says "one more" | says "look **there**" |
+    | The same name again | gives you the same object | is ignored |
+    | Value | is added up | is read at the scrape |
+
+    The way for a number that you set yourself is an object that stays:
+
+    ```java
+    private final AtomicInteger open;
+
+    Orders(MeterRegistry registry) {
+        open = registry.gauge("orders.open", new AtomicInteger());
+    }
+
+    void refresh() { open.set(repository.countOpen()); }
+    ```
+
+    The second trap: the registry holds the object only **weakly**. If nobody else keeps it, the garbage collector removes it, and the gauge returns `NaN` or disappears after some minutes. So keep it in a field, as above.
+
+    And a third one: the function runs at every scrape. A slow SQL query in it makes the scrape slow, and after 10 seconds Prometheus gives up. Then **all** metrics of this program are missing. Compute such numbers in a scheduled task.
+  followUps:
+    - Why is a gauge for the number of requests a bad idea?
+    - What does a MultiGauge do?
+  mistakes:
+    - Calling registry.gauge in every request.
+    - Creating the list for the gauge in a local variable.
+  docs: https://docs.micrometer.io/micrometer/reference/concepts/gauges.html
+  tags: [micrometer, gauge, java]
+
+- id: mon-inside-rate
+  level: advanced
+  type: internals
+  question: This program computes increase over the window from second 300 to 600 in the way Prometheus does it. What does it print for the four rows of values, and which three corrections does it contain?
+  code: |
+    public class RateInside {
+        record Sample(double second, double value) {}
+
+        static double increase(double from, double to, Sample... all) {
+            var s = java.util.Arrays.stream(all).filter(x -> x.second > from && x.second <= to).toList();
+            if (s.size() < 2) return Double.NaN;             // Prometheus returns no result
+
+            double delta = s.getLast().value - s.getFirst().value;
+            for (int i = 1; i < s.size(); i++) {
+                if (s.get(i).value < s.get(i - 1).value) delta += s.get(i - 1).value;   // a restart
+            }
+            double covered = s.getLast().second - s.getFirst().second;
+            double step = covered / (s.size() - 1);
+            double before = s.getFirst().second - from, after = to - s.getLast().second;
+            if (before >= step * 1.1) before = step / 2;     // the series begins inside the window
+            if (after >= step * 1.1) after = step / 2;       // or ends there
+            if (delta > 0) before = Math.min(before, covered * s.getFirst().value / delta);   // not below zero
+            return delta * (covered + before + after) / covered;
+        }
+
+        static Sample[] everyMinute(int first, double... values) {
+            var s = new Sample[values.length];
+            for (int i = 0; i < s.length; i++) s[i] = new Sample((first + i) * 60, values[i]);
+            return s;
+        }
+
+        public static void main(String[] args) {
+            System.out.println(increase(300, 600, everyMinute(6, 20, 20, 21, 21, 21)));
+            System.out.println(increase(300, 600, everyMinute(6, 120, 180, 240, 10, 70)));
+            System.out.println(increase(300, 600, everyMinute(6, 0, 60, 120, 180, 240)));
+            System.out.println(increase(300, 600, everyMinute(6, 500, 560, 620)));
+        }
+    }
+  codeLang: java
+  short: >-
+    1.25, 237.5, 240 and 210. It repairs restarts by adding the value from before. It stretches the result to the edges of the window, but only half a step if the series obviously begins or ends inside. And it never stretches to the left so far that the counter would have been below zero.
+  answer: |
+    ```text
+    1.25
+    237.5
+    240.0
+    210.0
+    ```
+
+    Prometheus 3.17 gives the same four numbers for the same data.
+
+    | Row | What it shows |
+    |---|---|
+    | 20 … 21 | one event, stretched from 4 to 5 minutes: 1 × 300 / 240 |
+    | 120 … 10, 70 | a restart: −50 + 240 = 190, then stretched |
+    | 0 … 240 | the counter begins with 0. Before, there was **nothing**, so nothing is added on the left |
+    | 500, 560, 620 | three samples, then silence. On the right, only half a step is added: 120 × (120 + 60 + 30) / 120 |
+
+    Look at the last row. The samples end two minutes before the end of the window. That's more than 1.1 times the usual distance. So the series has probably ended, about half a step after the last sample. Had the last scrape been only a little late, the whole rest would have been added.
+
+    `rate` is this result divided by 300, the length of the **window** and not of the time covered.
+
+    What follows from it:
+
+    - The result of `increase` is an estimate. Whole numbers are a coincidence.
+    - A new pod doesn't cause a wrong peak, thanks to the rule with zero.
+    - What happened before the first sample of a new series is lost. With the third row, that's fine. If the series begins at 7, the 7 are missing.
+
+    Newer versions can read the start time of a counter, if the program sends it. That would solve the last point. In December 2026, `rate` uses it only behind the feature flag `use-start-timestamps`.
+  followUps:
+    - What does the program print for a row with a single value, and what does Prometheus return?
+    - Which of the corrections does "anchored" switch off?
+  mistakes:
+    - Dividing the difference by the time between first and last sample, and expecting the same result.
+    - Thinking that Prometheus draws a line through all samples.
+  docs: https://prometheus.io/docs/prometheus/latest/querying/functions/#rate
+  tags: [rate, extrapolation, internals]
+
+- id: mon-beyond-the-last-bucket
+  level: advanced
+  type: output
+  question: A fifth of the requests takes a whole minute. The largest bucket of the histogram ends at one second. What does p99 say? And what does it say for a service that nobody calls?
+  code: |
+    load 1m
+      # 80 of 100 requests take less than half a second, 20 take a minute
+      slow_seconds_bucket{le="0.5"}   0+80x10
+      slow_seconds_bucket{le="1"}     0+80x10
+      slow_seconds_bucket{le="+Inf"}  0+100x10
+      # nobody calls this one
+      idle_seconds_bucket{le="0.5"}   0+0x10
+      idle_seconds_bucket{le="+Inf"}  0+0x10
+
+    eval instant at 10m  histogram_quantile(0.5, rate(slow_seconds_bucket[5m]))
+    eval instant at 10m  histogram_quantile(0.99, rate(slow_seconds_bucket[5m]))
+    eval instant at 10m  histogram_quantile(0.99, rate(idle_seconds_bucket[5m]))
+    eval instant at 10m  histogram_quantile(0.99, rate(idle_seconds_bucket[5m])) > 0.5
+  codeLang: text
+  short: >-
+    p99 is 1 second, and not 60. If the rank falls into the bucket +Inf, Prometheus returns the upper limit of the bucket before it. So the display can never show more than the largest limit. Without requests, the result is NaN, and a comparison with NaN returns nothing.
+  answer: |
+    ```text
+    histogram_quantile(0.5, rate(slow_seconds_bucket[5m]))
+      {}  0.3125
+    histogram_quantile(0.99, rate(slow_seconds_bucket[5m]))
+      {}  1
+    histogram_quantile(0.99, rate(idle_seconds_bucket[5m]))
+      {}  NaN
+    histogram_quantile(0.99, rate(idle_seconds_bucket[5m])) > 0.5
+      (nothing)
+    ```
+
+    Rank 99 lies above 80, so in `+Inf`. There's no upper end between which a line could be drawn. Prometheus takes the last limit that it knows.
+
+    That's the dangerous kind of error. It isn't a gap and not a warning. It's a good-looking number, which stays at exactly 1 second while the users wait for a minute. An alert on `p99 > 2` can never fire.
+
+    How to recognise it: a percentile that lies exactly on a limit for a long time. To be sure, look at the share that lies beyond:
+
+    ```promql
+    1 - sum(rate(slow_seconds_bucket{le="1"}[5m]))
+          / sum(rate(slow_seconds_count[5m]))
+    ```
+
+    The largest limit must be **above the timeout** of the callers. If they give up after 30 seconds, a bucket up to 30 is enough.
+
+    The other end has the same problem. If everything is in the first bucket, up to 0.5 seconds, Prometheus assumes an even spread from 0 to 0.5. p50 is then about 0.25, even if everything takes 2 milliseconds.
+
+    `NaN` for the idle service is correct: there's no 99th percentile of nothing. In an alert, it does no harm, as the comparison drops it. In a sum it does: anything plus `NaN` is `NaN`.
+  followUps:
+    - Does a native histogram have this problem?
+    - What does Micrometer do with a duration above its largest expected value?
+  mistakes:
+    - Reading a constant p99 as a sign of stability.
+    - Taking the default buckets of a library for a job that runs for minutes.
+  docs: https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile
+  tags: [histogram, percentiles, nan]
+
+- id: mon-native-histogram
+  level: advanced
+  type: output
+  question: The same requests as in a classic histogram, all of them 220 milliseconds, but as a native histogram. What do the four queries return? What's different in the way it's stored and queried?
+  code: |
+    load 1m
+      # one series. Schema 3 has 8 buckets between 1 and 2, between 2 and 4, and so on.
+      # 100 requests per minute, all of them in one bucket: from 0.21 to 0.229 seconds
+      http_seconds  {{schema:3 count:0 sum:0 offset:-17 buckets:[0]}}+{{schema:3 count:100 sum:22 offset:-17 buckets:[100]}}x10
+
+    eval instant at 10m  histogram_quantile(0.95, rate(http_seconds[5m]))
+    eval instant at 10m  histogram_fraction(0, 0.3, rate(http_seconds[5m]))
+    eval instant at 10m  histogram_count(increase(http_seconds[5m]))
+    eval instant at 10m  histogram_avg(rate(http_seconds[5m]))
+  codeLang: text
+  short: >-
+    p95 is 0.228 seconds, and the truth is 0.22. All requests are below 0.3, there were 500 of them, and the average is 0.22. A native histogram is one series, whose samples contain all buckets. The buckets are narrow and follow a fixed scheme, so nobody has to choose limits.
+  answer: |
+    ```text
+    histogram_quantile(0.95, rate(http_seconds[5m]))
+      {}  0.22826
+    histogram_fraction(0, 0.3, rate(http_seconds[5m]))
+      {}  1
+    histogram_count(increase(http_seconds[5m]))
+      {}  500
+    histogram_avg(rate(http_seconds[5m]))
+      {}  0.22
+    ```
+
+    In a classic histogram with a bucket from 0.2 to 0.3, the same requests gave a p95 of 0.295.
+
+    | | Classic | Native |
+    |---|---|---|
+    | Series | one for each bucket, plus 2 | **one** |
+    | Limits | chosen in the program | computed: each is the one before times the same factor |
+    | Empty buckets | cost as much as full ones | cost nothing |
+    | Different limits in two versions | can't be added up | are brought to a common scheme |
+    | Query | `…_bucket`, `sum by (le)` | the name itself, without `le` |
+
+    The schema decides on the resolution. Schema 3 means eight buckets for each doubling, so each limit is about 9 % above the one before. The error of a percentile can't be larger than that.
+
+    ```promql
+    histogram_quantile(0.95, sum by (job) (rate(http_seconds[5m])))
+    histogram_fraction(0, 0.3, sum by (job) (rate(http_seconds[5m])))   # share below 0.3 s
+    ```
+
+    To use them:
+
+    - The library must offer them. The official ones for Go and Java do. They're sent in a binary format (Protobuf), not in the text that you see in the browser.
+    - Prometheus must ask for them: `scrape_native_histograms: true`. The feature is stable, but this setting, which came with version 3.8, is off by default.
+    - During the change, `always_scrape_classic_histograms: true` stores both, so that old dashboards go on working.
+
+    If a program has only classic ones, Prometheus can store them as **one** series: `convert_classic_histograms_to_nhcb: true`. The limits stay as they are.
+  followUps:
+    - Which queries break when you switch from classic to native?
+    - What limits the number of buckets if the durations vary a lot?
+  mistakes:
+    - Writing sum by (le) for a native histogram.
+    - Expecting to see them with curl.
+  docs: https://prometheus.io/docs/practices/histograms/
+  tags: [native-histograms, percentiles, storage]
+
+- id: mon-which-version-is-slow
+  level: advanced
+  type: output
+  question: During a rollout, versions 1.4 and 1.5 run beside each other. The version is only in the metric app_info, whose value is always 1. How do you get the requests by version? What do the three queries return?
+  code: |
+    load 1m
+      requests:rate5m{app="shop", instance="a"}          40
+      requests:rate5m{app="shop", instance="b"}          10
+      app_info{app="shop", instance="a", version="1.4"}  1
+      app_info{app="shop", instance="b", version="1.5"}  1
+
+    eval instant at 0m  requests:rate5m * on(app, instance) app_info
+    eval instant at 0m  requests:rate5m * on(app, instance) group_left(version) app_info
+    eval instant at 0m  requests:rate5m * on(app) group_left(version) app_info
+  codeLang: text
+  short: >-
+    The first multiplies by 1 and changes nothing. The second takes the label version over with group_left, which is what you want. The third compares only app, and finds two versions for the same app. Then the pairs aren't clear, and the query ends with an error.
+  answer: |
+    ```text
+    requests:rate5m * on(app, instance) app_info
+      {app="shop",instance="a"}  40
+      {app="shop",instance="b"}  10
+    requests:rate5m * on(app, instance) group_left(version) app_info
+      {app="shop",instance="a",version="1.4"}  40
+      {app="shop",instance="b",version="1.5"}  10
+    requests:rate5m * on(app) group_left(version) app_info
+      error: found duplicate series for the match group {app="shop"} on the right hand-side of the operation
+    ```
+
+    An **info metric** carries facts about a thing in its labels, and its value is 1. Multiplying by 1 doesn't change the number. It's only the vehicle for a join.
+
+    In SQL, it would be:
+
+    ```sql
+    SELECT r.app, r.instance, i.version, r.value
+    FROM requests r JOIN app_info i USING (app, instance)
+    ```
+
+    Why not simply put `version` on every metric? Because then **all** series would begin anew with each release, and a graph over a month would fall into pieces. The version belongs to the instance, so it's stored once for each instance.
+
+    The error of the third query comes only **during** a rollout. With one version, it works. So it's in the dashboard for weeks and fails on the day you need it. The rule: `on(…)` must contain everything that makes the right side unique. If you really want one line for each app, make the right side unique first: `max by (app, version) (app_info)` and decide what two versions should mean.
+
+    For the comparison after a release:
+
+    ```promql
+    sum by (version) (
+      rate(errors_total[5m]) * on(app, instance) group_left(version) app_info
+    )
+    ```
+
+    First `rate`, then the join, then `sum`. OpenTelemetry stores such facts in a metric called `target_info`, which works in the same way.
+  followUps:
+    - What happens to instances for which app_info doesn't exist?
+    - How do you show the moment of a deployment as a line in a graph?
+  mistakes:
+    - Joining on fewer labels because it's shorter.
+    - Putting the commit hash on each metric.
+  docs: https://prometheus.io/docs/prometheus/latest/querying/operators/#many-to-one-and-one-to-many-vector-matches
+  tags: [group-left, info-metrics, rollout]
+
+- id: mon-find-the-peak
+  level: advanced
+  type: output
+  question: For half an hour, there's one request per second, but for five minutes ten per second. You need the peak for the planning of the capacity. What do the queries give, and which one is right?
+  code: |
+    load 1m
+      # 60 requests per minute, but 600 per minute between minute 10 and minute 15
+      http_requests_total  0+60x10 1200+600x4 3660+60x14
+
+    eval instant at 30m  http_requests_total
+    eval instant at 30m  rate(http_requests_total[30m])
+    eval instant at 30m  max_over_time(rate(http_requests_total[2m])[30m:1m])
+    eval instant at 30m  max_over_time(rate(http_requests_total[10m])[30m:1m])
+    eval instant at 30m  max_over_time(rate(http_requests_total[2m])[30m:10m])
+  codeLang: text
+  short: >-
+    The average is 2.5. The subquery with a short window and a step of one minute finds 10. With a window of ten minutes it's only 6, since the peak is mixed with quiet minutes. With a step of ten minutes, it looks at three moments and misses the peak, so 1.
+  answer: |
+    ```text
+    http_requests_total
+      http_requests_total  4500
+    rate(http_requests_total[30m])
+      {}  2.5
+    max_over_time(rate(http_requests_total[2m])[30m:1m])
+      {}  10
+    max_over_time(rate(http_requests_total[10m])[30m:1m])
+      {}  6
+    max_over_time(rate(http_requests_total[2m])[30m:10m])
+      {}  1
+    ```
+
+    `max_over_time` needs a range, but `rate` returns only one value for one moment. The **subquery** makes a range out of it: `[30m:1m]` means "compute this for the last 30 minutes, every minute".
+
+    Three numbers decide about the result:
+
+    | Number | Here | If it's too large |
+    |---|---|---|
+    | Window of `rate` | 2m | the peak gets flat |
+    | Step of the subquery | 1m | the peak falls between two looks |
+    | Scrape interval | 1m | you can't see anything shorter at all |
+
+    If the step is left out, `[30m:]`, Prometheus takes the global evaluation interval. That's a setting of the server, so the same query can give different results on two servers. Write the step.
+
+    A subquery is expensive. `[30d:1m]` computes the inner part 43,200 times, for each series. If you need this often, record the inner part:
+
+    ```yaml
+    - record: job:http_requests:rate2m
+      expr: sum by (job) (rate(http_requests_total[2m]))
+    ```
+
+    ```promql
+    max_over_time(job:http_requests:rate2m[30d])
+    ```
+
+    There's a similar problem in every dashboard. A graph over a week has perhaps one point for ten minutes. If the expression isn't made for it, the peak isn't in the picture, and it appears when you zoom in.
+  followUps:
+    - What would irate show here?
+    - Why isn't the maximum of the sum the same as the sum of the maxima?
+  mistakes:
+    - Planning with the average of a day.
+    - Taking max(rate(x[5m])) for the maximum over time. It's the maximum over the series.
+  docs: https://prometheus.io/docs/prometheus/latest/querying/basics/#subquery
+  tags: [subquery, max-over-time, capacity]
+
+- id: mon-compared-with-last-week
+  level: advanced
+  type: output
+  question: An alert should notice that much fewer orders come in than usual. The shop in Germany gets 60 per hour instead of 100. The one in France opened two hours ago. What do the queries return, and what do you have to think of?
+  code: |
+    load 1h
+      orders_total{shop="de"}  0+100x168 16800+60x12
+      # the shop in France opened two hours ago
+      orders_total{shop="fr"}  _x178 0 30 60
+
+    eval instant at 180h  rate(orders_total[4h]) * 3600
+    eval instant at 180h  rate(orders_total[4h] offset 1w) * 3600
+    eval instant at 180h  rate(orders_total[4h]) / rate(orders_total[4h] offset 1w)
+  codeLang: text
+  short: >-
+    Germany has 60 now and had 100 a week ago, so the ratio is 0.6. France shows 15, although 30 per hour come in, since the window of four hours is only half full. It isn't in the ratio, as there's no value from last week. offset looks into the past, and it must stand directly behind the selector.
+  answer: |
+    ```text
+    rate(orders_total[4h]) * 3600
+      {shop="de"}  60
+      {shop="fr"}  15
+    rate(orders_total[4h] offset 1w) * 3600
+      {shop="de"}  100
+    rate(orders_total[4h]) / rate(orders_total[4h] offset 1w)
+      {shop="de"}  0.6
+    ```
+
+    "Fewer than 80 orders per hour" is a bad alert. At night, that's normal. The same hour a week ago is a better measure, since it contains the time of day and the day of the week.
+
+    ```yaml
+    - alert: FewOrders
+      expr: |
+        sum(rate(orders_total[1h])) / sum(rate(orders_total[1h] offset 1w)) < 0.5
+        and sum(rate(orders_total[1h] offset 1w)) * 3600 > 50
+      for: 15m
+    ```
+
+    The second line demands enough orders for a comparison. One instead of three isn't a finding.
+
+    What you have to think of:
+
+    - **Holidays.** Last week was Christmas, and today looks like a record.
+    - **A failure last week** makes today look fine. A median over several weeks is more robust.
+    - **New things have no past.** They drop out without a message.
+    - **The time change** in spring and autumn moves everything by an hour. Prometheus counts in UTC.
+    - **Retention.** If it's five days, `offset 1w` returns nothing, and the alert is quiet for ever.
+
+    France: the counter began at 0, so nothing is added before that. 60 orders divided by four hours are 15. A rate over a window that isn't full yet is always too low.
+
+    `offset` belongs to the selector: `rate(x[1h] offset 1w)`. Behind the closing bracket of `rate`, it's a syntax error.
+  followUps:
+    - How would you build the median over the last three weeks?
+    - Why is this alert worth a call although no technical number is red?
+  mistakes:
+    - Comparing with yesterday. On Monday, that's a Sunday.
+    - Wanting an alert for each small deviation.
+  docs: https://prometheus.io/docs/prometheus/latest/querying/basics/#offset-modifier
+  tags: [offset, business-metrics, alerting]
+
+- id: mon-inside-the-database
+  level: advanced
+  type: internals
+  question: What does Prometheus do with a sample, from the scrape to the day it's deleted? Use that to explain why memory depends on the number of series, why a restart can take minutes, and how much disk 100,000 series need.
+  short: >-
+    New samples go into the memory and at the same time into a log on disk, the WAL. Every two hours, a block with data and index is written. Later, blocks are merged and finally deleted as a whole. After a restart, the log is read again. 100,000 series every 15 seconds need about 17 GB for 15 days.
+  answer: |
+    ```mermaid
+    flowchart LR
+      A["Scrape"] --> B["Head in memory<br/>and WAL on disk"]
+      B --> C["Block<br/>2 hours"]
+      C --> D["Larger blocks<br/>then deleted"]
+    ```
+
+    1. The labels of each line are compared with the known series. A new combination makes a **new series**.
+    2. The value is added to a compressed piece in memory. This part is called the **head**. The same value goes into the **write-ahead log**, so that nothing is lost in a crash.
+    3. Every two hours, a part of the head becomes a **block** on disk: data, index, metadata. It's never changed again.
+    4. In the background, blocks are merged, up to 10 % of the retention or 31 days, whichever is shorter.
+    5. A block that's completely older than the retention is deleted. The default is 15 days.
+
+    The index works like the one at the end of a book. For each pair, such as `job="shop"`, there's a list of series. A selector with three conditions intersects three lists. So selecting is fast, and reading very many series is slow.
+
+    | Observation | Reason |
+    |---|---|
+    | Memory follows the active **series** | each one has its labels, an entry in the index and an open piece in the head |
+    | A deployment raises the memory | new pods are new series, the old ones leave the head only after a while |
+    | A restart takes minutes | the WAL is read, two hours or more of raw data |
+    | Half the scrape interval, less than double the disk | samples of one series can be compressed very well |
+
+    Disk, with one to two bytes per sample:
+
+    ```text
+    100,000 series / 15 s                     = 6,667 samples per second
+    6,667 × 86,400 s × 15 days × 2 bytes      = 17.3 GB
+    ```
+
+    Set `--storage.tsdb.retention.size` to at most 80 to 85 % of the disk. Merging needs space for the old and the new block. NFS isn't supported, and it can destroy the data.
+  followUps:
+    - Why is deleting a single series expensive?
+    - What's in the WAL that isn't in the last block?
+  mistakes:
+    - Keeping data for two years on one server with a single disk, without a copy.
+    - Copying the data directory of a running server and calling it a backup. There's a snapshot API.
+  docs: https://prometheus.io/docs/prometheus/latest/storage/#on-disk-layout
+  tags: [tsdb, wal, retention]
+
+- id: mon-two-servers
+  level: advanced
+  type: scenario
+  question: Prometheus itself must not be a single point of failure. How do you run it twice, what happens to the alerts and the dashboards, and which label do you have to remove?
+  short: >-
+    Run two equal servers that scrape the same targets and know nothing of each other. Both send their alerts to all Alertmanagers, which remove duplicates and form a cluster. For that, the alerts must be identical, so the label that tells the servers apart has to be removed before sending.
+  answer: |
+    There's no cluster mode, and that's intended. Two independent servers have nothing in common that could fail.
+
+    ```yaml
+    global:
+      external_labels:
+        cluster: prod
+        replica: a                       # the other server has b
+
+    alerting:
+      alert_relabel_configs:
+        - regex: replica
+          action: labeldrop              # or each alert exists twice
+      alertmanagers:
+        - static_configs:
+            - targets: [am-1:9093, am-2:9093, am-3:9093]   # all of them, no load balancer
+    ```
+
+    | Part | Behaviour with two |
+    |---|---|
+    | **Data** | two copies, not quite equal. They scrape at different moments |
+    | **Alerts** | both send, the Alertmanager makes one of it |
+    | **Alertmanager** | the instances exchange silences and what was already sent. The first one sends, the others wait a moment |
+    | **Dashboards** | behind a load balancer, the graph jumps at each reload. Pin the viewer to one server, or ask through a layer that merges both |
+
+    If the connection between the Alertmanagers breaks, a message may come twice. That's a decision: better twice than not at all.
+
+    After a failure, server `a` has a gap for ever. It doesn't get the data from `b`. Thanos or Mimir can hide the gap, because they read both and use `replica` to recognise the copies. That's what the label is good for, although it has to go from the alerts.
+
+    Put the two on different machines and in different zones. In Kubernetes, the operator does this with `replicas: 2`, but only the anti-affinity makes sure that they don't share a node.
+  followUps:
+    - Why don't both servers write to the same disk?
+    - Do two servers help against too much load?
+  mistakes:
+    - Putting a load balancer between Prometheus and the Alertmanagers.
+    - Regarding the second server as a backup.
+  docs: https://prometheus.io/docs/alerting/latest/high_availability/
+  tags: [high-availability, alertmanager, external-labels]
+
+- id: mon-keep-for-two-years
+  level: advanced
+  type: scenario
+  question: Four clusters have a Prometheus each. Management wants one view of everything, and two years of history. Compare a longer retention, federation, remote write and Thanos. What do you recommend?
+  short: >-
+    A longer retention on one disk gives neither the view nor safety. Federation is only for a few summed-up series. For the joint view and long history, take a system with object storage, either by remote write, such as Mimir, or with a sidecar, such as Thanos. The alerts stay in the local Prometheus.
+  answer: |
+    First the question behind the wish: which numbers do you need after two years? Usually requests, errors and use of the machines, by day. Not each pod every 15 seconds.
+
+    | Way | One view | Two years | Price |
+    |---|---|---|---|
+    | Longer retention | no | with one disk, without a copy | almost none |
+    | **Federation**: one server scrapes sums from the others | of the sums | as above | simple. Not made for all series |
+    | **Remote write** to Mimir or a cloud service | yes | in object storage | another system, or money for each series. More memory in each Prometheus |
+    | **Thanos** sidecar uploads finished blocks | yes, over the servers and the storage | in object storage | several parts to run |
+
+    **Recommendation** for four clusters: keep each Prometheus with 15 days, and send the data to one central system. If nobody wants to run it, take a managed one. Send only what's needed:
+
+    ```yaml
+    remote_write:
+      - url: https://metrics.example.com/api/v1/push
+        write_relabel_configs:
+          - source_labels: [__name__]
+            regex: "job:.*|up"            # only recorded series
+            action: keep
+    ```
+
+    What to know about remote write:
+
+    - It reads from the write-ahead log. If the other side is away for **more than two hours**, what wasn't sent is lost.
+    - It needs more memory, about a quarter more by the documentation, and more with many new series.
+    - `external_labels` must be different in each cluster, or the series overwrite each other.
+
+    **Alerts stay local.** A rule in the cluster works when the connection to the centre is broken. That's exactly when you need it.
+
+    If a Prometheus should only collect and send, there's the **agent mode**. It has no queries, no rules and no alerts.
+  followUps:
+    - What does downsampling do to a maximum?
+    - How do you notice that remote write can't keep up?
+  mistakes:
+    - Federating all series with a selector that fits everything.
+    - Moving the alerts to the centre because it's tidier.
+  docs: https://prometheus.io/docs/prometheus/latest/storage/#remote-storage-integrations
+  tags: [remote-write, thanos, long-term-storage]
+
+- id: mon-who-watches
+  level: advanced
+  type: scenario
+  question: On Sunday, the shop was down for three hours, and no alert came. The rules were right. What could have broken on the way, and how do you notice next time that the monitoring itself is dead?
+  short: >-
+    Each step can break, from the scrape over the rule and the Alertmanager to the phone. A dead system can't report that it's dead. So let an alert fire all the time, and a service outside expects its message every few minutes. If it doesn't come, the service calls. Add a check from outside of the shop itself.
+  answer: |
+    | Step | Could have broken | Metric that shows it |
+    |---|---|---|
+    | Scrape | target removed, limit exceeded | `up`, `absent(…)` |
+    | Rule | evaluation too slow, file not loaded | `prometheus_rule_evaluation_failures_total`, `prometheus_config_last_reload_successful` |
+    | Prometheus → Alertmanager | wrong address | `prometheus_notifications_dropped_total` |
+    | Alertmanager → receiver | expired key | `alertmanager_notifications_failed_total` |
+    | Receiver → person | phone off, wrong duty roster | none |
+    | **Everything** | cluster or server gone | none that you could still read |
+
+    For the last line, turn the logic round. This alert **always** fires:
+
+    ```yaml
+    - alert: Watchdog
+      expr: vector(1)
+      labels: { severity: none }
+      annotations:
+        summary: "Proves that the whole way of an alert works"
+    ```
+
+    The Alertmanager sends it every few minutes to a service that runs **somewhere else**. Its rule is: no message for ten minutes, then call. That's a dead man's switch. It tests all the steps at once, except the last one.
+
+    Then there's the view from outside. A program at another provider opens the page of the shop every minute and places a test order. Prometheus has the **Blackbox exporter** for that. It must not run in the same cluster, or it dies together with it.
+
+    And the last step, the person: call yourself on purpose once a month. Expired keys and old numbers are found this way.
+
+    Another one for Sunday: was there perhaps a silence that somebody had set on Friday, with an end on Monday?
+  followUps:
+    - Why does the alert Watchdog need its own route?
+    - What do you do if the service outside fails?
+  mistakes:
+    - Letting Prometheus watch itself and calling it done.
+    - Muting the Watchdog, since it's always red.
+  docs: https://runbooks.prometheus-operator.dev/runbooks/general/watchdog/
+  tags: [meta-monitoring, watchdog, blackbox]
+
+- id: mon-open-to-the-world
+  level: advanced
+  type: scenario
+  question: A security test finds that anybody can open https://shop.example.com/actuator/prometheus. The team says "there are only numbers in there". What does an attacker learn, and which other endpoints of the monitoring do you check? How do you close them?
+  short: >-
+    The page names paths, versions, databases, error rates and the number of orders. That's a map for an attack and a business secret. Put the management endpoints on their own port that isn't reachable from outside. Prometheus, Alertmanager, Pushgateway and exporters have no login by default, so they belong in an internal network.
+  answer: |
+    What's in there:
+
+    - all paths of the API, the forgotten `/internal/export` too
+    - versions of Java and the application, and with them the known holes
+    - orders and revenue, minute by minute, for the competitor
+    - names of databases, queues and partners
+    - whether an attack **works**: the attacker sees the memory and the errors live
+
+    | Endpoint | What a stranger can do |
+    |---|---|
+    | Prometheus | read **everything**, overload it with one query. With `--web.enable-admin-api` also delete data, with `--web.enable-lifecycle` stop it |
+    | Alertmanager | read alerts, and create a silence. Then the attack stays quiet |
+    | Pushgateway | write any metric, with any labels |
+    | Blackbox or SNMP exporter | let it send requests to addresses inside your network |
+    | Grafana | with the right to query, read the whole data source, no matter which dashboards are visible |
+
+    Closing them, in layers:
+
+    ```yaml
+    # Spring Boot: another port, only what's needed
+    management:
+      server:
+        port: 8081
+      endpoints:
+        web:
+          exposure:
+            include: health,prometheus
+    ```
+
+    1. The proxy or the Ingress forwards only port 8080. In Kubernetes, a NetworkPolicy lets only Prometheus reach 8081.
+    2. Prometheus and its relatives can do TLS and basic authentication themselves, with `--web.config.file`. A proxy with a login in front works too.
+    3. Prometheus logs in at the target: `authorization` or `basic_auth` in the scrape configuration, with the password in a file.
+    4. No secrets in labels. Prometheus treats metrics and labels as **not** secret, by its own documentation.
+
+    Test it from outside, with `curl`, after every change to the proxy. That's a good job for the pipeline.
+  followUps:
+    - Why is blocking the path /actuator in the proxy weaker than a second port?
+    - What does Spring Security do with the actuator by default?
+  mistakes:
+    - Exposing "*" because it's practical for debugging. Then heap dumps and settings may be reachable as well.
+    - Relying on nobody knowing the address.
+  docs: https://prometheus.io/docs/operating/security/
+  tags: [security, actuator, endpoints]
+
+- id: mon-disk-full-soon
+  level: advanced
+  type: output
+  question: An alert should come four hours before a disk is full. /data loses 2 GB every ten minutes, /logs is filled and then cleaned up every hour. What does predict_linear say in four hours, depending on the window?
+  code: |
+    load 10m
+      # free space in gigabytes. /data loses 2 every 10 minutes, /logs is cleaned up once an hour
+      disk_free_gb{mount="/data"}  60-2x12
+      disk_free_gb{mount="/logs"}  50 45 40 35 30 25 50 45 40 35 30 25 50
+
+    eval instant at 2h     disk_free_gb
+    eval instant at 2h     predict_linear(disk_free_gb[1h], 4 * 3600)
+    eval instant at 1h50m  predict_linear(disk_free_gb[50m], 4 * 3600)
+    eval instant at 1h50m  predict_linear(disk_free_gb[2h], 4 * 3600)
+  codeLang: text
+  short: >-
+    /data will be 12 GB below zero, so the alert is right. For /logs, a window of 50 minutes sees only the way down and predicts minus 95 GB, just before the cleaning. With two hours, the up and down is evened out. The window must contain at least one whole cycle.
+  answer: |
+    ```text
+    disk_free_gb
+      disk_free_gb{mount="/data"}  36
+      disk_free_gb{mount="/logs"}  50
+    predict_linear(disk_free_gb[1h], 4 * 3600)
+      {mount="/data"}  -12
+      {mount="/logs"}  18.5714
+    predict_linear(disk_free_gb[50m], 4 * 3600)
+      {mount="/data"}  -10
+      {mount="/logs"}  -95
+    predict_linear(disk_free_gb[2h], 4 * 3600)
+      {mount="/data"}  -10
+      {mount="/logs"}  1.3986
+    ```
+
+    `predict_linear` draws the best straight line through the samples in the window and extends it. It knows nothing about cleaning jobs.
+
+    "Less than 10 % free" is a bad alert in both directions. On a disk of 10 TB, that's a terabyte. On one of 20 GB that loses 2 GB every ten minutes, it's too late. What matters is the **time that remains**.
+
+    ```yaml
+    - alert: DiskFullIn4Hours
+      expr: |
+        predict_linear(node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"}[6h], 4 * 3600) < 0
+        and node_filesystem_avail_bytes / node_filesystem_size_bytes < 0.4
+      for: 30m
+      labels: { severity: page }
+    ```
+
+    | Part | Protects against |
+    |---|---|
+    | Window of 6 hours | saw teeth and single large files |
+    | `and … < 0.4` | an alert for a nearly empty disk to which somebody copies a backup |
+    | `for: 30m` | a short copy job |
+
+    A second alert for "less than 5 %" is still needed. A disk can fill within minutes, and the line through six hours sees that too late.
+
+    The same idea works for certificates, `probe_ssl_earliest_cert_expiry - time()` from the Blackbox exporter, and for the number of ids that are left in a sequence. All of them are causes, not symptoms. They're allowed to call because the failure is certain and a person can still prevent it.
+
+    And the function is for gauges. With a counter, a restart would ruin the line.
+  followUps:
+    - What does the alert do if the job that cleans up fails once?
+    - Why shouldn't the alert for a full disk end the program that writes?
+  mistakes:
+    - Choosing the window equal to one falling part.
+    - Trusting the prediction for next month.
+  docs: https://prometheus.io/docs/prometheus/latest/querying/functions/#predict_linear
+  tags: [predict-linear, capacity, alerting]
+
+- id: mon-thirty-alerts
+  level: advanced
+  type: scenario
+  question: The person on call gets thirty messages a night and ignores most of them. These are some of the rules. CPU above 80 percent, a pod was restarted, 5 percent of the orders fail, one of six instances is down, p99 above two seconds, a certificate expires in 20 days, the queue has 1000 entries. Which may wake somebody up, and what happens to the others?
+  short: >-
+    Only what users feel now, or what surely breaks before the morning, and only if a person can do something. That's the failing orders and the slow answers. The certificate becomes a ticket. CPU, a restart and one of six instances belong on the dashboard. For the queue, the age of the oldest entry is the better number.
+  answer: |
+    Three questions for every rule:
+
+    1. Do users feel it, or will they for sure before the morning?
+    2. Can somebody do something about it right now?
+    3. Is it new, or is it like this every night?
+
+    | Rule | Decision | Why |
+    |---|---|---|
+    | 5 % of the orders fail | **page** | users and money, now |
+    | p99 above 2 s, for 10 minutes | **page** | users feel it |
+    | Certificate, 20 days | ticket | time enough. Below 3 days it's a page |
+    | One of six instances is down | dashboard | that's why there are six. Four of six would be a page |
+    | A pod was restarted | dashboard | Kubernetes has done its work. Ten restarts in an hour are a ticket |
+    | CPU above 80 % | delete | a well-used machine is a good thing. If it hurts, p99 shows it |
+    | 1000 entries in the queue | change | 1000 may be done in a second. Take the **age** of the oldest one |
+
+    The pattern behind it: alert on **symptoms**, and keep the causes for the search. There are a hundred causes, and the next one isn't on your list. The symptom catches it all the same.
+
+    How to get from thirty to three:
+
+    - Count for two weeks which alerts led to an action. The others have to prove why they should stay.
+    - Every page has a link to instructions, with the first three steps.
+    - After each night, one alert is improved or deleted. That's normal work and belongs in the plan.
+
+    A better way than fixed limits such as 5 % is a target for reliability and the speed at which its budget is used up. But the first step is this list.
+  followUps:
+    - What do you say to somebody who wants to keep the CPU alert "to be safe"?
+    - When is a cause worth a page?
+  mistakes:
+    - Making the limits a bit higher and keeping all thirty.
+    - Sending everything to a chat. Nobody reads it there either.
+  docs: https://prometheus.io/docs/practices/alerting/#what-to-alert-on
+  tags: [alerting, on-call, symptoms]
+
+- id: mon-average-of-ratios
+  level: advanced
+  type: output
+  question: Instance a has 1000 requests per second and one error. Instance b has just been started, with 10 requests and 5 errors. What's the error rate of the service? Compare the three ways to one number, and say which one you'd use for what.
+  code: |
+    load 1m
+      requests:rate5m{instance="a"}  1000
+      requests:rate5m{instance="b"}  10
+      errors:rate5m{instance="a"}    1
+      errors:rate5m{instance="b"}    5
+
+    eval instant at 0m  errors:rate5m / requests:rate5m
+    eval instant at 0m  avg(errors:rate5m / requests:rate5m)
+    eval instant at 0m  sum(errors:rate5m) / sum(requests:rate5m)
+    eval instant at 0m  max(errors:rate5m / requests:rate5m)
+  codeLang: text
+  short: >-
+    0.6 percent, the sum of the errors divided by the sum of the requests. The average of the two ratios is 25 percent and wrong, since it gives both instances the same weight. The maximum, 50 percent, is right for another question, whether one instance is ill.
+  answer: |
+    ```text
+    errors:rate5m / requests:rate5m
+      {instance="a"}  0.001
+      {instance="b"}  0.5
+    avg(errors:rate5m / requests:rate5m)
+      {}  0.2505
+    sum(errors:rate5m) / sum(requests:rate5m)
+      {}  0.00594059
+    max(errors:rate5m / requests:rate5m)
+      {}  0.5
+    ```
+
+    For a user, it doesn't matter which instance answers. Of 1010 requests, 6 fail. That's 0.6 %.
+
+    `avg` counts instances and not requests. It would call somebody each time a new pod has a bad start. In the other direction, it's worse: ten idle instances with 0 % make a real failure on the only busy one look small.
+
+    The rule: **add up numerator and denominator separately, divide at the end.**
+
+    | Question | Query |
+    |---|---|
+    | How are the users? | `sum(errors) / sum(requests)` |
+    | Is one instance ill? | `max by (instance) (errors / requests)`, and enough requests |
+    | Which one? | `topk(3, errors / requests)` |
+
+    The same mistake over **time**: `avg_over_time(ratio[1d])` gives the quiet night the same weight as the busy noon. Right is:
+
+    ```promql
+    sum(increase(errors_total[1d])) / sum(increase(requests_total[1d]))
+    ```
+
+    So recording rules should keep errors and requests, and not only the ratio. From the two, every later number can be computed. From ratios, none.
+
+    It isn't a special case of Prometheus. The average of averages is wrong in SQL and in a spreadsheet too, unless all groups have the same size.
+  followUps:
+    - For which ratio is the average over instances the right one?
+    - How do you keep an instance with three requests from causing an alert?
+  mistakes:
+    - Recording only the ratio for each instance.
+    - Comparing the error rate of two services with very different traffic, without a word about it.
+  docs: https://prometheus.io/docs/practices/rules/#aggregation
+  tags: [ratios, aggregation, recording-rules]
+
+- id: mon-between-two-scrapes
+  level: advanced
+  type: output
+  question: For 15 seconds, much more work arrives than the program can do. Prometheus asks once a minute. What do the four columns show, and which of the three metrics has seen the peak?
+  code: |
+    public class Spike {
+        public static void main(String[] args) {
+            int waiting = 0, maxSinceScrape = 0;
+            long arrived = 0;                                // a counter, never goes down
+
+            System.out.println("second  gauge  max  counter");
+            for (int second = 1; second <= 180; second++) {
+                int in = second >= 70 && second < 85 ? 50 : 2;   // 15 seconds with a lot of work
+                arrived += in;
+                waiting = Math.max(0, waiting + in - 20);        // 20 per second can be done
+                maxSinceScrape = Math.max(maxSinceScrape, waiting);
+
+                if (second % 60 == 0) {                          // Prometheus asks once a minute
+                    System.out.printf("%6d %6d %4d %8d%n", second, waiting, maxSinceScrape, arrived);
+                    maxSinceScrape = 0;
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The gauge is 0 at every scrape, as if nothing had happened. The maximum since the last scrape is 450. The counter has grown by 840 instead of 120, so the additional work is visible too, but not how high it piled up. What's between two scrapes is lost for a gauge, and never for a counter.
+  answer: |
+    ```text
+    second  gauge  max  counter
+        60      0    0      120
+       120      0  450      960
+       180      0    0     1080
+    ```
+
+    From second 70 to 84, 50 arrive and 20 are done. So 30 remain each second, 450 at the end. After that, 18 per second are worked off, and 25 seconds later the queue is empty. By the next scrape, there's no trace.
+
+    | Type | Between two scrapes |
+    |---|---|
+    | Counter | nothing is lost, only the exact time |
+    | Histogram | the same. It consists of counters |
+    | Gauge | only the moment of the scrape counts |
+    | Maximum since a while | the peak, without its time |
+
+    So count **events**, if you can. Not "the size of the queue", but "has arrived" and "is done". The difference is the size, and `rate` of the first is the load.
+
+    Micrometer's timers have a `_max`, which keeps the largest value over a window of some minutes. It's a gauge that doesn't miss the peak. It can be combined over instances with `max`, never with `avg`.
+
+    Even better for this case is a histogram of the **waiting time**. It says how long the users have waited, and that's the reason why the queue matters.
+
+    Scraping every second isn't the answer. It costs sixty times as many samples, and the next peak lasts 300 milliseconds.
+  followUps:
+    - Why isn't it a problem that the maximum is reset by the time and not by the scrape?
+    - What would CPU usage as a gauge show, and what does it look like as a counter of seconds?
+  mistakes:
+    - Concluding from a flat line that the queue was always empty.
+    - Resetting a maximum in the scrape itself. With two Prometheus servers, each one sees only a part.
+  docs: https://prometheus.io/docs/practices/instrumentation/#counter-vs-gauge-summary-vs-histogram
+  tags: [gauge, counter, sampling]

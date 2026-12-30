@@ -1,0 +1,376 @@
+## TL;DR
+
+- **Metrics** say that something is wrong and since when. Logs and traces say why.
+- Measure what users feel first: **rate, errors, duration**. Then how full things are.
+- Prometheus **fetches** the numbers from every program. If one doesn't answer, `up` is 0.
+- Each combination of labels is its own **time series**. Series cost memory, so never put a user number into a label.
+- Counters only go up. Always look at them through `rate`. First `rate`, then `sum`.
+- Percentiles can't be averaged. Add up the **buckets**, then compute the percentile.
+- No series isn't 0. It's nothing, and an alert on nothing stays quiet.
+- Alert on **symptoms**, wait a few minutes with `for`, and let the Alertmanager group the messages.
+- Something outside must notice when the monitoring itself is dead.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["Programs<br/>/metrics"] --> B["Prometheus<br/>fetches and stores"]
+  B --> C["Grafana<br/>shows"]
+  B --> D["Alertmanager<br/>calls a person"]
+```
+
+Without monitoring, the first message about a failure comes from a customer. With it, you know that 5 % of the orders fail since 18:04, only in the new version.
+
+| | Metrics | Traces | Logs |
+|---|---|---|---|
+| Question | is it broken, since when? | where was the time spent? | what happened exactly? |
+| Is | a number with labels, over time | the way of one request | a record of one event |
+| Costs grow with | the number of series | the recorded requests | the number of events |
+
+A counter costs the same for ten requests as for ten million. So metrics can cover everything, for a long time. In return, they've forgotten the single case.
+
+**What to measure:**
+
+| Method | For | Measures |
+|---|---|---|
+| [RED](https://grafana.com/blog/the-red-method-how-to-instrument-your-services/) | each service | rate, errors, duration |
+| [USE](https://www.brendangregg.com/usemethod.html) | each resource: CPU, disk, pool | utilization, saturation, errors |
+| [Four golden signals](https://sre.google/sre-book/monitoring-distributed-systems/) | a system with users | latency, traffic, errors, saturation |
+
+RED says how the users are, USE how the machines are. **Saturation** is the work that has to wait, such as threads without a connection. It grows before the errors come.
+
+The queries on this page were run with `promtool` from Prometheus 3.17, and the rule and configuration files were checked with it. Alertmanager, Grafana, Spring Boot and the Kubernetes parts follow their documentation, read in December 2026.
+
+## Under the hood
+
+### 1. Pull: Prometheus fetches
+
+Every program counts in its own memory and offers the numbers as text:
+
+```text
+# HELP http_requests_total Requests that have been answered.
+# TYPE http_requests_total counter
+http_requests_total{method="GET",status="200"} 1027
+http_requests_total{method="GET",status="404"} 31
+```
+
+Prometheus reads this page at a fixed interval, often every 15 seconds. That's a **scrape**. It adds `job` (which kind of program) and `instance` (which one), the time, and a series of its own: `up`, with 1 or 0.
+
+- The list of targets comes from the configuration or from **service discovery**: Kubernetes, clouds, DNS, files.
+- An **exporter** translates for programs that you can't change: Linux, PostgreSQL, nginx.
+- A job that runs for some minutes at night can't be scraped well. It may send its result to the **Pushgateway**. That one never forgets a value and hides whether a program is alive, so it's only for such jobs.
+
+### 2. Series and cardinality
+
+```text
+http_requests_total{method="GET", status="200", instance="a"}
+```
+
+The name with **all** its labels is one time series. A different value makes a new one. Labels multiply: 4 methods × 50 paths × 5 states × 6 instances are 6,000 series. As a histogram with 12 buckets, that's 84,000. With a label for 20,000 customers, it's more than a billion.
+
+Each active series is kept in memory. That's the limit of a Prometheus, and not the traffic. So a label needs a **small, known** set of values. Users, orders, e-mails, full URLs and error texts belong in the log.
+
+### 3. Four types
+
+| Type | Example | Read it with |
+|---|---|---|
+| **Counter**: only goes up, 0 after a restart | requests, errors, bytes | `rate`, `increase` |
+| **Gauge**: goes up and down | memory, queue, a point in time | directly, `max_over_time` |
+| **Histogram**: counts in buckets | duration, size | `histogram_quantile` |
+| **Summary**: percentiles made in the program | rarely needed | directly. Can't be added up |
+
+A classic histogram consists of several counters. The buckets are **cumulative**:
+
+```text
+http_seconds_bucket{le="0.1"} 1100      at most 0.1 seconds
+http_seconds_bucket{le="0.5"} 1290      at most 0.5, the 1100 included
+http_seconds_bucket{le="+Inf"} 1298     all
+http_seconds_sum 96.2
+http_seconds_count 1298
+```
+
+A **native histogram** holds all of this in one series, with many narrow buckets that nobody has to choose. Prefer it if your library offers it. Prometheus asks for it only with `scrape_native_histograms: true`.
+
+Names: unit at the end, in seconds and bytes, and `_total` for counters. For "last backup", publish the **point in time**. The query computes the age.
+
+### 4. PromQL from zero
+
+Prometheus has a small language for its own tests, and the examples here use it. `0+60x10` means: begin with 0, then ten more values, each 60 higher. There's one value per minute.
+
+```text
+load 1m
+  http_requests_total{instance="a"}  6000+60x10
+  http_requests_total{instance="b"}  100+90x10
+
+eval instant at 10m  http_requests_total
+  http_requests_total{instance="a"}  6600
+  http_requests_total{instance="b"}  1000
+
+eval instant at 10m  rate(http_requests_total[5m])
+  {instance="a"}  1
+  {instance="b"}  1.5
+```
+
+The raw value only says how long the program has been running. `rate` says how much is going on **now**, per second.
+
+- **Choose:** `{status="200"}`, `!=`, and patterns with `=~` and `!~`. A pattern must fit the whole value: `5..`, not `5`.
+- **Range:** `[5m]` takes all samples of the last five minutes. The left edge doesn't belong to it.
+- **Compare:** `up == 0` is a **filter**. It leaves the series for which it's true.
+- **Summarise:** `sum by (app) (…)` keeps only `app`. `sum without (instance) (…)` keeps all but `instance`.
+
+### 5. rate, and what it assumes
+
+- If the value gets smaller, the program was restarted. `rate` adds what was there before. So **rate first, then sum**. In a sum, the restart of one instance looks like the restart of everything.
+- It needs two samples. Choose a window of at least four scrape intervals.
+- It stretches the result to the edges of the window. One event can become 1.25. That's an estimate, no bug. `increase(x[5m] anchored)` gives whole numbers.
+- `increase` is `rate` times the length of the window. `irate` takes only the last two samples, for a look at short peaks, not for alerts.
+
+### 6. When there's nothing
+
+A series that doesn't exist isn't 0. This is the reason for most quiet alerts.
+
+| Case | Result | Help |
+|---|---|---|
+| There's never been an error | no series, so no error **rate** | publish 0 at the start |
+| The first error appears with 1 | `increase` says 0 | the same |
+| The target was removed | `up == 0` finds nothing | `absent(up{job="shop"})` |
+| `count(up == 0)`, all are up | nothing, not 0 | `sum(up == bool 0)` |
+
+If a program dies, its series get a **stale** mark and disappear at once. Without the mark, for example when Prometheus itself was off, the last value counts for five more minutes.
+
+### 7. Two metrics together
+
+An operation between two metrics looks for pairs with **the same labels**. The rest drops out without a message.
+
+```promql
+errors / ignoring(code) group_left requests
+```
+
+`on(…)` and `ignoring(…)` say which labels to compare. `group_left` allows several on the left for one on the right. Usually it's easier to bring both sides to the same labels first:
+
+```promql
+sum by (app) (rate(errors_total[5m])) / sum by (app) (rate(requests_total[5m]))
+```
+
+### 8. Percentiles
+
+p99 = 2 s means that 99 % of the requests were faster. The average hides the slow ones.
+
+```promql
+histogram_quantile(0.99, sum by (le) (rate(http_seconds_bucket[5m])))
+```
+
+- Inside a bucket, Prometheus assumes an even spread. If all requests take 0.22 seconds and the bucket goes from 0.2 to 0.3, p95 is 0.295.
+- Above the last limit, it returns the last limit. A p99 of exactly 1 second for days is a sign for it.
+- **Never average percentiles.** With 990 fast requests on one instance and 10 slow ones on the other, the average of the two p95 says 1.02 seconds. The truth is below 0.1.
+- For an alert, count: the share of requests below a limit that's a bucket. That's exact.
+
+### 9. The past
+
+- `rate(x[1h] offset 1w)`: the same hour last week. A good measure for orders.
+- `max_over_time(rate(x[2m])[1d:1m])`: a **subquery**, here the highest rate of the day, looked at every minute.
+- `predict_linear(free_bytes[6h], 4 * 3600) < 0`: full in four hours, if it goes on like this.
+
+A **recording rule** computes something regularly and stores it as a new series: `job:http_requests:rate5m`. That makes dashboards fast, and the alert uses the same number.
+
+### 10. Alerts
+
+A rule is a query. Every series in its result is an alert.
+
+| State | Means |
+|---|---|
+| pending | true, but not yet for the time in `for` |
+| firing | true at every evaluation for that long. Now the Alertmanager hears of it |
+
+- `for: 5m` waits, so that a single blip doesn't call anybody. One good value begins it again.
+- `keep_firing_for: 5m` goes on for a while after the last bad value.
+- **Labels** are the identity and decide the way: `severity: page`. The current value belongs in the **annotations**. In a label, it makes a new alert every minute, and `for` is never reached.
+
+The **Alertmanager** makes few messages out of many alerts:
+
+| | |
+|---|---|
+| Grouping | 40 instances, one message |
+| Inhibition | the cluster is down, so nothing about its parts |
+| Silence | quiet for a planned time, with a reason |
+| Routing | labels choose the team, the phone or the chat |
+
+**A good alert** is about something that users feel, needs a person, and can't wait. "5 % of the orders fail" is one. "CPU at 80 %" isn't. The causes belong on the dashboard, to which the alert links.
+
+### 11. Grafana
+
+Grafana stores no metrics. It asks Prometheus and draws. One page for each service, with the users at the top: rate, errors, p50 and p99. Below are the limits, then the details.
+
+- A **variable** such as `$job` makes one dashboard for all services: `{job=~"$job"}`.
+- `$__rate_interval` is a window that fits the zoom and is never shorter than four scrapes. For that, the scrape interval in the data source must be right.
+- **As code:** a dashboard is a JSON document. Keep it in Git, and load it from files, by Git Sync, Terraform or an operator.
+
+### 12. Kubernetes
+
+| Part | Gives |
+|---|---|
+| **kube-state-metrics** | wishes and states: wanted and ready copies, restarts, failed Jobs |
+| **kubelet** | CPU and memory of the containers |
+| **node_exporter** | the machines, one on each |
+| Your pods | their own metrics |
+
+With the **Prometheus Operator**, targets and rules are Kubernetes objects. A `ServiceMonitor` says: scrape all Services with these labels, at the port with this name. A `PrometheusRule` contains rules. If a target is missing, a label or a port name in this chain doesn't fit. What Services and labels are is in [Kubernetes Core](/devops/kubernetes-core).
+
+### 13. Storage and more than one
+
+New samples are kept in memory and in a log on disk, the WAL. Every two hours, they become a block. By default, blocks are deleted after 15 days. A sample needs one to two bytes, so the disk is rarely the problem.
+
+- **Twice:** two equal servers scrape the same targets, independently. Both send to **all** Alertmanagers, which remove duplicates.
+- **Longer and wider:** `remote_write` sends the data to a system with object storage, such as Mimir. With Thanos, a helper beside Prometheus uploads the blocks. The alerts stay with the local server.
+- **Federation:** one Prometheus scrapes a few summed-up series from others.
+
+### 14. Watching the watcher, and locking the doors
+
+- An alert that **always** fires goes to a service outside. If it stops coming, that service calls.
+- Something outside also opens your page every minute. The Blackbox exporter does this, but not from the same cluster.
+- Metrics reveal paths, versions and revenue. Prometheus, Alertmanager and Pushgateway have **no login** by default. Keep them, and `/actuator/prometheus`, off the internet.
+
+## Code
+
+**Spring Boot.** Add `spring-boot-starter-actuator` and `micrometer-registry-prometheus`:
+
+```yaml
+# application.yaml
+management:
+  server:
+    port: 8081                          # not reachable from outside
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus
+  metrics:
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true      # with buckets
+```
+
+```java
+@Service
+class Orders {
+    private final Counter paid, declined;
+
+    Orders(MeterRegistry registry) {    // both exist with 0 from the start
+        paid = registry.counter("shop.orders", "result", "paid");
+        declined = registry.counter("shop.orders", "result", "declined");
+    }
+
+    void done(boolean ok) {
+        (ok ? paid : declined).increment();   // shop_orders_total{result="paid"}
+    }
+}
+```
+
+HTTP requests, JVM, connection pool and log events are measured without any code.
+
+**Prometheus:**
+
+```yaml
+# prometheus.yml
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - rules/*.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: [alertmanager:9093]
+
+scrape_configs:
+  - job_name: shop
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: [shop-1:8081, shop-2:8081]
+```
+
+**Rules:**
+
+```yaml
+# rules/shop.yml
+groups:
+  - name: shop
+    rules:
+      - record: job:http_requests:rate5m
+        expr: sum by (job) (rate(http_server_requests_seconds_count[5m]))
+
+      - record: job:http_request_errors:rate5m
+        expr: |
+          sum by (job) (rate(http_server_requests_seconds_count{status=~"5.."}[5m]))
+          or 0 * job:http_requests:rate5m
+
+      - alert: ShopManyErrors
+        expr: job:http_request_errors:rate5m / job:http_requests:rate5m > 0.02
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.job }}: {{ $value | humanizePercentage }} of the requests fail"
+
+      - alert: ShopMissing
+        expr: absent(up{job="shop"})
+        for: 5m
+        labels:
+          severity: page
+```
+
+**A test**, without a server and without waiting:
+
+```yaml
+# rules_test.yml
+rule_files: [rules/shop.yml]
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'http_server_requests_seconds_count{job="shop", status="200"}'
+        values: '0+95x30'
+      - series: 'http_server_requests_seconds_count{job="shop", status="500"}'
+        values: '0+0x10 5+5x19'         # from minute 11 on, 5 of 100 fail
+    alert_rule_test:
+      - eval_time: 12m                  # too early, so nothing may fire
+        alertname: ShopManyErrors
+      - eval_time: 20m
+        alertname: ShopManyErrors
+        exp_alerts:
+          - exp_labels: { job: shop, severity: page }
+            exp_annotations:
+              summary: "shop: 5% of the requests fail"
+```
+
+```bash
+promtool check config prometheus.yml
+promtool test rules rules_test.yml              # prints SUCCESS
+curl -s localhost:8081/actuator/prometheus | promtool check metrics
+```
+
+The last line finds bad names and units. All three fit into the [pipeline](/devops/ci-cd-and-delivery). In the same way, you can try every query on this page: put it under `promql_expr_test`, and `promtool` prints what it got.
+
+## Gotchas
+
+- **`rate(sum(…))`** makes a huge peak at each restart. Write `sum(rate(…))`.
+- **`sum` without `le`** makes `histogram_quantile` return nothing.
+- **An empty result** may be a typing mistake in the selector. Try the same selector with a value that must exist.
+- **`rate` of a gauge** takes every decrease for a restart. Use `delta` or `deriv`.
+- **A gauge** misses what happens between two scrapes. A counter doesn't.
+- **`sample_limit`** throws away the whole scrape, and `up` becomes 0. It protects the others.
+- **`labeldrop`** can make two series equal. Then values are lost.
+- **An average of ratios** gives an idle instance the same weight as a busy one. Add up both sides, then divide.
+- **`offset`** stands behind the selector, inside `rate(…)`.
+- **NFS** as storage can destroy the data.
+
+## What changed
+
+- **Prometheus 3** (since November 2024): windows no longer contain their left edge, names may contain any characters, and a target must send a correct `Content-Type`.
+- **Native histograms** are a stable feature. The switch `scrape_native_histograms` came with 3.8 and is off by default.
+- **`anchored` and `smoothed`** are new additions to a range. They change how `rate` and `increase` treat the edges.
+- **OpenTelemetry:** Prometheus can receive its metrics directly, if you switch the receiver on.
+- **Long support:** [version 3.13](https://prometheus.io/docs/introduction/release-cycle/) gets fixes until July 2027. Other versions get them for about six weeks.
+- **Micrometer** uses the new Java client of Prometheus. The old one has its own package with `simpleclient` in the name.
