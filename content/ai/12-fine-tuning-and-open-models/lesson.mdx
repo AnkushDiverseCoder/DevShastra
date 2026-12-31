@@ -1,0 +1,493 @@
+## TL;DR
+
+- Try a better **prompt** first, then **RAG**, then **fine-tuning**. Each step costs more and is harder to undo.
+- Fine-tuning teaches **behaviour**: style, format, a narrow task. For **facts**, it's the wrong tool.
+- A few hundred clean examples beat many thousand careless ones. Split off the test set **before** you start.
+- **LoRA** trains two small matrices beside the frozen model. Often, that's less than 1 % of the numbers. **QLoRA** also stores the frozen part with 4 bits.
+- Measure **before and after**: the new task, the old abilities and the refusals.
+- **Open weights** aren't open source. Read the licence itself. Load `safetensors` or GGUF, never a stranger's pickle.
+- Memory = weights + **KV cache** for each conversation + a reserve. Quantization shrinks the weights.
+- Your own server costs money while it sleeps. Calculate with the real load, two servers and people.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["Finished<br/>model"] --> B["Your examples<br/>change it a little"]
+  B --> C["Compare with<br/>before"]
+  C --> D["Run it: hosted<br/>or your server"]
+```
+
+A cook with a good education starts in your restaurant. You can hang a recipe on the wall (**prompt**). You can give them a cookbook to look things up (**RAG**). Or you let them practise your dishes for two weeks, until each plate looks like yours (**fine-tuning**).
+
+Practice is great for the hand. It's bad for a price list that changes on Monday.
+
+The second half of this topic is about the kitchen: models whose weights you can download, and what it takes to run them.
+
+No model was downloaded or trained for this page. The Java and Python programs show the ideas with small numbers, and all of them were run. Commands for Ollama, llama.cpp, vLLM, PEFT and TRL come from their documentation and **weren't run**. Offers, licences and defaults were read in December 2026.
+
+## Under the hood
+
+### 1. In which order?
+
+| Problem | First try | Why |
+|---|---|---|
+| The answer has the wrong tone or form | [prompt](/ai/prompts-and-llm-apis) with examples, structured output | done in an hour, changed in a minute |
+| It doesn't know your data | [RAG](/ai/rag) or a tool | up to date, with sources and permissions |
+| The prompt is right, but one answer in ten still breaks the format | fine-tuning | practice makes it steady |
+| The large model is good but too slow or expensive | fine-tune a small one for this task | short prompt, small model |
+| It must calculate or decide about rights | code | no training makes it exact |
+
+Before any training, you need a [test set](/ai/testing-ai-features) and the result of the best prompt. Without this number, nobody can say if the training was worth it. Often, the test set alone shows that the prompt had a gap.
+
+The ways can be combined. A model that was tuned to quote well still gets its documents from RAG.
+
+### 2. What it can and can't do
+
+| Works well | Works badly |
+|---|---|
+| a fixed style or format | new facts, prices, names |
+| sorting, extracting, tagging | things that change |
+| a special language: your query dialect, your codes | "it should know our wiki" |
+| shorter prompts, because the rules are learned | knowledge that must be deleted or cited |
+
+Why not facts? One study trained models with [facts that they didn't know before](https://arxiv.org/abs/2405.05904). They learned these slowly, and the more of them they learned, the more they **invented** about other things. Another one compared [training on texts with RAG](https://arxiv.org/abs/2312.05934), and RAG was better in its tests.
+
+A picture that helps: the training says "answer confidently, even if you don't know it". The model learns the confidence, not only the fact.
+
+### 3. The kinds of training
+
+| Kind | Data | Changes |
+|---|---|---|
+| **Pre-training** | trillions of tokens of text | language and most of the knowledge |
+| **Continued pre-training** | many raw texts of one field | words and patterns of medicine, law, a language |
+| **Supervised fine-tuning** (SFT) | question and the wanted answer | format, style, a task |
+| **Preference tuning** (RLHF, DPO) | two answers, one is better | tone, helpfulness, limits |
+| **Reinforcement fine-tuning** (RFT) | a question and a program or model that gives points | tasks whose result can be checked |
+| **Distillation** | answers of a large model | a small model copies it for one task |
+
+Most projects need SFT only. Continued pre-training [helps in special fields](https://arxiv.org/abs/2004.10964), but it needs far more text.
+
+**RLHF** has two steps. First, a second model learns to give points from human comparisons. Then the first model is trained to earn many points. **DPO** leaves out the second model and works on the pairs directly:
+
+```text
+margin = (log p(chosen)   - log p_ref(chosen))
+       - (log p(rejected) - log p_ref(rejected))
+loss   = -log(sigmoid(beta * margin))
+```
+
+`p_ref` is the model before the training, frozen. At the start, the margin is 0 and the loss is 0.693. It falls if the chosen answer gains **more than** the rejected one. `beta` says how strongly the model is held near its beginning.
+
+**RFT** is only as good as its points. If long answers get more points, the answers get long. This is called **reward hacking**.
+
+### 4. The data
+
+One example per line, as JSON. This shape is used by [TRL](https://huggingface.co/docs/trl/dataset_formats#conversational) and, with small differences, by many providers:
+
+```json
+{"messages": [{"role": "user", "content": "Lamp 5 flickers."}, {"role": "assistant", "content": "category=defect"}]}
+```
+
+**Chat template.** The model never sees this JSON. A template turns it into one text with special tokens, and [each model family has its own](https://huggingface.co/docs/transformers/main/en/chat_templating):
+
+```text
+<|im_start|>user
+Lamp 5 flickers.<|im_end|>
+<|im_start|>assistant
+category=defect<|im_end|>
+```
+
+Use the same template for training and live. With the wrong one, a good model suddenly talks nonsense. And the end token belongs to the lesson, or the model never learns to stop.
+
+**Loss only on the answer.** The question is shown, but it isn't learned. In TRL, prompt and completion data does this [by default](https://huggingface.co/docs/trl/sft_trainer#train-on-completion-only). For chat data, there's `assistant_only_loss=True`.
+
+**How much?** Google names [100 to 500 examples](https://docs.cloud.google.com/gemini/platform/models/capabilities/tuning/supervised-tuning/use) as a start for Gemini. The [LIMA](https://arxiv.org/abs/2305.11206) study got good chat behaviour from 1,000 carefully chosen ones. So begin with some hundred, measure, and add examples **where it fails**.
+
+| Check | What goes wrong otherwise |
+|---|---|
+| **Correct?** | mistakes are learned like everything else |
+| **Same rule everywhere?** | two people label the same case differently, and the model becomes unsure |
+| **Like real life?** | clean test sentences, but customers write with typos |
+| **Duplicates out** | they count twice, and are [learned by heart more easily](https://arxiv.org/abs/2107.06499) |
+| **Split by customer or document, before cleaning up** | the test contains what was learned |
+| **Rare cases and "I can't help" included** | the model always answers something |
+| **Rights** | texts from customers, books or other models may be forbidden for training |
+| **Personal data out** | it can [come out again](https://arxiv.org/abs/2012.07805), word for word |
+
+Deleting one person from a trained model means training again without them. So take names and numbers out before. If a model counts as anonymous at all is decided [case by case](https://www.edpb.europa.eu/news/edpb-opinion-on-ai-models-gdpr-principles-support-responsible-ai_en) in the EU.
+
+Answers of a large model are cheap training data. Check its terms first: some forbid it, some want their name in yours (section 8). And keep real texts in the mix. Models that learn from model texts, round after round, [lose the rare cases](https://www.nature.com/articles/s41586-024-07566-y).
+
+### 5. Full, LoRA, QLoRA
+
+**Full fine-tuning** changes all the numbers. With the usual Adam optimizer and 16-bit training, that takes about [18 bytes per parameter](https://huggingface.co/docs/transformers/main/en/model_memory_anatomy#tensors): two copies of the weights (2 + 4), the slope (4) and two values for the optimizer (8). For 8 billion parameters, it's about 147 GB. And each variant is a whole new model.
+
+[**LoRA**](https://arxiv.org/html/2106.09685#S4.SS1) freezes the model and learns only the **change**, as a product of two narrow matrices:
+
+```text
+output = W·x + (alpha / r) · B·(A·x)
+
+W   4096 x 4096   16,777,216 numbers   frozen
+A   r x 4096      B   4096 x r         trained
+r = 16:           131,072 numbers      0.78 %
+```
+
+- **r** (rank) says how rich the change can be. Usual values lie between 8 and 64.
+- **alpha** scales the change. With a fixed alpha, a larger r makes the factor smaller.
+- **B starts at zero**, so the tuned model begins exactly like the old one. A starts at random. If both were zero, nothing would move.
+- **target_modules** says which matrices get such a pair. More of them often helps more than a higher rank.
+- Afterwards, you can **merge**: W + (alpha / r)·B·A is an ordinary matrix again, without extra time per call. Or you keep the small file and swap it.
+
+**QLoRA** stores the frozen W with 4 bits and trains A and B with 16. A model with 65 billion parameters then [fits on one card with 48 GB](https://arxiv.org/abs/2305.14314) for the training.
+
+Estimated for a model with 8.19 billion parameters, rank 16 on all linear layers, without the activations:
+
+| | Frozen | Trained part | Sum |
+|---|---|---|---|
+| Full | 0 | 147.4 GB | 147.4 GB |
+| LoRA | 16.4 GB | 0.8 GB | 17.2 GB |
+| QLoRA | 4.2 GB | 0.8 GB | 5.0 GB |
+
+On top come the **activations**, the values in between. They grow with the length of the texts and the batch.
+
+LoRA isn't free of cost: in one comparison, it [learned less than full training, but also forgot less](https://arxiv.org/abs/2405.09673).
+
+This is how a run looks with [TRL](https://huggingface.co/docs/trl/sft_trainer#train-adapters-with-peft) and [PEFT](https://huggingface.co/docs/peft/developer_guides/quantization) (from their docs, not run here):
+
+```python
+dataset = load_dataset("trl-lib/Capybara", split="train")
+trainer = SFTTrainer(
+    "Qwen/Qwen3-0.6B",
+    train_dataset=dataset,
+    peft_config=LoraConfig(r=16, lora_alpha=32, target_modules="all-linear"),
+)
+trainer.train()
+```
+
+### 6. Settings, curves, forgetting
+
+| Setting | Too low | Too high |
+|---|---|---|
+| **Learning rate** | nothing happens | the loss jumps, old abilities break |
+| **Epochs** (passes over the data) | the format isn't steady | learned by heart |
+| **Batch size** | noisy steps | memory is full |
+| **Rank** | can't express the change | more memory, sooner by heart |
+
+If the memory is too small for a batch, add up the slopes of several small ones and then make one step. That's **gradient accumulation**.
+
+Read both curves. [Machine learning basics](/ai/machine-learning-basics) explains them:
+
+```text
+epoch 1  train 2.10  validation 2.12
+epoch 3  train 1.05  validation 1.31
+epoch 4  train 0.71  validation 1.29    <- take this one
+epoch 6  train 0.25  validation 1.57    learned by heart
+```
+
+The loss isn't the goal. It measures if the model would write the **same words**. Another good answer counts as wrong. So let the checkpoints solve the real task, and choose by that.
+
+**Catastrophic forgetting:** the training pulls all the numbers towards the new examples. Nobody asks if the old abilities stay. Against it help LoRA, fewer epochs, a lower learning rate, and some old tasks mixed into the data.
+
+Safety is one of these abilities. Even harmless data can [weaken the refusals](https://arxiv.org/abs/2310.03693) of a model. So test them again after each training.
+
+### 7. Hosted fine-tuning
+
+You upload a file, the provider trains, and you call the new model by its name. The offers change fast. These lines were read on **30 December 2026**:
+
+| Provider | State |
+|---|---|
+| **OpenAI API** | [self-serve fine-tuning was shut down on 15 December 2026](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning). Existing tuned models run until their base model ends |
+| **Gemini API** | [no model for it](https://aistudio.google.com/docs/model-tuning) since May 2025 |
+| **Google Cloud** | [SFT, preference tuning and reinforcement](https://docs.cloud.google.com/gemini/platform/models/capabilities/tuning) for some Gemini models |
+| **Claude API** | [doesn't offer it at the moment](https://platform.claude.com/docs/en/about-claude/glossary#fine-tuning) |
+| **Amazon Bedrock** | [SFT, reinforcement, distillation](https://docs.aws.amazon.com/bedrock/latest/userguide/custom-models.html), among others for Nova and Llama models |
+| **Microsoft Foundry** | [SFT, DPO, RFT](https://learn.microsoft.com/en-us/azure/foundry/fine-tuning/overview), depending on the model |
+| **Mistral** | the old API is [marked as deprecated](https://docs.mistral.ai/resources/deprecated/finetuning) |
+| **Together AI** | [LoRA and full training](https://docs.together.ai/docs/fine-tuning/overview) of open models |
+
+What follows from this table: a tuned model at a provider is **rented**. Keep the data, the settings and the test set in your own house. They're the part that you can use again with the next model.
+
+Ask before you upload: What does an hour or a month of hosting cost, also without calls? When does the base model end? Can you download the result? Where is the data stored, and for how long?
+
+### 8. Open weights and licences
+
+| Word | You get |
+|---|---|
+| **Open weights** | the finished numbers. You can run and mostly change the model |
+| **Open source AI** | also the code and [detailed information about the training data](https://opensource.org/ai/open-source-ai-definition), all under free terms |
+
+Read the licence text, not the headline. Three real ones:
+
+| | [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) | [Llama 3.3 Community License](https://dev.meta.ai/llama/llama3_3/license) | [Gemma Terms of Use](https://gemma.ai/resources/terms/) (up to Gemma 3) |
+|---|---|---|---|
+| Allowed uses | all | a policy lists forbidden ones | a policy lists forbidden ones |
+| If you pass it on | licence text, notices, mark your changes | also show "Built with Llama" | hand on the same restrictions, mark your changes |
+| Name of your tuned model | free | must begin with "Llama" | free |
+| Large companies | no limit | above 700 million monthly users on the release date, ask Meta | no limit in the text |
+
+The same maker can change it: [Gemma 4](https://gemma.ai/resources/apache-2/) stands under Apache 2.0. In the Llama licence, the naming rule also holds if you only used **answers** of the model to train another one that you publish. A lawyer should see the licence before you sell something.
+
+A [model card](https://huggingface.co/docs/hub/model-cards) is the leaflet of a model: purpose, limits, data, licence, `base_model`, test results. The results come from the maker. Measure with your own cases.
+
+### 9. File formats
+
+| Format | Contains | Good for |
+|---|---|---|
+| **safetensors** | 8 bytes for the length, a JSON header, raw numbers | training, vLLM |
+| **GGUF** | weights, tokenizer, template and settings in one file | llama.cpp, Ollama |
+| **pickle** (`.bin`, `.pt`) | **commands** for Python | your own files only |
+
+A pickle is a small program. While loading, it can [call any function](https://huggingface.co/docs/hub/security-pickle#why-is-it-dangerous), and you don't have to use the model for that. PyTorch has made `weights_only=True` the default of [`torch.load`](https://docs.pytorch.org/docs/2.16/generated/torch.load.html), which restricts this, and still says: never load data from an untrusted source.
+
+`safetensors` and GGUF hold data. That protects you from code in the **file**. It doesn't protect from code **beside** it: a repository can bring Python files, and `trust_remote_code=True` runs them.
+
+### 10. How much memory?
+
+```text
+weights   = parameters x bits / 8
+KV cache  = 2 x layers x kv_heads x head_size x bytes x tokens
+sum       = weights + cache of all conversations + reserve
+```
+
+The numbers stand in the `config.json` of the model. For [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B/blob/main/config.json): 8.19 billion parameters, 36 layers, 8 heads for keys and values, 128 numbers each.
+
+- Weights with 16 bits: 16.4 GB, or 15.3 GiB.
+- Cache: 2 · 36 · 8 · 128 · 2 bytes = **144 KiB per token**. A conversation with 32,000 tokens needs 4.4 GiB.
+
+On a card with 24 GiB, 7 GiB remain for the cache. That's enough for 25 conversations with 2,000 tokens, or for **one** with 32,000. The context length in the headline of a model is what it understands, not what fits on your card.
+
+### 11. Quantization
+
+A weight is stored as a small whole number, and a **scale** turns it back:
+
+```text
+q    = round(x / scale) + zero_point       limited to -128 ... 127
+back = (q - zero_point) x scale
+```
+
+With the range −1 to 3 and 8 bits, the scale is 4 / 255 = 0.01569 and the zero point is −64:
+
+```text
+-1.0 -> -128 -> -1.004  error 0.004
+ 0.0 ->  -64 ->  0.000  error 0.000
+ 0.5 ->  -32 ->  0.502  error 0.002
+ 3.0 ->  127 ->  2.996  error 0.004
+ 4.0 ->  127 ->  2.996  error 1.004
+```
+
+- The error is at most half a scale, as long as the value lies **inside** the range. 4.0 lies outside and is cut off.
+- **Symmetric** quantization leaves out the zero point. It's simpler, and weights lie around 0 anyway.
+- 8 bits have 256 steps, **4 bits only 16**. So each group of 32 or 128 weights gets its own scale. One large weight then spoils only its group.
+- The scales need space too: a 16-bit scale per 32 weights makes 4.5 bits out of 4.
+
+| Method | Idea |
+|---|---|
+| [LLM.int8()](https://arxiv.org/abs/2208.07339) | the few outliers stay at 16 bits |
+| [GPTQ](https://arxiv.org/abs/2210.17323) | rounds so that errors cancel out, needs example texts |
+| [AWQ](https://arxiv.org/abs/2306.00978) | protects the weights that matter most for the activations |
+| [NF4](https://arxiv.org/abs/2305.14314) | 16 values that lie closer together near zero, as weights do |
+| [K-quants](https://huggingface.co/docs/hub/gguf#quantization-types) in GGUF | blocks inside of blocks, `Q4_K_M` mixes types |
+
+For Llama 3.1 8B, llama.cpp lists [4.58 GiB for `Q4_K_M`](https://github.com/ggml-org/llama.cpp/blob/master/tools/quantize/README.md) instead of 14.96 GiB with 16 bits. Fewer bits are often faster too, because writing text is limited by **reading the weights from memory**.
+
+How much quality is lost depends on the model and the task. Test the quantized file, not the original.
+
+### 12. Running it
+
+| Program | Fits | Default address |
+|---|---|---|
+| [Ollama](https://docs.ollama.com/api/openai-compatibility) | laptop, trying things out | `127.0.0.1:11434` |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) | one file, also without a graphics card | `127.0.0.1:8080` |
+| [vLLM](https://github.com/vllm-project/vllm/blob/main/docs/getting_started/quickstart.md) | server with GPUs, many users | port 8000 |
+
+From their docs, not run here:
+
+```bash
+ollama run llama3.2                                # downloads the model and starts a chat
+./llama-server -m model.gguf -c 8192 --port 8080
+vllm serve Qwen/Qwen2.5-1.5B-Instruct
+```
+
+All three answer under `/v1/chat/completions` in the form of the **OpenAI API**. So your client stays, and only the address and the model name change. In Spring AI, that's [`spring.ai.openai.base-url`](https://docs.spring.io/spring-ai/reference/integrations/models/openai/chat.html). "Compatible" means a **subset**. Try tools, JSON schemas and token counts before you rely on them.
+
+Mind the context in Ollama. The [default depends on the graphics memory](https://docs.ollama.com/context-length): below 24 GiB, it's 4,096 tokens. Longer texts need a setting.
+
+**Throughput.** One conversation uses only a small part of a graphics card. So servers compute many at once:
+
+- **Continuous batching:** after each token, finished requests leave and waiting ones move in. The idea comes from [Orca](https://www.usenix.org/conference/osdi22/presentation/yu). Before that, all waited for the longest answer.
+- **Paged cache:** [vLLM](https://arxiv.org/abs/2309.06180) gives out the cache in small blocks. Equal beginnings are stored once.
+- **Chunked prompts:** a long prompt is read in pieces, so the others keep writing meanwhile.
+
+More requests at once mean more tokens per second in total, and fewer for each person. Set a limit, and measure the [time to the first token](/ai/ai-in-production) at the real load.
+
+### 13. What does it cost?
+
+```text
+price per million = server per hour / million tokens per hour at the real load
+break-even        = fixed costs per month / API price per million
+```
+
+With invented numbers: a server for 2 per hour writes 1,000 tokens per second. Busy all the time, a million tokens cost 0.56. Busy for 5 % of the time, they cost 11.11. The server is the same. The **load** decides.
+
+People forget: a second server for failures, somebody at night, updates, monitoring, a test for each new model, and electricity if it's your own.
+
+| For your own server | For an API |
+|---|---|
+| data must not leave the house | load comes and goes |
+| high, even load | the best quality counts |
+| a small model is enough | a small team |
+| you need your own weights or a fixed version | you want a new model next week |
+
+**Small models** are underrated. For a narrow task with a clear format, one with a few billion parameters and good examples can be enough. It's fast, cheap, and fits on a normal machine. Ask it nothing outside of its task.
+
+### 14. Security and operations
+
+- **No open port.** The local Ollama API has [no login](https://docs.ollama.com/api/authentication). In vLLM, `--api-key` protects [only some paths](https://github.com/vllm-project/vllm/blob/main/docs/usage/security.md#api-key-authentication-limitations). Put a gateway in front that lets through only what you need.
+- **Pin the version:** a commit of the repository and the hash of the file, stored in your own registry. A name can point to something else tomorrow.
+- **Weights carry behaviour.** A file scan finds no bad habits. In one study, [hidden triggers](https://arxiv.org/abs/2401.05566) even survived the safety training. Take known sources, and give it few rights. [AI security](/ai/ai-security) shows how.
+- **A tuned model is data.** Whoever may call it may pull out what it learned. Don't mix customers in one model.
+- **One release** = base model + adapter + template + quantization + server version + settings. Roll it out in steps, with a [way back](/ai/ai-in-production).
+
+## Code
+
+A LoRA layer from zero. The matrix `w` stands for the finished model and stays frozen. The new task differs from it by a change of rank 2. The program trains with ranks 1, 2 and 4, merges the result and quantizes it:
+
+```java
+import java.util.*;
+
+public class AdapterLab {
+    static final int N = 8;
+
+    static double[] times(double[][] m, double[] x) {
+        double[] y = new double[m.length];
+        for (int i = 0; i < m.length; i++) for (int j = 0; j < x.length; j++) y[i] += m[i][j] * x[j];
+        return y;
+    }
+
+    static double[][] random(int rows, int columns, double size, Random r) {
+        double[][] m = new double[rows][columns];
+        for (double[] row : m) for (int j = 0; j < columns; j++) row[j] = r.nextGaussian() * size;
+        return m;
+    }
+
+    /** Frozen matrix W, small trained matrices A (rank x N) and B (N x rank). */
+    record Layer(double[][] w, double[][] a, double[][] b, double scale) {
+        double[] forward(double[] x) {
+            double[] y = times(w, x), z = times(b, times(a, x));
+            for (int i = 0; i < y.length; i++) y[i] += scale * z[i];
+            return y;
+        }
+
+        /** One example, one step downhill. W isn't touched. Returns the loss before the step. */
+        double learn(double[] x, double[] wanted, double rate) {
+            double[] y = forward(x), h = times(a, x), back = new double[h.length];
+            double loss = 0;
+            for (int i = 0; i < y.length; i++) {
+                double error = y[i] - wanted[i];
+                loss += error * error / y.length;
+                for (int k = 0; k < h.length; k++) back[k] += error * b[i][k];
+                for (int k = 0; k < h.length; k++) b[i][k] -= rate * scale * error * h[k];
+            }
+            for (int k = 0; k < h.length; k++)
+                for (int j = 0; j < x.length; j++) a[k][j] -= rate * scale * back[k] * x[j];
+            return loss;
+        }
+
+        double[][] merge() {
+            double[][] m = new double[N][N];
+            for (int i = 0; i < N; i++)
+                for (int j = 0; j < N; j++) {
+                    m[i][j] = w[i][j];
+                    for (int k = 0; k < a.length; k++) m[i][j] += scale * b[i][k] * a[k][j];
+                }
+            return m;
+        }
+    }
+
+    static double[][] quantize(double[][] m, int bits) {                 // one scale per row
+        int top = (1 << (bits - 1)) - 1;
+        double[][] q = new double[N][N];
+        for (int i = 0; i < N; i++) {
+            double step = Arrays.stream(m[i]).map(Math::abs).max().orElseThrow() / top;
+            for (int j = 0; j < N; j++) q[i][j] = Math.round(m[i][j] / step) * step;
+        }
+        return q;
+    }
+
+    static double loss(double[][] m, double[][] wanted, Random r) {
+        double sum = 0;
+        for (int n = 0; n < 200; n++) {
+            double[] x = random(1, N, 1, r)[0], y = times(m, x), t = times(wanted, x);
+            for (int i = 0; i < N; i++) sum += (y[i] - t[i]) * (y[i] - t[i]) / N / 200;
+        }
+        return sum;
+    }
+
+    public static void main(String[] args) {
+        double[][] w = random(N, N, 0.5, new Random(1));                 // the "pre-trained" model
+        double[][] u = random(N, 2, 0.6, new Random(2)), v = random(2, N, 0.6, new Random(3));
+        double[][] wanted = new Layer(w, v, u, 1).merge();               // the new task: W plus a change of rank 2
+
+        for (int rank : new int[]{1, 2, 4}) {
+            Random r = new Random(4);
+            Layer layer = new Layer(w, random(rank, N, 0.3, r), new double[N][rank], 1);   // B starts at zero
+            StringBuilder curve = new StringBuilder();
+            double sum = 0;
+            for (int step = 1; step <= 3000; step++) {
+                double[] x = random(1, N, 1, r)[0];
+                sum += layer.learn(x, times(wanted, x), 0.02);
+                if (step % 1000 == 0) { curve.append("  %.4f".formatted(sum / 1000)); sum = 0; }
+            }
+            double[][] merged = layer.merge();
+            System.out.printf("rank %d: %2d of %d numbers trained, loss%s%n", rank, 2 * N * rank, N * N, curve);
+            if (rank == 2)
+                System.out.printf("  base %.4f, merged %.4f, merged with 8 bits %.4f, with 4 bits %.4f%n",
+                    loss(w, wanted, new Random(5)), loss(merged, wanted, new Random(5)),
+                    loss(quantize(merged, 8), wanted, new Random(5)), loss(quantize(merged, 4), wanted, new Random(5)));
+        }
+    }
+}
+```
+
+This is what it prints on JDK 21:
+
+```text
+rank 1: 16 of 64 numbers trained, loss  0.1627  0.0326  0.0324
+rank 2: 32 of 64 numbers trained, loss  0.0797  0.0000  0.0000
+  base 1.5637, merged 0.0000, merged with 8 bits 0.0001, with 4 bits 0.0158
+rank 4: 64 of 64 numbers trained, loss  0.0528  0.0000  0.0000
+```
+
+- **Rank 1** gets stuck at 0.0324. The change has rank 2, and one pair of vectors can't express it. More training doesn't help.
+- **Rank 2** reaches zero with half of the numbers.
+- **Rank 4** isn't better here, and it trains 64 numbers, as many as the whole matrix has. LoRA pays off only if the matrix is **large** compared with the rank. With 4,096 columns, rank 16 is 0.78 %.
+- The base still has its loss of 1.5637. It wasn't touched. Without the adapter, you have the old model again.
+- **Merged** gives the same result as model plus adapter. With 8 bits, nearly nothing is lost. With 4 bits, the error is visible, but still a hundred times smaller than before the training.
+
+A real model has hundreds of such layers with nonlinear steps between them. The formula in each layer is this one.
+
+## Gotchas
+
+- **Training without a baseline.** Then "better" is a feeling.
+- **The test set comes from the training data**, only with other commas. Compare the texts, not the lines.
+- **Another template live than in the training.** Look at the final text once, with all special tokens.
+- **No end token learned.** The answer never stops and starts to play the user.
+- **Choosing by the loss alone.** Let each checkpoint do the real task.
+- **Testing the original and shipping the 4-bit file.** That's another model.
+- **Merging into a 4-bit model.** The small change [is rounded again](https://huggingface.co/docs/peft/developer_guides/quantization#merging-adapters-into-quantized-weights). Merge with 16 bits, then quantize.
+- **"Free" models.** The download is free. The server, the people and some uses aren't.
+- **The licence of the tuned model only.** The one of the base model and those of the data hold as well.
+- **Tuning again for each new fact.** That's a job for RAG.
+
+## What changed
+
+| Year | Step |
+|---|---|
+| 2015 | [distillation](https://arxiv.org/abs/1503.02531): a small network learns from a large one |
+| 2021 | [LoRA](https://arxiv.org/abs/2106.09685) |
+| 2022 | [InstructGPT](https://arxiv.org/abs/2203.02155) shows SFT plus RLHF. LLM.int8() and GPTQ make large models smaller |
+| 2023 | QLoRA, DPO and vLLM appear within a few months |
+| 2024 | the OSI publishes version 1.0 of the Open Source AI Definition. [GRPO](https://arxiv.org/abs/2402.03300) makes reinforcement cheaper |
+| 2026 | OpenAI closes its self-serve fine-tuning. Gemma 4 moves to Apache 2.0 |
+
+Better base models need tuning less often. The order "prompt, RAG, tuning" has become more important because of that, not less.
