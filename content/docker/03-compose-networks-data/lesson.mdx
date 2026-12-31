@@ -1,0 +1,466 @@
+## TL;DR
+
+- Compose describes a complete application in **one file**. `docker compose up -d` makes reality fit the file and changes only what's different.
+- Everything gets the **project name** in front. It decides what belongs together, also which volume you get.
+- Containers find each other by the **name of the service** and the inner port: `db:5432`. `ports` is only for access from outside.
+- `depends_on` waits for the **start**. Only with `condition: service_healthy` does it wait until the service is ready.
+- `.env` fills the placeholders in the file. It **doesn't** reach the container by itself.
+- `restart` doesn't read the file again. `up -d` does.
+- `down` keeps named volumes. **`down -v` deletes the data.**
+- Back up PostgreSQL with `pg_dump`, never by copying the folder of a running server.
+- Compose is good for **one** server. It repairs nothing by itself.
+
+## The idea
+
+An application is rarely one container. There's a database, an API, a site, a proxy. With `docker run`, you'd type four long commands in the right order, and a network and a volume before that. Compose has all of it in a file that's in Git.
+
+```mermaid
+flowchart LR
+  A["compose.yaml<br/>the wish"] --> B["docker compose<br/>compares"]
+  B --> C["Docker daemon<br/>runs containers"]
+```
+
+```yaml
+name: shop
+services:
+  api:
+    build: .
+    ports: ["127.0.0.1:8080:8080"]
+    environment: { DB_URL: "jdbc:postgresql://db:5432/shop" }
+  db:
+    image: postgres:17-alpine
+    environment: { POSTGRES_DB: shop, POSTGRES_PASSWORD: only-local }
+    volumes: ["data:/var/lib/postgresql/data"]
+volumes:
+  data:
+```
+
+That's a network, a volume with a name, two containers, and an API that finds its database under `db`.
+
+**When it's enough:** on a laptop, for tests in CI, and for an application on one server. **When it isn't:** several servers, or a dead server that may not mean an outage.
+
+This page builds on [Images and Containers](/docker/images-and-containers). How the image for `build` is written is in [Dockerfiles](/docker/dockerfiles). The commands were run with Docker 29 and Compose 5.8 in a Linux VM, and Compose's progress lines are left out. Not run: PostgreSQL 18 and 19, jobs, Docker Desktop, a VPN and the firewall of a server. What's said about them comes from the documentation, read in December 2026.
+
+## Under the hood
+
+### 1. Project, service, container
+
+| Word | Example |
+|---|---|
+| **Project** | `shop`, from `name:`, or else from the folder |
+| **Service** | `api`, an entry in the file |
+| **Container** | `shop-api-1`, a running copy |
+| Network, volume | `shop_default`, `shop_data` |
+
+A renamed folder is a new project with empty volumes. So write `name:` into the file. `-p other` starts a second copy beside the first one, for a branch or a CI build.
+
+Compose keeps no state of its own. It writes **labels** on everything it creates and reads them again later.
+
+### 2. The parts of the file
+
+| Key | What it says |
+|---|---|
+| `image`, `build` | where the image comes from. With both, it's built and gets this name |
+| `command`, `entrypoint` | replaces the ones of the image |
+| `ports` | way in from outside |
+| `environment`, `env_file` | settings |
+| `volumes`, `tmpfs` | data |
+| `configs`, `secrets` | single files, given only to the services that ask |
+| `networks` | who sees whom |
+| `depends_on`, `healthcheck` | order and readiness |
+| `restart` | what happens after a crash |
+| `mem_limit`, `cpus` | limits. `deploy.resources.limits` is the longer form |
+
+The `version:` line at the top of old files means nothing any more. Take it out.
+
+### 3. Values from outside
+
+There are two questions. **What stands in the file?** Compose fills `${…}` first:
+
+| Form | Result |
+|---|---|
+| `${TAG:-1}` | 1, if the variable is missing or empty |
+| `${DB_PASSWORD:?missing}` | stops with this message |
+| `$$HOME` | a real dollar sign, for the shell in the container |
+
+The shell beats `.env`. **What does the container get?** From strong to weak: `run -e`, `environment`, `env_file`, `ENV` in the image.
+
+```bash
+docker compose config                  # the finished file, with all values
+docker compose config --environment    # where the placeholders get theirs from
+```
+
+A **secret** is a mounted file under `/run/secrets`. It isn't encrypted, but it isn't in `docker inspect` or in every child process either.
+
+### 4. Order and readiness
+
+```yaml
+services:
+  api:
+    image: shop-api:1
+    depends_on:
+      db: { condition: service_healthy }
+  db:
+    image: postgres:17-alpine
+    healthcheck:
+      test: pg_isready -U postgres -h 127.0.0.1
+      interval: 2s
+      start_period: 30s
+```
+
+- `service_started`: the container was started. That's also what the short form means.
+- `service_healthy`: the check is green.
+- `service_completed_successfully`: it has ended with 0. For a migration.
+
+If the condition fails, `up` ends with an error, and `api` is never started. At the end, the order is turned around: first `api`, then `db`.
+
+This holds only for commands of Compose. After a crash or a reboot, the **daemon** restarts containers without any order. So the API has to cope with a missing database.
+
+From Compose 5.3 on, `pre_start` runs steps in containers of their own before a service starts: a migration, or `chown` on a volume.
+
+### 5. When is a container replaced?
+
+Compose makes a hash of the finished settings of each service and writes it on the container. At the next `up`, it replaces a container if
+
+- the hash is different, or
+- the image behind the name is another one.
+
+| You changed | You need |
+|---|---|
+| `compose.yaml`, `.env` | `up -d` |
+| source code | `up -d --build` |
+| the tag in the registry | `pull`, then `up -d` |
+| the **content** of a mounted file, a config or a secret | `up -d --force-recreate api` |
+
+The last row surprises many. The hash holds the path of a file, not its content. Even `configs` with `content:` in the file doesn't lead to a new container.
+
+### 6. Several files
+
+| | For |
+|---|---|
+| `compose.override.yaml` | read by itself. Settings for the laptop |
+| `-f a.yaml -f b.yaml` | laptop and server. Later files win |
+| `include:` | a finished part, with its own folder and `.env` |
+| `extends:` | one service takes over from another one |
+| `x-common: &common` and `<<: *common` | the same lines in one file. YAML merges only the first level |
+| `profiles: [tools]` | services that start only when asked for |
+
+When files are merged, `ports` are **added**. To replace them, write `ports: !override` or `!reset []`. As soon as you use `-f`, the override file is no longer read.
+
+### 7. Networks
+
+Without any setting, all services of a project are in one network, `shop_default`. It's a **bridge**: a virtual switch in the kernel. A DNS server at `127.0.0.11` knows the names.
+
+```yaml
+services:
+  proxy: { image: nginx:alpine, networks: [front], ports: ["127.0.0.1:8000:80"] }
+  api:   { image: shop-api:1, networks: [front, back] }
+  db:    { image: postgres:17-alpine, networks: [back] }
+networks:
+  front:
+  back: { internal: true }
+```
+
+- `proxy` can't reach `db`, neither by name nor by address.
+- `internal: true` also cuts the way to the internet. Published ports have no effect there.
+- **Aliases** are more names in one network: `networks: { front: { aliases: [shop-api] } }`.
+- `external: true` joins a network that you made yourself, for example for one proxy in front of several projects.
+
+| Topic | Remember |
+|---|---|
+| Ports | `"8080:8080"` opens it to everybody, past `ufw`. `"127.0.0.1:8080:8080"` only to the host |
+| The host | `host.docker.internal`. On Linux, add `extra_hosts: ["host.docker.internal:host-gateway"]` |
+| Several copies | the name leads to several addresses. Who gets the work depends on the client |
+| Address conflicts | Docker takes ranges such as `172.18.0.0/16`. If the VPN uses them too, set `default-address-pools` |
+| IPv6 | `enable_ipv6: true` on the network. Then containers get a second address |
+
+**A proxy in front** is the only one with a published port. Mind one thing with nginx: it looks a name up once, at its start. After the API has been replaced, you get 502. `server api:8080 resolve;` with a `resolver` solves it.
+
+### 8. Data
+
+| | Named volume | Bind mount | tmpfs |
+|---|---|---|---|
+| Written as | `data:/var/lib/…` | `./conf:/conf:ro` | `tmpfs: [/tmp]` |
+| For | what the program writes | what you write | what may go |
+| `down` | stays | stays | gone |
+| `down -v` | **gone** | stays | gone |
+
+**Who owns the files?** A new volume takes over content and owner of the folder in the image. If the folder isn't there, it belongs to root, and a program with `user: 1000` can't write. For bind mounts on Linux, the numbers of the host count.
+
+**Unnamed volumes** come from `VOLUME` in the image or from a path without a name. They survive `up`, but after `down`, nobody finds them again. If the database is empty after `down`, the volume was mounted at the wrong path. For PostgreSQL up to 17 it's `/var/lib/postgresql/data`, from 18 on `/var/lib/postgresql`.
+
+**Init scripts** in `/docker-entrypoint-initdb.d`, the user and the password count only for an empty folder. Later changes do nothing. For the schema, use Flyway or Liquibase.
+
+### 9. Backup, restore, new version
+
+```bash
+docker compose exec -T db pg_dump -U postgres -Fc shop > shop.dump
+docker compose exec -T db pg_restore -U postgres -d shop_check --exit-on-error < shop.dump
+```
+
+`pg_dump` sees one moment, while the others go on working. A copy of the folder holds files from different moments. The PostgreSQL manual says it plainly: for that, the server [must be shut down](https://www.postgresql.org/docs/17/backup-file.html).
+
+- **Minor version**, 17.11 to 17.12: `pull`, `up -d`.
+- **Major version**, 17 to 19: the new server refuses the old files. Start it with a **new volume** beside the old one, copy with `pg_dump`, test, switch. The old volume is your way back.
+
+### 10. One server in production
+
+| Laptop | Server |
+|---|---|
+| `build` | an image from the registry, with a fixed tag |
+| source code mounted, or `develop.watch` | nothing mounted but settings |
+| ports for debugging | only the proxy |
+| password in `.env` | secret file, not in Git |
+| – | `restart: unless-stopped`, limits, `logging: { driver: local }` |
+
+An `up` replaces a container by stopping the old one first. So there's a gap of some seconds. Without a gap, you need two copies for a moment, see below.
+
+**Compared with Kubernetes:** Compose carries out one command and is gone. Kubernetes compares all the time, moves work to other machines, restarts what is sick and updates step by step. In return, the cluster itself needs care. See [Kubernetes core](/devops/kubernetes-core).
+
+## Code
+
+A database, an API in Java, a site and a proxy. The folder:
+
+```text
+compose.yaml   proxy.conf   update.sh   db_password.txt
+api/   Dockerfile  Api.java  postgresql.jar (the JDBC driver from Maven Central)
+db/    1-schema.sql
+site/  index.html
+```
+
+`compose.yaml`:
+
+```yaml
+name: shop
+
+x-defaults: &defaults
+  restart: unless-stopped
+  logging: { driver: local }
+
+services:
+  db:
+    <<: *defaults
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: shop
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets: [db_password]
+    volumes:
+      - data:/var/lib/postgresql/data
+      - ./db:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: pg_isready -U postgres -d shop -h 127.0.0.1
+      interval: 2s
+      start_period: 30s
+    networks: [back]
+    mem_limit: 256m
+
+  api:
+    <<: *defaults
+    image: shop-api:${TAG:-1}
+    build: ./api
+    environment:
+      DB_URL: jdbc:postgresql://db:5432/shop
+      VERSION: ${TAG:-1}
+    secrets: [db_password]
+    depends_on:
+      db: { condition: service_healthy }
+    healthcheck:
+      test: curl -fs http://localhost:8080/api/health
+      interval: 2s
+      start_period: 30s
+    networks: [front, back]
+    mem_limit: 200m
+
+  site:
+    <<: *defaults
+    image: nginx:alpine
+    volumes: ["./site:/usr/share/nginx/html:ro"]
+    networks: [front]
+    mem_limit: 64m
+
+  proxy:
+    <<: *defaults
+    image: nginx:alpine
+    volumes: ["./proxy.conf:/etc/nginx/conf.d/default.conf:ro"]
+    ports: ["127.0.0.1:${PORT:-8000}:80"]
+    depends_on:
+      api: { condition: service_healthy }
+      site: { condition: service_started }
+    networks: [front]
+    mem_limit: 64m
+
+networks:
+  front:
+  back: { internal: true }
+
+volumes:
+  data:
+
+secrets:
+  db_password: { file: ./db_password.txt }
+```
+
+`proxy.conf`. All requests come in here, and the API needs no rules for other origins:
+
+```nginx
+resolver 127.0.0.11 valid=1s;
+
+upstream api  { zone api 64k;  server api:8080 resolve; }
+upstream site { zone site 64k; server site:80 resolve; }
+
+server {
+  listen 80;
+  proxy_connect_timeout 1s;
+  proxy_set_header Host $http_host;
+  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+  proxy_set_header X-Forwarded-Proto $scheme;
+
+  location /api/ { proxy_pass http://api; }
+  location /     { proxy_pass http://site; }
+}
+```
+
+`api/Api.java`:
+
+```java
+import com.sun.net.httpserver.*;
+import java.net.InetSocketAddress;
+import java.nio.file.*;
+import java.sql.*;
+import java.util.StringJoiner;
+import java.util.concurrent.Executors;
+
+public class Api {
+    static final String VERSION = System.getenv("VERSION");
+    static String password;
+
+    static String products() throws SQLException {
+        try (var con = DriverManager.getConnection(System.getenv("DB_URL"), "postgres", password);
+             var rows = con.createStatement().executeQuery("select name from product order by id")) {
+            var names = new StringJoiner(", ");
+            while (rows.next()) names.add(rows.getString(1));
+            return names.toString();
+        }
+    }
+
+    static void send(HttpExchange exchange, int status, String text) throws java.io.IOException {
+        byte[] body = (text + "\n").getBytes();
+        exchange.sendResponseHeaders(status, body.length);
+        try (var out = exchange.getResponseBody()) { out.write(body); }
+    }
+
+    public static void main(String[] args) throws Exception {
+        password = Files.readString(Path.of("/run/secrets/db_password")).strip();
+
+        var server = HttpServer.create(new InetSocketAddress(8080), 0);
+        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        server.createContext("/api/health", e -> send(e, 200, "up"));
+        server.createContext("/api/products", e -> {
+            try { send(e, 200, "version " + VERSION + ": " + products()); }
+            catch (SQLException x) { send(e, 503, "database: " + x.getSQLState()); }
+        });
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> server.stop(3)));   // finish open requests
+        server.start();
+    }
+}
+```
+
+`api/Dockerfile` and `db/1-schema.sql`:
+
+```dockerfile
+FROM eclipse-temurin:21-jre
+WORKDIR /app
+COPY postgresql.jar *.class ./
+USER 10001
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=50", "-cp", "/app:/app/postgresql.jar", "Api"]
+```
+
+```sql
+create table product (id int primary key, name text not null);
+insert into product values (1, 'Lamp'), (2, 'Desk');
+```
+
+```bash
+printf 'only-local' > db_password.txt
+echo '<h1>Shop</h1>' > site/index.html
+(cd api && javac --release 21 Api.java)
+
+docker compose up -d --build --wait
+curl http://localhost:8000/
+curl http://localhost:8000/api/products
+```
+
+```text
+<h1>Shop</h1>
+version 1: Lamp, Desk
+```
+
+### An update without a gap
+
+`update.sh` starts the new API beside the old one, waits until it's healthy, and only then stops the old one:
+
+```bash
+#!/usr/bin/env bash
+# usage: ./update.sh <tag>
+set -euo pipefail
+cd "$(dirname "$0")"
+
+old=$(docker compose ps -q api)
+
+# the new version, beside the old one
+if ! TAG=$1 docker compose up -d --no-deps --no-recreate --scale api=2 --wait api; then
+  echo "version $1 isn't healthy, the old one goes on" >&2
+  docker compose up -d --no-deps --no-recreate --scale api=1 api     # removes the newest one
+  exit 1
+fi
+
+sleep 2                              # until the proxy has asked DNS again
+docker stop "$old" > /dev/null       # SIGTERM: open requests are finished
+docker rm "$old" > /dev/null
+echo "TAG=$1" > .env                 # so that the next "up" doesn't go back
+```
+
+Two clients sent requests without a pause during the change:
+
+```text
+docker compose up -d --wait   228 requests, 22 errors
+./update.sh 3                 305 requests,  0 errors
+```
+
+It works because the API has no fixed port, the proxy asks DNS again, and the program finishes its open requests. Both versions have to fit the same database for a moment.
+
+## Commands
+
+```bash
+docker compose up -d --wait            # start, or bring up to date
+docker compose ps -a                   # what's there
+docker compose logs -f --tail 100 api
+docker compose exec db psql -U postgres shop
+docker compose run --rm api sh         # a new container for one job
+docker compose up -d --scale api=3     # three copies
+docker compose --profile tools up -d
+docker compose stop                    # stops, deletes nothing
+docker compose down                    # containers and networks away, volumes stay
+```
+
+## Gotchas
+
+- **`localhost` in a container** is this container. Use the name of the service.
+- **A renamed service** leaves the old container running. `up -d --remove-orphans` takes it away.
+- **`--force-recreate` and `down` before each release** stop the database for nothing.
+- **`container_name`** prevents scaling and a second copy of the project.
+- **An `unhealthy` container** isn't restarted. `restart` only looks at the process.
+- **A changed password** in the settings doesn't change the one in the database.
+- **Libraries are missing after a build:** an unnamed volume lies over `node_modules`. Use `up -V`.
+- **`run` without `--rm`** leaves containers behind.
+- **`docker compose down`** doesn't stop services whose profile is off.
+- **Three copies of a database** on one volume destroy the data.
+- **A volume isn't a backup**, and a backup that nobody has restored isn't one either.
+
+## What changed
+
+- **`docker-compose`** with a hyphen was version 1. The current one is [version 5](https://docs.docker.com/compose/intro/history/), which works like version 2. There's no 3 or 4, to avoid confusion with the old file formats.
+- **`pre_start`** has been there since 5.3, `use_service_name_alias` since 5.7.
+- **[Jobs](https://docs.docker.com/compose/how-tos/jobs/)** with a schedule, for example for the nightly backup, are experimental from 5.8 on. They need Docker Engine 29.10 and a switch in the daemon.
+- **PostgreSQL images from 18 on** want their volume at `/var/lib/postgresql`.

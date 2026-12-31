@@ -1,0 +1,3107 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Commands were run with Docker Engine 29 and Compose 5.8.1 in a Linux VM on arm64, from bash 3.2 on a Mac.
+# Not run: PostgreSQL 18 and 19, jobs, Docker Desktop, a VPN, ufw, Vite and Spring Boot.
+# Facts come from docs.docker.com, the postgres image, postgresql.org and nginx.org, read in December 2026.
+
+- id: cmp-what-compose-is-for
+  level: medium
+  type: concept
+  question: What does Docker Compose do that docker run doesn't? When is it enough, and when isn't it?
+  short: >-
+    Compose describes all containers of an application in one YAML file, together with their networks and volumes. One command creates or updates all of them. It works on one host. That's enough for development, tests in CI and many small applications on one server. If several machines have to share the work, or a dead machine has to be replaced by itself, you need more.
+  answer: |
+    With `docker run`, the setup is in your head or in a shell script. With Compose, it's in a file in Git:
+
+    ```yaml
+    services:
+      api:
+        image: shop-api:1
+        environment: { DB_URL: "jdbc:postgresql://db:5432/shop" }
+        depends_on: [db]
+      db:
+        image: postgres:17-alpine
+        volumes: ["data:/var/lib/postgresql/data"]
+    volumes:
+      data:
+    ```
+
+    ```bash
+    docker compose up -d
+    ```
+
+    `up` compares the file with what's there and changes only the difference. You can run it as often as you like.
+
+    | Good for | Too little for |
+    |---|---|
+    | the complete environment on a laptop | several servers |
+    | a database for the tests in CI | replacing a dead server |
+    | an application on one server | rolling updates without own scripts |
+    | a demo that starts with one command | scaling by load |
+
+    Compose is only a client. It reads the file, talks to the Docker daemon, and is gone after `up -d`. Nothing watches your file afterwards. Containers come back after a crash because the **daemon** follows the restart rule.
+  followUps:
+    - What happens if you change the file and do nothing else?
+    - Who starts the containers again after a reboot of the server?
+  mistakes:
+    - Calling Compose a small Kubernetes. It has no loop that repairs the state.
+    - Thinking that Compose isn't allowed in production. Docker documents it for a single server.
+  docs: https://docs.docker.com/compose/intro/features-uses/
+  tags: [compose, basics]
+
+- id: cmp-names-of-everything
+  level: medium
+  type: output
+  question: The file has two services and one volume, and it's in a folder with the name shop. Which names do the containers, the network and the volume get?
+  code: |
+    mkdir shop && cd shop
+    cat > compose.yaml <<'EOF'
+    services:
+      api: { image: busybox:1.37, command: sleep 600, volumes: ["uploads:/data"] }
+      db:  { image: busybox:1.37, command: sleep 600 }
+    volumes:
+      uploads:
+    EOF
+    docker compose up -d
+
+    docker compose ps --format '{{.Service}} -> {{.Name}}' | sort
+    docker network ls --format '{{.Name}}' | grep '^shop_'
+    docker volume ls --format '{{.Name}}' | grep '^shop_'
+  codeLang: bash
+  short: >-
+    Everything gets the project name in front, here the name of the folder. The containers are shop-api-1 and shop-db-1, the network is shop_default, and the volume is shop_uploads. Nobody asked for a network. Compose creates one for each project by itself.
+  answer: |
+    ```text
+    api -> shop-api-1
+    db -> shop-db-1
+    shop_default
+    shop_uploads
+    ```
+
+    | Word | Meaning |
+    |---|---|
+    | **Project** | everything that belongs together. By default, it's named after the folder |
+    | **Service** | an entry in the file, such as `api`. A description |
+    | **Container** | a running copy of a service, with a number at the end |
+
+    In commands, you use the name of the **service**: `docker compose logs api`. Between containers, it's the host name too. The full container name is only needed for plain `docker` commands.
+
+    The project name decides what belongs together. If you rename the folder, Compose looks for a new project. The old containers go on, and the new database is empty, as its volume has another name. So write the name into the file:
+
+    ```yaml
+    name: shop
+    ```
+
+    The order is: `-p` on the command line, then `COMPOSE_PROJECT_NAME`, then `name:` in the file, then the folder.
+  followUps:
+    - How do you run the same file two times on one machine?
+    - Why should container_name be avoided?
+  mistakes:
+    - Setting container_name for a nicer name. Then the service can't have a second copy.
+    - Cloning the repository into another folder and wondering where the data is.
+  docs: https://docs.docker.com/compose/how-tos/project-name/#set-a-project-name
+  tags: [compose, project, names]
+
+- id: cmp-first-compose-file
+  level: medium
+  type: code
+  question: Write a Compose file for a Spring Boot API that is built from the current folder, and a PostgreSQL. The data has to survive, the API should start only when the database is ready, and only your own computer may reach the ports.
+  short: >-
+    Two services. The API gets build, the address of the database as jdbc:postgresql://db:5432/shop, and depends_on with service_healthy. The database gets a named volume and a health check with pg_isready. Both ports are published with 127.0.0.1 in front.
+  answer: |
+    ```yaml
+    name: shop
+
+    services:
+      api:
+        build: .
+        ports: ["127.0.0.1:8080:8080"]
+        environment:
+          SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/shop
+          SPRING_DATASOURCE_USERNAME: postgres
+          SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD:?write it into .env}
+        depends_on:
+          db: { condition: service_healthy }
+
+      db:
+        image: postgres:17-alpine
+        ports: ["127.0.0.1:5432:5432"]
+        environment:
+          POSTGRES_DB: shop
+          POSTGRES_PASSWORD: ${DB_PASSWORD:?write it into .env}
+        volumes:
+          - data:/var/lib/postgresql/data
+        healthcheck:
+          test: pg_isready -U postgres -d shop -h 127.0.0.1
+          interval: 2s
+          start_period: 30s
+
+    volumes:
+      data:
+    ```
+
+    ```bash
+    echo 'DB_PASSWORD=only-local' > .env      # and .env into .gitignore
+    docker compose up -d --build --wait
+    docker compose logs -f api
+    ```
+
+    Line by line:
+
+    - `db:5432` is the name of the service and the port **in** the container.
+    - The port of the database is published only for tools on your computer. The API doesn't need it.
+    - `-h 127.0.0.1` in the check is on purpose. During the first start, the image runs a temporary server for the init scripts, which listens only on a socket. Without `-h`, the check could be green too early.
+    - `:?` stops with a message if the variable is missing. Without it, the password would be empty.
+    - The volume has to be declared at the bottom too. Otherwise, Compose reports `undefined volume`.
+  followUps:
+    - What do you change for a server?
+    - How do you open psql in this setup?
+  mistakes:
+    - Using localhost in the address of the database.
+    - Leaving out the volume, as everything works at first.
+  docs: https://docs.docker.com/reference/compose-file/services/#examples
+  tags: [compose, postgresql, spring-boot, healthcheck]
+
+- id: cmp-inner-or-published-port
+  level: medium
+  type: output
+  question: The web server listens on port 80, and 18301 is published. Who reaches it under which address?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      web:
+        image: nginx:alpine
+        ports: ["127.0.0.1:18301:80"]
+      client:
+        image: busybox:1.37
+        command: sleep 600
+    EOF
+    docker compose up -d --wait
+
+    try() { "$@" 2> /dev/null | grep -q "Welcome to nginx" && echo yes || echo no; }
+    echo "host,   localhost:18301  $(try curl -s http://localhost:18301)"
+    echo "client, web:80           $(try docker compose exec client wget -qO- -T 3 http://web:80)"
+    echo "client, web:18301        $(try docker compose exec client wget -qO- -T 3 http://web:18301)"
+    echo "client, localhost:18301  $(try docker compose exec client wget -qO- -T 3 http://localhost:18301)"
+  codeLang: bash
+  short: >-
+    The host uses localhost and the published port. The other container uses the name of the service and the inner port, web:80. The published number means nothing between containers, and localhost in a container is the container itself.
+  answer: |
+    ```text
+    host,   localhost:18301  yes
+    client, web:80           yes
+    client, web:18301        no
+    client, localhost:18301  no
+    ```
+
+    `ports: ["127.0.0.1:18301:80"]` is read from outside to inside: address of the host, port of the host, port in the container.
+
+    ```mermaid
+    flowchart LR
+      A["Browser<br/>on the host"] -->|localhost:18301| B["web<br/>port 80"]
+      C["client<br/>container"] -->|web:80| B
+    ```
+
+    So a service without `ports` isn't closed off. All others in the same network reach it. `ports` is only the way in from **outside**.
+
+    That makes one rule simple: publish only what somebody outside has to reach. That's often just the proxy.
+
+    In the configuration of the API, you write `db:5432`, whatever number the host uses for it. If you change the published port because it's taken, nothing changes for the containers.
+  followUps:
+    - What does expose do in a Compose file?
+    - Which address does JavaScript in the browser need to call the API?
+  mistakes:
+    - Writing the published port into the settings of another container.
+    - Using a service name such as http://api in code that runs in the browser. The browser isn't in the network.
+  docs: https://docs.docker.com/compose/how-tos/networking/#default-network-and-service-discovery
+  tags: [network, ports, dns]
+
+- id: cmp-what-down-deletes
+  level: medium
+  type: output
+  question: One file is in the container's own layer, one is in a named volume. Which of them survives stop, down and down -v?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      notes:
+        image: busybox:1.37
+        command: sleep 600
+        volumes: ["notes:/data"]
+    volumes:
+      notes:
+    EOF
+    look() { docker compose exec notes sh -c 'ls /tmp /data | grep txt | xargs'; }
+
+    docker compose up -d
+    docker compose exec notes sh -c 'echo 1 > /tmp/own.txt; echo 1 > /data/kept.txt'
+    echo "start:   $(look)"
+
+    docker compose stop -t 0; docker compose up -d
+    echo "stop:    $(look)"
+
+    docker compose down -t 0; docker compose up -d
+    echo "down:    $(look)"
+
+    docker compose down -t 0 -v; docker compose up -d
+    echo "down -v: $(look)"
+  codeLang: bash
+  short: >-
+    After stop, both are there. After down, only the file in the volume is left, as down deletes the containers. After down -v, both are gone, because -v also deletes the named volumes of the project.
+  answer: |
+    ```text
+    start:   kept.txt own.txt
+    stop:    kept.txt own.txt
+    down:    kept.txt
+    down -v: 
+    ```
+
+    | Command | Containers | Networks | Named volumes | Images |
+    |---|---|---|---|---|
+    | `stop` | stopped | stay | stay | stay |
+    | `down` | **deleted** | **deleted** | stay | stay |
+    | `down -v` | **deleted** | **deleted** | **deleted** | stay |
+    | `down --rmi local` | **deleted** | **deleted** | stay | the ones built here |
+
+    Networks and volumes with `external: true` are never deleted. Bind mounts aren't either, as they're ordinary folders of the host.
+
+    `down -v` doesn't ask. On a laptop, it's the quick way to an empty database. On a server, it's the end of the data. Two protections:
+
+    - Declare the volume as `external: true` in production and create it once by hand.
+    - Have a backup in another place.
+
+    **Unnamed** volumes are a special case. `down` leaves them on the disk, but the next `up` makes new ones. So the data still exists, and your program doesn't see it.
+  followUps:
+    - Where do the logs of a container go when you run down?
+    - How do you delete only one of two volumes?
+  mistakes:
+    - Typing down -v from habit, because it solved a problem on the laptop.
+    - Thinking that down is needed before each update. up is enough.
+  docs: https://docs.docker.com/reference/cli/docker/compose/down/#description
+  tags: [volumes, lifecycle, data]
+
+- id: cmp-started-is-not-ready
+  level: medium
+  type: output
+  question: The database needs three seconds until it's ready. Two services depend on it, one with the short form of depends_on and one with a condition. In which state is the database when each of them has been started?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      db:
+        image: busybox:1.37
+        command: sh -c 'sleep 3; touch /tmp/ready; sleep 600'
+        healthcheck:
+          test: test -f /tmp/ready
+          interval: 1s
+          retries: 10
+      api-1:
+        image: busybox:1.37
+        command: echo "api-1 was started"
+        depends_on: [db]
+      api-2:
+        image: busybox:1.37
+        command: echo "api-2 was started"
+        depends_on:
+          db: { condition: service_healthy }
+    EOF
+    health() { docker inspect -f "$1 {{.State.Health.Status}}" $(docker compose ps -q db); }
+
+    docker compose up -d api-1
+    health "after api-1: db is"
+    docker compose up -d api-2
+    health "after api-2: db is"
+  codeLang: bash
+  short: >-
+    With the short form, the database is only starting. Compose waits until its container runs, not until the program in it is ready. With service_healthy, Compose waits for the health check, so the database is healthy.
+  answer: |
+    ```text
+    after api-1: db is starting
+    after api-2: db is healthy
+    ```
+
+    | Condition | Compose waits until |
+    |---|---|
+    | `service_started`, same as the short form | the container was started |
+    | `service_healthy` | the `healthcheck` is green |
+    | `service_completed_successfully` | the container has ended with code 0 |
+
+    `service_healthy` needs a health check, either in the file or in the image. The official PostgreSQL image has none, so you write it:
+
+    ```yaml
+    healthcheck:
+      test: pg_isready -U postgres -h 127.0.0.1
+      interval: 2s
+      start_period: 30s
+    ```
+
+    This is only about the **start**. If the database goes away an hour later, `depends_on` does nothing. So a program has to cope with a lost connection anyway: a pool that opens new connections, and a start that tries more than once.
+  followUps:
+    - What does Compose do if the check never gets green?
+    - Does depends_on also change the order at the end?
+  mistakes:
+    - Adding sleep 10 to the start command.
+    - Believing that depends_on protects the running application.
+  docs: https://docs.docker.com/compose/how-tos/startup-order/#control-startup
+  tags: [depends-on, healthcheck, startup]
+
+- id: cmp-dot-env-stays-outside
+  level: medium
+  type: output
+  question: There's a file .env with MODE=test. Three services print their environment. Which of them know the value?
+  code: |
+    echo 'MODE=test' > .env
+    echo 'COLOR=green' > api.env
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      one:
+        image: busybox:1.37
+        command: env
+      two:
+        image: busybox:1.37
+        command: env
+        environment:
+          APP_MODE: ${MODE}
+      three:
+        image: busybox:1.37
+        command: env
+        env_file: api.env
+    EOF
+    for s in one two three; do
+      echo "$s: $(docker compose run --rm $s | grep -E 'MODE|COLOR' | xargs)"
+    done
+  codeLang: bash
+  short: >-
+    The first one knows nothing. The file .env fills the ${...} places in compose.yaml, and doesn't go into a container by itself. The second one gets the value, because the file passes it on as APP_MODE. The third one gets everything in api.env through env_file.
+  answer: |
+    ```text
+    one: 
+    two: APP_MODE=test
+    three: COLOR=green
+    ```
+
+    There are two different things with similar names:
+
+    | | `.env` | `env_file:` |
+    |---|---|---|
+    | Read for | the placeholders in `compose.yaml` | the environment of the container |
+    | Found | by itself, next to the file | only if you name it |
+    | In the container | no | yes, every line |
+
+    Three ways to pass a value on:
+
+    ```yaml
+    environment:
+      APP_MODE: ${MODE}        # under another name
+      MODE:                    # under the same name, without a value
+    env_file: api.env          # a complete file
+    ```
+
+    You can also write `env_file: .env`. Then every container gets everything, including passwords it doesn't need. Better pass on only what a service uses.
+
+    To check what arrives, without starting anything:
+
+    ```bash
+    docker compose config
+    ```
+  followUps:
+    - What happens if MODE isn't set anywhere?
+    - Which one wins if the same variable is in environment and in env_file?
+  mistakes:
+    - Writing a value into .env and wondering why System.getenv returns null.
+    - Committing .env with real passwords. Commit an .env.example instead.
+  docs: https://docs.docker.com/compose/how-tos/environment-variables/set-environment-variables/
+  tags: [environment, dotenv, configuration]
+
+- id: cmp-default-or-error
+  level: medium
+  type: output
+  question: The file uses placeholders with a default. What does Compose make of them, once without any variables, once with all of them and once with an empty one?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      api:
+        image: shop-api:${TAG:-stable}
+        environment:
+          A: "${LEVEL:-info}"
+          B: "${LEVEL-info}"
+          C: "${DEBUG:+on}"
+    EOF
+    show() { docker compose config | grep -E 'image|A:|B:|C:' | xargs; }
+
+    show
+    TAG=1.4 LEVEL=warn DEBUG=1 show
+    LEVEL="" show
+
+    cat > strict.yaml <<'EOF'
+    services:
+      api:
+        image: shop-api:${TAG:?set TAG first}
+    EOF
+    docker compose -f strict.yaml config 2>&1 | grep -o 'required.*'
+  codeLang: bash
+  short: >-
+    :- takes the default if the variable is missing or empty. - alone takes it only if the variable is missing, so an empty LEVEL stays empty in B. :+ gives a value only if the variable is set. :? stops with your message.
+  answer: |
+    ```text
+    A: info B: info C:  image: shop-api:stable
+    A: warn B: warn C: on image: shop-api:1.4
+    A: info B:  C:  image: shop-api:stable
+    required variable TAG is missing a value: set TAG first
+    ```
+
+    | Form | Missing | Empty | Set |
+    |---|---|---|---|
+    | `${LEVEL:-info}` | info | info | value |
+    | `${LEVEL-info}` | info | *empty* | value |
+    | `${DEBUG:+on}` | *empty* | *empty* | on |
+    | `${TAG:?message}` | error | error | value |
+
+    A plain `${TAG}` without a value gives only a warning and an empty text. `shop-api:${TAG}` becomes `shop-api:`, which isn't a valid name. An empty password is worse, because it isn't noticed.
+
+    So: a default for what is harmless, and `:?` for what must not be forgotten, such as passwords.
+
+    `docker compose config` shows the finished file. It shows passwords too, so don't paste the output into a ticket.
+  followUps:
+    - Where does Compose look for the values, and in which order?
+    - How do you write a real dollar sign?
+  mistakes:
+    - Using a default password that then also applies on the server.
+    - Expecting other shell tricks, such as ${TAG/a/b}. Compose doesn't know them.
+  docs: https://docs.docker.com/reference/compose-file/interpolation/
+  tags: [environment, interpolation, configuration]
+
+- id: cmp-restart-keeps-the-old
+  level: medium
+  type: output
+  question: A value in compose.yaml is changed. Then the service is restarted, and after that there's an up. Which greeting does the container have each time?
+  code: |
+    write() { cat > compose.yaml <<EOF
+    name: shop
+    services:
+      api:
+        image: busybox:1.37
+        command: sleep 600
+        environment: { GREETING: $1 }
+    EOF
+    }
+    greeting() { docker compose exec api sh -c 'echo $GREETING'; }
+
+    write Hello
+    docker compose up -d
+    echo "up:            $(greeting)"
+
+    write Welcome
+    docker compose restart -t 0
+    echo "after restart: $(greeting)"
+    docker compose up -d -t 0
+    echo "after up:      $(greeting)"
+  codeLang: bash
+  short: >-
+    After restart, it's still Hello. restart stops and starts the same container, and the environment of a container is fixed when it's created. Only up reads the file again, sees the difference and replaces the container.
+  answer: |
+    ```text
+    up:            Hello
+    after restart: Hello
+    after up:      Welcome
+    ```
+
+    | You changed | Command |
+    |---|---|
+    | something in `compose.yaml` or `.env` | `docker compose up -d` |
+    | the source code or the Dockerfile | `docker compose up -d --build` |
+    | the image behind the same tag in the registry | `docker compose pull`, then `up -d` |
+    | a mounted settings file | `docker compose restart api`, or a signal if the program can read it again |
+
+    `up` replaces only the services that differ. Their volumes stay. The others go on without a break.
+
+    So for daily work, `up -d` is nearly always the right command. `restart` is for a program that hangs, or that has to read a mounted file again.
+  followUps:
+    - How does Compose know that something has changed?
+    - What does docker compose start do?
+  mistakes:
+    - Running down and up for each change. That also stops the database.
+    - Editing .env and running restart.
+  docs: https://docs.docker.com/reference/cli/docker/compose/restart/#description
+  tags: [lifecycle, recreate, environment]
+
+- id: cmp-run-or-exec
+  level: medium
+  type: output
+  question: Commands are run with run and with exec. How many containers of the project are there after each step?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      db:
+        image: busybox:1.37
+        command: sleep 600
+      api:
+        image: busybox:1.37
+        command: sleep 600
+        ports: ["127.0.0.1:18302:80"]
+        depends_on: [db]
+    EOF
+    count() { docker ps -a --filter label=com.docker.compose.project=shop --format x | wc -l | xargs; }
+
+    docker compose run --rm api echo "hello from run"
+    echo "containers: $(count)"
+
+    docker compose up -d
+    docker compose exec api echo "hello from exec"
+    echo "containers: $(count)"
+
+    docker compose run api true
+    docker compose run api true
+    echo "containers: $(count)"
+  codeLang: bash
+  short: >-
+    One, two, four. The first run starts db as a dependency, and the container for api is deleted by --rm. up adds the real api. exec uses the container that is already there. The two run commands without --rm leave their containers behind.
+  answer: |
+    ```text
+    hello from run
+    containers: 1
+    hello from exec
+    containers: 2
+    containers: 4
+    ```
+
+    | | `docker compose exec` | `docker compose run` |
+    |---|---|---|
+    | Works in | the running container | a **new** container |
+    | Service must run | yes | no |
+    | Starts what it depends on | no | yes |
+    | Publishes the ports | – | no, only with `--service-ports` |
+    | For | looking around, `psql` | migrations, tests, a single job |
+
+    ```bash
+    docker compose exec db psql -U postgres
+    docker compose run --rm api ./migrate.sh
+    ```
+
+    `run` takes everything from the service: image, environment, volumes, networks. Only the command is another one. That's why it suits a job that needs the same settings.
+
+    Without `--rm`, stopped containers pile up. You see them with `docker compose ps -a`, and `docker compose down --remove-orphans` clears them away.
+  followUps:
+    - Why does run not publish the ports?
+    - How do you pipe a file into a command in the container?
+  mistakes:
+    - Using run to look at a problem in the running container. It's another one, with fresh files.
+    - Forgetting --rm in scripts.
+  docs: https://docs.docker.com/reference/cli/docker/compose/run/#description
+  tags: [run, exec, lifecycle]
+
+- id: cmp-only-with-a-profile
+  level: medium
+  type: output
+  question: Two of the four services have profiles. Which services run after each step?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      db:      { image: busybox:1.37, command: sleep 600 }
+      api:     { image: busybox:1.37, command: sleep 600, depends_on: [db] }
+      admin:   { image: busybox:1.37, command: sleep 600, profiles: [tools] }
+      loadgen: { image: busybox:1.37, command: sleep 600, profiles: [tools, test] }
+    EOF
+    running() { docker compose --profile '*' ps --services | sort | xargs; }
+
+    docker compose up -d
+    echo "plain:   $(running)"
+    docker compose --profile test up -d
+    echo "test:    $(running)"
+    docker compose up -d admin
+    echo "by name: $(running)"
+    docker compose down -t 0
+    echo "down:    $(running)"
+  codeLang: bash
+  short: >-
+    A plain up starts only services without a profile. With --profile test, loadgen joins them. If you name admin, it starts without its profile being switched on. The plain down leaves both of them running.
+  answer: |
+    ```text
+    plain:   api db
+    test:    api db loadgen
+    by name: admin api db loadgen
+    down:    admin loadgen
+    ```
+
+    A profile is for things you need only now and then: an admin page for the database, a load generator, a job.
+
+    ```bash
+    docker compose --profile tools up -d
+    COMPOSE_PROFILES=tools,test docker compose up -d
+    docker compose --profile '*' down
+    ```
+
+    The last output line is the trap. `down` only knows the services that are switched on at that moment. So use the same profile for `down`, or `'*'` for all of them. The network then can't be deleted either, as somebody is still in it.
+
+    The services that the application can't do without get no profile.
+
+    A service without a profile shouldn't depend on one with a profile. Compose then refuses to start, because the other one isn't switched on.
+  followUps:
+    - How would you do the same thing with a second file?
+    - Where can you switch a profile on for good on your own machine?
+  mistakes:
+    - Putting the API into a profile dev and the database into a profile prod. Then up starts nothing.
+    - Leaving tools running after down.
+  docs: https://docs.docker.com/compose/how-tos/profiles/#auto-starting-profiles-and-dependency-resolution
+  tags: [profiles, services]
+
+- id: cmp-override-by-itself
+  level: medium
+  type: output
+  question: There are three files in the folder. Which of them does each command read?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      api:
+        image: shop-api:1
+        environment: { LOG: warn, REGION: eu }
+    EOF
+    cat > compose.override.yaml <<'EOF'
+    services:
+      api:
+        environment: { LOG: debug }
+        ports: ["127.0.0.1:18303:8080"]
+    EOF
+    cat > compose.prod.yaml <<'EOF'
+    services:
+      api:
+        restart: unless-stopped
+    EOF
+    show() { docker compose "$@" config | grep -E 'LOG|REGION|published|restart' | xargs; }
+
+    show
+    show -f compose.yaml
+    show -f compose.yaml -f compose.prod.yaml
+  codeLang: bash
+  short: >-
+    Without -f, Compose reads compose.yaml and then compose.override.yaml, if it exists. As soon as you use -f, only the named files count. So the third line has the restart rule, but neither the debug level nor the port.
+  answer: |
+    ```text
+    LOG: debug REGION: eu published: 18303
+    LOG: warn REGION: eu
+    restart: unless-stopped LOG: warn REGION: eu
+    ```
+
+    That gives a simple split:
+
+    | File | Content |
+    |---|---|
+    | `compose.yaml` | what is the same everywhere |
+    | `compose.override.yaml` | development: ports, mounted source code, debug level |
+    | `compose.prod.yaml` | server: restart rules, limits |
+
+    ```bash
+    docker compose up -d                                              # on the laptop
+    docker compose -f compose.yaml -f compose.prod.yaml up -d         # on the server
+    ```
+
+    On the server, every later command needs the same files. If you forget one, `up` changes the containers back. So write it into the `.env` of the server:
+
+    ```bash
+    COMPOSE_FILE=compose.yaml:compose.prod.yaml
+    ```
+
+    `docker compose config` prints the merged result. Look at it before you trust it.
+  followUps:
+    - What happens to a list of ports that is in both files?
+    - Relative to which file are paths read?
+  mistakes:
+    - Copying the complete file for production. After a month, the two differ.
+    - Deploying with a plain up on the server and starting the settings for development.
+  docs: https://docs.docker.com/compose/how-tos/multiple-compose-files/merge/#how-to-merge-multiple-compose-files
+  tags: [override, configuration, production]
+
+- id: cmp-my-change-is-not-there
+  level: medium
+  type: debug
+  question: Somebody changes the Java code and starts the project again. The old behaviour is still there. What's wrong, and which three ways are there to get the new code in?
+  code: |
+    $ cat compose.yaml
+    services:
+      api:
+        build: .
+        ports: ["127.0.0.1:8080:8080"]
+
+    $ ./mvnw package          # the change is in target/api.jar
+    $ docker compose up -d
+     Container shop-api-1 Running
+  codeLang: bash
+  short: >-
+    Compose builds an image by itself only if there is none. The image of yesterday exists, so nothing is built, and nothing has changed from Compose's view. Use up --build, or docker compose watch, or mount the files for development.
+  answer: |
+    `Running` is the hint. Compose left the container as it was.
+
+    | Way | How | For |
+    |---|---|---|
+    | Build again | `docker compose up -d --build` | always right. The cache makes it quick if little has changed |
+    | Watch | `docker compose watch` | rebuilds or copies when you save |
+    | Mount | `volumes: ["./src:/app/src"]` | languages that load the source, such as JavaScript or Python |
+
+    With `pull_policy: build`, Compose builds each time:
+
+    ```yaml
+    services:
+      api:
+        build: .
+        pull_policy: build
+    ```
+
+    A mounted folder helps little with Java, as the program has to be compiled. Many developers therefore run only the database in Compose and start the API from the IDE. That's fine. Test the complete setup from time to time anyway.
+
+    If it's still old after `--build`, look at the Dockerfile. Perhaps it copies `target/api.jar`, and `./mvnw package` wasn't run, or `.dockerignore` leaves the file out.
+  followUps:
+    - What does the Dockerfile have to look like so that Maven runs during the build?
+    - Why is a plain up without --build good on a server?
+  mistakes:
+    - Running restart. It starts the old image again.
+    - Always building with --no-cache. That's slow and hides the reason.
+  docs: https://docs.docker.com/reference/cli/docker/compose/up/#options
+  tags: [build, debugging, development]
+
+- id: cmp-port-is-taken
+  level: medium
+  type: debug
+  question: The same project is started a second time from another folder, for another branch. It fails. What does the message say, and how do you run both at once?
+  code: |
+    $ cd ~/shop-main && docker compose up -d          # fine
+    $ cd ~/shop-feature && docker compose up -d
+     Container shop-feature-web-1 Error response from daemon:
+      … Bind for 127.0.0.1:18307 failed: port is already allocated
+
+    # both folders have the same file:
+    services:
+      web:
+        image: nginx:alpine
+        ports: ["127.0.0.1:18307:80"]
+  codeLang: bash
+  short: >-
+    Containers, networks and volumes are separate, as the project names differ. But a port of the host exists only once. Take the number out of the file, with a variable such as ${WEB_PORT:-18307}, or let Docker choose a free one.
+  answer: |
+    First find out who has the port:
+
+    ```bash
+    docker ps --filter publish=18307
+    lsof -nP -iTCP:18307 -sTCP:LISTEN      # if it isn't a container
+    ```
+
+    Then:
+
+    ```yaml
+    ports: ["127.0.0.1:${WEB_PORT:-18307}:80"]
+    ```
+
+    ```bash
+    echo 'WEB_PORT=18308' > .env           # in the second folder
+    ```
+
+    Or without a fixed number:
+
+    ```yaml
+    ports: ["127.0.0.1::80"]
+    ```
+
+    ```bash
+    docker compose port web 80             # shows the number that Docker chose
+    ```
+
+    The second way suits CI, where several builds run on one machine.
+
+    Best of all is not to publish what doesn't have to be. If only the API talks to the database, `ports` can go, and the conflict goes with it.
+  followUps:
+    - Why do the two databases not get into each other's way?
+    - What happens with name:shop in both files?
+  mistakes:
+    - Changing the port in the container too. It's free there, as each container has its own network.
+    - Writing the same name into both files. Then the second up replaces the containers of the first folder.
+  docs: https://docs.docker.com/compose/how-tos/networking/#inspect-port-mappings
+  tags: [ports, project, debugging]
+
+- id: cmp-volume-bind-or-tmpfs
+  level: medium
+  type: concept
+  question: Named volume, bind mount, tmpfs, or a config entry. Which one do you take for the database, the source code, nginx.conf, uploaded pictures and temporary files? Why?
+  short: >-
+    A named volume for data that the application writes, so database and uploads. A bind mount for files that you write, so source code and settings. tmpfs for what may be gone with the container. A config entry is a settings file that is described in the Compose file.
+  answer: |
+    | For | Take | Because |
+    |---|---|---|
+    | database | named volume | Docker manages it, the owner fits, fast on a Mac too |
+    | uploaded pictures | named volume | must survive a new container |
+    | source code | bind mount | you edit it on the host |
+    | `nginx.conf` | bind mount with `:ro`, or `configs` | belongs to the repository |
+    | temporary files | `tmpfs` | in memory, gone with the stop |
+
+    ```yaml
+    services:
+      proxy:
+        image: nginx:alpine
+        volumes:
+          - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+          - uploads:/usr/share/nginx/html/uploads:ro
+        tmpfs: [/tmp]
+    volumes:
+      uploads:
+    ```
+
+    Compose tells the first two apart by their beginning. `./nginx.conf` with a dot or slash is a path. `uploads` without one is the name of a volume, and it has to be declared below.
+
+    If the source of a bind mount is missing, the short form makes an empty **folder** with that name. The long form can prevent it:
+
+    ```yaml
+    - { type: bind, source: ./nginx.conf, target: /etc/nginx/conf.d/default.conf, bind: { create_host_path: false } }
+    ```
+  followUps:
+    - Why is a bind mount for the database slow on a Mac?
+    - Where is the data of a named volume?
+  mistakes:
+    - Writing nginx.conf without ./ in front. Then it's the name of a volume.
+    - Storing uploads in the container.
+  docs: https://docs.docker.com/reference/compose-file/container-spec/#volumes
+  tags: [volumes, bind-mount, tmpfs, data]
+
+- id: cmp-who-wins
+  level: hard
+  type: output
+  question: The same variables are set in the image, in a file, in the Compose file and in the shell. Which value does each of them have in the container?
+  code: |
+    cat > Dockerfile <<'EOF'
+    FROM busybox:1.37
+    ENV A=image B=image C=image D=image
+    CMD env | grep '^[A-E]=' | sort | xargs
+    EOF
+    printf 'B=file\nC=file\nD=file\nE=file\n' > api.env
+    printf 'D=dotenv\nE=dotenv\n' > .env
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      api:
+        build: .
+        image: shop-env:1
+        env_file: api.env
+        environment:
+          C: compose
+          D: ${D}
+    EOF
+    docker compose build --quiet
+    docker compose run --rm api
+    D=shell docker compose run --rm api
+    D=shell docker compose run --rm -e D=option api
+  codeLang: bash
+  short: >-
+    From strong to weak it's run -e, environment, env_file, ENV in the image. So A comes from the image, B from the file, C from the Compose file. D is under environment and gets its value through a placeholder, and there the shell beats .env. E shows that .env alone changes nothing in the container.
+  answer: |
+    ```text
+    A=image B=file C=compose D=dotenv E=file
+    A=image B=file C=compose D=shell E=file
+    A=image B=file C=compose D=option E=file
+    ```
+
+    There are two questions, and it helps to keep them apart.
+
+    **1. Which value does a placeholder get?** For `${D}` in the file:
+
+    1. the shell in which you type the command
+    2. the file from `--env-file`, or else `.env`
+    3. the default in the placeholder
+
+    **2. Which value does the container get?**
+
+    1. `docker compose run -e`
+    2. `environment:`
+    3. `env_file:`, with several files the last one wins
+    4. `ENV` in the image
+
+    `E` is in `api.env` and in `.env`. The container gets it from `api.env`, because `.env` only answers question 1.
+
+    The strength of the shell is a typical reason for "it works on my machine". Somebody has exported a variable months ago. This shows which values Compose uses for the placeholders:
+
+    ```bash
+    docker compose config --environment
+    ```
+  followUps:
+    - What does environment do with a name without a value?
+    - Which place would you choose for a password?
+  mistakes:
+    - Expecting that .env overrides everything because it's a file of the project.
+    - Setting a variable in the image that is meant to differ between test and production.
+  docs: https://docs.docker.com/compose/how-tos/environment-variables/envvars-precedence/
+  tags: [environment, precedence, configuration]
+
+- id: cmp-lists-grow-maps-merge
+  level: hard
+  type: output
+  question: A second file should replace the port, the command, a variable and a mount. What's the result, once as it is and once with !override?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      api:
+        image: shop-api:1
+        command: ["serve", "--port", "8080"]
+        ports: ["8080:8080"]
+        environment: { LOG: warn, REGION: eu }
+        volumes: ["./conf:/conf"]
+    EOF
+    cat > compose.prod.yaml <<'EOF'
+    services:
+      api:
+        command: ["serve"]
+        ports: ["127.0.0.1:9090:8080"]
+        environment: { LOG: error }
+        volumes: ["/etc/shop:/conf"]
+    EOF
+    sed 's/ports:/ports: !override/' compose.prod.yaml > compose.fixed.yaml
+
+    for second in compose.prod.yaml compose.fixed.yaml; do
+      docker compose -f compose.yaml -f $second config --format json | python3 -c '
+    import json, sys
+    api = json.load(sys.stdin)["services"]["api"]
+    print("command    ", *api["command"])
+    print("ports      ", *[p["published"] for p in api["ports"]])
+    print("environment", *["%s=%s" % e for e in sorted(api["environment"].items())])
+    print("volumes    ", *[v["source"] + ":" + v["target"] for v in api["volumes"]])'
+    done
+  codeLang: bash
+  short: >-
+    The command is replaced. Variables are merged by name, volumes by their path in the container. But ports are added, so 8080 stays open beside 9090. With !override, the new list replaces the old one.
+  answer: |
+    ```text
+    command     serve
+    ports       8080 9090
+    environment LOG=error REGION=eu
+    volumes     /etc/shop:/conf
+    command     serve
+    ports       9090
+    environment LOG=error REGION=eu
+    volumes     /etc/shop:/conf
+    ```
+
+    | Kind | Rule | Examples |
+    |---|---|---|
+    | single value | the later file wins | `image`, `mem_limit` |
+    | command | the later file wins | `command`, `entrypoint`, the `test` of a health check |
+    | map | merged by name | `environment`, `labels` |
+    | mounts | merged by the path in the container | `volumes`, `secrets`, `configs` |
+    | other lists | **added** | `ports`, `dns`, `expose` |
+
+    The rule for ports is dangerous. The base file says `"5432:5432"` for the laptop, the file for the server wants to close it, and it stays open. There are two tags for that:
+
+    ```yaml
+    services:
+      db:
+        ports: !reset []            # nothing left
+      api:
+        ports: !override            # only these
+          - "127.0.0.1:9090:8080"
+    ```
+
+    Even better: leave out of the base file what isn't true everywhere. Published ports belong in `compose.override.yaml`.
+
+    For reviews, print the result with `docker compose … config` and not only the files.
+  followUps:
+    - Are placeholders filled before or after merging?
+    - How do you remove a single variable?
+  mistakes:
+    - Writing an empty list to remove ports. Nothing is added to it, and nothing goes away.
+    - Reading only the last file to find out what runs.
+  docs: https://docs.docker.com/reference/compose-file/merge/#replace-value
+  tags: [merge, override, ports]
+
+- id: cmp-anchor-is-shallow
+  level: hard
+  type: output
+  question: Two services take over a common part and change one variable, one with a YAML anchor and one with extends. What's left of the environment?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    x-common: &common
+      image: shop-api:1
+      environment:
+        REGION: eu
+        LOG: warn
+    services:
+      plain:
+        <<: *common
+      with-anchor:
+        <<: *common
+        environment:
+          LOG: debug
+      with-extends:
+        extends: { service: plain }
+        environment:
+          LOG: debug
+    EOF
+    docker compose config --format json | python3 -c '
+    import json, sys
+    for name, s in sorted(json.load(sys.stdin)["services"].items()):
+        print(name + ":", *["%s=%s" % e for e in sorted(s["environment"].items())])'
+  codeLang: bash
+  short: >-
+    With the anchor, REGION is gone. YAML takes over only keys that are missing, and environment is there, so the whole map is replaced. extends knows the rules of Compose and merges the variables one by one.
+  answer: |
+    ```text
+    plain: LOG=warn REGION=eu
+    with-anchor: LOG=debug
+    with-extends: LOG=debug REGION=eu
+    ```
+
+    `&common` gives a piece of YAML a name, `*common` puts it in, and `<<:` merges a map, but only on its **first level**. Compose has no part in it.
+
+    With an own anchor for the inner map, it works:
+
+    ```yaml
+    x-env: &env
+      REGION: eu
+      LOG: warn
+
+    services:
+      api:
+        image: shop-api:1
+        environment:
+          <<: *env
+          LOG: debug
+    ```
+
+    | | Anchor | `extends` |
+    |---|---|---|
+    | Comes from | YAML | Compose |
+    | Depth | first level | all levels |
+    | Across files | no | yes, with `file:` |
+
+    Keys that begin with `x-` are ignored by Compose. That's the place for such common parts.
+
+    The anchor needs the map form. With the list form, `- LOG=debug`, there's nothing to merge.
+  followUps:
+    - What does extends do with ports?
+    - Why does plain have to be a real service here, and x-common not?
+  mistakes:
+    - Moving restart rule, logging and environment into one anchor and then overriding one variable.
+    - Not looking at docker compose config after such a change.
+  docs: https://docs.docker.com/reference/compose-file/fragments/
+  tags: [yaml, anchors, extends]
+
+- id: cmp-paths-in-another-file
+  level: hard
+  type: output
+  question: The database has its own Compose file in the folder db. It's joined once with two times -f and once with include. Which image and which folder does the database get?
+  code: |
+    mkdir -p db/init init
+    cat > db/compose.yaml <<'EOF'
+    services:
+      db:
+        image: postgres:${PG:-17}
+        volumes: ["./init:/docker-entrypoint-initdb.d"]
+    EOF
+    echo "PG=17-alpine" > db/.env
+
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      api: { image: shop-api:1 }
+    EOF
+    cat > with-include.yaml <<'EOF'
+    name: shop
+    include: [db/compose.yaml]
+    services:
+      api: { image: shop-api:1 }
+    EOF
+
+    show() {
+      docker compose "$@" config --format json | python3 -c '
+    import json, os, sys
+    db = json.load(sys.stdin)["services"]["db"]
+    print(db["image"], os.path.relpath(db["volumes"][0]["source"], os.path.realpath(".")))'
+    }
+    echo "two times -f: $(show -f compose.yaml -f db/compose.yaml)"
+    echo "include:      $(show -f with-include.yaml)"
+  codeLang: bash
+  short: >-
+    With -f, all paths count from the first file, so ./init is the folder at the top, and db/.env isn't read. With include, the other file is a project of its own. Its paths count from its own folder, and its .env is used.
+  answer: |
+    ```text
+    two times -f: postgres:17 init
+    include:      postgres:17-alpine db/init
+    ```
+
+    `-f` puts **pieces of one file** together. `include` takes in **a finished part**.
+
+    | | Several `-f` | `include` | `extends` |
+    |---|---|---|---|
+    | Joins | whole files | whole files | one service |
+    | Paths count from | the first file | its own folder | the file of the base service |
+    | Same service two times | is merged | is an **error** | is the purpose |
+    | For | laptop and server | a part of another team | a common base |
+
+    The wrong folder isn't even reported. The short form of a mount creates a missing folder, so the database starts with no init scripts.
+
+    To change something of an included part, there are two ways: a `compose.override.yaml` at the top, or a second file in the list:
+
+    ```yaml
+    include:
+      - path: [db/compose.yaml, db-changes.yaml]
+    ```
+
+    A shell variable, or one in the `.env` at the top, beats `db/.env`. So the outer project can still choose the version.
+  followUps:
+    - When would a monorepo use include?
+    - How do two independent projects talk to each other without include?
+  mistakes:
+    - Moving a Compose file into a subfolder and starting it with -f from above.
+    - Defining a service in both files with include and expecting a merge.
+  docs: https://docs.docker.com/reference/compose-file/include/#short-syntax
+  tags: [include, extends, paths]
+
+- id: cmp-one-dollar-or-two
+  level: hard
+  type: output
+  question: The variable has one value on the laptop and another one in the container. The command prints it with one dollar sign and with two. What comes out?
+  code: |
+    export USER_NAME=laptop
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      api:
+        image: busybox:1.37
+        environment: { USER_NAME: container }
+        command: sh -c 'echo "one=$USER_NAME two=$$USER_NAME"'
+    EOF
+    docker compose run --rm api
+  codeLang: bash
+  short: >-
+    One dollar sign belongs to Compose. It's filled on the laptop, before a container exists. Two dollar signs become one, and the shell in the container fills it. So it's laptop and container.
+  answer: |
+    ```text
+    one=laptop two=container
+    ```
+
+    Compose replaces placeholders in **every** value, also inside quotes. The single quotes in the command are for the shell in the container and mean nothing to Compose.
+
+    You meet this in health checks:
+
+    ```yaml
+    healthcheck:
+      test: pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}
+    ```
+
+    With one dollar sign, Compose looks for `POSTGRES_USER` on the host. If it isn't there, you get a warning and an empty text:
+
+    ```text
+    The "POSTGRES_USER" variable is not set. Defaulting to a blank string.
+    ```
+
+    Second trap: a `command` without a shell. `command: echo $$HOME` prints `$HOME` literally, as nobody replaces it. It needs `sh -c`.
+
+    Passwords with a dollar sign in `.env` go into single quotes: `DB_PASSWORD='pa$$word'`. There, the text is taken as it is.
+  followUps:
+    - What does docker compose config show for the command?
+    - Why does env_file have a format raw?
+  mistakes:
+    - Ignoring the warning "Defaulting to a blank string".
+    - Escaping with a backslash. Compose wants two dollar signs.
+  docs: https://docs.docker.com/reference/compose-file/interpolation/
+  tags: [interpolation, healthcheck, shell]
+
+- id: cmp-which-ones-are-new
+  level: hard
+  type: output
+  question: The file is changed step by step, with an up after each change. Which of the two containers is replaced?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      db:
+        image: busybox:1.37
+        command: sleep 600
+      api:
+        image: busybox:1.37
+        command: sleep 600
+        depends_on: [db]
+        environment: { TAX: "${TAX:-19}" }
+    EOF
+    ids() { docker compose ps -q $1; }
+    step() {                     # runs a command and tells which containers were replaced
+      local db=$(ids db) api=$(ids api)
+      "$@"
+      [ "$db" = "$(ids db)" ] && echo -n "db: same, " || echo -n "db: NEW, "
+      [ "$api" = "$(ids api)" ] && echo "api: same" || echo "api: NEW"
+    }
+    up() { docker compose up -d -t 0; }
+
+    up
+    echo -n "1 nothing changed    "; step up
+    echo '# a comment' >> compose.yaml
+    echo -n "2 a comment          "; step up
+    echo 'TAX=20' > .env
+    echo -n "3 value in .env      "; step up
+    sed -i.bak 's/sleep 600/sleep 700/' compose.yaml
+    echo -n "4 command of both    "; step up
+    echo -n "5 --force-recreate   "; step docker compose up -d -t 0 --force-recreate api
+  codeLang: bash
+  short: >-
+    Nothing changed and a comment make no difference. A new value in .env replaces only the api, as only its settings use it. A new command replaces both. --force-recreate replaces the named service, even without a change.
+  answer: |
+    ```text
+    1 nothing changed    db: same, api: same
+    2 a comment          db: same, api: same
+    3 value in .env      db: same, api: NEW
+    4 command of both    db: NEW, api: NEW
+    5 --force-recreate   db: same, api: NEW
+    ```
+
+    Compose doesn't compare files. It works out the finished settings of each service, makes a **hash** of them, and compares it with the hash that it wrote on the container as a label:
+
+    ```bash
+    docker compose config --hash '*'
+    docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' shop-api-1
+    ```
+
+    A container is replaced if
+
+    - the hash is different: image name, command, environment, ports, mounts, limits …
+    - or the image behind the same name is another one, for example after a build or a pull.
+
+    So a comment, another order in the file or a change to another service do nothing.
+
+    In step 3, only `.env` was touched. That's enough, because the placeholder was filled with another value.
+
+    Unlike in many first drafts of a deployment script, there's no need for `down`. `up` finds the difference by itself, and the database goes on.
+  followUps:
+    - Is a changed nginx.conf in a bind mount a reason for a new container?
+    - What happens to the data in the container's own layer?
+  mistakes:
+    - Using --force-recreate for every deployment. That also restarts the database.
+    - Being surprised that a variable in the shell of a colleague replaces the containers.
+  docs: https://docs.docker.com/reference/cli/docker/compose/up/#description
+  tags: [recreate, lifecycle, internals]
+
+- id: cmp-who-can-see-the-database
+  level: hard
+  type: output
+  question: The proxy is in the network front, the database in back, and the API in both. From where can the database be reached, by name and by address?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      proxy: { image: busybox:1.37, command: sleep 600, networks: [front] }
+      api:   { image: busybox:1.37, command: sleep 600, networks: [front, back] }
+      db:    { image: nginx:alpine, networks: [back] }
+    networks:
+      front:
+      back:
+    EOF
+    docker compose up -d
+    sleep 1
+    for from in proxy api; do
+      docker compose exec $from wget -qO /dev/null -T 3 http://db 2> /dev/null && r=yes || r=no
+      echo "$from -> db by name: $r"
+    done
+    ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' $(docker compose ps -q db))
+    docker compose exec proxy wget -qO /dev/null -T 3 http://$ip 2> /dev/null && r=yes || r=no
+    echo "proxy -> db by address: $r"
+  codeLang: bash
+  short: >-
+    Only from the API. The proxy has no network in common with the database. So it doesn't get an answer for the name, and it can't even get through with the address.
+  answer: |
+    ```text
+    proxy -> db by name: no
+    api -> db by name: yes
+    proxy -> db by address: no
+    ```
+
+    ```mermaid
+    flowchart LR
+      A["Outside"] --> B["proxy<br/>front"]
+      B --> C["api<br/>front and back"]
+      C --> D["db<br/>back"]
+    ```
+
+    - **Name:** Docker's DNS server answers only for containers in the same network.
+    - **Address:** each network is a bridge of its own. The rules of the firewall drop packets between two bridges.
+
+    Without `networks:`, everything is in one network, and each container can talk to each other one. If somebody gets into the proxy, the database is one step further.
+
+    With `internal: true`, `back` also gets no way to the internet. A stolen database can't be sent anywhere from there, but `apk add` doesn't work either.
+
+    As soon as a service has a `networks:` list, it's no longer in the default network. A service without the list is in `default` and doesn't see it. That's the most common mistake with this feature.
+  followUps:
+    - Which networks does a tool for backups need?
+    - What does an alias do?
+  mistakes:
+    - Giving only one of the services a network and leaving the others in the default one.
+    - Publishing the port of the database so that the API can reach it again.
+  docs: https://docs.docker.com/compose/how-tos/networking/#specify-custom-networks
+  tags: [network, isolation, dns]
+
+- id: cmp-init-script-runs-once
+  level: hard
+  type: output
+  question: A second script is added to the init folder of PostgreSQL. Which tables are there after down and up, and which after down -v and up?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      db:
+        image: postgres:17-alpine
+        environment: { POSTGRES_PASSWORD: only-local }
+        volumes:
+          - data:/var/lib/postgresql/data
+          - ./init:/docker-entrypoint-initdb.d:ro
+        healthcheck:
+          test: pg_isready -U postgres -h 127.0.0.1
+          interval: 1s
+          retries: 30
+    volumes:
+      data:
+    EOF
+    mkdir init
+    up()     { docker compose up -d --wait; }
+    tables() { docker compose exec db psql -U postgres -Atc "select string_agg(tablename, ' ' order by tablename) from pg_tables where schemaname = 'public'"; }
+
+    echo 'create table product (id int);' > init/1.sql
+    up; echo "first start: $(tables)"
+
+    echo 'create table orders (id int);' > init/2.sql
+    docker compose down; up; echo "down, up:    $(tables)"
+
+    docker compose down -v; up; echo "down -v, up: $(tables)"
+  codeLang: bash
+  short: >-
+    After down and up, there's still only product. The image runs the scripts only if the data folder is empty, and the volume has survived. After down -v, the volume is new, so both scripts run.
+  answer: |
+    ```text
+    first start: product
+    down, up:    product
+    down -v, up: orders product
+    ```
+
+    The start script of the image asks one question: is there already a database in the folder? If yes, it skips everything that belongs to the first start:
+
+    - the scripts in `/docker-entrypoint-initdb.d`
+    - `POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB`
+
+    So this folder is for things that are needed exactly once, such as a second database, a role or an extension. It's no tool for a schema that goes on changing. For that, there's Flyway or Liquibase, which remember what has already run.
+
+    One more trap: if a script **fails** at the first start, the container ends. But the folder is no longer empty. The next start skips the scripts, and the database runs with half a schema. During development, this helps:
+
+    ```bash
+    docker compose down -v && docker compose up -d
+    ```
+
+    The scripts run in the order of their names. Use numbers in front: `1-roles.sql`, `2-schema.sql`.
+  followUps:
+    - How do you get test data into the database for each run in CI?
+    - Which user runs the scripts?
+  mistakes:
+    - Editing the init script on a server and waiting for the change.
+    - Running down -v on data that somebody needs.
+  docs: https://hub.docker.com/_/postgres
+  tags: [postgresql, init-scripts, volumes]
+
+- id: cmp-password-of-the-first-day
+  level: hard
+  type: output
+  question: The password of the database is changed in the settings. Compose replaces the container. Which password works now?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      db:
+        image: postgres:17-alpine
+        environment: { POSTGRES_PASSWORD: "${DB_PASSWORD}" }
+        volumes: ["data:/var/lib/postgresql/data"]
+        healthcheck: { test: pg_isready -U postgres -h 127.0.0.1, interval: 1s, retries: 30 }
+      client:
+        image: postgres:17-alpine
+        command: sleep 600
+    volumes:
+      data:
+    EOF
+    login() { docker compose exec -e PGPASSWORD=$1 client psql -h db -U postgres -Atc "select 'ok'" 2>&1 | grep -oE 'ok|password authentication failed'; }
+
+    export DB_PASSWORD=first
+    docker compose up -d --wait
+    echo "first: $(login first)"
+
+    export DB_PASSWORD=second
+    docker compose up -d --wait
+    echo "new container, second: $(login second)"
+    echo "new container, first:  $(login first)"
+
+    docker compose exec db psql -qU postgres -c "alter user postgres password 'second'"
+    echo "after alter user:      $(login second)"
+  codeLang: bash
+  short: >-
+    The old one. POSTGRES_PASSWORD counts only when the data folder is created. After that, the password is in the database, so in the volume. The new container has the new variable and ignores it. Change it with ALTER USER.
+  answer: |
+    ```text
+    first: ok
+    new container, second: password authentication failed
+    new container, first:  ok
+    after alter user:      ok
+    ```
+
+    The container is new, the volume isn't. The user with the password hash is a row in the database.
+
+    The right order on a server:
+
+    1. `alter user` in the database, best with `\password` in `psql`, so that the text doesn't end up in a log.
+    2. The new value into `.env` or into the secret file.
+    3. `docker compose up -d`, so that the API gets it too.
+
+    Between 1 and 3, new connections of the API fail. If that's not acceptable, create a second user with the same rights, move the API over, and lock the old one.
+
+    The test has to come from **another** container. Inside the database container, `psql` needs no password at all, as the image trusts local connections. Such a test always looks good.
+  followUps:
+    - Why does down -v seem to solve the problem?
+    - What happens if you change POSTGRES_DB?
+  mistakes:
+    - Testing the password with docker compose exec db psql.
+    - Deleting the volume to get the new password to work.
+  docs: https://hub.docker.com/_/postgres
+  tags: [postgresql, password, volumes]
+
+- id: cmp-data-in-the-wrong-folder
+  level: hard
+  type: output
+  question: This file mounts the volume for PostgreSQL 17 one folder too high. How many tables are there after each step, and which volumes does the container have?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      db:
+        image: postgres:17-alpine
+        environment: { POSTGRES_PASSWORD: only-local }
+        volumes: ["data:/var/lib/postgresql"]
+        healthcheck:
+          test: pg_isready -U postgres -h 127.0.0.1
+          interval: 1s
+          retries: 30
+    volumes:
+      data:
+    EOF
+    up()     { docker compose up -d --wait "$@"; }
+    tables() { docker compose exec db psql -U postgres -Atc "select count(*) from pg_tables where schemaname = 'public'"; }
+
+    up
+    docker compose exec db psql -qU postgres -c 'create table orders (id int)'
+    echo "created:          $(tables)"
+    up --force-recreate
+    echo "--force-recreate: $(tables)"
+    docker compose down; up
+    echo "down, up:         $(tables)"
+    echo "volumes:          $(docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' $(docker compose ps -q db) | xargs -n1 | sort | xargs)"
+  codeLang: bash
+  short: >-
+    The table survives --force-recreate, but not down and up. The image declares its own volume at /var/lib/postgresql/data. As the file doesn't name this folder, Docker makes an unnamed volume for it, and there the data goes. up takes it over into the new container, but after down it's forgotten.
+  answer: |
+    ```text
+    created:          1
+    --force-recreate: 1
+    down, up:         0
+    volumes:          /var/lib/postgresql /var/lib/postgresql/data
+    ```
+
+    The second mount in the last line isn't in the file. It comes from `VOLUME` in the image. The named volume is there, looks right in every list, and is empty.
+
+    The mean part is that it works for months. Each `up` takes the unnamed volume along. Then somebody types `down`, and the database is new.
+
+    The data isn't lost right away. It's in a volume with a long number for a name, until somebody runs `docker volume prune`. Look for it with `docker volume ls -f dangling=true`.
+
+    | Image | Mount the volume at |
+    |---|---|
+    | up to PostgreSQL 17 | `/var/lib/postgresql/data` |
+    | from PostgreSQL 18 | `/var/lib/postgresql` |
+
+    With version 18, the image has moved its data to a folder per version, `/var/lib/postgresql/18/docker`. So the line that's wrong here is right there, and the other way round.
+
+    A test before the first real data: write something, `down`, `up`, look.
+  followUps:
+    - How do you see which volumes an image declares?
+    - How do you save the data out of the unnamed volume?
+  mistakes:
+    - Copying the mount from an article without looking at the version.
+    - Checking only whether the volume exists, not whether something is in it.
+  docs: https://hub.docker.com/_/postgres
+  tags: [postgresql, volumes, anonymous-volumes]
+
+- id: cmp-backup-and-restore
+  level: hard
+  type: code
+  question: Write a backup for the PostgreSQL in a Compose project, and a test that proves it can be restored. The application goes on during that time.
+  short: >-
+    pg_dump in the running container with docker compose exec -T, and the output into a file on the host. Write it under a temporary name first, so that a broken dump never looks like a good one. For the test, restore it into a second database and count.
+  answer: |
+    ```bash
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "$(dirname "$0")"
+    file=backup/shop-$(date +%F-%H%M%S).dump
+
+    docker compose exec -T db pg_dump -U postgres -Fc shop > "$file.part"
+    docker compose exec -T db pg_restore --list < "$file.part" > /dev/null   # readable?
+    mv "$file.part" "$file"
+    echo "written: $file"
+    ```
+
+    The test of the restore, tried with a table of 1000 rows:
+
+    ```bash
+    docker compose exec db createdb -U postgres shop_check
+    docker compose exec -T db pg_restore -U postgres -d shop_check --no-owner --exit-on-error < "$file"
+    docker compose exec db psql -U postgres shop_check -Atc 'select count(*) from orders'
+    docker compose exec db dropdb -U postgres shop_check
+    ```
+
+    ```text
+    1000
+    ```
+
+    - `pg_dump` shows the state of **one moment**, even if others write at the same time. It blocks nobody who reads or writes.
+    - `-Fc` is packed and lets you restore single tables.
+    - `-T` switches the terminal off. A terminal can change binary data.
+    - Roles aren't in it. Take them with `pg_dumpall --roles-only`.
+
+    What belongs to it: start the script every night, copy the file to **another place**, delete old ones, and send a message if it fails. A backup on the same disk helps against a wrong `DELETE`, but not against a broken disk.
+
+    You lose everything since the last dump. If a day is too much, you need continuous archiving, or a managed database.
+  followUps:
+    - How would you restore only one table?
+    - What does point-in-time recovery add?
+  mistakes:
+    - Never trying the restore.
+    - Overwriting yesterday's good file with an empty one, because the disk was full.
+  docs: https://www.postgresql.org/docs/17/backup-dump.html
+  tags: [postgresql, backup, restore, bash]
+
+- id: cmp-may-not-write
+  level: hard
+  type: output
+  question: The program runs as user 1000. Two new named volumes are mounted, one on a folder that the image prepared, one on a folder that it doesn't have. Where may it write?
+  code: |
+    cat > Dockerfile <<'EOF'
+    FROM alpine:3.22
+    RUN mkdir /ready && chown 1000 /ready
+    USER 1000
+    EOF
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      api:
+        build: .
+        image: shop-files:1
+        command: sleep 600
+        volumes: ["one:/ready", "two:/fresh"]
+    volumes:
+      one:
+      two:
+    EOF
+    docker compose build --quiet
+    docker compose up -d
+
+    for dir in /ready /fresh; do
+      docker compose exec -e DIR=$dir api sh -c '
+        if touch $DIR/x 2> /dev/null; then r=ok; else r=denied; fi
+        echo "$DIR: $r, user $(id -u), owner $(stat -c %u $DIR)"'
+    done
+  codeLang: bash
+  short: >-
+    Only in /ready. When an empty volume is mounted for the first time, Docker copies the content of the folder in the image, and with it the owner. /fresh doesn't exist in the image, so it's created for root, and user 1000 may not write.
+  answer: |
+    ```text
+    /ready: ok, user 1000, owner 1000
+    /fresh: denied, user 1000, owner 0
+    ```
+
+    The best repair is in the image:
+
+    ```dockerfile
+    RUN mkdir /fresh && chown 1000 /fresh
+    USER 1000
+    ```
+
+    It works only for an **empty** volume. One that already belongs to root stays that way. Change it once:
+
+    ```bash
+    docker compose run --rm --user root api chown -R 1000 /fresh
+    ```
+
+    Or before each new container, with a step in the Compose file (from 5.3 on):
+
+    ```yaml
+    pre_start:
+      - { user: root, command: chown -R 1000 /fresh }
+    ```
+
+    **Bind mounts** are another matter. On Linux, nothing is copied or converted. The numbers of the host count. If the folder belongs to user 1001 on the host, user 1000 can't write, whatever their names are. Then `user: "1001:1001"` in the Compose file helps. Docker Desktop on a Mac hides this, so the error first appears on the server.
+  followUps:
+    - Why do only the numbers count and not the names?
+    - Who owns files that a container as root writes into a bind mount?
+  mistakes:
+    - Running the container as root to get rid of the message.
+    - chmod 777 on the folder.
+  docs: https://docs.docker.com/engine/storage/volumes/#mounting-a-volume-over-existing-data
+  tags: [volumes, permissions, users]
+
+- id: cmp-secret-is-a-file
+  level: hard
+  type: output
+  question: One service gets its password as a variable, the other one as a secret. Where can the password be seen?
+  code: |
+    echo -n 's3cret-one' > db_password.txt
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      as-variable:
+        image: busybox:1.37
+        command: sleep 600
+        environment: { DB_PASSWORD: s3cret-two }
+      as-file:
+        image: busybox:1.37
+        command: sleep 600
+        environment: { DB_PASSWORD_FILE: /run/secrets/db_password }
+        secrets: [db_password]
+    secrets:
+      db_password:
+        file: db_password.txt
+    EOF
+    docker compose up -d
+    docker compose exec as-file sh -c 'echo "in the program: $(cat $DB_PASSWORD_FILE)"'
+    for s in as-variable as-file; do
+      echo "$s: $(docker inspect $(docker compose ps -q $s) | grep -c s3cret) lines with the password in docker inspect"
+    done
+    docker compose exec as-variable ls /run/secrets 2> /dev/null || echo "as-variable: no /run/secrets"
+  codeLang: bash
+  short: >-
+    The secret is a file under /run/secrets, and only in the service that asks for it. docker inspect shows the variable in plain text, but not the content of the secret.
+  answer: |
+    ```text
+    in the program: s3cret-one
+    as-variable: 1 lines with the password in docker inspect
+    as-file: 0 lines with the password in docker inspect
+    as-variable: no /run/secrets
+    ```
+
+    | | Variable | Secret |
+    |---|---|---|
+    | In `docker inspect` | yes | no, only the path |
+    | Child processes get it | yes, all | no |
+    | In a crash report that prints the environment | yes | no |
+    | On the host | in `.env` | in a file |
+
+    In Compose, a secret from a file is simply a **mounted file**. Nothing is encrypted. Protect it on the host with `chmod 600`, and keep it out of Git. The options `uid`, `gid` and `mode` have no effect on it. They work only if the source is `environment`.
+
+    The program has to read a file. Many official images can do that with a variable that ends in `_FILE`:
+
+    ```yaml
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    ```
+
+    Spring Boot reads a folder of such files, one file per setting:
+
+    ```yaml
+    environment:
+      SPRING_CONFIG_IMPORT: "configtree:/run/secrets/"
+    secrets:
+      - { source: db_password, target: spring.datasource.password }
+    ```
+  followUps:
+    - What does the source environment do for a secret in CI?
+    - How do you use a secret during a build?
+  mistakes:
+    - Thinking that the file is encrypted.
+    - Reading the file and then exporting it as a variable in a start script.
+  docs: https://docs.docker.com/compose/how-tos/use-secrets/
+  tags: [secrets, configuration, security]
+
+- id: cmp-three-copies
+  level: hard
+  type: output
+  question: The API is scaled to three. What does the DNS server say, what does a plain up do afterwards, and what happens with a fixed port?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      api:
+        image: nginx:alpine
+      client:
+        image: busybox:1.37
+        command: sleep 600
+    EOF
+    addresses() { docker compose exec client nslookup api 127.0.0.11 | grep -A9 '^Name' | grep -c '^Address'; }
+
+    docker compose up -d --scale api=3
+    echo "addresses for api: $(addresses)"
+
+    docker compose up -d
+    echo "after a plain up:  $(addresses)"
+
+    cat > fixed-port.yaml <<'EOF'
+    services:
+      api: { ports: ["127.0.0.1:18304:80"] }
+    EOF
+    docker compose -f compose.yaml -f fixed-port.yaml up -d --scale api=3 2>&1 |
+      grep -oE 'port is already allocated|address already in use' | head -1
+  codeLang: bash
+  short: >-
+    The name api leads to three addresses. The next up without --scale goes back to one container, since the file says nothing about a number. With a fixed port of the host, only one of the three can start.
+  answer: |
+    ```text
+    addresses for api: 3
+    after a plain up:  1
+    port is already allocated
+    ```
+
+    Write the number into the file if it's meant to stay:
+
+    ```yaml
+    services:
+      api:
+        image: shop-api:1
+        deploy: { replicas: 3 }
+    ```
+
+    How is the work spread? By **DNS** only, and that depends on the client:
+
+    - Many programs ask once, take the first address and keep it. Then one copy gets everything.
+    - A pool of open connections stays with the copies that existed when it was filled.
+
+    So put a proxy in front that knows all copies. Only the proxy publishes a port. The API has none:
+
+    ```nginx
+    resolver 127.0.0.11 valid=5s;
+    upstream api { zone api 64k; server api:8080 resolve; }
+    ```
+
+    Three copies on one server help if a program doesn't use all processors, or for an update without a gap. They don't help if the server fails. For Java, one larger process is often better, as each JVM needs its own memory.
+  followUps:
+    - Why can't a service with container_name be scaled?
+    - What must be true of the program so that three copies work?
+  mistakes:
+    - Scaling the database this way. Three servers on one data folder destroy it.
+    - Keeping sessions in the memory of one copy.
+  docs: https://docs.docker.com/reference/compose-file/deploy/#replicas
+  tags: [scale, dns, load-balancing]
+
+- id: cmp-the-dependency-is-sick
+  level: hard
+  type: output
+  question: The health check of the database always fails. The API waits for service_healthy, and the database has restart always. What happens?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      db:
+        image: busybox:1.37
+        command: sleep 600
+        restart: always
+        healthcheck: { test: "false", interval: 1s, retries: 2 }
+      api:
+        image: busybox:1.37
+        command: sleep 600
+        depends_on:
+          db: { condition: service_healthy }
+    EOF
+    docker compose up -d 2>&1 | grep -o 'dependency.*'
+    echo "exit code: ${PIPESTATUS[0]}"
+    docker compose ps -a --format '{{.Service}}: {{.State}} {{.Health}}' | sort
+    docker inspect -f 'restarts of db: {{.RestartCount}}' $(docker compose ps -q db)
+  codeLang: bash
+  short: >-
+    Compose gives up, and up ends with code 1. The API was created, but never started. The database goes on running as unhealthy, with no restart. A restart rule reacts only if the process ends.
+  answer: |
+    ```text
+    dependency db failed to start
+    dependency failed to start: container shop-db-1 is unhealthy
+    exit code: 1
+    api: created 
+    db: running unhealthy
+    restarts of db: 0
+    ```
+
+    Three things are often expected otherwise:
+
+    - **Nobody restarts it.** `restart: always` looks at the process. Docker only writes `unhealthy` down.
+    - **The API stays away for good.** If the database gets healthy a minute later, nobody starts the API. You need another `up`.
+    - **`up -d` can fail.** In a script, its exit code matters.
+
+    To find the reason:
+
+    ```bash
+    docker inspect -f '{{range .State.Health.Log}}{{.ExitCode}} {{.Output}}{{end}}' shop-db-1
+    ```
+
+    Usual causes: the program for the check isn't in the image (`curl` in Alpine), `localhost` means IPv6 and the server listens only on IPv4, or the time was too short.
+
+    For slow starters, `start_period` is the right option. Failures during this time don't count, but the first success does at once. A large `retries` would also delay the alarm later on.
+  followUps:
+    - What does up --wait check for services without a health check?
+    - How could an unhealthy container be restarted?
+  mistakes:
+    - Setting service_healthy without looking at how long a first start takes.
+    - Expecting self-healing from a health check, as with liveness in Kubernetes.
+  docs: https://docs.docker.com/reference/compose-file/workload-spec/#healthcheck
+  tags: [healthcheck, restart, depends-on]
+
+- id: cmp-migration-first
+  level: hard
+  type: output
+  question: A migration has to end well before the API starts. It fails the first time. What do you see after each up?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      migrate:
+        image: busybox:1.37
+        command: sh -c 'echo "migrating"; exit ${CODE:-0}'
+      api:
+        image: busybox:1.37
+        command: sh -c 'echo "api started"; sleep 600'
+        depends_on:
+          migrate: { condition: service_completed_successfully }
+    EOF
+    CODE=3 docker compose up -d; echo "exit code $?"
+    docker compose ps -a --format '{{.Service}}: {{.State}}' | sort
+
+    docker compose up -d; echo "exit code $?"
+    docker compose ps -a --format '{{.Service}}: {{.State}}' | sort
+  codeLang: bash
+  short: >-
+    The first up ends with code 1, and the API is only created. The second up runs the migration again. It ends with 0, so the API starts. The exited migration container stays in the list, and that's normal.
+  answer: |
+    ```text
+    exit code 1
+    api: created
+    migrate: exited
+    exit code 0
+    api: running
+    migrate: exited
+    ```
+
+    `service_completed_successfully` waits for the end with code 0. So a broken schema never meets the new program.
+
+    The migration runs again with **every** `up`, even if nothing has changed. So it must be harmless when repeated. Flyway is: it knows what has already run.
+
+    From Compose 5.3 on, there's a form without a second service:
+
+    ```yaml
+    services:
+      api:
+        image: shop-api:1
+        pre_start:
+          - command: ["java", "-jar", "app.jar", "--migrate"]
+    ```
+
+    These steps run before the container starts, with its image, networks and volumes. If they have worked, they're skipped until the container is replaced.
+
+    And the third way: Spring Boot runs Flyway by itself at the start. For one copy on one server, that's the easiest one. A separate step is better if the migration takes long, or needs a user with more rights.
+  followUps:
+    - What happens if you add a restart rule to migrate?
+    - Why does the old version have to work with the new schema?
+  mistakes:
+    - Giving the migration restart always. It then runs in a loop.
+    - Treating the state exited as an error in the monitoring.
+  docs: https://docs.docker.com/compose/how-tos/startup-order/#control-startup
+  tags: [migrations, depends-on, startup]
+
+- id: cmp-the-old-name-lives-on
+  level: hard
+  type: output
+  question: The service worker gets the new name mailer. What runs after the next up?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      worker: { image: busybox:1.37, command: sleep 600 }
+    EOF
+    running() { docker ps --filter label=com.docker.compose.project=shop --format '{{.Label "com.docker.compose.service"}}' | sort | xargs; }
+
+    docker compose up -d
+    sed -i.bak 's/worker:/mailer:/' compose.yaml
+    docker compose up -d
+    echo "running:          $(running)"
+    echo "compose ps:       $(docker compose ps --services | xargs)"
+    docker compose up -d --remove-orphans -t 0
+    echo "--remove-orphans: $(running)"
+  codeLang: bash
+  short: >-
+    Both. Compose creates mailer and doesn't touch worker, which is no longer in the file. It only warns about an orphan. With --remove-orphans, the old one goes.
+  answer: |
+    ```text
+    running:          mailer worker
+    compose ps:       mailer worker
+    --remove-orphans: mailer
+    ```
+
+    An orphan is a container with the label of this project whose service isn't in the file. Compose warns:
+
+    ```text
+    Found orphan containers (shop-worker-1) for this project.
+    ```
+
+    In reality, that means: two programs take jobs from the same queue, one of them with the code of last month. Mails go out twice, and nobody finds the reason in the current file.
+
+    So a deployment script has the option in it:
+
+    ```bash
+    docker compose up -d --remove-orphans
+    ```
+
+    Compose doesn't do it by itself, because the label isn't proof enough. If two folders use the same project name, the services of one are the orphans of the other. The option would then stop the foreign ones. So make sure that each project has its own name first.
+  followUps:
+    - Is a volume that's no longer in the file deleted too?
+    - What happens to a service with a profile that isn't switched on?
+  mistakes:
+    - Reading past the warning in the output of the pipeline.
+    - Using one project name for two Compose files on one server.
+  docs: https://docs.docker.com/reference/cli/docker/compose/up/#options
+  tags: [orphans, project, deployment]
+
+- id: cmp-two-copies-of-one-file
+  level: hard
+  type: output
+  question: The same file is started under two project names. Who sees whose data, and what does down -v of one do to the other?
+  code: |
+    cat > compose.yaml <<'EOF'
+    services:
+      notes:
+        image: busybox:1.37
+        command: sleep 600
+        volumes: ["data:/data"]
+    volumes:
+      data:
+    EOF
+    blue()  { docker compose -p shop-blue "$@"; }
+    green() { docker compose -p shop-green "$@"; }
+
+    blue up -d;  blue exec notes sh -c 'echo "only in blue" > /data/n.txt'
+    green up -d; green exec notes sh -c 'cat /data/n.txt 2> /dev/null || echo "nothing here"'
+
+    green down -t 0 -v
+    blue exec notes cat /data/n.txt
+    docker volume ls --format '{{.Name}}' | grep '^shop-'
+  codeLang: bash
+  short: >-
+    Each project has its own container, network and volume. green finds nothing in its volume. down -v deletes only what belongs to green, so the note in blue is still there, and only its volume is left.
+  answer: |
+    ```text
+    nothing here
+    only in blue
+    shop-blue_data
+    ```
+
+    The project name goes in front of every name, and into a label. All commands work only on things with this label.
+
+    That's useful for
+
+    - **CI:** `docker compose -p "ci-$BUILD_ID" up -d --wait`, then the tests, then `down -v`
+    - **branches:** one environment for each folder
+    - **trying an update:** a second project with a copy of the data
+
+    Three things break the separation:
+
+    | In the file | Why |
+    |---|---|
+    | `container_name: api` | the name exists only once on a host |
+    | `"8080:8080"` | so does the port |
+    | `name:` under a volume, or `external: true` | both projects use the same volume |
+
+    The third one gives no error. Two databases on one data folder then damage each other.
+  followUps:
+    - How do you list all projects on a machine?
+    - Do two projects see each other in the network?
+  mistakes:
+    - Relying on the folder name in CI, when each build uses a folder with the same name.
+    - Forgetting down -v at the end of a build. Volumes and networks pile up.
+  docs: https://docs.docker.com/compose/how-tos/project-name/#example-use-cases
+  tags: [project, ci, volumes]
+
+- id: cmp-one-file-for-laptop-and-server
+  level: hard
+  type: code
+  question: A project has one Compose file with mounted source code, open ports, a debug level and a password in it. It should also run on a server. Split it up.
+  code: |
+    services:
+      api:
+        build: .
+        volumes: ["./src:/app/src"]
+        ports: ["8080:8080", "5005:5005"]
+        environment: { LOG_LEVEL: debug, DB_PASSWORD: geheim }
+      db:
+        image: postgres
+        ports: ["5432:5432"]
+        environment: { POSTGRES_PASSWORD: geheim }
+        volumes: ["data:/var/lib/postgresql/data"]
+    volumes:
+      data:
+  codeLang: yaml
+  short: >-
+    The base file holds what's true everywhere, with a fixed image version, health check and secret. compose.override.yaml adds build, mounts, ports and debug level for the laptop. compose.prod.yaml adds restart rule, limits and logging. The password moves into a file outside of Git.
+  answer: |
+    `compose.yaml`, true everywhere:
+
+    ```yaml
+    name: shop
+    services:
+      api:
+        image: ghcr.io/acme/shop-api:${TAG:-dev}
+        environment:
+          DB_URL: jdbc:postgresql://db:5432/shop
+          DB_PASSWORD_FILE: /run/secrets/db_password
+        secrets: [db_password]
+        depends_on:
+          db: { condition: service_healthy }
+      db:
+        image: postgres:17-alpine
+        environment:
+          POSTGRES_DB: shop
+          POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+        secrets: [db_password]
+        volumes: ["data:/var/lib/postgresql/data"]
+        healthcheck:
+          test: pg_isready -U postgres -d shop -h 127.0.0.1
+          interval: 2s
+          start_period: 30s
+    volumes:
+      data:
+    secrets:
+      db_password: { file: ./db_password.txt }
+    ```
+
+    `compose.override.yaml`, read by itself on the laptop:
+
+    ```yaml
+    services:
+      api:
+        build: .
+        volumes: ["./src:/app/src"]
+        ports: ["127.0.0.1:8080:8080", "127.0.0.1:5005:5005"]
+        environment: { LOG_LEVEL: debug }
+      db:
+        ports: ["127.0.0.1:5432:5432"]
+    ```
+
+    `compose.prod.yaml`, named on the server:
+
+    ```yaml
+    services:
+      api:
+        restart: unless-stopped
+        mem_limit: 768m
+        logging: { driver: local }
+      db:
+        restart: unless-stopped
+        logging: { driver: local }
+    ```
+
+    ```bash
+    docker compose -f compose.yaml -f compose.prod.yaml config    # look first
+    docker compose -f compose.yaml -f compose.prod.yaml up -d --wait
+    ```
+
+    What was wrong before:
+
+    - `postgres` without a version. One day, a pull brings a new major version, and it can't read the old data.
+    - `5432:5432` on a server opens the database to the internet, past `ufw`. The debug port 5005 even lets anybody run code.
+    - The password is in the history of Git. Moving it isn't enough. It needs a new one.
+    - Source code on the server. There, the program comes only out of the image.
+  followUps:
+    - How does the server get db_password.txt?
+    - Where does the published port for users come from?
+  mistakes:
+    - Two complete files that are maintained by hand.
+    - Building on the server. Build in CI, and run the image that was tested.
+  docs: https://docs.docker.com/compose/how-tos/production/#modify-your-compose-file-for-production
+  tags: [production, override, secrets, ports]
+
+- id: cmp-watch-or-mount
+  level: hard
+  type: concept
+  question: A front end with Vite runs in Compose. With the source folder mounted, it's slow on a Mac, and native packages are for the wrong system. What does develop.watch do differently, and when is a mount still better?
+  short: >-
+    A mount shares the folder, and each read goes from the Linux VM to the Mac. watch copies changed files into the container, so the program reads from its own disk. node_modules is left out and stays the one of the image. For a changed package.json, it builds a new image.
+  answer: |
+    ```yaml
+    services:
+      web:
+        build: .
+        command: npm run dev -- --host
+        develop:
+          watch:
+            - action: sync
+              path: ./src
+              target: /app/src
+            - action: rebuild
+              path: package-lock.json
+    ```
+
+    ```bash
+    docker compose up --watch        # or, beside a running project: docker compose watch
+    ```
+
+    | `action` | What happens | For |
+    |---|---|---|
+    | `sync` | the file is copied into the container | programs that reload by themselves |
+    | `sync+restart` | copied, then the container restarts | settings such as `nginx.conf` |
+    | `sync+exec` | copied, then a command runs in it | `nginx -s reload` |
+    | `rebuild` | new image, new container | new packages, compiled languages |
+
+    Tried with a text file: after saving, `sync` had it in the **same** container. A change to the file for `rebuild` gave a new one.
+
+    | | Mount | Watch |
+    |---|---|---|
+    | Direction | both ways | only into the container |
+    | Runs | always | while the command runs |
+    | Leaving out folders | needs a trick with a second volume | `ignore`, and `.dockerignore` counts too |
+    | Needs `build` | no | yes |
+
+    A mount is better if the container writes something that you want on the host, such as generated code or a report. On Linux, there's no VM in between, so it's fast there too.
+
+    The user in the container must be able to write to the target folder. Use `COPY --chown` in the Dockerfile.
+  followUps:
+    - What would you choose for a Spring Boot API?
+    - Why does the front end have to listen on 0.0.0.0?
+  mistakes:
+    - Mounting the whole project folder, with node_modules in it.
+    - Leaving watch settings in and thinking that they do something on the server.
+  docs: https://docs.docker.com/compose/how-tos/file-watch/#compose-watch-versus-bind-mounts
+  tags: [watch, development, bind-mount, frontend]
+
+- id: cmp-from-the-file-to-the-container
+  level: advanced
+  type: internals
+  question: You type docker compose up -d. What happens between the file and the running containers? Where does Compose remember what it did the last time?
+  short: >-
+    Compose loads the files, fills the placeholders, merges them and checks the result. Then it asks the daemon for everything with the label of the project and compares. It creates networks and volumes first, then the containers in the order of depends_on. It has no file for its state. The labels on the containers are its memory.
+  answer: |
+    ```mermaid
+    flowchart LR
+      A["Load<br/>fill, merge, check"] --> B["Observe<br/>labels in the daemon"]
+      B --> C["Compare<br/>hash and image"]
+      C --> D["Change<br/>in order"]
+    ```
+
+    1. **Load.** The placeholders are filled in each file by itself, then the files are merged. `docker compose config` shows the result of this step.
+    2. **Observe.** Which containers, networks and volumes have the label `com.docker.compose.project=shop`?
+    3. **Compare.** For each service: right number, same hash of the settings, same image?
+    4. **Change.** Networks and volumes first. Then pull or build what's missing. Then the containers, where independent services start at the same time and the others wait for their condition.
+
+    The labels:
+
+    ```bash
+    docker inspect -f '{{json .Config.Labels}}' shop-api-1
+    ```
+
+    | Label `com.docker.compose.…` | Content |
+    |---|---|
+    | `project`, `service`, `container-number` | the name in three parts |
+    | `config-hash` | fingerprint of the settings |
+    | `image` | the image it was created from |
+    | `project.config_files` | the files that were used |
+
+    What follows from it:
+
+    - **No state file**, as with Terraform. Nothing can get lost or be locked, but nobody knows what has been taken out of the file either. Those are the orphans.
+    - `docker compose -p shop ps` works without the file. The labels are enough.
+    - Compose is **not a service**. Between two calls, nobody compares anything. If somebody deletes a container by hand, it stays away until the next `up`.
+    - Replacing means: the old container is stopped and removed, the new one gets its name. That's the gap in each update.
+  followUps:
+    - What does Kubernetes do differently at this point?
+    - What happens if two people run up at the same time?
+  mistakes:
+    - Thinking that the daemon knows the Compose file.
+    - Giving own containers labels that begin with com.docker.compose.
+  docs: https://docs.docker.com/reference/compose-file/container-spec/#labels
+  tags: [internals, labels, recreate]
+
+- id: cmp-new-content-same-container
+  level: advanced
+  type: output
+  question: A settings file reaches one service as a mount and the other one as a config with content. Its value is changed from 19 to 20. What's in the file afterwards, and what does the program work with?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      as-mount:
+        image: busybox:1.37
+        command: sh -c 'cp /app.conf /tmp/read; sleep 600'
+        volumes: ["./app.conf:/app.conf:ro"]
+      as-config:
+        image: busybox:1.37
+        command: sh -c 'cp /app.conf /tmp/read; sleep 600'
+        configs: [app.conf]
+    configs:
+      app.conf:
+        content: |
+          tax=${TAX}
+    EOF
+    release() {
+      echo "tax=$1" > app.conf
+      echo "TAX=$1" > .env
+      docker compose up -d -t 0 $2; sleep 1
+    }
+    look() {
+      for s in as-mount as-config; do
+        echo "$1 $s: file $(docker compose exec $s cat /app.conf), program $(docker compose exec $s cat /tmp/read)"
+      done
+    }
+    release 19;                   look "first  "
+    release 20;                   look "up     "
+    release 20 --force-recreate;  look "--force"
+  codeLang: bash
+  short: >-
+    After a plain up, no container was replaced. The mounted file shows 20 at once, but the program read it at its start and still works with 19. The config with content is even still 19 in the container. Only --force-recreate brings 20 everywhere.
+  answer: |
+    ```text
+    first   as-mount: file tax=19, program tax=19
+    first   as-config: file tax=19, program tax=19
+    up      as-mount: file tax=20, program tax=19
+    up      as-config: file tax=19, program tax=19
+    --force as-mount: file tax=20, program tax=20
+    --force as-config: file tax=20, program tax=20
+    ```
+
+    The hash of a service holds **where** a file comes from, not **what's in it**. For the mount, that's easy to understand. For `configs` with `content`, it's a surprise: the text is even in the Compose file, but the service only refers to its name. It was the same with a secret from `environment`. This was tried with Compose 5.8.1.
+
+    Ways to a safe release:
+
+    | Way | How |
+    |---|---|
+    | Restart by hand | `docker compose restart proxy`, enough for mounted files |
+    | Let the program read again | `docker compose exec proxy nginx -s reload` |
+    | Replace | `docker compose up -d --force-recreate proxy` |
+    | Put the content into the hash | see below |
+
+    ```yaml
+    services:
+      proxy:
+        image: nginx:alpine
+        labels:
+          config: "${PROXY_CONF_SUM:?}"
+    ```
+
+    ```bash
+    export PROXY_CONF_SUM=$(sha256sum proxy.conf | cut -c1-12)
+    docker compose up -d       # replaces proxy only if proxy.conf has changed
+    ```
+
+    Second trap: a mount of a **single file** holds on to that file, not to its name. Many editors, and also `git pull`, write a new file and give it the old name. On Linux, the container then goes on seeing the old one. A mount of the whole folder doesn't have this problem.
+  followUps:
+    - Which way would you take for a database?
+    - How do Kubernetes and Helm solve the same thing?
+  mistakes:
+    - Checking the file with cat and believing that the program knows it too.
+    - Trusting the message "Running" after up.
+  docs: https://docs.docker.com/reference/compose-file/configs/
+  tags: [configs, bind-mount, recreate]
+
+- id: cmp-proxy-remembers-the-old-address
+  level: advanced
+  type: output
+  question: nginx passes requests to the API in two ways. Then the API is replaced and gets another address. Which way still works, and why does a reload help?
+  code: |
+    cat > default.conf <<'EOF'
+    upstream fresh {
+      zone fresh 64k;
+      resolver 127.0.0.11 valid=1s;
+      server api:80 resolve;
+    }
+    server {
+      listen 80;
+      proxy_connect_timeout 2s;
+      location /fixed/ { proxy_pass http://api/; }
+      location /fresh/ { proxy_pass http://fresh/; }
+    }
+    EOF
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      api:
+        image: nginx:alpine
+        environment: { VERSION: "${VERSION:-1}" }
+      proxy:
+        image: nginx:alpine
+        ports: ["127.0.0.1:18305:80"]
+        volumes: ["./default.conf:/etc/nginx/conf.d/default.conf:ro"]
+        depends_on: [api]
+      filler:
+        image: busybox:1.37
+        command: sleep 600
+        profiles: [later]
+    EOF
+    code() { curl -s -o /dev/null -w '%{http_code}' http://localhost:18305/$1/; }
+
+    docker compose up -d; sleep 1
+    echo "before: fixed $(code fixed), fresh $(code fresh)"
+
+    docker compose stop -t 1 api
+    docker compose up -d --no-deps filler        # takes the address that is free now
+    VERSION=2 docker compose up -d --no-deps api
+    sleep 3
+    echo "after:  fixed $(code fixed), fresh $(code fresh)"
+
+    docker compose exec proxy nginx -s reload 2> /dev/null; sleep 1
+    echo "reload: fixed $(code fixed), fresh $(code fresh)"
+  codeLang: bash
+  short: >-
+    With the plain proxy_pass, nginx looks the name up once, at its start, and keeps the address. After the new container, it's 502. With resolve and a resolver, nginx asks Docker's DNS server again and again. A reload reads the settings anew, and with them the address.
+  answer: |
+    ```text
+    before: fixed 200, fresh 200
+    after:  fixed 502, fresh 200
+    reload: fixed 200, fresh 200
+    ```
+
+    The container `filler` is there to force the problem. It takes the free address, so the API must get another one. In real life, that depends on the order in which containers start. So the error comes only sometimes, mostly after an update of several services.
+
+    What's needed for the second way:
+
+    ```nginx
+    upstream api {
+      zone api 64k;                        # shared memory for all workers
+      resolver 127.0.0.11 valid=5s;        # the DNS server of Docker
+      server api:8080 resolve;
+    }
+    ```
+
+    `resolve` for an upstream has been in the free nginx since 1.27.3. In older articles, you find a variable instead: `set $api http://api:8080; proxy_pass $api;`. It works too, but it changes how the path is passed on. And it fails without a message if the same name is also used in a fixed `proxy_pass`: then nginx takes that one's address.
+
+    The same happens in other programs that remember an address: a pool of connections, or an HTTP client with a long DNS cache. In Java, a successful lookup is kept for 30 seconds by default.
+
+    A 502 right after an update is therefore not a reason to look at the API first. Ask from the proxy:
+
+    ```bash
+    docker compose exec proxy nslookup api 127.0.0.11
+    docker compose exec proxy wget -qO- http://api
+    ```
+
+    If both work, the proxy has an old address.
+  followUps:
+    - Why doesn't a fixed ipv4_address solve it well?
+    - What does Traefik do instead?
+  mistakes:
+    - Restarting the whole project after each update.
+    - Setting valid to an hour.
+  docs: https://nginx.org/en/docs/http/ngx_http_upstream_module.html#resolve
+  tags: [nginx, dns, proxy]
+
+- id: cmp-steps-before-the-start
+  level: advanced
+  type: output
+  question: The service has two steps in pre_start. Which of them run at the first up, at the second one, after a restart, and with a new version? As which user?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      api:
+        image: alpine:3.22
+        user: "1000"
+        command: sh -c 'echo "api     as $$(id -u)" >> /data/log; sleep 600'
+        environment: { VERSION: "${VERSION:-1}" }
+        volumes: ["data:/data"]
+        pre_start:
+          - user: root
+            command: sh -c 'chown 1000 /data; echo "rights  as $$(id -u)" >> /data/log; chown 1000 /data/log'
+          - command: sh -c 'echo "migrate as $$(id -u), version $$VERSION" >> /data/log'
+    volumes:
+      data:
+    EOF
+    up()  { docker compose up -d -t 0; sleep 1; }
+    log() { echo "--- $1"; docker compose exec api sh -c 'cat /data/log; : > /data/log'; }
+
+    up;                                    log "first up"
+    up; docker compose restart -t 0; sleep 1; log "second up, restart"
+    VERSION=2 up;                          log "version 2"
+  codeLang: bash
+  short: >-
+    At the first up, both steps run in their order, the first as root and the second as user 1000 like the service. The second up and the restart skip them, so only the program starts again. The new version makes a new container, and both steps run again.
+  answer: |
+    ```text
+    --- first up
+    rights  as 0
+    migrate as 1000, version 1
+    api     as 1000
+    --- second up, restart
+    api     as 1000
+    --- version 2
+    rights  as 0
+    migrate as 1000, version 2
+    api     as 1000
+    ```
+
+    `pre_start` exists from Compose 5.3 on. Each step runs in a container **of its own**, which is thrown away afterwards. It takes everything from the service that it doesn't set itself: image, user, environment, networks, volumes.
+
+    | | `pre_start` | `post_start` | One-time service |
+    |---|---|---|---|
+    | Runs in | its own container | the running one | its own container |
+    | When | before the program | soon after the start, no exact time | before the ones that wait for it |
+    | If it fails | the service doesn't start | – | the ones that wait don't start |
+    | At each `up` | only with a new container | only with a start | **every** time |
+
+    It's like an init container in Kubernetes. Good for: owner of a volume, migration, settings made at the start.
+
+    Mind these limits:
+
+    - With several copies, the steps run **once** for all of them, and not again when you add more.
+    - A copy in a folder that isn't a volume is lost. Only volumes are shared with the service.
+    - With an older Compose, the entry isn't known. Check the version on the server first.
+
+    If a step fails, its container stays, so that you can read the log:
+
+    ```bash
+    docker ps -a --filter label=com.docker.compose.hook=pre_start
+    ```
+  followUps:
+    - When is a separate service for the migration better?
+    - What would you do with a step that must run for each copy?
+  mistakes:
+    - Putting a backup or a nightly job into it.
+    - Expecting that the steps run again after a crash of the program.
+  docs: https://docs.docker.com/compose/how-tos/init-containers/#how-pre_start-containers-run
+  tags: [pre-start, migrations, lifecycle]
+
+- id: cmp-two-services-one-name
+  level: advanced
+  type: output
+  question: Two projects are joined by a common network, and both have a service with the name api. What does each name lead to, seen from the project orders?
+  code: |
+    docker network create shop-edge > /dev/null
+    for p in orders billing; do
+      mkdir $p
+      cat > $p/compose.yaml <<EOF
+    name: shop-$p
+    services:
+      api:
+        image: busybox:1.37
+        command: sleep 600
+        networks:
+          default:
+          edge: { aliases: [$p-api] }
+    networks:
+      edge: { external: true, name: shop-edge }
+    EOF
+      docker compose -f $p/compose.yaml up -d
+    done
+    found() { docker compose -f orders/compose.yaml exec api nslookup $1 127.0.0.11 | grep -A9 '^Name' | grep -c '^Address'; }
+
+    for name in api orders-api billing-api; do echo "$name: $(found $name)"; done
+  codeLang: bash
+  short: >-
+    api leads to two addresses, the own container and the one of the other project. So some requests go to the wrong program. The aliases orders-api and billing-api are clear, each with one address.
+  answer: |
+    ```text
+    api: 2
+    orders-api: 1
+    billing-api: 1
+    ```
+
+    In **every** network, Compose registers the name of the service, so also in the shared one. If two containers have the same name there, Docker's DNS returns both. That's the same mechanism as with three copies of one service.
+
+    The error is ugly: about half of the calls end up at the wrong program and return 404 or, worse, something that looks right.
+
+    Ways out:
+
+    - Only the services that others need go into the shared network.
+    - Each one gets a clear alias there, and **everybody uses the alias**.
+    - From Compose 5.7 on, the short name can be switched off in this network:
+
+    ```yaml
+    services:
+      api:
+        networks:
+          default:
+          edge:
+            aliases: [orders-api]
+            use_service_name_alias: false
+    networks:
+      edge: { external: true, name: edge }
+    ```
+
+    Such a network is usual on a server with several applications. One proxy project publishes 80 and 443, and each application puts only its site into `edge`. The databases stay in their own networks.
+
+    `external: true` means that nobody creates or deletes it with `up` and `down`. Make it once with `docker network create edge`.
+  followUps:
+    - How would the proxy tell the applications apart?
+    - What happens if somebody names a service db in this network?
+  mistakes:
+    - Putting complete projects into the shared network, with their databases.
+    - Looking for the reason in the code, because the error comes only sometimes.
+  docs: https://docs.docker.com/reference/compose-file/container-spec/#use_service_name_alias
+  tags: [network, dns, aliases]
+
+- id: cmp-a-network-without-a-door
+  level: advanced
+  type: output
+  question: The database is only in an internal network, but it has a published port. Who reaches it, and which of the two containers has a way out?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      db:
+        image: nginx:alpine
+        networks: [back]
+        ports: ["127.0.0.1:18306:80"]
+      api:
+        image: busybox:1.37
+        command: sleep 600
+        networks: [back, front]
+    networks:
+      back: { internal: true }
+      front:
+    EOF
+    docker compose up -d; sleep 1
+    for s in db api; do
+      echo "$s: $(docker compose exec $s ip route | grep -c '^default') default route"
+    done
+    docker compose exec api wget -qO /dev/null -T 3 http://db && echo "api -> db: yes"
+    curl -s -o /dev/null --max-time 3 http://localhost:18306 && echo "host -> db: yes" || echo "host -> db: no"
+  codeLang: bash
+  short: >-
+    The database has no default route, so no way out. The API still reaches it, as both are in the same network. The published port has no effect. No message says so. The API gets out through its second network.
+  answer: |
+    ```text
+    db: 0 default route
+    api: 1 default route
+    api -> db: yes
+    host -> db: no
+    ```
+
+    | | Normal network | `internal: true` |
+    |---|---|---|
+    | Containers among themselves | yes | yes |
+    | Out to the internet | yes | no |
+    | In through a published port | yes | no |
+
+    That's a second lock for the database. Even if somebody writes `ports` into the file by mistake, nobody gets in, and stolen data doesn't get out directly.
+
+    What to think of:
+
+    - The API is in both networks. Whoever controls the API controls the way out. The lock makes an attack harder, not impossible.
+    - A service that needs to call others, such as a payment provider or a mail server, needs a normal network as well.
+    - For `psql` on the laptop, use `docker compose exec db psql -U postgres`. Or take `internal` out in the override file for development.
+
+    With several networks, Docker chooses which one gives the default route. An internal one can't be it. If it matters which normal one is used, set `gw_priority`.
+  followUps:
+    - Does DNS for outside names still work in an internal network?
+    - How would you allow only one single host outside?
+  mistakes:
+    - Trusting docker compose config, where the port is listed as if it worked.
+    - Wondering why apk add or an update of certificates fails.
+  docs: https://docs.docker.com/compose/how-tos/networking/#internal-networks
+  tags: [network, isolation, ports]
+
+- id: cmp-an-old-volume-hides-the-new
+  level: advanced
+  type: output
+  question: The well-known trick with /app/node_modules as an unnamed volume. A new library comes into the image. Which libraries does the container see after each release?
+  code: |
+    cat > Dockerfile <<'EOF'
+    FROM busybox:1.37
+    ARG LIBS
+    WORKDIR /app
+    RUN mkdir node_modules && for l in $LIBS; do touch node_modules/$l; done
+    CMD ["sleep", "600"]
+    EOF
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      web:
+        build: { context: ., args: { LIBS: "${LIBS}" } }
+        image: shop-web:dev
+        volumes: ["./src:/app/src", "/app/node_modules"]
+    EOF
+    mkdir src
+    release() {                  # release "libraries" [option for up]
+      LIBS=$1 docker compose build --quiet
+      LIBS=$1 docker compose up -d -t 0 $2
+      docker compose exec web ls /app/node_modules 2> /dev/null | xargs
+    }
+    export LIBS=
+    echo "first build:  $(release 'react')"
+    echo "second build: $(release 'react zod')"
+    echo "with -V:      $(release 'react zod' -V)"
+  codeLang: bash
+  short: >-
+    After the second build, still only react. The new container gets the unnamed volume of the old one, and this volume lies over the folder of the new image. With -V, up makes a fresh volume, which is filled from the new image.
+  answer: |
+    ```text
+    first build:  react
+    second build: react
+    with -V:      react zod
+    ```
+
+    What the trick is for: `./src` or the whole project is mounted from the host. The volume on `node_modules` makes sure that the folder of the host isn't in the way, because its packages are built for macOS.
+
+    What's behind the problem:
+
+    1. Docker fills a volume from the image **only while it's empty**.
+    2. `up` keeps unnamed volumes when it replaces a container. That protects data that somebody forgot to name.
+
+    Both are sensible, and together they hold on to old libraries. The error says "module not found", although it's in `package.json`, and the build log shows that it was installed.
+
+    ```bash
+    docker compose up -d --build -V        # --renew-anon-volumes
+    ```
+
+    `down` and `up` help too. With a **named** volume, `-V` does nothing. You have to delete it.
+
+    Better without the trick: mount only `src`, not the whole project. Then `node_modules` comes from the image, and no volume is needed. Or use `develop.watch`.
+
+    The same happens with every volume over a folder that belongs to the program, such as the static files of a site.
+  followUps:
+    - What does docker compose down -v do here?
+    - How do you see that a volume lies over a folder?
+  mistakes:
+    - Building with --no-cache. The image was right all the time.
+    - Installing the package in the running container.
+  docs: https://docs.docker.com/engine/storage/volumes/#mounting-a-volume-over-existing-data
+  tags: [volumes, anonymous-volumes, nodejs]
+
+- id: cmp-who-stops-first
+  level: advanced
+  type: output
+  question: Three services depend on each other. The database ignores the stop signal, and everybody gets two seconds. In which order do they write their lines, and with which exit codes do they end?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    x-program: &program
+      image: busybox:1.37
+      stop_grace_period: 2s
+    services:
+      proxy:
+        <<: *program
+        depends_on: [api]
+        command: sh -c 'trap "echo proxy ended; exit" TERM; echo proxy started; while :; do sleep 0.1; done'
+      api:
+        <<: *program
+        depends_on: [db]
+        command: sh -c 'trap "sleep 0.5; echo api ended; exit" TERM; echo api started; while :; do sleep 0.1; done'
+      db:
+        <<: *program
+        command: sh -c 'trap "echo db was asked" TERM; echo db started; while :; do sleep 0.1; done'
+    EOF
+    docker compose up -d; sleep 1
+    docker compose stop
+    docker compose logs --no-log-prefix --timestamps | sort | cut -d' ' -f2-
+    docker compose ps -a --format '{{.Service}}: exit code {{.ExitCode}}' | sort
+  codeLang: bash
+  short: >-
+    Start goes from db over api to proxy, the end goes the other way round. Compose waits until one has ended before it stops the next. The database gets the signal, doesn't end, and is killed after two seconds, so 137.
+  answer: |
+    ```text
+    db started
+    api started
+    proxy started
+    proxy ended
+    api ended
+    db was asked
+    api: exit code 0
+    db: exit code 137
+    proxy: exit code 0
+    ```
+
+    That's what you want: first nobody sends requests, then the API finishes its work, and only then the database goes. So `depends_on` matters at the end too, not only at the start.
+
+    The times add up. Each service has `stop_grace_period`, 10 seconds by default. With three services in a row that don't listen to the signal, `down` takes half a minute.
+
+    For a database, more time is right. PostgreSQL gets SIGINT from its image, ends all connections and writes its data:
+
+    ```yaml
+    services:
+      db:
+        image: postgres:17-alpine
+        stop_grace_period: 1m
+    ```
+
+    If it's killed, nothing is lost, because it repairs itself from its log at the next start. It only takes longer.
+
+    Where the order does **not** hold: if the server shuts down or the daemon stops, Docker stops the containers without knowing `depends_on`. After a reboot, the daemon starts them by their restart rules, again in no order. So the API can be there before the database, and has to cope with it.
+  followUps:
+    - How do you give a program time that is behind a proxy?
+    - Why does it always take exactly 10 seconds with some services?
+  mistakes:
+    - Setting stop_grace_period to 0 to make down faster.
+    - Relying on depends_on after a reboot.
+  docs: https://docs.docker.com/reference/compose-file/container-spec/#stop_grace_period
+  tags: [shutdown, signals, depends-on]
+
+- id: cmp-restarted-with-the-database
+  level: advanced
+  type: output
+  question: api has restart true in its dependency on the database, report doesn't. How often has each of them been started after each step?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      db:
+        image: busybox:1.37
+        command: sleep 600
+        environment: { SIZE: "${SIZE:-1}" }
+      api:
+        image: busybox:1.37
+        command: sh -c 'echo started; sleep 600'
+        depends_on:
+          db: { condition: service_started, restart: true }
+      report:
+        image: busybox:1.37
+        command: sh -c 'echo started; sleep 600'
+        depends_on: [db]
+    EOF
+    count()  { docker compose logs $1 | grep -c started; }
+    starts() { sleep 1; echo "$1 api $(count api), report $(count report)"; }
+
+    docker compose up -d;                                  starts "up:         "
+    docker compose restart -t 0 db;                        starts "restart db: "
+    SIZE=2 docker compose up -d -t 0;                      starts "new db:     "
+    docker kill $(docker compose ps -q db) > /dev/null;    starts "db killed:  "
+  codeLang: bash
+  short: >-
+    When Compose restarts or replaces the database, it also restarts api, but not report. When the database is killed without Compose, nobody is restarted. The setting only works for actions of Compose.
+  answer: |
+    ```text
+    up:          api 1, report 1
+    restart db:  api 2, report 1
+    new db:      api 3, report 1
+    db killed:   api 3, report 1
+    ```
+
+    It's for programs that open their connection once at the start and never again. They would go on with a dead connection after an update of the database.
+
+    | Event | Effect on `api` |
+    |---|---|
+    | `docker compose restart db` | restart |
+    | `up` replaces `db` | restart |
+    | `db` crashes, the daemon restarts it | none |
+    | `docker restart shop-db-1` | none |
+
+    So it's a crutch. The last two cases are the ones that come at night. A program has to be able to open a new connection by itself. In Java, a pool such as HikariCP does it: it throws away broken connections and opens new ones. In between, requests fail, and that's better than a program that hangs until somebody comes.
+
+    Don't mix up the two words: `restart: true` under `depends_on` is about others, `restart: unless-stopped` is about the service itself.
+  followUps:
+    - How does a pool notice that a connection is dead?
+    - What does docker compose restart --no-deps do?
+  mistakes:
+    - Expecting that it works like a supervisor.
+    - Restarting the API from the health check of the database.
+  docs: https://docs.docker.com/reference/compose-file/workload-spec/#depends_on
+  tags: [depends-on, restart, connections]
+
+- id: cmp-update-without-a-gap
+  level: advanced
+  type: code
+  question: With a plain up, users see errors for several seconds during each release of the API. Write an update without a gap for one server with Compose and nginx. What are its conditions and limits?
+  short: >-
+    Start a second container with the new image beside the old one, using --no-recreate and --scale. Wait until it's healthy, give the proxy time to see it, then stop the old one. The API may have no fixed port, the proxy has to follow DNS, and both versions have to work with the same database.
+  answer: |
+    ```bash
+    #!/usr/bin/env bash
+    # usage: ./update.sh <tag>
+    set -euo pipefail
+    cd "$(dirname "$0")"
+
+    old=$(docker compose ps -q api)
+
+    # the new version, beside the old one
+    if ! TAG=$1 docker compose up -d --no-deps --no-recreate --scale api=2 --wait api; then
+      echo "version $1 isn't healthy, the old one goes on" >&2
+      docker compose up -d --no-deps --no-recreate --scale api=1 api     # removes the newest one
+      exit 1
+    fi
+
+    sleep 2                              # until the proxy has asked DNS again
+    docker stop "$old" > /dev/null       # SIGTERM: open requests are finished
+    docker rm "$old" > /dev/null
+    echo "TAG=$1" > .env                 # so that the next "up" doesn't go back
+    ```
+
+    ```nginx
+    resolver 127.0.0.11 valid=1s;
+    upstream api { zone api 64k; server api:8080 resolve; }
+    server {
+      listen 80;
+      proxy_connect_timeout 1s;
+      location /api/ { proxy_pass http://api; }
+    }
+    ```
+
+    Tried with the example of this topic, under two clients that send requests without a pause:
+
+    | | Requests | Errors |
+    |---|---|---|
+    | `TAG=2 docker compose up -d --wait` | 228 | 22 (502 and 504) |
+    | `./update.sh 3` | 305 | 0 |
+    | `./update.sh` with an image that never gets healthy | – | exit code 1, the old one goes on |
+
+    Why it works: during the change, the name `api` has two addresses. If one doesn't answer, nginx tries the other one.
+
+    Conditions:
+
+    - no `ports` and no `container_name` for the API
+    - a health check that is green only when the program can really work
+    - the program finishes open requests after SIGTERM
+    - **both versions fit the same database.** Add a column in one release, remove the old one in a later one
+    - memory for two copies at the same time
+
+    Limits: nginx itself and the database still have a gap when they're replaced. A POST that was already sent to the old container isn't repeated by nginx. And if the server is down, everything is down. When these limits hurt, it's time for a platform with rolling updates.
+  followUps:
+    - How do you go back to the old version?
+    - Why does the script stop the old one by hand instead of scaling down?
+  mistakes:
+    - Scaling back to one with --no-recreate and expecting that the old one goes. Compose removes the newest.
+    - Using this for a program that must never run twice, such as one with a timer.
+  docs: https://docs.docker.com/reference/cli/docker/compose/up/#options
+  tags: [deployment, zero-downtime, nginx, scale]
+
+- id: cmp-copy-of-a-running-database
+  level: advanced
+  type: scenario
+  question: Every night, a script packs the volume of the running PostgreSQL with tar. The restore test fails now and then, and sometimes single rows are wrong. Explain why, and what you do instead.
+  short: >-
+    tar reads the files one after the other, over minutes, while the database goes on writing. So the copy holds parts from different moments. What's still in the memory of the server is missing as well. Use pg_dump, or pg_basebackup with the log, or stop the database for the copy.
+  answer: |
+    A table, its indexes and the list of finished transactions are in different files. If `tar` reads the table at 02:00 and the list at 02:03, rows appear that were never finished, or finished ones are missing. The start may still work. That's the worst case, because nobody notices.
+
+    The PostgreSQL manual is clear: the server **must be shut down** for a usable copy. Blocking connections isn't enough.
+
+    | Way | Database runs on | Other major version | Loss |
+    |---|---|---|---|
+    | `pg_dump` | yes | yes | since the last dump |
+    | stop, copy, start | **no** | no | since the last copy |
+    | `pg_basebackup` with archived log | yes | no | seconds to minutes |
+    | snapshot of the disk at one moment | yes | no | since the last snapshot |
+
+    For most applications with one server, `pg_dump` is right:
+
+    ```bash
+    docker compose exec -T db pg_dump -U postgres -Fc shop > backup/shop.dump
+    ```
+
+    If you want to copy the volume, then like this:
+
+    ```bash
+    docker compose stop db
+    docker run --rm -v shop_data:/data:ro -v "$PWD/backup:/backup" alpine:3.22 \
+      tar czf /backup/data.tgz -C /data .
+    docker compose start db
+    ```
+
+    Such a copy fits only the same major version and the same processor type.
+
+    A snapshot of a cloud disk is allowed if it's really taken at **one** moment and holds data and log together. At the start, PostgreSQL then behaves as after a power cut and repairs itself.
+
+    The old copies of this script are no backups. Say so openly, make a dump today, and restore it as a test.
+  followUps:
+    - Does the same apply to MySQL or Redis?
+    - How would you test each night that the backup is good?
+  mistakes:
+    - Copying single table files out of the folder.
+    - Concluding from one successful start that the copy is right.
+  docs: https://www.postgresql.org/docs/17/backup-file.html
+  tags: [postgresql, backup, volumes]
+
+- id: cmp-a-new-major-version
+  level: advanced
+  type: scenario
+  question: Somebody changes postgres:17-alpine to postgres:19-alpine. After up, the database doesn't start any more. What has happened, is the data lost, and how is it done right?
+  short: >-
+    The files of a major version can't be read by the next one, and the server refuses to start. Nothing is lost. Set the version back, and it runs. For the update, start the new version with a new volume beside the old one, copy the data over with pg_dump, test, then switch.
+  answer: |
+    First aid: the old version back into the file, `docker compose up -d`. The new server checks the version before it touches anything.
+
+    | Update | What to do |
+    |---|---|
+    | 17.11 to 17.12 | pull, `up -d`. The files stay the same |
+    | 17 to 19 | dump and restore, or `pg_upgrade` |
+
+    The way with both side by side:
+
+    ```yaml
+    services:
+      db:
+        image: postgres:17-alpine
+        volumes: ["data:/var/lib/postgresql/data"]
+      db-new:
+        image: postgres:19-alpine
+        profiles: [upgrade]
+        environment: { POSTGRES_DB: shop, POSTGRES_PASSWORD: only-local }
+        volumes: ["data19:/var/lib/postgresql"]      # another path from 18 on
+    volumes:
+      data:
+      data19:
+    ```
+
+    ```bash
+    docker compose stop api                          # nobody writes any more
+    docker compose up -d --wait db-new
+    docker compose exec -T -e PGPASSWORD=only-local db-new sh -c '
+      pg_dumpall -h db -U postgres --roles-only | grep -v "ROLE postgres" | psql -qU postgres -v ON_ERROR_STOP=1 shop
+      pg_dump -h db -U postgres -Fc shop | pg_restore -U postgres -d shop --exit-on-error'
+    ```
+
+    The commands were tried between two servers of version 17, roles and rights included. Version 19 itself wasn't run here.
+
+    1. Use the `pg_dump` of the **new** version. That's what the manual recommends.
+    2. Compare: number of rows, the most important queries, extensions.
+    3. Rename: `db` gets the new image and the new volume. Then start the API.
+    4. Run `vacuumdb --all --analyze-only`, so that the planner has its statistics.
+    5. Keep the old volume for some weeks. It's your way back, as long as nobody has written anything new.
+
+    The gap is as long as the dump. For a few GB, that's minutes. With a lot more, look at `pg_upgrade` with links, or at logical replication.
+
+    How to prevent the surprise: never use `postgres:latest`, and test major versions on a copy.
+  followUps:
+    - Why does the way back end as soon as the new version is in use?
+    - What do you check in the release notes?
+  mistakes:
+    - Deleting the volume because the new version then starts.
+    - Mounting the volume for version 18 and later at the old path.
+  docs: https://www.postgresql.org/docs/17/upgrading.html
+  tags: [postgresql, upgrade, volumes]
+
+- id: cmp-the-vpn-is-gone
+  level: advanced
+  type: scenario
+  question: Since a colleague started a new Compose project, an internal system behind the VPN can't be reached from this laptop. After docker compose down, it works again. On the build server, another message appears, about address pools. What do both have in common?
+  short: >-
+    Each project gets its own network with a range of addresses. If Docker takes the range that the VPN uses, packets for the internal system go into the bridge. On the build server, all ranges are used up. Both are solved with small ranges of your own in default-address-pools.
+  answer: |
+    Docker takes the ranges from a fixed list: `172.17.0.0/16` to `172.31.0.0/16`, then parts of `192.168.0.0/16`. Each is used for one network, and a `/16` holds 65,536 addresses. After about 30 networks, the list is empty.
+
+    Docker tries to avoid ranges that are in use on the host. But if the VPN connects **later**, or doesn't tell all its routes, it can't know.
+
+    Look first:
+
+    ```bash
+    docker network ls -q | xargs docker network inspect \
+      -f '{{.Name}} {{range .IPAM.Config}}{{.Subnet}} {{end}}'
+    ip route get 172.20.5.10         # on Linux: which way would the packet take?
+    ```
+
+    Then, in `/etc/docker/daemon.json`, a range that nobody in the company uses, cut into small pieces:
+
+    ```json
+    {
+      "default-address-pools": [{ "base": "10.213.0.0/16", "size": 24 }]
+    }
+    ```
+
+    That gives 256 networks with 254 addresses each. It counts for new networks after a restart of the daemon. Existing ones have to be created again, with `down` and `up`.
+
+    For a single project, it works in the file too:
+
+    ```yaml
+    networks:
+      default:
+        ipam: { config: [{ subnet: 10.213.7.0/24 }] }
+    ```
+
+    On the build server, there's a second reason: builds don't clean up. Each needs a `down -v` at its end, even if the tests fail.
+
+    With Docker Desktop, containers run in a VM, but the same setting exists there.
+  followUps:
+    - Why is a fixed subnet in the file bad for running it twice?
+    - Which ranges are private at all?
+  mistakes:
+    - Fixed addresses for each container. Names are enough.
+    - Using docker network prune as a cure and never finding the cause.
+  docs: https://docs.docker.com/engine/network/#automatic-subnet-allocation
+  tags: [network, subnets, vpn, ci]
+
+- id: cmp-compose-or-kubernetes
+  level: advanced
+  type: concept
+  question: A team of four runs a shop with Compose on one server. Somebody proposes Kubernetes. Compare the two on the points that matter, and name the signs that it's time to move.
+  short: >-
+    Compose carries out a command and ends. Kubernetes compares wish and reality all the time, over many machines. The price is a system that needs care itself. Reasons to move are several servers, no accepted downtime when a machine fails, many teams, or scaling by load. A wish for modern tools isn't one.
+  answer: |
+    | | Compose | Kubernetes |
+    |---|---|---|
+    | Machines | one | many |
+    | Repairs the state | restart after a crash | all the time, on other machines too |
+    | Sick, but still running | nothing happens | liveness restarts it |
+    | Update | with a gap, or your own script | step by step, built in |
+    | Address of a service | DNS with the addresses of containers | a fixed address in front of them |
+    | Load | number by hand | autoscaler |
+    | Settings and secrets | files on the server | objects with rights |
+    | Effort | nearly none | updates, network, storage, rights, on call |
+
+    Good reasons to move:
+
+    - A dead server may not mean an outage.
+    - One machine isn't enough any more, not even a larger one.
+    - Several teams deliver on their own, many times a day.
+    - The load changes a lot, and paying for the peak is too expensive.
+
+    Steps in between that are often enough:
+
+    1. A larger server, and the database as a managed service. That takes away the hardest part.
+    2. A second server with the same Compose file behind a load balancer.
+    3. A container service of the cloud provider, without a cluster of your own.
+
+    Little is lost when moving. Images, health checks, settings from outside and a clean end are needed in both worlds. The Compose file itself isn't taken over, though there are tools that produce a first draft from it. Many teams keep Compose for the laptop and use Kubernetes on the servers.
+
+    One question helps this team: how much does an hour of outage cost, and how often did it happen last year? More is in [Kubernetes core](/devops/kubernetes-core).
+  followUps:
+    - What's the counterpart of depends_on in Kubernetes?
+    - How would you prepare the application today for a later move?
+  mistakes:
+    - Moving to solve problems that come from a missing backup or missing monitoring.
+    - Comparing only the features and not the work of running it.
+  docs: https://kubernetes.io/docs/concepts/overview/
+  tags: [kubernetes, compose, architecture]
+
+- id: cmp-one-server-in-production
+  level: advanced
+  type: scenario
+  question: You take over a small application that runs with Compose on one server. It works, and nobody knows the details. What do you check in the first week, and in which order?
+  short: >-
+    First what can't be brought back, so data and backup with a tried restore. Then what's open to the outside. Then whether it survives a reboot, memory limits, logs and disk. Then a repeatable deployment with fixed versions. Last, monitoring from outside.
+  answer: |
+    **1. Data.** Which volumes are there, and is something in them?
+
+    ```bash
+    docker compose config --volumes
+    docker inspect -f '{{.Name}} {{range .Mounts}}{{.Type}}:{{.Name}}{{.Source}} -> {{.Destination}} {{end}}' $(docker compose ps -q)
+    ```
+
+    Look for data in unnamed volumes. Then make a dump, take it to another place, and restore it as a test.
+
+    **2. Open doors.**
+
+    ```bash
+    docker ps --format '{{.Names}} {{.Ports}}'
+    ```
+
+    `0.0.0.0:5432` is an alarm, as published ports go past `ufw`. Only the proxy may be open.
+
+    **3. A reboot.** Is there a restart rule everywhere, and does the Docker service start by itself (`systemctl is-enabled docker`)? Try it at a planned time, before it happens by itself.
+
+    **4. Limits.** `mem_limit` for each service, so that one can't take the others with it. Logs with `driver: local`, as the default grows without end. Look at `df -h` and `docker system df`.
+
+    **5. Releases.** Is the running file in Git, or has somebody changed it on the server? `docker compose config` against the repository shows it. Fixed versions instead of `latest`. Then a script:
+
+    ```bash
+    set -euo pipefail
+    git pull --ff-only
+    docker compose pull
+    docker compose up -d --wait --remove-orphans
+    ```
+
+    **6. Monitoring.** A check **from outside** that calls the site each minute, also looks at the certificate and reports a full disk.
+
+    **7. The bad day.** Write down how to set the application up on an empty server: repository, secrets, dump. Do it once with a clock beside you. That number is your real downtime when the server fails.
+
+    After that, you can talk about updates without a gap.
+  followUps:
+    - Which of these steps would you do without telling anybody, and which not?
+    - Where do the secrets come from on the empty server?
+  mistakes:
+    - Beginning with a new architecture.
+    - Running down or prune to tidy up before the data is safe.
+  docs: https://docs.docker.com/compose/how-tos/production/
+  tags: [production, operations, backup]
