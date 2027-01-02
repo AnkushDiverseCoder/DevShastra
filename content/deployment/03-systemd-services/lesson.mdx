@@ -1,0 +1,470 @@
+## TL;DR
+
+- systemd starts your program at boot, starts it again after a crash, stops it cleanly, and limits it. You only write down how.
+- **`ExecStart` has no shell.** No `*`, no `|`, no `&&`, and nothing from your `.bashrc`.
+- Use `Type=exec`, a user of its own, `Restart=on-failure` with `RestartSec=5`, and for Java `SuccessExitStatus=143`.
+- `Wants=` starts another unit, `After=` waits for it. You usually need both. Even then, the program must cope with a missing database.
+- A password in `Environment=` can be read by **every** user of the server. Use `LoadCredential=`.
+- Java reads `MemoryMax=`, but not `MemoryHigh=`.
+- Lock the service down, but never with `MemoryDenyWriteExecute=yes`: a JIT compiler can't live with it.
+- One folder per release, a link to the current one, two instances, one restarted after the other.
+- If nothing starts, read the number: 200 directory, 203 program, 217 user, 226 sandbox.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["Boot, crash<br/>or your command"] --> B["systemd<br/>reads the unit"]
+  B --> C["Own user,<br/>limits, sandbox"]
+  C --> D["java or node<br/>log to the journal"]
+```
+
+You can start a program with `java -jar shop.jar &`. Then you log out, the server reboots, the program runs out of memory, and its log fills the disk. Each of these problems has an answer in a **service manager**, and Ubuntu has one that's already running: systemd, the process with the number 1.
+
+| Instead of it | What's missing |
+|---|---|
+| `nohup`, `screen`, `tmux` | start at boot, restart, limits, a clean stop |
+| PM2 | little, for Node. But `pm2 startup` itself creates a systemd unit |
+| Docker | nothing. It's the other good way, see below |
+
+The basics, `systemctl`, a first unit and `journalctl`, are in the Linux track: [services](/learn/linux/advanced/systemd-services), [logs](/learn/linux/advanced/logs-with-journalctl) and [timers](/learn/linux/advanced/scheduling-jobs). This lesson starts where they end, and goes to production.
+
+Programs and outputs were run with **systemd 255 on Ubuntu 24.04**, and Java 21 as a service there. A whole Spring Boot application, Next.js and PostgreSQL were **not** run under systemd for this page. These parts come from their documentation, read in December 2026, and the units were checked with `systemd-analyze verify`.
+
+## Under the hood
+
+### 1. Units and where they lie
+
+| Folder | Owner |
+|---|---|
+| `/etc/systemd/system` | you. Wins over the others |
+| `/run/systemd/system` | until the next boot |
+| `/usr/lib/systemd/system` | packages. Never edit here |
+
+To change the unit of a package, write a **drop-in**, a small file with only your lines:
+
+```bash
+sudo systemctl edit nginx          # opens /etc/systemd/system/nginx.service.d/override.conf
+systemctl cat nginx                # the unit and all drop-ins together
+sudo systemctl revert nginx        # back to the original
+```
+
+- A single value, such as `User=`, is replaced. A **list**, such as `Environment=` or `ExecStart=`, grows. For another command, empty the list first:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/bin/java -Xmx1g -jar /srv/shop/shop.jar
+```
+
+- systemd works with its own copy of the files. After copying a unit, run `daemon-reload` **and** `restart`. `systemctl edit` does the first one for you.
+- `start` means now, `enable` means at boot. `enable` only makes a link in `multi-user.target.wants`.
+
+### 2. Type: when does it count as started?
+
+| `Type=` | Started when | For |
+|---|---|---|
+| `simple`, the default | the process was created | – |
+| `exec` | the program was found and executed | **Java, Node** |
+| `notify` | the program says `READY=1` | programs that support it |
+| `oneshot` | the program has **ended** | scripts, migrations, timers |
+| `forking` | the first process ended and left a child | old daemons |
+
+With a path that doesn't exist, `systemctl start` reported success for `simple` and an error for `exec`. That's reason enough for `exec`.
+
+None of these knows whether your application **answers**. An `ExecStartPost=` with a health check adds that: the unit is up only when the command succeeds.
+
+### 3. ExecStart has no shell
+
+```ini
+ExecStart=/usr/bin/java -jar shop.jar > app.log && echo done
+```
+
+Java gets five strange arguments here: `>`, `app.log`, `&&`, `echo`, `done`. systemd only splits the line into words, and knows quotes, variables and `%` specifiers. If you really need a shell, say so: `/bin/sh -c 'exec …'`. With `exec`, the program replaces the shell and gets the signals itself.
+
+### 4. User and environment
+
+- `User=shop`: a user that you create, without a login.
+- `DynamicUser=yes`: systemd makes one up for the time the service runs. Good for small helpers. It switches on a strict sandbox too.
+- The program's files belong to root. The service may read them, not change them.
+
+Where settings come from, weakest first: `Environment=` in the unit, `Environment=` in a drop-in, `EnvironmentFile=`. The file **always** wins over the unit. Variables of your shell or `/etc/environment` don't arrive at all.
+
+### 5. Passwords
+
+`systemctl show shop -p Environment` works for every user of the server, without `sudo`. A variable is also inherited by every child process. A **credential** is a file that only this service can read:
+
+```ini
+[Service]
+LoadCredential=spring.datasource.password:/etc/shop/db.password
+Environment=SPRING_CONFIG_IMPORT=configtree:%d/
+```
+
+systemd reads the source as root, so it can have mode 600. `%d` is the folder of the copy, in memory. Spring's `configtree:` turns each file there into a property with the name of the file. In Node, read `${CREDENTIALS_DIRECTORY}/NAME` yourself.
+
+### 6. Restart
+
+| The program ends | `on-failure` | `always` |
+|---|---|---|
+| exit 0, or by `TERM`, `INT`, `HUP`, `PIPE` | – | restart |
+| other exit code, `KILL`, crash, timeout, out of memory | restart | restart |
+| `systemctl stop` | – | – |
+
+Two brakes:
+
+- **`RestartSec`**, 100 ms by default.
+- **The start limit**: 5 starts in 10 seconds, then *Start request repeated too quickly*, and the service stays down.
+
+Together, the defaults are bad for a service that waits for its database: five quick tries, and it's over. With `RestartSec=5`, the limit is never reached.
+
+A restart only follows the **end** of a process. A program that hangs looks healthy to systemd. For that, there's `WatchdogSec=` for programs that can send a sign of life, or a check from outside.
+
+### 7. Stop
+
+```mermaid
+flowchart LR
+  A["systemctl stop"] --> B["TERM to all<br/>processes"]
+  B --> C["Program closes<br/>its work"]
+  C --> D["KILL after<br/>TimeoutStopSec"]
+```
+
+- `TimeoutStopSec` is 90 seconds by default. Spring Boot finishes open requests first, up to 30 seconds per phase. Keep Spring's time the shorter one.
+- A JVM catches `TERM`, runs its shutdown hooks and exits with **143** (128 + 15). systemd calls that a failure, unless you write `SuccessExitStatus=143`.
+- All processes get the signal, also those that your program has started. systemd finds them through the **cgroup**, a group that no child can leave by itself.
+
+### 8. Order
+
+| | Starts the other one | Waits for it | Ends with it |
+|---|---|---|---|
+| `After=` | no | yes | no |
+| `Wants=` | yes | no | no |
+| `Requires=` | yes | no | if it's stopped or restarted, but not if it crashes |
+| `BindsTo=` | yes | no | yes |
+
+- For a web application with a local database: `Wants=` or nothing, and `After=postgresql.service`. With `Requires=`, each restart of the database restarts the application as well.
+- `After=network.target` is mainly about the **shutdown**: your service stops before the network does.
+- `network-online.target` waits for an address. Only clients that give up without a network need it, and then with `Wants=` **and** `After=`.
+- "Started" isn't "ready", and a database on another server is unknown to systemd. So the application must try again, or be restarted until it works.
+
+### 9. Logs
+
+What the program prints goes to the **journal**, one entry per line, with fields that it can't fake: unit, process, user, boot.
+
+```bash
+journalctl -u shop -b -p warning                 # this boot, warnings and worse
+journalctl -u shop -g 'req-7f3a' -o json         # search the text, print all fields
+journalctl --disk-usage
+```
+
+- **Size:** by default up to 10 % of the file system, 4 GB at most. Set `SystemMaxUse=1G` in a drop-in under `/etc/systemd/journald.conf.d/`.
+- **Flood:** more than 10,000 lines in 30 seconds from one service are dropped, with a note. (The number grows with the free disk space.) For a busy service, set `LogRateLimitBurst=` in its unit.
+- **Priority:** everything from standard output is `info`, except lines that begin with `<3>` or `<4>`. So `-p err` finds nothing in a normal Java log.
+- **Stack traces** become many entries. Spring Boot can write one JSON object per event: `logging.structured.format.console=ecs`. More about that in [Logs and traces](/devops/logs-and-traces).
+
+### 10. Limits
+
+```ini
+[Service]
+MemoryMax=768M
+CPUQuota=150%
+TasksMax=512
+```
+
+- **`MemoryMax`** is a wall. Behind it waits the OOM killer: `Result=oom-kill`, `status=9/KILL`, and not a word in the log of the program.
+- **`MemoryHigh`** slows down and takes memory away before that.
+- **`CPUQuota`** counts processors: 150 % is one and a half.
+- **`TasksMax`** counts processes **and** threads. Without a setting, it's 15 % of what the system allows.
+
+What Java 21 makes of it, on a machine with 2.9 GB and 4 processors:
+
+| Unit | Heap | Processors |
+|---|---|---|
+| no limit | 701 MB | 4 |
+| `MemoryMax=400M`, `CPUQuota=100%` | 121 MB | 1 |
+| the same with 150 % and `-XX:MaxRAMPercentage=75` | 290 MB | 2 |
+| only `MemoryHigh=400M` | 701 MB | 4 |
+
+Two lessons: without an option, Java uses only a small part of its limit. And it **doesn't see `MemoryHigh`**. A heap of about 60 % leaves room for classes, threads and buffers.
+
+### 11. Hardening
+
+A break-in through a library gets the rights of your service. So take away what it doesn't need:
+
+| Setting | Effect |
+|---|---|
+| `NoNewPrivileges=yes` | no `sudo`, no gain of rights |
+| `ProtectSystem=strict` | the whole file system is read-only |
+| `ProtectHome=yes`, `PrivateTmp=yes` | no `/home`, an own `/tmp` |
+| `StateDirectory=shop` | creates `/var/lib/shop`, and it's writable |
+| `CapabilityBoundingSet=` | no piece of root's power at all |
+| `RestrictAddressFamilies=…` | only the kinds of network it needs |
+| `SystemCallFilter=@system-service` | only the usual system calls |
+
+`systemd-analyze security shop` gives points, 10 is open. A bare unit got 9.4, the one below 2.8. The number is a hint and not a proof.
+
+**The trap:** `MemoryDenyWriteExecute=yes` is in many lists. Java, Node and every other program with a JIT compiler write machine code into memory and run it. With this line, the JVM didn't start at all: *Failed to mark memory page as executable*.
+
+**Ports below 1024** need `CAP_NET_BIND_SERVICE`. Better leave port 443 to [nginx](/deployment/nginx-dns-https) and listen on `127.0.0.1:8081`.
+
+### 12. Timers, sockets, templates, user services
+
+**Timers** start a service by the clock. Compared with cron: the output is in the journal, a job never runs twice at the same time, and a missed run can be made up.
+
+```ini
+# backup.timer, beside a backup.service with Type=oneshot
+[Timer]
+OnCalendar=*-*-* 02:30
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```bash
+systemd-analyze calendar --iterations=3 'Mon *-*-1..7 04:00'     # first Monday of the month
+```
+
+Weekday and date must **both** fit here. In cron, one of the two is enough. `RandomizedDelaySec` spreads many servers over time.
+
+**Templates:** `shop@.service` is one file for many instances. In `shop@8081`, the specifier `%i` is `8081`.
+
+**Sockets:** systemd can hold the port itself and start the service at the first connection. During a restart, clients wait instead of being refused. Node can take over such a socket, Spring Boot has no switch for it.
+
+**User services** belong to one user, without `sudo`: units in `~/.config/systemd/user`, and `systemctl --user`. They end with the last session, unless you run `loginctl enable-linger NAME`. For production, system services are the better place.
+
+## Code
+
+### A Spring Boot application, two instances
+
+The jar that Spring Boot builds contains all libraries as jars in a jar. Spring's documentation recommends unpacking it for production, because it starts faster:
+
+```bash
+java -Djarmode=tools -jar shop-1.4.2.jar extract --destination release --application-filename shop.jar
+# release/shop.jar   your classes, and a manifest that points to lib/
+# release/lib/       the libraries
+```
+
+Put each release into a folder of its own:
+
+```text
+/srv/shop/releases/1.4.1/shop.jar, lib/
+/srv/shop/releases/1.4.2/shop.jar, lib/
+/srv/shop/current -> releases/1.4.2
+```
+
+The template:
+
+```ini
+# /etc/systemd/system/shop@.service
+[Unit]
+Description=Shop on port %i
+After=network.target postgresql.service
+
+[Service]
+Type=exec
+User=shop
+WorkingDirectory=/srv/shop/current
+EnvironmentFile=/etc/shop/shop.env
+Environment=SERVER_PORT=%i
+Environment=SPRING_CONFIG_IMPORT=configtree:%d/
+LoadCredential=spring.datasource.password:/etc/shop/db.password
+ExecStart=/usr/bin/java -XX:MaxRAMPercentage=60 -XX:+ExitOnOutOfMemoryError -jar shop.jar
+ExecStartPost=/usr/bin/curl -fs -o /dev/null --retry 60 --retry-delay 1 --retry-connrefused http://127.0.0.1:%i/actuator/health/readiness
+
+SuccessExitStatus=143
+TimeoutStopSec=45
+Restart=on-failure
+RestartSec=5
+
+MemoryMax=768M
+TasksMax=512
+StateDirectory=shop
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Start it with `sudo systemctl enable --now shop@8081 shop@8082`. Then in nginx, as explained in [nginx, DNS and HTTPS](/deployment/nginx-dns-https):
+
+```nginx
+upstream shop {
+    server 127.0.0.1:8081 max_fails=0;
+    server 127.0.0.1:8082 max_fails=0;
+}
+```
+
+### An update, and the way back
+
+```bash
+#!/usr/bin/env bash
+# deploy.sh VERSION: the files are already in /srv/shop/releases/VERSION
+set -euo pipefail
+version=$1 app=/srv/shop pause=11
+[ -d "$app/releases/$version" ] || { echo "no release $version" >&2; exit 2; }
+old=$(basename "$(readlink "$app/current")")
+
+switch() { ln -sfn "releases/$1" "$app/next" && mv -T "$app/next" "$app/current"; }
+roll() {
+  for port in 8081 8082; do
+    systemctl reset-failed "shop@$port" 2>/dev/null || true   # or the start limit may refuse
+    systemctl restart "shop@$port" || return 1                # waits for the health check
+    sleep "$pause"                                            # longer than nginx's fail_timeout
+  done
+}
+
+systemctl start "shop-migrate@$version"      # once, before the first new instance
+switch "$version"
+if roll; then
+  echo "$version is live"
+else
+  echo "$version failed, back to $old" >&2
+  switch "$old"
+  roll
+  exit 1
+fi
+```
+
+Three lines in it look unnecessary, and aren't:
+
+- **`reset-failed`:** a bad version uses up the start limit by crashing. Without this line, systemd then refuses the old, good version.
+- **The pause:** nginx leaves a server out for 10 seconds after an error. In a test without a pause and with the default settings, 174 of 229 requests got a 502, **although** the first instance was healthy again. With 11 seconds in between, or with `max_fails=0`, there was no error.
+- **`mv -T`:** replaces the link in one step. A plain `ln -s` onto an existing link puts the new one **inside** the old release.
+
+The script was tested with small Python servers, with a good version and with one that crashes. The migration step wasn't part of the test.
+
+### The database migration
+
+```ini
+# /etc/systemd/system/shop-migrate@.service
+[Unit]
+Description=Database migration of shop %i
+
+[Service]
+Type=oneshot
+User=shop
+WorkingDirectory=/srv/shop/releases/%i
+LoadCredential=db.password:/etc/shop/db.password
+ExecStart=/srv/shop/releases/%i/migrate.sh
+```
+
+It runs once, before the first new instance. If it fails, nothing else has been touched. For some time, **both** versions work on the new tables, and a rollback doesn't bring the old ones back. So only add things, and remove them in a later release. More in [CI/CD and delivery](/devops/ci-cd-and-delivery).
+
+### A Next.js site
+
+With `output: 'standalone'` in the configuration, `next build` makes a folder that runs without `npm install`. Two things are missing in it on purpose:
+
+```bash
+cp -r public .next/standalone/
+cp -r .next/static .next/standalone/.next/
+```
+
+```ini
+# /etc/systemd/system/web.service
+[Unit]
+Description=Next.js site
+After=network.target
+
+[Service]
+Type=exec
+User=web
+WorkingDirectory=/srv/web/current
+Environment=NODE_ENV=production PORT=3000 HOSTNAME=127.0.0.1
+EnvironmentFile=-/etc/web/web.env
+ExecStart=/usr/bin/node server.js
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+MemoryMax=512M
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+```
+
+- `HOSTNAME` is the address to listen on. Behind nginx on the same server, that's `127.0.0.1`.
+- `ProtectSystem=full` and not `strict`, because Next.js writes its cache into `.next`. That folder must belong to the user `web`.
+- Call `node` and not `npm start`: one process less, and the signal arrives.
+- If Node comes from a version manager in your home directory, the service won't find it.
+
+### When it doesn't start
+
+```bash
+systemctl status shop@8081                 # the state and the number
+journalctl -u shop@8081 -b -n 50           # what was written, by systemd too
+systemd-analyze verify /etc/systemd/system/shop@.service
+systemctl show shop@8081 -p Restart -p MemoryMax -p User     # what's really in force
+```
+
+| Status | Meaning | Look at |
+|---|---|---|
+| 200/CHDIR | directory | `WorkingDirectory=` |
+| 203/EXEC | program can't be run | path, `x` right, first line of a script |
+| 217/USER | user | `User=` |
+| 226/NAMESPACE | sandbox | a missing path in `ReadWritePaths=` |
+| 243/CREDENTIALS | credential | the file in `LoadCredential=` |
+| 1 | your program | its own log |
+| 143 | a JVM that was asked to end | `SuccessExitStatus=143` |
+| killed, 9/KILL | out of memory, or the stop took too long | `Result=` |
+| killed, 31/SYS | forbidden system call | `SystemCallFilter=` |
+
+Codes from 200 on mean that your program has never run.
+
+systemd **ignores** what it doesn't understand. `Restart=on-crash` or `MemoryMx=768M` only give a warning, and the service starts without them. `verify` shows such lines, so let your pipeline run it.
+
+### Unit or container?
+
+Both use the same features of the kernel. A container also brings its own files: the same Java everywhere, and an image as the release. A unit uses the Java of the server and is simpler to look into.
+
+- One server, one or two programs: units are enough.
+- Several servers, several Java versions, or a pipeline that builds images: [containers](/docker/images-and-containers).
+- Never both for the same program. Docker's own restart policy and a unit with `docker run` get in each other's way.
+
+## Gotchas
+
+- **`enable` without `start`**, or the other way round. Reboot once before the first customer comes.
+- **`StartLimitIntervalSec=`** belongs into `[Unit]`. In `[Service]`, it's ignored.
+- **A plain `kill`** counts as a clean end. `Restart=on-failure` doesn't react. Test with `kill -9`.
+- **`EnvironmentFile` isn't a script.** No `export`, no `$HOME`. A `#` starts a comment only at the beginning of a line.
+- **A leading minus**, as in `EnvironmentFile=-/etc/web/web.env`, makes the file optional. Then nobody tells you that it's missing.
+- **Two instances** run every `@Scheduled` job twice and need twice the connections.
+- **`TimeoutStartSec`** is 90 seconds and applies to `ExecStartPre=` and `ExecStartPost=` too. For `oneshot`, there's none.
+- **Overwriting the jar** of a running JVM leads to strange errors. Use a new folder.
+- **Removing a unit:** `disable --now`, delete the file, `daemon-reload`. Data in `/var/lib` stays.
+
+## Checklist
+
+- [ ] Own user, files belong to root, no password in the unit
+- [ ] `Type=exec`, a health check, `SuccessExitStatus=143`
+- [ ] `RestartSec` of some seconds, and an alert on restarts
+- [ ] `MemoryMax` for each service, and together less than the server has
+- [ ] `strict` sandbox, with `StateDirectory` for data
+- [ ] The journal has a size limit
+- [ ] `systemd-analyze verify` in the pipeline
+- [ ] Rollback tried out, reboot tried out
+
+## What changed
+
+- **`RestartSteps=` and `RestartMaxDelaySec=`** let the pause between restarts grow. Since systemd 254, so Ubuntu 24.04 has them.
+- **Credentials** came with systemd 247.
+- **Graceful shutdown** is the default in current Spring Boot. In older versions, it needed `server.shutdown=graceful`.
+- The **manual pages** on the web describe the newest systemd. Look for "Added in version", and compare it with `systemctl --version`.
+
+Before all of this comes a safe server: [A server from zero](/deployment/server-from-zero).

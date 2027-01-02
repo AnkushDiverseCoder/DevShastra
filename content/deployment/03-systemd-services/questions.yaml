@@ -1,0 +1,2530 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Shell programs were run as root on Ubuntu 24.04 with systemd 255, each in an empty directory. Their units are called demo-… and lie in /run.
+# Facts come from the systemd manual pages and the documentation of Spring Boot, Next.js and nginx, read in December 2026.
+
+- id: sysd-why-not-nohup
+  level: medium
+  type: concept
+  question: "Your Java program runs on a server with `nohup java -jar shop.jar &`. What is missing, compared with a systemd service? And what do screen and PM2 change about it?"
+  short: >-
+    nohup only protects the program from the end of your session. Nobody starts it after a reboot or a crash, nobody rotates its log, limits its memory or runs it as its own user. screen has the same gaps. PM2 watches and restarts, but it needs something that starts PM2 itself, and on Linux that is systemd again.
+  answer: |
+    | | `nohup … &` | `screen` | PM2 | systemd |
+    |---|---|---|---|---|
+    | Survives your logout | yes | yes | yes | yes |
+    | Starts after a reboot | no | no | yes, through a systemd unit | yes |
+    | Starts after a crash | no | no | yes | yes, with `Restart=` |
+    | Own user, limits, locked down | by hand | by hand | partly | yes |
+    | Logs | one file that grows | a scroll buffer | own files | journal, with a size limit |
+    | Knows **all** processes of the program | no | no | its own children | yes, through a cgroup |
+
+    The last line matters more than it seems. With `nohup`, you look for the program with `ps` and `grep`, and stop it with `kill`. If it has started helpers, they stay. systemd puts each service into a **control group**, so `systemctl stop` finds everything.
+
+    PM2 is a good tool for Node: it can start several processes that share one port. But `pm2 startup` writes a **systemd unit** on such a system. So there are two managers, one above the other. For one Node process, a unit of its own is simpler.
+
+    `nohup` and `screen` stay useful for one long command by hand. Even there, `systemd-run --unit=import ./import.sh` gives you logs and a clean stop.
+  followUps:
+    - What does systemd-run --scope do?
+    - How does PM2 share one port between several Node processes?
+  mistakes:
+    - Writing a cron job that starts the program again every minute.
+    - Installing PM2 for a Java program.
+  docs: https://man7.org/linux/man-pages/man5/systemd.service.5.html#DESCRIPTION
+  tags: [basics, nohup, pm2]
+
+- id: sysd-gone-after-reboot
+  level: medium
+  type: scenario
+  question: "A service has run for four months. After a kernel update and a reboot, the site is down. `systemctl status shop` says \"inactive (dead)\" and \"disabled\". What happened, and how do you prevent it for the next service?"
+  short: >-
+    Somebody started the service and never enabled it. start acts now, enable adds a link that starts it at boot. They are independent. Use enable --now for a new service, and reboot once before the server goes live.
+  answer: |
+    ```bash
+    sudo systemctl enable --now shop       # both, in one step
+    systemctl is-enabled shop              # enabled
+    systemctl is-active shop               # active
+    ```
+
+    | Command | Now | At the next boot |
+    |---|---|---|
+    | `start` | runs | unchanged |
+    | `enable` | unchanged | will be started |
+    | `disable` | **keeps running** | will not be started |
+    | `mask` | keeps running | can't be started at all, not even by hand or by another unit |
+
+    `enable` does one simple thing. It reads the `[Install]` section and makes a symbolic link:
+
+    ```text
+    /etc/systemd/system/multi-user.target.wants/shop.service → /etc/systemd/system/shop.service
+    ```
+
+    At boot, systemd wants to reach `multi-user.target` and starts everything that's linked there. A unit without `[Install]` can't be enabled. Its state is then `static`: something else has to start it, for example a timer.
+
+    To prevent it: put `enable --now` into the setup script, and **reboot once** before the first customer comes. Everything that only runs because somebody started it by hand shows up then.
+  followUps:
+    - Why does a service that is started by a timer need no Install section?
+    - What does systemctl preset do?
+  mistakes:
+    - Thinking that a service which runs is also enabled.
+    - Expecting disable to stop it.
+  docs: https://man7.org/linux/man-pages/man1/systemctl.1.html#COMMANDS
+  tags: [enable, boot, targets]
+
+- id: sysd-exec-without-a-shell
+  level: medium
+  type: output
+  question: "The unit runs three commands. In the directory lie `a.txt` and `b.txt`, with one line each. What ends up in out.log?"
+  code: |
+    echo Alpha > a.txt; echo Beta > b.txt
+    cat > /run/systemd/system/demo-shell.service <<EOF
+    [Service]
+    Type=oneshot
+    WorkingDirectory=$PWD
+    StandardOutput=append:$PWD/out.log
+    Environment="WORDS=one two"
+    ExecStart=printf '[%%s]\\n' *.txt | wc -l
+    ExecStart=printf '[%%s]\\n' \$WORDS \${WORDS}
+    ExecStart=/bin/sh -c 'cat *.txt | wc -l'
+    EOF
+    systemctl daemon-reload
+    systemctl start demo-shell
+    cat out.log
+  codeLang: bash
+  short: >-
+    The first command prints four arguments: *.txt, the pipe sign, wc and -l. ExecStart has no shell, so there are no wildcards and no pipes. $WORDS without braces is split into two arguments, ${WORDS} stays one. Only the last line, which starts a shell, counts the two lines.
+  answer: |
+    ```text
+    [*.txt]
+    [|]
+    [wc]
+    [-l]
+    [one]
+    [two]
+    [one two]
+    2
+    ```
+
+    systemd reads the line itself, cuts it into words and starts the program directly. It knows quotes and two kinds of variables, and nothing else from the shell:
+
+    | You write | A shell does | systemd does |
+    |---|---|---|
+    | `*.txt` | inserts file names | passes `*.txt` |
+    | `a \| b`, `> file`, `&&`, `&` | connects, redirects, continues | passes them as **arguments** |
+    | `$WORDS` | splits it into words | the same, if it stands alone |
+    | `${WORDS}` | splits it too | exactly **one** argument |
+    | `~` | your home directory | passes `~` |
+
+    A variable that's not set gives no argument when it's written as `$NAME`, and an empty one with `${NAME}`. The percent sign is special as well: `%i` or `%n` are filled in by systemd, so a real one is written `%%`.
+
+    Two ways out:
+
+    - Start a shell on purpose: `/bin/sh -c '…'`. For the last program, use `exec`, so that it becomes the main process.
+    - Often there's a setting for it: `StandardOutput=append:/path`, `WorkingDirectory=`, or several `ExecStartPre=` lines.
+  followUps:
+    - Which program does ExecStart find without an absolute path?
+    - Why is exec important in /bin/sh -c 'exec java …'?
+  mistakes:
+    - Copying a line from a shell script into ExecStart and wondering about a strange argument named "&&".
+    - Forgetting to double a percent sign, for example in a date format.
+  docs: https://man7.org/linux/man-pages/man5/systemd.service.5.html#COMMAND_LINES
+  tags: [execstart, shell, quoting]
+
+- id: sysd-edited-but-old
+  level: medium
+  type: output
+  question: "The unit file is changed twice in meaning, but only once for systemd. Which greeting does the running process have at the three points?"
+  code: |
+    unit=/run/systemd/system/demo-reread.service
+    write() { printf "[Service]\nType=exec\nEnvironment=GREETING=$1\nExecStart=sleep 100\n" > $unit; }
+    running() { tr '\0' '\n' < /proc/$(systemctl show demo-reread -p MainPID --value)/environ | grep GREETING; }
+
+    write old
+    systemctl daemon-reload
+    systemctl start demo-reread
+    write new
+    systemctl restart demo-reread 2>/dev/null;  running
+    systemctl daemon-reload;                    running
+    systemctl restart demo-reread;              running
+  codeLang: bash
+  short: >-
+    old, old, new. systemd works with the copy of the unit that it has read. A restart alone uses the old copy, and daemon-reload alone doesn't touch the running process. You need both, in this order.
+  answer: |
+    ```text
+    GREETING=old
+    GREETING=old
+    GREETING=new
+    ```
+
+    There are three states, and each step copies from one to the next:
+
+    | | File | systemd's copy | Process |
+    |---|---|---|---|
+    | after writing | **new** | old | old |
+    | after `restart` | new | old | old, but a fresh process |
+    | after `daemon-reload` | new | **new** | old |
+    | after `restart` | new | new | **new** |
+
+    systemd does warn you. In the script, the message goes to `/dev/null`: *The unit file, source configuration file or drop-ins of demo-reread.service changed on disk. Run 'systemctl daemon-reload' to reload units.* A deployment script often hides it in the same way.
+
+    - `systemctl edit shop` reloads by itself. Copying a file with `scp` or Ansible doesn't.
+    - The files named in `EnvironmentFile=` are read at **every** start. After a change there, `restart` is enough.
+    - `systemctl reload shop` is something else. It asks the **program** to read its own configuration, if the unit has `ExecReload=`.
+  followUps:
+    - Does daemon-reload interrupt running services?
+    - How do you see which services still run with an old unit?
+  mistakes:
+    - Mixing up reload and daemon-reload.
+    - Restarting the whole server in order to load a unit file.
+  docs: https://man7.org/linux/man-pages/man1/systemctl.1.html#COMMANDS
+  tags: [daemon-reload, restart, unit-files]
+
+- id: sysd-first-boot-unit
+  level: medium
+  type: code
+  question: "Write a unit for a Spring Boot jar in `/srv/shop/shop.jar`. It runs as the user shop, gets its settings from a file, starts at boot, comes back after a crash, and a normal stop must not look like a failure."
+  short: >-
+    A service section with Type=exec, User, WorkingDirectory, EnvironmentFile, ExecStart with the full path of java, Restart=on-failure with a RestartSec, and SuccessExitStatus=143. An install section with WantedBy=multi-user.target. Then daemon-reload and enable --now.
+  answer: |
+    ```ini
+    # /etc/systemd/system/shop.service
+    [Unit]
+    Description=Shop
+    After=network.target postgresql.service
+
+    [Service]
+    Type=exec
+    User=shop
+    WorkingDirectory=/srv/shop
+    EnvironmentFile=/etc/shop/shop.env
+    ExecStart=/usr/bin/java -jar shop.jar
+    Restart=on-failure
+    RestartSec=5
+    SuccessExitStatus=143
+
+    [Install]
+    WantedBy=multi-user.target
+    ```
+
+    ```bash
+    sudo useradd --system --home-dir /srv/shop --shell /usr/sbin/nologin shop
+    sudo install -d -m 750 -o root -g shop /etc/shop
+    systemd-analyze verify /etc/systemd/system/shop.service
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now shop
+    ```
+
+    - `Type=exec`: if `java` doesn't exist or the user is missing, `systemctl start` **says so**. With the default `simple` it reports success.
+    - The jar belongs to root, and the user `shop` may only read it. A program that can overwrite itself is a gift for an attacker.
+    - `RestartSec=5`: the default is 100 milliseconds. Five fast crashes use up the start limit within a second or two, and then the service stays down.
+    - `SuccessExitStatus=143`: that's how a JVM ends after `SIGTERM`. Spring's own example has the line too.
+    - `After=postgresql.service` helps only if the database runs on the same server.
+
+    What's still missing for production: a memory limit, hardening, and a check that the application really answers.
+  followUps:
+    - Which lines change if the service listens on port 443 itself?
+    - Where do you put the password of the database?
+  mistakes:
+    - Leaving out User, so that the application runs as root.
+    - Writing a relative path to java, or using a version manager's path from your home directory.
+  docs: https://docs.spring.io/spring-boot/how-to/deployment/installing.html#howto.deployment.installing.system-d
+  tags: [spring-boot, unit-files, java]
+
+- id: sysd-which-restart
+  level: medium
+  type: concept
+  question: "Compare `Restart=no`, `on-failure` and `always`. What counts as a failure? What do you choose for a web application, for a worker that ends when its queue is empty, and for a backup job?"
+  short: >-
+    no never restarts and is the default. on-failure restarts after a non-zero exit code, a signal such as KILL or SEGV, a timeout or an out-of-memory kill, but not after exit 0 or TERM. always also restarts after a normal end. Web application on-failure or always, worker on-failure, backup job usually no.
+  answer: |
+    | The process ends with | `no` | `on-failure` | `always` |
+    |---|---|---|---|
+    | exit code 0 | – | – | restart |
+    | `SIGTERM`, `SIGINT`, `SIGHUP`, `SIGPIPE` | – | – | restart |
+    | another exit code | – | restart | restart |
+    | `SIGKILL`, `SIGSEGV`, `SIGABRT` | – | restart | restart |
+    | a timeout, a missed watchdog, out of memory | – | restart | restart |
+    | **`systemctl stop`** | – | – | **–** |
+
+    The last line surprises many. `always` doesn't mean "impossible to stop". If you stop it, it stays stopped.
+
+    | Program | Choice | Why |
+    |---|---|---|
+    | Web application | `on-failure`, or `always` | `always` also helps if it ends with 0 by mistake |
+    | Worker that ends when it's done | `on-failure` | with `always` it would start again and again |
+    | Backup job from a timer | `no` | the timer comes again. Better send an alert with `OnFailure=` |
+
+    Restarting has two brakes. `RestartSec` is the pause, 100 ms by default. The **start limit** allows five starts in ten seconds, then systemd gives up.
+
+    A restart repairs a crash. It doesn't repair a wrong password or a missing file, and it can hide a memory leak for months. So count restarts: `systemctl show shop -p NRestarts`.
+  followUps:
+    - What does RestartPreventExitStatus do?
+    - Why is Restart=always not allowed with Type=oneshot?
+  mistakes:
+    - Expecting a service to come back by default. The default is no.
+    - Thinking that Restart notices a program that hangs. It only sees the end of a process.
+  docs: https://man7.org/linux/man-pages/man5/systemd.service.5.html#OPTIONS
+  tags: [restart, reliability, exit-codes]
+
+- id: sysd-read-the-calendar
+  level: medium
+  type: output
+  question: "It's Thursday, 31 December 2026, 10 o'clock. When does each of the five expressions fire next? The second argument is the number of dates to print."
+  code: |
+    next() { systemd-analyze calendar --base-time='2026-12-31 10:00:00' --iterations="$2" "$1" |
+             sed -nE 's/^ *(Next elapse|Iteration #[0-9]+): (.*) [A-Z]+$/\2/p'; echo; }
+    next 'Mon..Fri 09:30' 2
+    next '*-*-* 02:30' 1
+    next '*:0/20' 2
+    next '*-02-29' 1
+    next 'Mon *-*-1..7 04:00' 2
+  codeLang: bash
+  short: >-
+    Friday 1 and Monday 4 January at 09:30, tonight's 02:30, today 10:20 and 10:40, 29 February 2028, and the first Mondays in January and February. Weekday and date must both fit, unlike in cron.
+  answer: |
+    ```text
+    Fri 2027-01-01 09:30:00
+    Mon 2027-01-04 09:30:00
+
+    Fri 2027-01-01 02:30:00
+
+    Thu 2026-12-31 10:20:00
+    Thu 2026-12-31 10:40:00
+
+    Tue 2028-02-29 00:00:00
+
+    Mon 2027-01-04 04:00:00
+    Mon 2027-02-01 04:00:00
+    ```
+
+    The pattern is `weekday year-month-day hour:minute:second`. What you leave out has a default: no weekday means every day, no date means every date, no time means midnight.
+
+    | Expression | Meaning |
+    |---|---|
+    | `Mon..Fri 09:30` | on weekdays. Two dots are a range |
+    | `*-*-* 02:30` | every night |
+    | `*:0/20` | every hour, from minute 0 in steps of 20 |
+    | `*-02-29` | only in leap years |
+    | `Mon *-*-1..7 04:00` | the first Monday of the month |
+
+    The last line shows a real difference. In systemd, weekday **and** date must fit. In cron, `0 4 1-7 * 1` runs on the 1st to the 7th **or** on a Monday, because one of the two is enough if both are given.
+
+    Check an expression before you use it. No timer is needed for that:
+
+    ```bash
+    systemd-analyze calendar --iterations=5 'Mon *-*-1..7 04:00'
+    ```
+
+    The time zone is that of the server. Add one to be sure: `*-*-* 02:30 UTC`, or `Asia/Kolkata`. At the change to summer time, 02:30 may not exist or come twice. UTC avoids that.
+  followUps:
+    - What do the words daily and weekly stand for?
+    - When does OnUnitActiveSec fit better than OnCalendar?
+  mistakes:
+    - Writing the five fields of cron into OnCalendar.
+    - Assuming that the server runs in your own time zone.
+  docs: https://man7.org/linux/man-pages/man7/systemd.time.7.html#CALENDAR_EVENTS
+  tags: [timers, oncalendar, cron]
+
+- id: sysd-memory-is-up
+  level: medium
+  type: output
+  question: "The program wants 50 MB, the service may have 30. What do the four properties and the last number show?"
+  code: |
+    cat > eat.py <<'EOF'
+    data = []
+    for i in range(50):
+        data.append(b"x" * 1_000_000)      # 50 MB in small steps
+    print("done")
+    EOF
+    systemd-run -q --unit=demo-oom -p MemoryMax=30M -p MemorySwapMax=0 python3 "$PWD/eat.py"
+    sleep 1.5
+    systemctl show demo-oom -p Result -p ExecMainCode -p ExecMainStatus -p ActiveState | sort
+    journalctl -u demo-oom -o cat --no-pager | grep -c '^done'
+  codeLang: bash
+  short: >-
+    The state is failed, the result is oom-kill, and the status is 9 with code 2, which means killed by a signal. The program never prints done. It gets no exception and no chance to say goodbye.
+  answer: |
+    ```text
+    ActiveState=failed
+    ExecMainCode=2
+    ExecMainStatus=9
+    Result=oom-kill
+    0
+    ```
+
+    `MemoryMax=` is a hard wall. When the service needs more and nothing can be freed, the kernel's **OOM killer** ends a process **inside this service**. Everything else on the server goes on. That's the point of the limit: the program with the leak dies, and not the database beside it.
+
+    | Property | Value | Meaning |
+    |---|---|---|
+    | `Result` | `oom-kill` | the reason in one word |
+    | `ExecMainCode` | `2` | ended by a signal (`1` would be a normal exit) |
+    | `ExecMainStatus` | `9` | the signal, `SIGKILL` |
+
+    In the journal, it looks like this:
+
+    ```text
+    demo-oom.service: A process of this unit has been killed by the OOM killer.
+    demo-oom.service: Main process exited, code=killed, status=9/KILL
+    demo-oom.service: Failed with result 'oom-kill'.
+    ```
+
+    `SIGKILL` can't be caught. So there's no stack trace, no closed file and no log line from the program. If a Java service disappears without a word, look here first.
+
+    `Restart=on-failure` starts it again. If it's a leak, that happens again and again, so set an alert on it.
+  followUps:
+    - What does MemoryHigh do differently?
+    - Why does the script set MemorySwapMax to 0?
+  mistakes:
+    - Searching for the reason in the application's own log.
+    - Mixing it up with Java's OutOfMemoryError, which the JVM throws itself.
+  docs: https://man7.org/linux/man-pages/man5/systemd.resource-control.5.html#OPTIONS
+  tags: [memory, oom, cgroups]
+
+- id: sysd-status-203
+  level: medium
+  type: debug
+  question: "The unit is correct, says the colleague, and by hand the command works. What does 203/EXEC mean, and what are the four usual reasons?"
+  code: |
+    systemctl status shop
+
+    # Active: activating (auto-restart) (Result: exit-code)
+    # Process: 183600 ExecStart=/usr/bin/java -jar shop.jar (code=exited, status=203/EXEC)
+  codeLang: bash
+  short: >-
+    systemd couldn't execute the program at all, so not one line of your code has run. The path is wrong, the file isn't executable, a script has no valid first line, or the user may not reach it. Often java lives in somebody's home directory through a version manager.
+  answer: |
+    The codes from 200 on come from systemd itself. They say which step **before** your program failed. `203` is the last step: the call that starts the file.
+
+    ```bash
+    ls -l /usr/bin/java                       # does it exist, may it be executed?
+    sudo -u shop /usr/bin/java -version       # as the user of the service
+    systemd-analyze verify /etc/systemd/system/shop.service
+    ```
+
+    | Reason | Sign |
+    |---|---|
+    | The path is wrong | `which java` shows something else, such as `~/.sdkman/…` or `~/.nvm/…` |
+    | No right to execute | `ls -l` shows no `x`. Typical after copying a script |
+    | The first line of the script is broken | `#!/bin/bash` is missing, or the file has Windows line ends |
+    | The user can't get there | a directory above it is closed, or `ProtectHome=yes` hides `/home` |
+
+    "By hand it works" is no contradiction. By hand, you're another user, with another `PATH` and another directory. A service knows nothing about your `.bashrc`.
+
+    So install Java and Node system-wide for services, and write absolute paths.
+
+    With `Type=simple`, the default, `systemctl start` reported **success** here. `Type=exec` would have shown the error at once.
+  followUps:
+    - What do 200, 217 and 226 mean?
+    - How do you try a command in the same environment as the service?
+  mistakes:
+    - Changing the Java program although it never started.
+    - Making the program executable for everybody in a home directory instead of installing it properly.
+  docs: https://man7.org/linux/man-pages/man5/systemd.exec.5.html#PROCESS_EXIT_CODES
+  tags: [debugging, exit-codes, path]
+
+- id: sysd-find-the-log-line
+  level: medium
+  type: code
+  question: "Write the commands. All errors of the service shop since its last start, the lines around a request id, the log of 30 December between 14:00 and 14:10 as JSON, and the size of the whole journal."
+  short: >-
+    journalctl -u with -p err and an invocation id, with -g for a pattern, with --since and --until and -o json, and journalctl --disk-usage. Filters on fields are exact and fast, -g searches the text.
+  answer: |
+    ```bash
+    # 1. errors since the last start of this service
+    id=$(systemctl show shop -p InvocationID --value)
+    journalctl _SYSTEMD_INVOCATION_ID="$id" -p err
+
+    # 2. a request id, and what happened around it
+    journalctl -u shop -g 'req-7f3a' -o short-iso-precise
+    journalctl -u shop --since '2026-12-30 14:03:10' --until '2026-12-30 14:03:20'
+
+    # 3. ten minutes as JSON, one object per line
+    journalctl -u shop --since '2026-12-30 14:00' --until '2026-12-30 14:10' -o json
+
+    # 4. how big is it?
+    journalctl --disk-usage
+    ```
+
+    Every entry is a set of **fields**, not only a line of text. Fields that begin with an underscore were added by the journal, and the program can't fake them:
+
+    | Field | Content |
+    |---|---|
+    | `MESSAGE`, `PRIORITY` | from the program |
+    | `_SYSTEMD_UNIT`, `_PID`, `_UID`, `_EXE` | who really wrote it |
+    | `_SYSTEMD_INVOCATION_ID` | one start of the unit |
+    | `_BOOT_ID` | one boot. `-b -1` is the previous one |
+
+    Two conditions on different fields mean "and". The same field twice means "or".
+
+    `-p err` finds only what has been **marked** as an error. A Java program writes everything to standard output, and there every line has the priority `info`. So for Java, search the text, or let the program log as JSON and filter that.
+  followUps:
+    - How can a program give its lines a priority on standard output?
+    - Which user may read the log of a service without sudo?
+  mistakes:
+    - Trusting -p err with a program that never sets a priority.
+    - Piping the whole journal through grep, instead of filtering by unit and time first.
+  docs: https://man7.org/linux/man-pages/man1/journalctl.1.html#FILTERING_OPTIONS
+  tags: [journald, logs, journalctl]
+
+- id: sysd-who-sets-color
+  level: medium
+  type: output
+  question: "Three places set the variable COLOR: a file, the unit and later a drop-in. The shell also exports SHAPE. What do the two lines show?"
+  code: |
+    echo 'COLOR=file' > app.env
+    cat > /run/systemd/system/demo-env.service <<EOF
+    [Service]
+    Type=oneshot
+    EnvironmentFile=$PWD/app.env
+    Environment=COLOR=unit SIZE=unit
+    ExecStart=/bin/sh -c 'echo "\$COLOR \$SIZE \${SHAPE:-none}" >> $PWD/out.log'
+    EOF
+    systemctl daemon-reload
+    export SHAPE=round
+    systemctl start demo-env
+
+    mkdir /run/systemd/system/demo-env.service.d
+    printf '[Service]\nEnvironment=COLOR=dropin SIZE=dropin\n' \
+      > /run/systemd/system/demo-env.service.d/override.conf
+    systemctl daemon-reload
+    systemctl start demo-env
+    cat out.log
+  codeLang: bash
+  short: >-
+    file unit none, then file dropin none. The environment file always beats Environment lines, no matter in which order they are written and even against a drop-in. Among Environment lines the later one wins. A variable from your shell never reaches a service.
+  answer: |
+    ```text
+    file unit none
+    file dropin none
+    ```
+
+    | Source | Strength |
+    |---|---|
+    | your shell, `/etc/environment`, `.bashrc` | **none**: a system service doesn't see it |
+    | `Environment=` in the unit | weak |
+    | `Environment=` in a drop-in, read later | overrides the line above |
+    | `EnvironmentFile=` | always overrides all `Environment=` |
+
+    So a drop-in with `Environment=COLOR=…` does nothing if the variable is also in the file. You can stare at the correct drop-in for a long time. Either change the file, or add a second `EnvironmentFile=` in the drop-in: among files, the later one wins.
+
+    A practical order for an application: defaults in the unit, and everything that differs from server to server in the file.
+
+    ```bash
+    systemctl show shop -p Environment -p EnvironmentFiles   # what systemd has read
+    sudo cat /proc/$(systemctl show shop -p MainPID --value)/environ | tr '\0' '\n'
+    ```
+
+    The second command shows what the process really got. The file isn't a shell script: `export`, `$HOME` or `$(date)` in it don't work.
+  followUps:
+    - What does the minus sign in EnvironmentFile=-/etc/shop/shop.env do?
+    - How does a variable become a property of Spring Boot?
+  mistakes:
+    - Expecting that the later line in the unit file wins over the environment file.
+    - Exporting a variable in the terminal before systemctl start.
+  docs: https://man7.org/linux/man-pages/man5/systemd.exec.5.html#ENVIRONMENT
+  tags: [environment, configuration, drop-ins]
+
+- id: sysd-cron-or-timer
+  level: medium
+  type: concept
+  question: "A nightly report runs from cron. What do you gain with a systemd timer, what does it cost, and when is cron still fine?"
+  short: >-
+    A timer starts a normal service, so you get logs, limits, a user, no overlapping runs, and a missed run can be made up with Persistent. You can start the job by hand in exactly the same way. The cost is two files instead of one line. For a simple job on one machine, cron is fine.
+  answer: |
+    | | cron | Timer |
+    |---|---|---|
+    | Definition | one line | two units |
+    | Output | mail, or your own redirection | journal of the service |
+    | Server was off at 02:30 | the run is lost | `Persistent=true` makes up for it once |
+    | The last run is still going | a second one starts | nothing starts twice |
+    | Many servers at 02:30 | all at once | `RandomizedDelaySec=15min` spreads them |
+    | Memory limit, own user, hardening | by hand | as in every service |
+    | Try it now | copy the line, other environment | `systemctl start report.service` |
+    | When is it next? | read the fields | `systemctl list-timers` |
+
+    ```ini
+    # report.timer
+    [Timer]
+    OnCalendar=*-*-* 02:30
+    RandomizedDelaySec=15min
+    Persistent=true
+
+    [Install]
+    WantedBy=timers.target
+    ```
+
+    Enable the **timer**, not the service: `systemctl enable --now report.timer`.
+
+    Two details that surprise:
+
+    - `AccuracySec` is one minute by default. A timer for 02:30:00 may fire at 02:30:40.
+    - `Persistent` makes up for **one** run, not for all that were missed. Your job has to cope with a gap of three days.
+
+    Neither tells you that a job has **not** run. That needs a check from outside, for example a file that must not be older than a day.
+  followUps:
+    - What happens if a job inside an application with two instances runs on both?
+    - Why should a backup have a random delay?
+  mistakes:
+    - Enabling the service instead of the timer.
+    - Believing that a scheduled job runs exactly once. Plan for zero and for two.
+  docs: https://man7.org/linux/man-pages/man5/systemd.timer.5.html#OPTIONS
+  tags: [timers, cron, persistent]
+
+- id: sysd-next-without-css
+  level: medium
+  type: debug
+  question: "A Next.js site was built with `output: 'standalone'`, and only that folder was copied to the server. The service runs, the pages have text, but no styles and no pictures. Why? And what does the unit look like?"
+  code: |
+    ls /srv/web/current
+    # node_modules  package.json  server.js        (and the hidden folder .next)
+
+    systemctl is-active web
+    # active
+  codeLang: bash
+  short: >-
+    The standalone folder doesn't contain public and .next/static, on purpose. Copy both beside it, or let nginx deliver them. Set HOSTNAME to the address on which the server should listen, PORT to the port, and NODE_ENV to production.
+  answer: |
+    `next build` collects what the **server** needs. The files for the **browser** are left out, because a CDN should deliver them. Without a CDN, copy them:
+
+    ```bash
+    npm run build
+    cp -r public .next/standalone/
+    cp -r .next/static .next/standalone/.next/
+    ```
+
+    Check the browser's network tab: the requests to `/_next/static/…` were answered with 404. `active` in systemd only means that the process runs.
+
+    The unit:
+
+    ```ini
+    [Service]
+    Type=exec
+    User=web
+    WorkingDirectory=/srv/web/current
+    Environment=NODE_ENV=production PORT=3000 HOSTNAME=127.0.0.1
+    ExecStart=/usr/bin/node server.js
+    Restart=on-failure
+    RestartSec=5
+    ```
+
+    `HOSTNAME` decides where the server listens. `127.0.0.1` is right behind an nginx on the same machine: nobody gets past it. In nginx, write `127.0.0.1:3000` too. `localhost` can also mean the IPv6 address `::1`, and nobody listens there.
+
+    Another trap: if the build found a `.env` file, it's copied into the standalone folder. Passwords in it travel to every place where the folder goes.
+  followUps:
+    - Why shouldn't the old files in _next/static disappear at the moment of a deployment?
+    - Why is npm start as ExecStart worse than node server.js?
+  mistakes:
+    - Copying the whole project with node_modules to the server and building there.
+    - Setting HOSTNAME to the public domain name.
+  docs: https://nextjs.org/docs/app/api-reference/config/next-config-js/output#automatically-copying-traced-files
+  tags: [nextjs, node, static-files]
+
+- id: sysd-before-and-after
+  level: medium
+  type: output
+  question: "The service has commands before, after and at the end. In the second run, the migration fails. Which lines does the log contain?"
+  code: |
+    cat > /run/systemd/system/demo-pre.service <<EOF
+    [Service]
+    Type=oneshot
+    WorkingDirectory=$PWD
+    ExecStartPre=-/bin/sh -c 'echo "1 clean up" >> log; exit 1'
+    ExecStartPre=/bin/sh -c 'echo "2 migrate" >> log; exit \$(cat code)'
+    ExecStart=/bin/sh -c 'echo "3 application" >> log'
+    ExecStartPost=/bin/sh -c 'echo "4 health check" >> log'
+    ExecStopPost=/bin/sh -c 'echo "5 result \$SERVICE_RESULT" >> log'
+    EOF
+    systemctl daemon-reload
+    for code in 0 1; do
+      echo $code > code
+      echo "migration ends with $code" >> log
+      systemctl start demo-pre 2>/dev/null || echo "   start failed" >> log
+    done
+    cat log
+  codeLang: bash
+  short: >-
+    In the first run all five steps, in order. Step 1 fails, but the minus sign says that this doesn't matter. In the second run the migration fails, so application and health check are skipped, step 5 runs with the result exit-code, and start reports an error.
+  answer: |
+    ```text
+    migration ends with 0
+    1 clean up
+    2 migrate
+    3 application
+    4 health check
+    5 result success
+    migration ends with 1
+    1 clean up
+    2 migrate
+    5 result exit-code
+       start failed
+    ```
+
+    | Setting | Runs | If it fails |
+    |---|---|---|
+    | `ExecStartPre=` | before the program, one after the other | the program is **not** started |
+    | `ExecStartPre=-…` | the same | is ignored |
+    | `ExecStart=` | the program | the unit has failed |
+    | `ExecStartPost=` | after a successful start | the unit has failed, the program is stopped |
+    | `ExecStopPost=` | always at the end, also after a failed start | |
+
+    `ExecStartPost` is a good place for a health check. The unit counts as started only when this command is done. So `systemctl restart shop` returns an error if the application doesn't answer, and a script can react to it.
+
+    `ExecStartPre` is a good place for a check of the configuration. The unit of the SSH server does that with `sshd -t`.
+
+    Is it also right for a database migration? With **one** instance, yes. But think of three things:
+
+    - It runs at every start, also after a crash at night. It must be harmless the second time.
+    - The start timeout applies to it, 90 seconds by default. A long migration is killed in the middle.
+    - With two instances, both do it. Then a separate `Type=oneshot` unit, started once by the deployment, is better.
+  followUps:
+    - Which user runs ExecStartPre, and how do you run one command as root?
+    - What does ExecCondition do differently?
+  mistakes:
+    - Starting a long-running helper in ExecStartPre. It's killed before the main program starts.
+    - Putting a minus sign in front of the migration.
+  docs: https://man7.org/linux/man-pages/man5/systemd.service.5.html#OPTIONS
+  tags: [execstartpre, health-check, migration]
+
+- id: sysd-which-folder
+  level: medium
+  type: concept
+  question: "The unit of nginx lies in `/usr/lib/systemd/system`. You want to raise its limit of open files. Why shouldn't you edit this file, what do you do instead, and how do you see the final result?"
+  short: >-
+    That folder belongs to the packages, and the next update overwrites your change. Use systemctl edit nginx, which writes only your lines to a drop-in in /etc. systemctl cat shows the file and all drop-ins together. systemctl revert removes your changes.
+  answer: |
+    ```bash
+    sudo systemctl edit nginx
+    ```
+
+    ```ini
+    [Service]
+    LimitNOFILE=65536
+    ```
+
+    ```bash
+    sudo systemctl restart nginx
+    systemctl cat nginx                       # the file and all drop-ins, with their paths
+    systemctl show nginx -p LimitNOFILE       # what's in force
+    systemd-delta --type=extended             # everything on this server that was extended
+    ```
+
+    | Folder | Belongs to | Priority |
+    |---|---|---|
+    | `/etc/systemd/system` | you | highest |
+    | `/run/systemd/system` | programs, until the next boot | middle |
+    | `/usr/lib/systemd/system` | the packages | lowest |
+
+    A file with the **same name** in `/etc` replaces the whole unit. A **drop-in**, `/etc/systemd/system/nginx.service.d/override.conf`, only adds to it. Prefer the drop-in: when the package gets a better unit, you get it too, with your line on top.
+
+    Most settings are replaced by a later one. **Lists** are extended: `ExecStart`, `Environment`, `After`. To replace a list, empty it first with a line such as `ExecStart=`.
+
+    `systemctl edit` also runs `daemon-reload`. A restart is still your job.
+  followUps:
+    - What does systemctl edit --full do, and when is it right?
+    - How do you undo all changes to a unit?
+  mistakes:
+    - Editing the file under /usr/lib and losing the change with the next update.
+    - Copying the whole unit to /etc for one line.
+  docs: https://man7.org/linux/man-pages/man5/systemd.unit.5.html#UNIT_FILE_LOAD_PATH
+  tags: [drop-ins, unit-files, updates]
+
+- id: sysd-four-ways-to-end
+  level: hard
+  type: output
+  question: "The same job ends in four ways, with `Restart=on-failure` and at most three starts. How often does each one run?"
+  code: |
+    cat > job.sh <<'EOF'
+    echo run >> "$1.txt"
+    case $1 in
+      ok)     exit 0 ;;
+      error)  exit 1 ;;
+      term)   kill -TERM $$ ;;
+      kill)   kill -KILL $$ ;;
+    esac
+    EOF
+    for how in ok error term kill; do
+      systemd-run -q --unit="demo-again-$how" -p WorkingDirectory="$PWD" \
+        -p Restart=on-failure -p RestartSec=10ms \
+        -p StartLimitIntervalSec=60 -p StartLimitBurst=3   bash job.sh $how
+    done
+    sleep 1.5
+    for how in ok error term kill; do echo "$how: $(grep -c run $how.txt)"; done
+  codeLang: bash
+  short: >-
+    ok once, error three times, term once, kill three times. An exit code of 0 and the signals TERM, INT, HUP and PIPE count as a clean end. KILL doesn't. After the third start, the limit stops the restarts.
+  answer: |
+    ```text
+    ok: 1
+    error: 3
+    term: 1
+    kill: 3
+    ```
+
+    | End | Counts as | `on-failure` |
+    |---|---|---|
+    | `exit 0` | clean | no restart |
+    | `exit 1` | failure | restart |
+    | `SIGTERM` | **clean** | no restart |
+    | `SIGKILL` | failure | restart |
+
+    The third line has consequences. If somebody ends the program with `kill 4711`, systemd believes that it was meant to end, and **doesn't** start it again. Only `Restart=always` would. So the test "I'll kill it and see whether it comes back" needs `kill -9`.
+
+    The limit works like this: at most `StartLimitBurst` starts within `StartLimitIntervalSec`. Then the journal says *Start request repeated too quickly*, and the unit stays failed. The defaults are 5 starts in 10 seconds.
+
+    With `RestartSec=5`, five starts take 20 seconds. The default limit is then never reached, and systemd tries for ever. For a web application that waits for its database, that's what you want.
+
+    These two settings belong into `[Unit]`, not into `[Service]`. In the wrong section, they're ignored with a warning in the journal.
+  followUps:
+    - What do RestartSteps and RestartMaxDelaySec do?
+    - How do you try again by hand after the limit was hit?
+  mistakes:
+    - Testing the restart with a plain kill.
+    - Setting RestartSec to 0 and then wondering why the service gives up after a second.
+  docs: https://man7.org/linux/man-pages/man5/systemd.service.5.html#OPTIONS
+  tags: [restart, signals, start-limit]
+
+- id: sysd-two-execstarts
+  level: hard
+  type: output
+  question: "A drop-in changes the command and adds a variable. The two versions of it differ in one empty line `ExecStart=`. What does the script print?"
+  code: |
+    unit=/run/systemd/system/demo-drop.service
+    mkdir $unit.d
+    printf '[Service]\nEnvironment=A=1\nExecStart=sleep 100\n' > $unit
+
+    try() {
+      printf '[Service]\nEnvironment=B=2\n%b\n' "$1" > $unit.d/override.conf
+      systemctl daemon-reload
+      systemctl start demo-drop 2>/dev/null && echo started || echo refused
+      systemctl show demo-drop -p LoadState -p Environment
+    }
+    try 'ExecStart=sleep 200'
+    try 'ExecStart=\nExecStart=sleep 200'
+    ps -o args= -p "$(systemctl show demo-drop -p MainPID --value)"
+  codeLang: bash
+  short: >-
+    The first drop-in is refused with bad-setting, because a normal service may have only one ExecStart and a drop-in adds to the list. The empty assignment clears the list first, so the second version starts and runs sleep 200. Environment is a list too, and there both values are welcome.
+  answer: |
+    ```text
+    refused
+    Environment=A=1 B=2
+    LoadState=bad-setting
+    started
+    Environment=A=1 B=2
+    LoadState=loaded
+    sleep 200
+    ```
+
+    systemd reads the unit and all its drop-ins as **one** text. For a setting that holds a single value, the last line wins. For a **list**, each line adds one:
+
+    | Setting | Two lines mean |
+    |---|---|
+    | `User=`, `Restart=`, `MemoryMax=` | the last one wins |
+    | `Environment=`, `After=`, `ExecStartPre=` | both count |
+    | `ExecStart=` | both count, and that's an error, unless it's `Type=oneshot` |
+
+    The journal explains it: *Service has more than one ExecStart= setting, which is only allowed for Type=oneshot services. Refusing.*
+
+    An empty assignment resets the list. So the usual drop-in for another command looks a bit strange:
+
+    ```ini
+    [Service]
+    ExecStart=
+    ExecStart=/usr/bin/java -Xmx1g -jar /srv/shop/shop.jar
+    ```
+
+    The same trick clears `Environment=`, or the `OnCalendar=` of a timer. If you only add a second `OnCalendar=`, the timer fires at both times.
+
+    Not every setting can be emptied like this. Dependencies such as `After=` can't be taken back in a drop-in. For that, you need a full copy of the unit in `/etc`.
+  followUps:
+    - What does a running service do when its unit becomes invalid?
+    - In which order are several drop-ins read?
+  mistakes:
+    - Adding a second OnCalendar line and expecting that the job moves to the new time.
+    - Copying the whole unit because the drop-in "doesn't work".
+  docs: https://man7.org/linux/man-pages/man5/systemd.unit.5.html#EXAMPLES
+  tags: [drop-ins, execstart, lists]
+
+- id: sysd-clean-stop-is-red
+  level: hard
+  type: output
+  question: "The program catches TERM and ends with 143, as a JVM does. Both units are stopped with `systemctl stop`. In which state are they afterwards?"
+  code: |
+    cat > app.sh <<'EOF'
+    trap 'exit 143' TERM          # a JVM ends with the same code
+    while :; do sleep 0.1; done
+    EOF
+    for ok in 0 143; do
+      cat > /run/systemd/system/demo-end$ok.service <<EOF
+    [Service]
+    ExecStart=bash $PWD/app.sh
+    Restart=on-failure
+    SuccessExitStatus=$ok
+    EOF
+    done
+    systemctl daemon-reload
+    for ok in 0 143; do
+      systemctl start demo-end$ok; sleep 0.3
+      systemctl stop demo-end$ok;  sleep 0.3
+      echo "SuccessExitStatus=$ok: $(systemctl show demo-end$ok -p ActiveState --value)"
+    done
+  codeLang: bash
+  short: >-
+    The first is failed, the second inactive. 143 is 128 plus 15, the number of SIGTERM. The JVM catches the signal, runs its shutdown hooks and then exits with this code. For systemd that's an exit code other than 0, so it's a failure, unless SuccessExitStatus=143 says otherwise.
+  answer: |
+    ```text
+    SuccessExitStatus=0: failed
+    SuccessExitStatus=143: inactive
+    ```
+
+    systemd forgives a process that **dies by** the signal `SIGTERM`. But a JVM doesn't die by it. It catches it, closes the application and **exits** with a number. That's a different thing:
+
+    | Program | Reaction to `TERM` | systemd sees |
+    |---|---|---|
+    | `sleep`, or Node without a handler | dies by the signal | clean |
+    | Java | exits with 143 | **exit-code**, failed |
+    | Node with a handler that closes everything | exits with 0 | clean |
+
+    Java 21 under systemd 255 gives the same picture: *Main process exited, code=exited, status=143/n/a*, then *Failed with result 'exit-code'*.
+
+    What's bad about it? The program did everything right. But `systemctl --failed` lists it, an alert goes off at every deployment, and after a month nobody looks at alerts any more.
+
+    ```ini
+    [Service]
+    SuccessExitStatus=143
+    ```
+
+    There's no restart in either case. After `systemctl stop`, systemd never restarts, whatever the exit code is. But if somebody ends the JVM with a plain `kill`, the line matters: without it, `on-failure` starts Java again. With it, 143 counts as clean, and it stays down.
+  followUps:
+    - Which code does a JVM have after ExitOnOutOfMemoryError?
+    - What would 137 tell you?
+  mistakes:
+    - Writing Restart=no because of the red state.
+    - Calling System.exit(0) in a shutdown hook. It blocks for ever.
+  docs: https://docs.spring.io/spring-boot/how-to/deployment/installing.html#howto.deployment.installing.system-d
+  tags: [java, exit-codes, sigterm]
+
+- id: sysd-when-is-it-up
+  level: hard
+  type: output
+  question: "The same program needs 0.6 seconds until it's ready. It's started once with `Type=exec` and once with `Type=notify`. In which order do the lines appear in the log?"
+  code: |
+    cat > app.py <<'EOF'
+    import os, socket, time
+    time.sleep(0.6)                                   # loads classes, opens the port
+    open("log", "a").write("app is ready\n")
+    if "NOTIFY_SOCKET" in os.environ:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        address = os.environ["NOTIFY_SOCKET"]
+        s.sendto(b"READY=1\nSTATUS=Serving", "\0" + address[1:] if address[0] == "@" else address)
+    time.sleep(100)
+    EOF
+    for type in exec notify; do
+      systemd-run -q --unit=demo-ready-$type -p Type=$type -p WorkingDirectory="$PWD" python3 app.py
+      echo "systemctl returned for $type" >> log
+      sleep 1
+    done
+    cat log
+    systemctl show demo-ready-notify -p StatusText
+  codeLang: bash
+  short: >-
+    With exec, systemctl returns before the program is ready. With notify, it waits for the message READY=1, so the program is ready first. The message is one datagram to a socket whose path is in NOTIFY_SOCKET.
+  answer: |
+    ```text
+    systemctl returned for exec
+    app is ready
+    app is ready
+    systemctl returned for notify
+    StatusText=Serving
+    ```
+
+    `Type=` answers one question: **when does the service count as started?** Everything that waits for it depends on that: `systemctl start`, units with `After=`, and your deployment script.
+
+    | Type | Started when |
+    |---|---|
+    | `simple` | the process was created. Even a missing program counts |
+    | `exec` | the program was found and executed |
+    | `notify` | the program says `READY=1` |
+    | `oneshot` | the program has **ended** |
+    | `forking` | the first process has ended and left a child behind. For old daemons |
+
+    The protocol is tiny, as the Python code shows. nginx, PostgreSQL and others can speak it when they're built with it.
+
+    A plain Spring Boot application or a Node program doesn't. Java 21 can't even open such a socket: `DatagramChannel` refuses Unix addresses. Two ways that work:
+
+    - `ExecStartPost=` with `curl --retry` on the health endpoint. The unit is up only when the application answers.
+    - A small wrapper that calls `systemd-notify --ready`. It then needs `NotifyAccess=all`.
+
+    If you set `Type=notify` and nobody sends the message, the start hangs for 90 seconds. Then systemd kills a program that was perfectly healthy.
+  followUps:
+    - What's the use of STATUS= in the same message?
+    - Why shouldn't a Java service use Type=forking?
+  mistakes:
+    - Setting Type=notify because it sounds better, without support in the program.
+    - Taking "active (running)" as proof that the application answers.
+  docs: https://man7.org/linux/man-pages/man3/sd_notify.3.html#DESCRIPTION
+  tags: [type, sd-notify, readiness]
+
+- id: sysd-children-that-stay
+  level: hard
+  type: output
+  question: "The program starts a helper in the background. The service is stopped once with the default KillMode and once with `process`. How many of the two processes are left?"
+  code: |
+    cat > start.sh <<'EOF'
+    sleep 1000 &
+    exec sleep 2000
+    EOF
+    count() { pgrep -f '^sleep [12]000$' | wc -l; }
+    for mode in control-group process; do
+      systemd-run -q --unit=demo-kids-$mode -p KillMode=$mode bash "$PWD/start.sh"
+      sleep 0.3; before=$(count)
+      systemctl stop demo-kids-$mode; sleep 0.2
+      echo "$mode: $before before, $(count) after"
+    done
+    pkill -f '^sleep 1000$'
+  codeLang: bash
+  short: >-
+    With control-group, the default, none is left. With process, only the main process gets the signal and the helper stays, outside of any control. That's why the documentation advises against it.
+  answer: |
+    ```text
+    control-group: 2 before, 0 after
+    process: 2 before, 1 after
+    ```
+
+    systemd puts every service into its own **control group**. A child is born into the group of its parent and can't leave it by itself, not even by "daemonizing" with a double fork. So systemd always knows the full list, without guessing from process ids:
+
+    ```bash
+    systemd-cgls -u shop.service
+    ```
+
+    | `KillMode=` | `SIGTERM` to | later `SIGKILL` to |
+    |---|---|---|
+    | `control-group` | **all** processes | all that are left |
+    | `mixed` | the main process only | all that are left |
+    | `process` | the main process only | the main process only |
+
+    `mixed` is useful when the main process wants to end its workers itself, in a clean order.
+
+    With `process`, the helper goes on, keeps its port and its files open, and the next start fails with "address already in use".
+
+    When everything has gone well, there's one more thing to know: your program's children get `SIGTERM` at the same moment as the program itself. A Java program that starts `pg_dump` loses it at once, and not after the shutdown hook.
+
+    The SSH server is the famous exception. It uses `process`, so that a restart doesn't cut the connection that you're working on.
+  followUps:
+    - What happens if a process ignores SIGTERM?
+    - How do screen and tmux survive the end of an SSH session?
+  mistakes:
+    - Using KillMode=process so that a background job survives. Give the job its own unit.
+    - Looking for remaining processes with ps, instead of systemd-cgls.
+  docs: https://man7.org/linux/man-pages/man5/systemd.kill.5.html#OPTIONS
+  tags: [killmode, cgroups, processes]
+
+- id: sysd-wants-is-not-after
+  level: hard
+  type: output
+  question: "Both applications want the database, which needs half a second. Only the second one has an After line. What's in the log?"
+  code: |
+    D=/run/systemd/system
+    cat > $D/demo-order-db.service <<EOF
+    [Service]
+    Type=oneshot
+    RemainAfterExit=yes
+    ExecStart=/bin/sh -c 'sleep 0.5; echo "db ready" >> $PWD/log'
+    EOF
+    for app in one two; do
+      cat > $D/demo-order-$app.service <<EOF
+    [Unit]
+    Wants=demo-order-db.service
+    $([ $app = two ] && echo After=demo-order-db.service)
+    [Service]
+    Type=oneshot
+    ExecStart=/bin/sh -c 'echo "app $app" >> $PWD/log'
+    EOF
+    done
+    systemctl daemon-reload
+    for app in one two; do
+      systemctl start demo-order-$app
+      systemctl start demo-order-db          # wait until it is up
+      systemctl stop demo-order-db
+    done
+    cat log
+  codeLang: bash
+  short: >-
+    The first application runs before the database is ready, the second one after it. Wants means "start it too", After means "wait for it, if it's being started". They are two separate things, and you usually need both.
+  answer: |
+    ```text
+    app one
+    db ready
+    db ready
+    app two
+    ```
+
+    | You write | Is the database started? | Does the application wait? |
+    |---|---|---|
+    | `Wants=db` | yes | **no**, both start at once |
+    | `After=db` | **no** | yes, if something else starts it |
+    | both | yes | yes |
+
+    Why are they separate? Because order also matters without a need. `After=network.target` says: if both are started in this boot, then in this order. When the system goes down, the order is reversed, so the application stops **before** the network and the database.
+
+    "Wait" means until the other unit counts as **started**, and that depends on its `Type`. The database in the script is a `oneshot`, so it counts only when it's done. If it were `simple`, After would wait for nothing useful.
+
+    And even that's a rule only for the start. If the database restarts at noon, nobody asks the application. So an application has to cope with a missing database anyway: a connection pool that connects again, and `Restart=on-failure` for the case that it doesn't start without it.
+
+    For a database on another server, neither line helps. systemd knows only this machine.
+  followUps:
+    - What does Requires add?
+    - How do you show the whole order of a boot?
+  mistakes:
+    - Writing only After and expecting that the database gets started.
+    - Building a chain of dependencies instead of making the application patient.
+  docs: https://man7.org/linux/man-pages/man5/systemd.unit.5.html#%5BUNIT%5D_SECTION_OPTIONS
+  tags: [dependencies, ordering, after]
+
+- id: sysd-one-file-two-ports
+  level: hard
+  type: output
+  question: "One template, two instances, and a drop-in for one of them. What do the log, the list and the last line show?"
+  code: |
+    cat > /run/systemd/system/demo-web@.service <<EOF
+    [Service]
+    Type=oneshot
+    RemainAfterExit=yes
+    Environment=PORT=%i
+    ExecStart=/bin/sh -c 'echo "%p on port \$PORT, unit %n" >> $PWD/log'
+    EOF
+    mkdir /run/systemd/system/demo-web@8082.service.d
+    printf '[Service]\nEnvironment=PORT=9999\n' > /run/systemd/system/demo-web@8082.service.d/port.conf
+    systemctl daemon-reload
+    systemctl start demo-web@8081 demo-web@8082
+    systemctl stop demo-web@8081
+    sort log
+    systemctl list-units 'demo-web@*' --no-legend --plain | awk '{print $1, $3}'
+    systemctl start demo-web 2>/dev/null || echo "demo-web without an instance: not found"
+  codeLang: bash
+  short: >-
+    The first instance uses 8081, the second 9999, because its own drop-in overrides the variable. The specifier %i is the text after the @, %p the part before it, %n the full name. Stopping one instance leaves the other alone. The template itself can't be started.
+  answer: |
+    ```text
+    demo-web on port 8081, unit demo-web@8081.service
+    demo-web on port 9999, unit demo-web@8082.service
+    demo-web@8082.service active
+    demo-web without an instance: not found
+    ```
+
+    A file whose name ends with `@` is a **template**. `demo-web@8081` fills it in: `%i` becomes `8081`. It doesn't have to be a number, `mail@asha` works too.
+
+    ```ini
+    # shop@.service
+    [Service]
+    Environment=SERVER_PORT=%i
+    ExecStart=/usr/bin/java -jar /srv/shop/current/shop.jar
+    ```
+
+    ```bash
+    sudo systemctl enable --now shop@8081 shop@8082
+    systemctl status 'shop@*'             # quotes, or the shell looks for files
+    journalctl -u 'shop@*' -f
+    ```
+
+    Each instance is a full service, with its own state, its own cgroup and its own limit. `MemoryMax=768M` in the template means 768 MB for **each**, so two of them can take 1.5 GB.
+
+    | Drop-in in | Applies to |
+    |---|---|
+    | `shop@.service.d/` | all instances |
+    | `shop@8082.service.d/` | this one |
+
+    A name can lie, as the second line of the log shows: the unit is called 8082 and uses 9999. So keep differences between instances rare.
+  followUps:
+    - What's the difference between %i and %I?
+    - How do you restart both instances one after the other?
+  mistakes:
+    - Copying the unit file for the second port.
+    - Forgetting that limits and pools count once per instance. Two instances need twice the database connections.
+  docs: https://man7.org/linux/man-pages/man5/systemd.service.5.html#SERVICE_TEMPLATES
+  tags: [templates, specifiers, instances]
+
+- id: sysd-how-strict
+  level: hard
+  type: output
+  question: "The script runs as root. Which of the three folders can it write to, at each level of ProtectSystem?"
+  code: |
+    cat > look.sh <<'EOF'
+    can() { if eval "$2" 2>/dev/null; then echo "  $1: yes"; else echo "  $1: no"; fi; }
+    can "write to /usr"   'touch /usr/demo-x && rm /usr/demo-x'
+    can "write to /etc"   'touch /etc/demo-x && rm /etc/demo-x'
+    can "write to /var"   'touch /var/demo-x && rm /var/demo-x'
+    EOF
+    for level in no yes full strict; do
+      echo "ProtectSystem=$level"
+      systemd-run -q --wait --pipe --unit=demo-hard-$level -p ProtectSystem=$level bash "$PWD/look.sh"
+    done
+  codeLang: bash
+  short: >-
+    no allows all three. yes protects /usr, full also /etc, strict everything. Even root can't write there, because the service sees these folders mounted read-only.
+  answer: |
+    ```text
+    ProtectSystem=no
+      write to /usr: yes
+      write to /etc: yes
+      write to /var: yes
+    ProtectSystem=yes
+      write to /usr: no
+      write to /etc: yes
+      write to /var: yes
+    ProtectSystem=full
+      write to /usr: no
+      write to /etc: no
+      write to /var: yes
+    ProtectSystem=strict
+      write to /usr: no
+      write to /etc: no
+      write to /var: no
+    ```
+
+    The service gets its own view of the file system, a **mount namespace**. In it, the folders are mounted read-only. Rights and users don't matter then, so even root gets an error.
+
+    With `strict`, the program can write **nowhere**, except in `/dev`, `/proc` and `/sys`, which have their own settings. So you open what it needs:
+
+    | Setting | Gives | Lives |
+    |---|---|---|
+    | `StateDirectory=shop` | `/var/lib/shop` | for ever |
+    | `CacheDirectory=shop` | `/var/cache/shop` | for ever, but may be deleted |
+    | `LogsDirectory=shop` | `/var/log/shop` | for ever |
+    | `RuntimeDirectory=shop` | `/run/shop` | until the service stops |
+    | `PrivateTmp=yes` | an empty `/tmp` of its own | until the service stops |
+    | `ReadWritePaths=/data` | a folder that exists already | – |
+
+    The first four create the folder and give it to the user of the service. That's better than a `mkdir` and `chown` in a script.
+
+    A Java web application needs `/tmp`: Tomcat makes a working directory there and stores large uploads in it. With `strict` alone it fails, with `PrivateTmp=yes` it works.
+
+    Start with `strict` and look at the errors. *Read-only file system* in the log tells you exactly which path is missing.
+  followUps:
+    - Why does a missing path in ReadWritePaths stop the service from starting?
+    - What does ProtectHome hide?
+  mistakes:
+    - Giving up after the first error and removing the line, instead of opening one folder.
+    - Thinking that this protects the data of the application. What it may write, an attacker may write too.
+  docs: https://man7.org/linux/man-pages/man5/systemd.exec.5.html#SANDBOXING
+  tags: [hardening, protectsystem, statedirectory]
+
+- id: sysd-levels-in-the-journal
+  level: hard
+  type: output
+  question: "The program writes five lines, two of them with a number in angle brackets. How many entries does each filter find?"
+  code: |
+    cat > app.sh <<'EOF'
+    echo "plain line"
+    echo "<3>payment failed"
+    echo "<4>slow query" >&2
+    printf 'java.lang.IllegalStateException\n\tat App.main\n'
+    EOF
+    since=$(date '+%F %T')
+    systemd-run -q --wait --unit=demo-log -p SyslogIdentifier=shop bash "$PWD/app.sh"
+    journalctl --sync
+    show() { journalctl --no-pager -q --since "$since" "$@" | wc -l; }
+    echo "all lines of the program: $(show -t shop -o cat)"
+    echo "entries, err and worse:   $(show -t shop -p err)"
+    echo "with the unit's own name: $(show _SYSTEMD_UNIT=demo-log.service -p warning -o cat)"
+    echo "messages from systemd:    $(show -u demo-log -t systemd | awk '{print ($1 > 0) ? "some" : "none"}')"
+  codeLang: bash
+  short: >-
+    Five lines become five entries, also the two lines of the stack trace. Only the line that begins with the number 3 is an error. Warning and worse finds two. Messages about the service come from systemd itself and have another sender.
+  answer: |
+    ```text
+    all lines of the program: 5
+    entries, err and worse:   1
+    with the unit's own name: 2
+    messages from systemd:    some
+    ```
+
+    The journal takes what a service writes to standard output and standard error, and makes one entry **per line**. A number at the beginning sets the priority: `<3>` is an error, `<4>` a warning. It's cut off before storing. Lines without a number are `info`.
+
+    Two things that follow for Java:
+
+    - A stack trace with 60 lines is 60 entries. Sorted by time they stay together, but a filter finds only single lines.
+    - Standard **error** isn't an error for the journal. The entry `<4>slow query` came from there, and it's a warning only because of the number.
+
+    | Wish | Way |
+    |---|---|
+    | One entry per event | log as JSON, one line each. Spring Boot can do it: `logging.structured.format.console=ecs` |
+    | Real priorities | the number in front, or a logging library that speaks the journal's own protocol |
+    | No double time | leave the time out of the pattern. The journal has its own |
+
+    `-u demo-log` also shows what systemd says **about** the service: started, failed, killed. These entries have the sender `systemd`. With `-t` you choose by sender, with `_SYSTEMD_UNIT=` only what the service itself wrote.
+  followUps:
+    - What happens to a line of 100,000 characters?
+    - Which field tells you which process wrote a line?
+  mistakes:
+    - Writing the log to a file and to the journal, so that everything's on the disk twice.
+    - Setting an alert on -p err, for a program that never sets a priority.
+  docs: https://man7.org/linux/man-pages/man7/systemd.journal-fields.7.html#USER_JOURNAL_FIELDS
+  tags: [journald, priorities, logging]
+
+- id: sysd-three-ticks
+  level: hard
+  type: output
+  question: "A job takes one second and is started three times, 0.2 seconds apart, once as a oneshot service and once as cron would do it. How often does it run?"
+  code: |
+    cat > /run/systemd/system/demo-tick.service <<EOF
+    [Service]
+    Type=oneshot
+    ExecStart=/bin/sh -c 'echo "started by \$BY" >> $PWD/log; sleep 1'
+    Environment=BY=systemd
+    EOF
+    systemctl daemon-reload
+    for i in 1 2 3; do systemctl start --no-block demo-tick; sleep 0.2; done     # three ticks, 0.2 s apart
+    sleep 1.5
+    echo "service: $(wc -l < log)"
+
+    job() { echo run >> cron.log; sleep 1; }
+    for i in 1 2 3; do job & sleep 0.2; done                                      # the same, as cron does it
+    wait
+    echo "plain:   $(wc -l < cron.log)"
+  codeLang: bash
+  short: >-
+    The service runs once, the plain job three times. A unit exists only once. While it's activating, another start changes nothing. cron starts a new process each time, no matter whether the old one is done.
+  answer: |
+    ```text
+    service: 1
+    plain:   3
+    ```
+
+    A `oneshot` service is in the state `activating` as long as its program runs. A start request for a unit that's already starting is merged with the first one. The second and third tick are **lost**, not queued.
+
+    For a backup, that's what you want. With cron, you need `flock` for the same effect:
+
+    ```bash
+    */5 * * * *  flock -n /run/lock/report.lock /usr/local/bin/report.sh
+    ```
+
+    With a timer, the next run is simply the next date after the current one is done. If a job for every five minutes takes seven, it runs less often. Nobody tells you, so measure the duration.
+
+    What doesn't protect you:
+
+    - **Two servers.** Each has its own systemd. If the job must run only once in total, use a lock in the database.
+    - **A start by hand** at the same time as the timer? That's safe, it's the same unit. Starting the **script** by hand isn't.
+    - A job that hangs. For `oneshot`, there's no start timeout by default, so it blocks all later runs. Set `TimeoutStartSec=30min`.
+  followUps:
+    - What does systemctl start do while a normal service is already running?
+    - How does RemainAfterExit change the result?
+  mistakes:
+    - Setting no time limit for a job that talks to another server.
+    - Expecting that missed ticks are made up for one by one.
+  docs: https://man7.org/linux/man-pages/man5/systemd.timer.5.html#DESCRIPTION
+  tags: [timers, oneshot, overlap]
+
+- id: sysd-database-is-late
+  level: hard
+  type: debug
+  question: "After each reboot, the shop is down, and somebody starts it by hand. PostgreSQL runs on the same server, and `After=postgresql.service` is in the unit. Read the journal and explain. What do you change?"
+  code: |
+    journalctl -u shop -b -o cat
+
+    # Started shop.service - Shop.
+    # ... Connection to localhost:5432 refused ...
+    # shop.service: Main process exited, code=exited, status=1/FAILURE
+    # ... (the same again, five times within some seconds)
+    # shop.service: Start request repeated too quickly.
+    # shop.service: Failed with result 'exit-code'.
+  codeLang: bash
+  short: >-
+    The database wasn't ready for connections yet, the application gave up at once, and the short default pause used up all five starts. Set RestartSec to some seconds, so that the start limit is never reached. That also helps when the database is on another server or restarts later.
+  answer: |
+    Two facts together:
+
+    1. "The unit is started" isn't the same as "it accepts connections". After a crash, PostgreSQL first replays its log, and that can take a while.
+    2. `RestartSec` is 100 ms by default. Five quick failures in ten seconds, and the **start limit** ends the attempts for good.
+
+    The repair is one line:
+
+    ```ini
+    [Service]
+    Restart=on-failure
+    RestartSec=5
+    ```
+
+    With five seconds between the starts, there are never five in ten seconds. systemd tries until the database is there.
+
+    | Alternative | Opinion |
+    |---|---|
+    | `RestartSteps=5` and `RestartMaxDelaySec=60` | good: the pause grows. From systemd 254 on |
+    | `ExecStartPre=/bin/sh -c 'until pg_isready -h 127.0.0.1; do sleep 1; done'` | works, and the log is quieter. The start timeout still ends it |
+    | `StartLimitIntervalSec=0` | no limit. With 100 ms it burns CPU and fills the log |
+    | `sleep 30` before the start | slow on good days, too short on bad ones |
+
+    A program that waits patiently for its database is the best answer. The rest is a safety net.
+  followUps:
+    - Why doesn't network-online.target help here?
+    - How do you find out that a service was restarted twenty times last night?
+  mistakes:
+    - Adding more After lines. The order was right already.
+    - Taking the start limit away and leaving the pause at 100 ms.
+  docs: https://man7.org/linux/man-pages/man5/systemd.unit.5.html#%5BUNIT%5D_SECTION_OPTIONS
+  tags: [debugging, start-limit, postgresql]
+
+- id: sysd-pick-the-type
+  level: hard
+  type: scenario
+  question: "Choose the `Type` for each: a Spring Boot application, a script that creates tables, an old daemon that puts itself into the background, a Python service that can call sd_notify, and a script that sets a kernel value once at boot."
+  short: >-
+    exec for Spring Boot, oneshot for the tables, forking with a PIDFile for the old daemon, or better its option to stay in the foreground, notify for the Python service, and oneshot with RemainAfterExit for the kernel value.
+  answer: |
+    | Program | `Type` | Reason |
+    |---|---|---|
+    | Spring Boot, Node | `exec` | runs in the foreground, and a missing program is reported at once |
+    | Script that creates tables | `oneshot` | others wait until it has **ended** |
+    | Old daemon | `forking` and `PIDFile=` | the first process ends, a child goes on |
+    | Python with `sd_notify` | `notify` | it knows best when it's ready |
+    | Kernel value at boot | `oneshot` and `RemainAfterExit=yes` | counts as active afterwards, so it isn't run again, and `ExecStop=` can undo it |
+
+    Many old daemons have an option such as `--foreground` or `-D`. With it, `exec` works, and that's simpler and safer than guessing the right process.
+
+    The default is `simple` if you write nothing. It's like `exec`, but a wrong path isn't an error for `systemctl start`. The manual itself recommends `exec` for long-running services.
+
+    Two typical mistakes and how they look:
+
+    - `forking` for a program that stays in the foreground: the start hangs until the timeout, then a healthy program is killed.
+    - `simple` for a script with `java … &` at the end: the script ends, so the service has ended, and systemd clears away the Java process as a leftover.
+
+    If a shell script starts the program, its last line should be `exec java …`. Java then takes the place of the shell and gets the signals itself.
+  followUps:
+    - What does Type=idle do, and why is it hardly ever right?
+    - What changes with ExitType=cgroup?
+  mistakes:
+    - Adding & at the end of a start script for a service.
+    - Using oneshot for a program that never ends.
+  docs: https://man7.org/linux/man-pages/man5/systemd.service.5.html#OPTIONS
+  tags: [type, forking, oneshot]
+
+- id: sysd-how-much-for-java
+  level: hard
+  type: scenario
+  question: "A server has 4 GB of memory for PostgreSQL, nginx and two instances of a Spring Boot application. How do you divide it? What do you write into the units, and what does Java make of `MemoryMax=768M` if you set nothing else?"
+  short: >-
+    First leave room for the system and the database, then give each Java instance a MemoryMax, here 768 MB, and tell Java to use about 60 percent of it as heap. Without an option, Java takes only a quarter, about 190 MB. The rest of the memory is for classes, threads, compiled code and buffers.
+  answer: |
+    | Part | Memory |
+    |---|---|
+    | System, nginx, SSH, journal | 500 MB |
+    | PostgreSQL | 1 GB |
+    | Two × Java, `MemoryMax=768M` | 1.5 GB |
+    | Free, for the file cache and for peaks | 1 GB |
+
+    ```ini
+    [Service]
+    MemoryMax=768M
+    ExecStart=/usr/bin/java -XX:MaxRAMPercentage=60 -XX:+ExitOnOutOfMemoryError -jar shop.jar
+    ```
+
+    Java reads the limit of its cgroup, in a service just as in a container. Measured with Java 21 on a machine with 2.9 GB and 4 processors:
+
+    | Unit | Heap | Processors |
+    |---|---|---|
+    | no limit | 701 MB | 4 |
+    | `MemoryMax=400M`, `CPUQuota=100%` | 121 MB | 1 |
+    | `MemoryMax=400M`, `CPUQuota=150%`, `MaxRAMPercentage=75` | 290 MB | 2 |
+    | only `MemoryHigh=400M` | **701 MB** | 4 |
+
+    Without any limit, each instance takes a quarter of the **whole** machine as its own. It doesn't know about the neighbours.
+
+    The heap isn't everything. Class data, a stack for each thread, compiled code and network buffers come on top, often 200 to 300 MB with Spring. So 60 to 70 percent is a sane start. Then measure:
+
+    ```bash
+    systemctl show shop@8081 -p MemoryCurrent -p MemoryPeak
+    ```
+
+    `ExitOnOutOfMemoryError` ends a JVM with a full heap, with exit code 3. systemd starts a fresh one. Otherwise it often lives on, half dead.
+  followUps:
+    - Why does the last line of the table show a trap?
+    - What does a CPUQuota below 200 % do to the choice of the garbage collector?
+  mistakes:
+    - Setting -Xmx to the same value as MemoryMax.
+    - Forgetting the database when you add up the limits.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html#extra-options-for-java
+  tags: [memory, java, capacity]
+
+- id: sysd-where-the-password-lives
+  level: hard
+  type: concept
+  question: "The password of the database is in `Environment=` in the unit. Who can read it? Compare that with an `EnvironmentFile` and with `LoadCredential`, and show how Spring Boot reads the last one."
+  short: >-
+    Every user on the server can read Environment with systemctl show. A file with mode 600 is better, but the value is still inherited by every child process and shows up in dumps. LoadCredential gives the service a private file that only it can read. Spring reads it with configtree.
+  answer: |
+    | | `Environment=` | `EnvironmentFile=` | `LoadCredential=` |
+    |---|---|---|---|
+    | Any user, with `systemctl show` | **reads it** | sees only the path | sees only the path |
+    | Child processes of the service | inherit it | inherit it | don't get it by themselves |
+    | A dump of the environment in a log or an error page | shows it | shows it | shows only a path |
+    | On the disk | in the unit, readable for all | your file, mode 600 | your file, mode 600, or encrypted |
+
+    ```ini
+    [Service]
+    LoadCredential=spring.datasource.password:/etc/shop/db.password
+    Environment=SPRING_CONFIG_IMPORT=configtree:%d/
+    ```
+
+    At the start, systemd reads the file as **root** and puts a copy into a directory for this service, in memory. Its path is `%d` in the unit and `$CREDENTIALS_DIRECTORY` in the program. The user `shop` needs no right to `/etc/shop/db.password` itself.
+
+    `configtree:` makes a property out of each file: the name of the file is the name of the property, its content the value. A line break at the end is removed. No Java code is needed.
+
+    Node has no such helper, but one line does it:
+
+    ```js
+    const password = readFileSync(`${process.env.CREDENTIALS_DIRECTORY}/db.password`, 'utf8').trim();
+    ```
+
+    With `systemd-creds encrypt` and `LoadCredentialEncrypted=`, the file on the disk is encrypted with a key of this machine. That helps against stolen backups, and not against root.
+  followUps:
+    - Is a credential updated while the service runs?
+    - Why is a password on the command line the worst choice?
+  mistakes:
+    - Making the unit file readable only for root and thinking that this hides it. systemctl show still prints it.
+    - Committing shop.env to Git.
+  docs: https://systemd.io/CREDENTIALS/
+  tags: [secrets, credentials, spring-boot]
+
+- id: sysd-time-to-say-goodbye
+  level: hard
+  type: scenario
+  question: "`systemctl restart shop` takes exactly 90 seconds, and then the journal shows SIGKILL. What happens in these 90 seconds, which timeouts are involved, and in which order must they be sorted?"
+  short: >-
+    systemd sends TERM and waits for TimeoutStopSec, 90 seconds by default. Something in the application doesn't end. Then KILL follows. Spring's own waiting time per phase must be shorter than TimeoutStopSec, and the time of a single request shorter than Spring's.
+  answer: |
+    ```mermaid
+    flowchart LR
+      A["TERM<br/>to all processes"] --> B["Spring finishes<br/>open requests, 30 s"]
+      B --> C["Beans close<br/>pool, threads"]
+      C --> D["KILL at<br/>TimeoutStopSec"]
+    ```
+
+    | Time | Default | Suggestion |
+    |---|---|---|
+    | One request, at most | none | 20 s |
+    | `spring.lifecycle.timeout-per-shutdown-phase` | 30 s | 25 s |
+    | `TimeoutStopSec` | 90 s | 45 s |
+
+    Each one has to be larger than the one above it. If systemd is the first to lose patience, requests are cut off, and `@PreDestroy` never runs.
+
+    If it always takes the **full** time, something blocks. On `SIGQUIT`, a JVM prints what every thread is doing and runs on. The usual suspects: a thread pool of your own that nobody closes, a thread with an endless loop, or a start script without `exec`. In the last case, the shell waits for Java.
+
+    ```bash
+    sudo systemctl stop shop &
+    sleep 20
+    sudo systemctl kill -s QUIT --kill-whom=main shop     # all threads are written to the journal
+    journalctl -u shop -n 300 --no-pager
+    ```
+
+    Don't "repair" it with `KillSignal=SIGKILL` or `TimeoutStopSec=5`. The restart gets faster, and customers pay for it with broken requests.
+
+    In the journal, the case looks like this: *Killing process … with signal SIGKILL*, *Failed with result 'timeout'*.
+  followUps:
+    - Why does the whole server sometimes hang for 90 seconds when it shuts down?
+    - Which requests arrive after the TERM, and what does nginx do with them?
+  mistakes:
+    - Raising TimeoutStopSec to ten minutes instead of looking for the thread.
+    - Forgetting the shutdown time when a deployment has a time limit.
+  docs: https://docs.spring.io/spring-boot/reference/web/graceful-shutdown.html
+  tags: [shutdown, timeouts, spring-boot]
+
+- id: sysd-is-the-network-up
+  level: hard
+  type: concept
+  question: "`After=network.target` is in nearly every example. What does it really promise? When do you need `network-online.target`, and why should you use it rarely?"
+  short: >-
+    network.target only says that the network software was started, and during boot that means little. Its real use is the shutdown, where services stop before the network does. network-online.target waits for a configured address. Only a client that can't start without the network needs it, and it slows the boot.
+  answer: |
+    | | `network.target` | `network-online.target` |
+    |---|---|---|
+    | Means | the network management has been started | an address is configured, as the network software defines it |
+    | Slows the boot | no | yes, up to a timeout if a cable is missing |
+    | Lines | `After=` | `After=` **and** `Wants=` |
+    | For | order at the shutdown | clients that give up without a network |
+
+    Nobody pulls in `network-online.target` by itself. With `After=` alone, nothing waits, if no other unit wants it.
+
+    Which one does a web application need?
+
+    - It **listens** on `0.0.0.0` or `127.0.0.1`: neither. These addresses always work.
+    - It listens on **one fixed address** of the server, say `10.0.0.5`: that address must exist. `network-online` helps.
+    - It **calls** a database on another server at the start: the network may be up, and the database still isn't. Better to try again.
+
+    So for most services, `After=network.target` and `Restart=on-failure` with a pause are right.
+
+    "The network is up" is no single moment. Is an address enough? DNS? The other server? A cable can also be pulled out an hour later. A program that tries again covers all of these cases.
+  followUps:
+    - Which program waits in the background for network-online.target on Ubuntu?
+    - What does systemd-analyze critical-chain show?
+  mistakes:
+    - Writing only After=network-online.target, without Wants.
+    - Treating the target as proof that DNS works.
+  docs: https://systemd.io/NETWORK_ONLINE/
+  tags: [network, boot, ordering]
+
+- id: sysd-two-instances-behind-nginx
+  level: hard
+  type: code
+  question: "The application should be updated without a gap on one server. Write the template unit, the part of nginx and the update by hand. Why is one restart after the other not enough?"
+  short: >-
+    A template shop@.service with the port as its instance name, a health check in ExecStartPost, two servers in an upstream block, and a restart of one instance after the other. nginx remembers a failed server for ten seconds. So wait longer than that between the two, or set max_fails=0.
+  answer: |
+    ```ini
+    # /etc/systemd/system/shop@.service, the lines that matter here
+    [Service]
+    Type=exec
+    Environment=SERVER_PORT=%i
+    ExecStart=/usr/bin/java -jar /srv/shop/current/shop.jar
+    ExecStartPost=/usr/bin/curl -fs -o /dev/null --retry 60 --retry-delay 1 --retry-connrefused http://127.0.0.1:%i/actuator/health/readiness
+    SuccessExitStatus=143
+    TimeoutStopSec=45
+    ```
+
+    ```nginx
+    upstream shop {
+        server 127.0.0.1:8081 max_fails=0;
+        server 127.0.0.1:8082 max_fails=0;
+    }
+    ```
+
+    ```bash
+    sudo systemctl restart shop@8081 && sudo systemctl restart shop@8082
+    ```
+
+    - **`&&`**: if the first new instance isn't healthy, the second one keeps the old version. The site stays up.
+    - **`ExecStartPost`** makes `restart` wait until the application answers. Without it, both are down for some seconds.
+    - A request to a stopped instance gets "connection refused", and nginx passes it on to the other one.
+    - After such an error, nginx leaves the server out for `fail_timeout`, 10 seconds by default. If the second instance goes down in that time, **no** server is left, and visitors see 502. `max_fails=0` switches this memory off.
+
+    What two versions at once need: a database that fits both, sessions outside of the process, and scheduled jobs that don't run twice. Also enough memory for two.
+
+    A `POST` that was already sent isn't repeated by nginx. The clean shutdown covers that case: open requests are finished first.
+  followUps:
+    - What does socket activation offer for a service with only one instance?
+    - How does the load go back to normal after the update?
+  mistakes:
+    - Restarting both with one command, as in systemctl restart 'shop@*'.
+    - Checking only is-active before going on to the second one.
+  docs: https://nginx.org/en/docs/http/ngx_http_upstream_module.html#max_fails
+  tags: [zero-downtime, nginx, templates]
+
+- id: sysd-repeated-too-quickly
+  level: hard
+  type: debug
+  question: "The bug is fixed, the new jar is there, but systemd refuses to start the service. What does the message mean, and which command helps?"
+  code: |
+    sudo systemctl start shop
+
+    # Job for shop.service failed because the control process exited with error code.
+    # shop.service: Start request repeated too quickly.
+    # shop.service: Failed with result 'exit-code'.
+    # Failed to start shop.service - Shop.
+  codeLang: bash
+  short: >-
+    The start limit was reached, five starts in ten seconds by default. It counts every start, also those by hand. Wait until the interval is over, or clear the counter with systemctl reset-failed shop. In a deployment script, put that line before the restart.
+  answer: |
+    ```bash
+    sudo systemctl reset-failed shop
+    sudo systemctl start shop
+    ```
+
+    The limit protects the server from a program that starts and crashes thousands of times. It doesn't look at the reason and doesn't know that you've changed something.
+
+    | Setting, in `[Unit]` | Default |
+    |---|---|
+    | `StartLimitIntervalSec=` | 10 s |
+    | `StartLimitBurst=` | 5 |
+
+    With a long interval, the lock is long too. Some units use five minutes, and then nothing goes for five minutes.
+
+    **In a deployment**, this is a real trap: the new version crashes in a loop, the script notices it and switches back to the old one, and now the **old, good** version is refused, because the counter is full. A test of the script in this lesson ran into exactly that. So:
+
+    ```bash
+    systemctl reset-failed "shop@$port" 2>/dev/null || true
+    systemctl restart "shop@$port"
+    ```
+
+    Look for the first error, not for the last. "Repeated too quickly" is only the end of the story:
+
+    ```bash
+    journalctl -u shop -b --no-pager | grep -m1 -A5 'Main process exited'
+    ```
+  followUps:
+    - Does a timer or a socket also count towards the limit?
+    - What does StartLimitAction=reboot do, and when would you want it?
+  mistakes:
+    - Setting StartLimitIntervalSec to 0 on every service.
+    - Rebooting the server, because "systemd is stuck".
+  docs: https://man7.org/linux/man-pages/man5/systemd.unit.5.html#%5BUNIT%5D_SECTION_OPTIONS
+  tags: [start-limit, reset-failed, debugging]
+
+- id: sysd-jvm-cannot-start-hardened
+  level: hard
+  type: debug
+  question: "A colleague has copied a list of hardening settings from a blog. Now Java doesn't start. Which line is it, why does Java need this right, and does interpreter mode help?"
+  code: |
+    # Error occurred during initialization of VM
+    # Failed to mark memory page as executable - check if grsecurity/PaX is enabled
+
+    [Service]
+    ExecStart=/usr/bin/java -jar shop.jar
+    NoNewPrivileges=yes
+    ProtectSystem=strict
+    PrivateTmp=yes
+    MemoryDenyWriteExecute=yes
+    SystemCallFilter=@system-service
+  codeLang: text
+  short: >-
+    It's MemoryDenyWriteExecute=yes. It forbids making memory executable that a program has written itself, and that's exactly what a JIT compiler does. Java, Node and other engines need it. The interpreter mode doesn't help. Leave this one line out and keep the rest.
+  answer: |
+    The JVM starts with bytecode, finds the busy methods and writes machine code for them into memory. This memory must be writable first and executable later. `MemoryDenyWriteExecute=yes` refuses that, because an attacker who smuggles in code needs the same thing.
+
+    The error text above is from a run with Java 21. With `-Xint`, the message was the same: the interpreter itself is generated at the start.
+
+    | Program | `MemoryDenyWriteExecute=yes` |
+    |---|---|
+    | Go, Rust, C, nginx without a JIT | usually fine |
+    | Java, Node, .NET, a browser engine | not possible |
+    | Python | mostly, until a library brings its own compiler |
+
+    Everything else in the list is fine for a JVM. With the settings of this lesson, the test program ran, and `systemd-analyze security` gave the unit 2.8 instead of 9.4 for a bare one. The missing line costs 0.1.
+
+    How to find such a line in a long list: comment out half of it, start, and halve again. Or read what the kernel says:
+
+    ```bash
+    journalctl -u shop -b        # status=31/SYS means: a system call was forbidden
+    ```
+
+    Add hardening one block at a time, with a test after each, and not all of it on a Friday.
+  followUps:
+    - What does the exit status 31/SYS point to?
+    - Which other limits does a container set by default?
+  mistakes:
+    - Throwing out all hardening, because one line didn't fit.
+    - Copying lists without knowing what the program does.
+  docs: https://man7.org/linux/man-pages/man5/systemd.exec.5.html#SANDBOXING
+  tags: [hardening, jit, java]
+
+- id: sysd-a-user-for-an-hour
+  level: hard
+  type: concept
+  question: "What does `DynamicUser=yes` do? For which services does it fit, what does it switch on by itself, and when do you still create a user with useradd?"
+  short: >-
+    systemd invents a user for the time the service runs, without a line in /etc/passwd, and gives the number back at the end. It also locks the service down. It fits services that keep their data in StateDirectory. Create a real user when other programs or the database must know it, or when you copy files for it.
+  answer: |
+    With `User=`, somebody has to create the user first. With `DynamicUser=yes`, systemd takes a free number between 61184 and 65519 at the start. In a test, `id -u` printed 63082, and `/etc/passwd` didn't change.
+
+    What comes with it, and can't be forgotten any more:
+
+    | Switched on | Effect |
+    |---|---|
+    | `ProtectSystem=strict` | the file system is read-only |
+    | `ProtectHome=read-only` | no writing in `/home` |
+    | `PrivateTmp=` | an own `/tmp`, removed at the end |
+    | `NoNewPrivileges=yes` | `sudo` and similar programs don't work |
+    | `RestrictSUIDSGID=yes` | no files that lend somebody's rights |
+
+    Data goes to `StateDirectory=`. systemd creates the folder below `/var/lib/private` and hands it to whatever number the user has this time.
+
+    | Case | Choice |
+    |---|---|
+    | A small exporter, a proxy, a job from a timer | `DynamicUser=yes` |
+    | A Java application with settings, credentials and a state directory | possible, and good |
+    | PostgreSQL login by the name of the system user | a real user |
+    | The deployment copies files that belong to the service user | a real user |
+    | Two services share files | a real user, and a group |
+
+    For the files of the application itself, no service user should be the owner in either case. They belong to root, and the service only reads them.
+  followUps:
+    - Why are the data in a folder that only root can enter?
+    - Which user can read the credentials of such a service?
+  mistakes:
+    - Running everything as www-data. Then each service can read the files of all others.
+    - Writing with chown to a dynamic number. Next time, it may belong to another service.
+  docs: https://man7.org/linux/man-pages/man5/systemd.exec.5.html#USER/GROUP_IDENTITY
+  tags: [dynamicuser, users, hardening]
+
+- id: sysd-how-tied-together
+  level: advanced
+  type: output
+  question: "Three services depend on a database, each with another word. First the database is killed, then it's started again and stopped in the normal way. Which of the three are still active, in the order Wants, Requires, BindsTo?"
+  code: |
+    D=/run/systemd/system
+    printf '[Service]\nExecStart=sleep 100\n' > $D/demo-need-db.service
+    for kind in Wants Requires BindsTo; do
+      printf "[Unit]\n$kind=demo-need-db.service\nAfter=demo-need-db.service\n[Service]\nExecStart=sleep 100\n" > $D/demo-need-$kind.service
+    done
+    systemctl daemon-reload
+    state() { echo "$1: $(for k in Wants Requires BindsTo; do systemctl is-active demo-need-$k; done | tr '\n' ' ')"; }
+
+    systemctl start demo-need-{Wants,Requires,BindsTo}
+    systemctl kill -s KILL demo-need-db;  sleep 0.5; state "db crashed"
+
+    systemctl reset-failed demo-need-db
+    systemctl start demo-need-{Wants,Requires,BindsTo}
+    systemctl stop demo-need-db;          sleep 0.5; state "db stopped"
+  codeLang: bash
+  short: >-
+    After the crash, only the BindsTo service is gone. After the normal stop, Requires is gone as well. Wants never cares. Requires passes on a stop that somebody asked for, but not the sudden death of the other unit.
+  answer: |
+    ```text
+    db crashed: active active inactive
+    db stopped: active inactive inactive
+    ```
+
+    | The database | `Wants=` | `Requires=` | `BindsTo=` |
+    |---|---|---|---|
+    | can't be started (with `After=`) | starts anyway | isn't started | isn't started |
+    | is stopped with `systemctl stop` | stays | **is stopped too** | is stopped too |
+    | is restarted with `systemctl restart` | stays | is restarted too | is restarted too |
+    | crashes, or ends by itself | stays | **stays** | is stopped |
+
+    Many people think that `Requires` means "never run without it". It means less: it's about the **start**, and about an explicit stop.
+
+    The third row is an unpleasant surprise in practice. With `Requires=postgresql.service`, a restart of PostgreSQL after an update also restarts the application. With a plain `stop`, a maintenance script stops the application, and nobody starts it again: the later `start` of the database doesn't bring it back.
+
+    So for a web application and its database:
+
+    ```ini
+    [Unit]
+    Wants=postgresql.service
+    After=postgresql.service
+    ```
+
+    The application itself has to cope with a lost connection. The manual gives the same advice: `Wants=` is often the better choice and makes a more robust system.
+
+    `BindsTo` fits when one unit makes no sense at all without the other, for example a mount and the device below it.
+  followUps:
+    - What does PartOf do, and when is it useful?
+    - How do you find out which units would be stopped as well?
+  mistakes:
+    - Using Requires everywhere because it sounds safer.
+    - Expecting that a dependency restarts a service whose database has crashed.
+  docs: https://man7.org/linux/man-pages/man5/systemd.unit.5.html#%5BUNIT%5D_SECTION_OPTIONS
+  tags: [requires, bindsto, dependencies]
+
+- id: sysd-who-sees-the-secret
+  level: advanced
+  type: output
+  question: "The same password reaches one service as a variable and the other as a credential. Both run as a dynamic user. What do the two blocks show?"
+  code: |
+    echo -n 's3cret-pw' > db.password; chmod 600 db.password
+    cat > show.sh <<'EOF'
+    echo "in the environment: $(env | grep -c s3cret-pw)"
+    echo "in the file:        $(cat "$CREDENTIALS_DIRECTORY/db.password" 2>/dev/null)"
+    echo "source readable:    $(cat "$1/db.password" 2>/dev/null || echo no)"
+    sleep 1
+    EOF
+    systemd-run -q --unit=demo-secret-env  -p DynamicUser=yes -p Environment=DB_PASSWORD=s3cret-pw \
+      -p StandardOutput=truncate:$PWD/env.log bash "$PWD/show.sh" "$PWD"
+    systemd-run -q --unit=demo-secret-cred -p DynamicUser=yes -p LoadCredential=db.password:$PWD/db.password \
+      -p StandardOutput=truncate:$PWD/cred.log bash "$PWD/show.sh" "$PWD"
+    sleep 0.4
+    for unit in env cred; do
+      echo "== $unit"; cat $unit.log
+      echo "seen by systemctl:  $(systemctl show demo-secret-$unit | grep -c s3cret-pw)"
+    done
+  codeLang: bash
+  short: >-
+    The first service has the password in its environment, and systemctl show prints it for everybody. The second has it only in a file of its own, and systemctl shows nothing. The original file, which belongs to root with mode 600, can't be read by either of them.
+  answer: |
+    ```text
+    == env
+    in the environment: 1
+    in the file:
+    source readable:    no
+    seen by systemctl:  1
+    == cred
+    in the environment: 0
+    in the file:        s3cret-pw
+    source readable:    no
+    seen by systemctl:  0
+    ```
+
+    How can the second service know the password, if it can't read the source? systemd opens the file as **root**, before it gives up its rights for the service. The copy is placed in `/run/credentials/demo-secret-cred.service`, in memory, readable only for the user of this service.
+
+    Three ways in which a variable gets out:
+
+    | Way | Who reads it |
+    |---|---|
+    | `systemctl show`, over D-Bus | **every** user on the server, no rights needed |
+    | inherited by `pg_dump`, `convert`, a shell | every child program, and its crash reports |
+    | `/proc/PID/environ` | root, and the same user. So also another service that runs as `www-data` |
+
+    In Java there's a fourth: an error page or an endpoint that prints the environment. `/actuator/env` hides the values by default, and somebody switches that off "for a moment".
+
+    A credential isn't magic. Whoever takes over the process can read the file, just as the program does. It makes the circle smaller: one service instead of the whole server.
+
+    The password isn't checked again while the service runs. After a change, restart it. With two instances, one after the other.
+  followUps:
+    - What does systemd-creds encrypt protect against?
+    - How is this solved in Docker and in Kubernetes?
+  mistakes:
+    - Passing the password as an argument. Every user sees it with ps.
+    - Taking an EnvironmentFile with mode 644.
+  docs: https://man7.org/linux/man-pages/man5/systemd.exec.5.html#CREDENTIALS
+  tags: [credentials, secrets, environment]
+
+- id: sysd-the-socket-waits
+  level: advanced
+  type: output
+  question: "Only the socket unit is started. Then come a request and, later, a request in the middle of a restart. What do the lines show, and why does no request fail?"
+  code: |
+    cat > app.py <<'EOF'
+    import socket, os, time
+    time.sleep(0.5)                                          # a slow start
+    s = socket.socket(fileno=3)                              # the first socket from systemd
+    while True:
+        c, _ = s.accept(); c.sendall(b"hello\n"); c.close()
+    EOF
+    D=/run/systemd/system
+    printf "[Socket]\nListenStream=$PWD/web.sock\n" > $D/demo-sock.socket
+    printf "[Service]\nWorkingDirectory=$PWD\nExecStart=python3 app.py\n" > $D/demo-sock.service
+    systemctl daemon-reload
+    ask() { timeout 5 socat -u UNIX-CONNECT:$PWD/web.sock STDOUT || echo failed; }
+
+    systemctl start demo-sock.socket
+    echo "service before: $(systemctl is-active demo-sock.service)"
+    ask
+    echo "service after:  $(systemctl is-active demo-sock.service)"
+    systemctl restart demo-sock.service & ask               # a request in the middle of a restart
+  codeLang: bash
+  short: >-
+    inactive, hello, active, hello. systemd itself holds the socket. The first connection starts the service, and while the service is starting or restarting, connections wait in the queue of the kernel instead of being refused.
+  answer: |
+    ```text
+    service before: inactive
+    hello
+    service after:  active
+    hello
+    ```
+
+    Normally, a program opens its port itself, and it's closed when the program ends. Here, **systemd** opens it and hands it over as an open file, number 3. The program only calls `accept`.
+
+    ```mermaid
+    flowchart LR
+      A["Client<br/>connects"] --> B["systemd holds<br/>the socket"]
+      B --> C["Queue in<br/>the kernel"]
+      C --> D["Service accepts<br/>when it's ready"]
+    ```
+
+    What you gain:
+
+    - **No refused connection** during a restart. Clients only wait a little longer.
+    - Programs that are rarely used start when they're needed.
+    - A port below 1024, without any special right for the program.
+    - Order at boot doesn't matter: the socket exists before the program does.
+
+    Why isn't it the usual way for Spring Boot? The program has to accept a socket that's already open. Node can listen on a file descriptor, `server.listen({ fd: 3 })`. A Java server on Tomcat has no ready-made switch for this. And a start that takes 20 seconds means that a customer waits for 20 seconds.
+
+    So for Java: two instances behind nginx. Socket activation is good to know for small services, and systemd uses it itself, for the journal and for D-Bus.
+  followUps:
+    - What does Accept=yes do?
+    - How long is the queue, and what happens when it's full?
+  mistakes:
+    - Enabling the service and the socket, and then wondering who owns the port.
+    - Believing that the old process keeps its open requests. It has to finish them before it ends, as always.
+  docs: https://man7.org/linux/man-pages/man5/systemd.socket.5.html#DESCRIPTION
+  tags: [socket-activation, restart, sockets]
+
+- id: sysd-six-ways-to-fail
+  level: advanced
+  type: output
+  question: "Six units, and not one of their programs ever runs. Which status does each of them show?"
+  code: |
+    D=/run/systemd/system
+    touch noexec.sh
+    unit() { printf "[Service]\nType=oneshot\n$2\n" > $D/demo-code-$1.service; }
+    unit a "ExecStart=/opt/jdk/bin/java -version"
+    unit b "User=demo-nobody\nExecStart=true"
+    unit c "WorkingDirectory=/opt/not-there\nExecStart=true"
+    unit d "ExecStart=$PWD/noexec.sh"
+    unit e "ReadWritePaths=/opt/not-there\nExecStart=true"
+    unit f "ExecStart=java-from-nowhere -version"
+    systemctl daemon-reload
+    for x in a b c d e f; do
+      systemctl start demo-code-$x 2>/dev/null
+      code=$(systemctl show demo-code-$x -p ExecMainStatus --value)
+      echo "$x: $code $(systemd-analyze exit-status $code | tail -1 | cut -d" " -f1)"
+    done
+  codeLang: bash
+  short: >-
+    203 for the missing program, 217 for the unknown user, 200 for the missing directory, 203 for the file without the right to execute, 226 for the missing path in the sandbox, and 203 again for a name that isn't found.
+  answer: |
+    ```text
+    a: 203 EXEC
+    b: 217 USER
+    c: 200 CHDIR
+    d: 203 EXEC
+    e: 226 NAMESPACE
+    f: 203 EXEC
+    ```
+
+    Between "start" and your program, systemd does a lot in the new process: it changes the directory, builds the sandbox, changes the user and finally executes the file. If a step fails, the process ends with a code of its own, and its name says which step it was.
+
+    | Code | Name | Look at |
+    |---|---|---|
+    | 200 | `CHDIR` | `WorkingDirectory=`: does it exist, may the user enter it? |
+    | 203 | `EXEC` | path, execute bit, first line of a script |
+    | 209 | `STDOUT` | `StandardOutput=append:…` into a folder that doesn't exist |
+    | 217 | `USER` | `User=`: does it exist? |
+    | 226 | `NAMESPACE` | `ReadWritePaths=` and similar, with a missing path |
+    | 238 | `STATE_DIRECTORY` | `StateDirectory=` |
+    | 243 | `CREDENTIALS` | `LoadCredential=` with a missing file |
+
+    Translate any number with `systemd-analyze exit-status 226`.
+
+    The codes below 200 come from **your** program: 1 is a general error, and 143 a JVM that was asked to end. `code=killed` isn't a code but a signal: `status=9/KILL`, `status=11/SEGV`, `status=31/SYS` for a forbidden system call.
+
+    226 is the most confusing one, because a folder is missing that the program doesn't even use yet. A minus sign makes such a path optional: `ReadWritePaths=-/srv/uploads`. Better, use `StateDirectory=`, which creates it.
+
+    The journal has the full sentence, with the path in it: `journalctl -u demo-code-e -n 5`.
+  followUps:
+    - Why does the code in case d say EXEC and not "permission denied"?
+    - In which order does systemd do these steps?
+  mistakes:
+    - Searching the application's documentation for "exit code 226".
+    - Reading only the last line of the journal, which just says "Failed to start".
+  docs: https://man7.org/linux/man-pages/man5/systemd.exec.5.html#PROCESS_EXIT_CODES
+  tags: [exit-codes, debugging, sandbox]
+
+- id: sysd-port-443-as-nobody
+  level: advanced
+  type: output
+  question: "Five times a program tries to open port 443, with other rights each time. Which attempts work? (PrivateNetwork gives each one a fresh network, in which the usual limit of 1024 applies.)"
+  code: |
+    cat > bind.py <<'EOF'
+    import socket
+    s = socket.socket()
+    try: s.bind(("127.0.0.1", 443)); print("port 443: ok")
+    except PermissionError as e: print("port 443:", e.strerror)
+    EOF
+    run() { systemd-run -q --wait --pipe --unit=demo-port -p PrivateNetwork=yes "$@" python3 "$PWD/bind.py"; }
+    run
+    run -p DynamicUser=yes
+    run -p DynamicUser=yes -p AmbientCapabilities=CAP_NET_BIND_SERVICE
+    run -p DynamicUser=yes -p AmbientCapabilities=CAP_NET_BIND_SERVICE -p CapabilityBoundingSet=
+    run -p CapabilityBoundingSet=
+  codeLang: bash
+  short: >-
+    Root may, a normal user may not, a normal user with the ambient capability may. If the bounding set is empty, nobody may, not even root. The bounding set is the upper limit for everything a service can ever have.
+  answer: |
+    ```text
+    port 443: ok
+    port 443: Permission denied
+    port 443: ok
+    port 443: Permission denied
+    port 443: Permission denied
+    ```
+
+    The rights of root are cut into pieces, the **capabilities**. For ports below 1024, it takes exactly one: `CAP_NET_BIND_SERVICE`.
+
+    | Setting | Meaning |
+    |---|---|
+    | `AmbientCapabilities=` | the service **gets** these, although it isn't root |
+    | `CapabilityBoundingSet=` | more than these is **never** possible |
+
+    Line 4 shows who's stronger: the ambient right is useless if the bounding set doesn't contain it. Line 5 shows that "runs as root" says little by itself. Without capabilities, root can't open this port.
+
+    For a service on port 443 without root:
+
+    ```ini
+    [Service]
+    User=shop
+    AmbientCapabilities=CAP_NET_BIND_SERVICE
+    CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+    NoNewPrivileges=yes
+    ```
+
+    The better answer for Java and Node is usually: don't. Listen on 8081 at `127.0.0.1`, and let nginx do port 443 and the certificates. Then `CapabilityBoundingSet=` can stay empty.
+
+    Other ways and their drawbacks: `setcap` on `/usr/bin/java` gives the right to **every** Java program on the server, and is lost with the next update. The kernel setting `net.ipv4.ip_unprivileged_port_start` opens low ports for all users.
+  followUps:
+    - Why do containers often manage port 80 without root?
+    - Which capability is nearly as strong as full root?
+  mistakes:
+    - Running the whole application as root because of one port.
+    - Setting AmbientCapabilities together with an empty bounding set.
+  docs: https://man7.org/linux/man-pages/man5/systemd.exec.5.html#CAPABILITIES
+  tags: [capabilities, ports, hardening]
+
+- id: sysd-the-link-moved
+  level: advanced
+  type: output
+  question: "The service runs in `current`, a link to a release. The link is moved to the next release, then the service is restarted, and then somebody makes the link once more in another way. What's printed?"
+  code: |
+    mkdir -p releases/1.4.1 releases/1.4.2
+    ln -s releases/1.4.1 current
+    cat > /run/systemd/system/demo-link.service <<EOF
+    [Service]
+    Type=exec
+    WorkingDirectory=$PWD/current
+    ExecStart=sleep 100
+    EOF
+    systemctl daemon-reload
+    cwd() { basename "$(readlink /proc/$(systemctl show demo-link -p MainPID --value)/cwd)"; }
+
+    systemctl start demo-link
+    ln -s releases/1.4.2 next && mv -T next current         # one atomic step
+    echo "link: $(readlink current), process: $(cwd)"
+    systemctl restart demo-link
+    echo "link: $(readlink current), process: $(cwd)"
+
+    ln -s releases/1.4.1 current                            # without -n
+    echo "link: $(readlink current), stray: $(ls releases/1.4.2)"
+  codeLang: bash
+  short: >-
+    After the switch, the process still sits in 1.4.1. Only the restart brings it to 1.4.2. The last command doesn't change the link at all. It puts a new link into the directory to which current points.
+  answer: |
+    ```text
+    link: releases/1.4.2, process: 1.4.1
+    link: releases/1.4.2, process: 1.4.2
+    link: releases/1.4.2, stray: 1.4.1
+    ```
+
+    Linux resolves a link once, when the directory is entered. The running process keeps the real directory. So the link only says what the **next** start will use. That's good: a switch without a restart is harmless, and one process never mixes two versions, as long as it uses relative paths.
+
+    A program that opens files through `/srv/shop/current/…` later on is different. It gets files of the new release while it runs the old code. Java loads classes late, so never overwrite a jar under a running JVM. Each release gets its own folder.
+
+    **The last command** is a classic. `ln -s target current` sees that `current` is a directory (through the link) and puts the new link **inside**. There's no error message. Two correct ways:
+
+    ```bash
+    ln -sfn releases/1.4.1 current                                # short. Deletes, then creates
+    ln -sfn releases/1.4.1 next && mv -T next current             # one step, never a gap
+    ```
+
+    `mv -T` renames over the old link. At no moment is `current` missing, which matters if another process starts just then. `-T` belongs to the GNU tools on Linux. macOS doesn't have it.
+
+    Old releases can be deleted, but never the one that is still running. Keep the last three: you need one for the way back, and the disk isn't endless.
+  followUps:
+    - What happens to a running JVM if its jar is deleted?
+    - How do you find out which release a process really uses?
+  mistakes:
+    - Copying a new jar over the old one while the service runs.
+    - Testing a rollback for the first time when it's needed.
+  docs: https://man7.org/linux/man-pages/man5/systemd.exec.5.html#PATHS
+  tags: [releases, symlinks, rollback]
+
+- id: sysd-data-without-an-owner
+  level: advanced
+  type: output
+  question: "A job with a dynamic user runs twice. Is its counter kept? What about `/etc` and `/tmp`, and where do the data really lie?"
+  code: |
+    cat > job.sh <<'EOF'
+    echo "user is root: $([ "$(id -u)" = 0 ] && echo yes || echo no)"
+    echo "directory: $STATE_DIRECTORY"
+    echo x >> "$STATE_DIRECTORY/runs"
+    echo "runs so far: $(wc -l < "$STATE_DIRECTORY/runs")"
+    touch /etc/demo-file 2>/dev/null && echo "/etc: written" || echo "/etc: refused"
+    touch /tmp/demo-file && echo "/tmp: written"
+    EOF
+    for i in 1 2; do
+      systemd-run -q --wait --pipe --unit=demo-state -p DynamicUser=yes -p StateDirectory=demo-state bash "$PWD/job.sh"
+    done
+    ls -ld /var/lib/demo-state | sed 's/.* \/var/\/var/'
+    ls /tmp | grep -c demo-file
+  codeLang: bash
+  short: >-
+    The counter goes from 1 to 2, so the state directory survives. Writing to /etc is refused. /tmp is writable, but it's a private one, and the real /tmp has no such file afterwards. The data lie in /var/lib/private, and the usual path is a link to it.
+  answer: |
+    ```text
+    user is root: no
+    directory: /var/lib/demo-state
+    runs so far: 1
+    /etc: refused
+    /tmp: written
+    user is root: no
+    directory: /var/lib/demo-state
+    runs so far: 2
+    /etc: refused
+    /tmp: written
+    /var/lib/demo-state -> private/demo-state
+    0
+    ```
+
+    The user of a service with `DynamicUser=yes` may have a different number next time. So who owns the files? At each start, systemd checks the state directory and gives it to the number of today.
+
+    Why the detour through `/var/lib/private`? That folder can be entered only by root. Otherwise, a number that was given back could later belong to another service, and that one could read the old files. With the locked folder above it, nobody gets there except the service itself, for which systemd opens the way.
+
+    | Setting | Path | After the end |
+    |---|---|---|
+    | `StateDirectory=` | `/var/lib/NAME` | stays |
+    | `CacheDirectory=` | `/var/cache/NAME` | stays |
+    | `RuntimeDirectory=` | `/run/NAME` | is deleted |
+    | `PrivateTmp=` | `/tmp`, private | is deleted |
+
+    The program should read the path from `$STATE_DIRECTORY`, and not have `/var/lib/…` in its code.
+
+    When a service goes for good, clean up with `systemctl clean --what=state demo-state.service`. Removing the unit file alone leaves the data behind.
+
+    For your backup: include `/var/lib/private`. A backup that follows only the folder names finds a link and nothing else.
+  followUps:
+    - How do two units share a state directory?
+    - What does StateDirectoryMode set, and what's the default?
+  mistakes:
+    - Storing data in the release folder. They're gone with the next deployment.
+    - Looking for a file of a service in the real /tmp.
+  docs: https://man7.org/linux/man-pages/man5/systemd.exec.5.html#SANDBOXING
+  tags: [statedirectory, dynamicuser, private-tmp]
+
+- id: sysd-bad-gateway-in-between
+  level: advanced
+  type: debug
+  question: "Two instances behind nginx, updated one after the other, each with a health check. Still, visitors get 502 for some seconds. The first instance was up long before the second one went down. What does \"no live upstreams\" tell you, and what are the ways out?"
+  code: |
+    systemctl restart shop@8081 && systemctl restart shop@8082
+
+    # the log of nginx, while the second one restarts:
+    # connect() failed (111: Connection refused) while connecting to upstream ... 127.0.0.1:8081
+    # no live upstreams while connecting to upstream
+
+    # upstream shop { server 127.0.0.1:8081; server 127.0.0.1:8082; }
+  codeLang: bash
+  short: >-
+    nginx doesn't ask the health check. It remembers errors. After one failed connection, it leaves a server out for 10 seconds, the default of fail_timeout. If the second instance goes down in this time, both count as dead. Wait longer than fail_timeout between the two, or set max_fails=0.
+  answer: |
+    The course of events:
+
+    1. 8081 is stopped. The next request gets "connection refused". nginx gives it to 8082, and nobody notices. But 8081 is now **marked as failed for 10 seconds**.
+    2. 8081 is back after 3 seconds. nginx doesn't know that.
+    3. 8082 is stopped. nginx tries it, gets an error and marks it too.
+    4. No server is left: 502, until the 10 seconds are over.
+
+    Measured with two small test servers behind nginx, and requests one after the other all the time:
+
+    | Way | Answers 200 | Answers 502 |
+    |---|---|---|
+    | One after the other, at once | 55 | **174** |
+    | 11 seconds of pause in between | 287 | 0 |
+    | `max_fails=0`, no pause | 231 | 0 |
+
+    - **Pause:** longer than `fail_timeout`. Simple, and makes each update a bit slower.
+    - **`max_fails=0`:** nginx forgets errors at once and simply tries the next server. Fine for two instances on the same machine, where "refused" comes at once. Bad for servers far away that don't answer at all: each request then waits for the timeout.
+    - **Take it out first:** mark the server as `down`, reload nginx, update, and put it back. Most work, and the cleanest way.
+
+    The lesson behind it: test an update **under load**, and count the answers. With a click in the browser, you'd hardly have seen it.
+  followUps:
+    - Why isn't a POST passed on to the second server?
+    - What would an active health check change?
+  mistakes:
+    - Looking for the error in the application, because "nginx says 502".
+    - Shortening the restart instead of understanding the memory of nginx.
+  docs: https://nginx.org/en/docs/http/ngx_http_upstream_module.html#fail_timeout
+  tags: [nginx, zero-downtime, debugging]
+
+- id: sysd-deploy-and-back
+  level: advanced
+  type: code
+  question: "Write a deployment script for two instances, with release folders and an automatic way back. Which three places in it are easy to get wrong?"
+  short: >-
+    Migrate once, move the link in one step, restart one instance after the other, and stop at the first one that isn't healthy. Then move the link back and restart again. Easy to miss are the start limit before a rollback, the memory of nginx between the two, and that the way back doesn't undo the migration.
+  answer: |
+    ```bash
+    #!/usr/bin/env bash
+    # deploy.sh VERSION: the files are already in /srv/shop/releases/VERSION
+    set -euo pipefail
+    version=$1 app=/srv/shop pause=11
+    [ -d "$app/releases/$version" ] || { echo "no release $version" >&2; exit 2; }
+    old=$(basename "$(readlink "$app/current")")
+
+    switch() { ln -sfn "releases/$1" "$app/next" && mv -T "$app/next" "$app/current"; }
+    roll() {
+      for port in 8081 8082; do
+        systemctl reset-failed "shop@$port" 2>/dev/null || true   # or the start limit may refuse
+        systemctl restart "shop@$port" || return 1                # waits for the health check
+        sleep "$pause"                                            # longer than nginx's fail_timeout
+      done
+    }
+
+    systemctl start "shop-migrate@$version"      # once, before the first new instance
+    switch "$version"
+    if roll; then
+      echo "$version is live"
+    else
+      echo "$version failed, back to $old" >&2
+      switch "$old"
+      roll
+      exit 1
+    fi
+    ```
+
+    It relies on `ExecStartPost=` with a health check in the unit. Only because of that does `systemctl restart` return an error when the application starts and doesn't answer.
+
+    The logic was tested with small Python servers: a good version went live on both, a version that crashes at the start led back to the old one with exit code 1, and the second instance was never touched. The migration was left out of this test.
+
+    **The three places:**
+
+    1. **`reset-failed`.** The bad version crashes several times and uses up the start limit. Without this line, systemd refuses to start the **good** version afterwards.
+    2. **`sleep "$pause"`.** nginx leaves out the first instance for 10 seconds after an error. Without the pause, visitors get 502.
+    3. **The database.** The link goes back, the tables don't. So each migration must also fit the **previous** version: first add a column, remove the old one in a later release.
+
+    `set -e` has a hole: inside a function that's called in an `if`, it doesn't work. That's why `|| return 1` stands there.
+
+    A pipeline calls this script over SSH, with a user that may run only this one command through `sudo`.
+  followUps:
+    - How do you prevent two deployments at the same time?
+    - Where would you write down which version was live, and when?
+  mistakes:
+    - Building on the server. A release is built once and copied.
+    - Rolling back without telling anybody that it happened.
+  docs: https://man7.org/linux/man-pages/man1/systemctl.1.html#COMMANDS
+  tags: [deployment, rollback, bash]
+
+- id: sysd-heap-is-fine-but-killed
+  level: advanced
+  type: debug
+  question: "The heap is limited to 512 MB and hardly half full, `MemoryMax` is 640 MB. Every few days the service is killed. Why does `-Xmx` not help, what do you measure, and why didn't `MemoryHigh` warn Java?"
+  code: |
+    systemctl show shop -p Result -p ExecMainStatus -p NRestarts
+
+    # Result=oom-kill
+    # ExecMainStatus=9
+    # NRestarts=3
+
+    # ExecStart=/usr/bin/java -Xmx512m -jar shop.jar
+    # MemoryMax=640M
+  codeLang: bash
+  short: >-
+    -Xmx limits only the heap. The cgroup counts everything, also class data, thread stacks, compiled code, direct buffers and the file cache it can't free. 128 MB for all of that is too little for Spring. Measure with native memory tracking, leave more room, and limit direct memory and threads.
+  answer: |
+    Two walls, and they know nothing of each other:
+
+    | Wall | Counts | If it's hit |
+    |---|---|---|
+    | `-Xmx` | Java objects | `OutOfMemoryError`, with a stack trace |
+    | `MemoryMax` | **everything** in the cgroup, child processes too | `SIGKILL`, without a word |
+
+    A small test shows the difference. One program collects 60 MB on the heap, the other 60 MB in direct buffers, both with a small heap in a service with 58 MB. The first ends with `OutOfMemoryError: Java heap space` and exit code 1. The second is killed, with the result `oom-kill`.
+
+    What lies outside of the heap in a Spring application: metaspace and compiled code, often more than 150 MB, one stack per platform thread, direct buffers for the network, and the memory of the garbage collector.
+
+    ```bash
+    systemctl show shop -p MemoryCurrent -p MemoryPeak
+    # started with -XX:NativeMemoryTracking=summary (costs a few percent), needs a JDK:
+    sudo -u shop jcmd "$(systemctl show shop -p MainPID --value)" VM.native_memory summary
+    ```
+
+    The repair:
+
+    - More distance: heap 60 to 70 percent of the limit.
+    - Give the unlimited parts a limit: `-XX:MaxDirectMemorySize=64m`, a fixed number of threads in the pools.
+    - If it grows day by day, it's a leak. More memory only moves the date.
+
+    **`MemoryHigh`** slows a service down and takes memory away before the wall is reached. But the JVM reads only `MemoryMax`. In a test with `MemoryHigh=400M` alone, Java planned a heap of 701 MB, as if there were no limit. So with `MemoryHigh` below the needs of Java, the service gets very slow instead of dying, and that's harder to find.
+  followUps:
+    - Why does the file cache of a service count towards its limit?
+    - What does OOMPolicy=continue change?
+  mistakes:
+    - Raising -Xmx after an oom-kill. That makes it worse.
+    - Setting MemoryHigh and expecting that Java adapts to it.
+  docs: https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html#memory-interface-files
+  tags: [memory, java, oom]
+
+- id: sysd-typo-without-an-error
+  level: advanced
+  type: debug
+  question: "The unit starts without a complaint. After a crash, the service stays down, and it used 3 GB of memory before. Which lines have no effect, why didn't systemd refuse the file, and how do you catch this before it goes live?"
+  code: |
+    [Unit]
+    Description=Shop
+
+    [Service]
+    User=shop
+    ExecStart=/usr/bin/java -jar /srv/shop/shop.jar
+    Restart=on-crash
+    MemoryMx=768M
+    StartLimitIntervalSec=60
+  codeLang: text
+  short: >-
+    Three lines. on-crash isn't a valid value, MemoryMx isn't a setting, and StartLimitIntervalSec belongs into the Unit section. systemd ignores what it doesn't know, so that units also work with older versions. It only writes a warning. systemd-analyze verify shows them all, so run it in the pipeline.
+  answer: |
+    `systemctl start` returned 0 for a unit with such mistakes in a test, and `systemctl show` told the truth: `Restart=no`, `MemoryMax=infinity`.
+
+    ```bash
+    systemd-analyze verify ./shop.service
+    ```
+
+    ```text
+    shop.service:7: Failed to parse service restart specifier, ignoring: on-crash
+    shop.service:8: Unknown key name 'MemoryMx' in section 'Service', ignoring.
+    shop.service:9: Unknown key name 'StartLimitIntervalSec' in section 'Service', ignoring.
+    ```
+
+    | Kind of mistake | systemd |
+    |---|---|
+    | Unknown name, unknown section, wrong value | warns in the journal and **goes on** |
+    | `ExecStart` is missing or doubled | refuses: `bad-setting` |
+    | Program, user or folder doesn't exist | starts, and fails with 203, 217 or 200 |
+
+    The reason is compatibility: a unit that uses a new setting should also work on an older server. It works, but without the protection that the setting promises. For hardening, that's dangerous, because nobody notices.
+
+    A safety net in three steps:
+
+    1. `systemd-analyze verify` in the pipeline. It also checks that the program exists, so run it where it does, or expect that message.
+    2. After the start, ask for the values that matter: `systemctl show shop -p Restart -p MemoryMax -p User`.
+    3. Try it once: `sudo systemctl kill -s KILL shop`, and see whether it comes back.
+  followUps:
+    - Where do you find out since which version a setting exists?
+    - What does systemd-analyze security add to this check?
+  mistakes:
+    - Concluding from "it runs" that the unit is right.
+    - Hiding the output of daemon-reload and start in the deployment script.
+  docs: https://man7.org/linux/man-pages/man1/systemd-analyze.1.html#DESCRIPTION
+  tags: [verify, debugging, unit-files]
+
+- id: sysd-alive-but-stuck
+  level: advanced
+  type: scenario
+  question: "The process runs, systemd shows active, but the application has answered nothing for 20 minutes, because all threads wait for each other. `Restart=always` is set. Why doesn't it help, and what would?"
+  short: >-
+    Restart reacts only to the end of a process, and this one hasn't ended. You need somebody who asks whether it still works. Either the program sends a sign of life to the watchdog of systemd, or a timer calls the health endpoint and restarts after several failures. An alert from outside is needed in any case.
+  answer: |
+    | Who checks | How | Good at | Weak at |
+    |---|---|---|---|
+    | **Watchdog** of systemd | the program sends `WATCHDOG=1` regularly, `WatchdogSec=30` in the unit | no further parts | the program must be able to do it |
+    | **Timer** with `curl` | a small unit checks the health endpoint and restarts | works with every program | own logic, own mistakes |
+    | **Monitoring** outside | asks from another server | sees what customers see | a human must act |
+
+    In a test with `WatchdogSec=1`, a program sent one sign of life and then went to sleep. A moment later, systemd ended it with `SIGABRT`, and the result was `watchdog`. `Restart=on-failure` then starts it again.
+
+    For a JVM, `SIGABRT` is a hard end, without shutdown hooks. Java can't send the message on its own, as its datagram channels refuse Unix sockets. It needs the helper `systemd-notify` or native code.
+
+    For Spring Boot, a timer is the plain way. What to think of:
+
+    - Check **liveness**, not the database. Otherwise, a slow database makes you restart a healthy application, and with it all its connections.
+    - Restart only after **several** failures in a row.
+    - Write down the threads **first**, or you'll never learn the reason: `systemctl kill -s QUIT --kill-whom=main shop`.
+    - Never both instances at the same time.
+
+    A restart hides the problem. Count them, and look for the lock that two threads take in a different order.
+  followUps:
+    - Where in the program should the sign of life be sent, so that it means something?
+    - What's the same idea called in Kubernetes?
+  mistakes:
+    - Sending the sign of life from a separate thread that lives on when everything else is stuck.
+    - Restarting every night by timer, so that nobody has to look for the cause.
+  docs: https://man7.org/linux/man-pages/man5/systemd.service.5.html#OPTIONS
+  tags: [watchdog, health-check, deadlock]
+
+- id: sysd-from-start-to-running
+  level: advanced
+  type: internals
+  question: "You type `systemctl start shop`. What happens up to the moment when `java` runs? Which role do PID 1, the cgroup and the steps in the new process play?"
+  short: >-
+    systemctl only sends a request to PID 1. That one plans a job with its dependencies, makes a cgroup with the limits and creates a process. The new process sets its own directory, sandbox, user and capabilities, and then replaces itself with Java. So Java is a direct child of PID 1, and your shell has nothing to do with it.
+  answer: |
+    ```mermaid
+    flowchart LR
+      A["systemctl<br/>asks over D-Bus"] --> B["PID 1<br/>plans the jobs"]
+      B --> C["cgroup<br/>with the limits"]
+      C --> D["New process<br/>prepares, runs java"]
+    ```
+
+    1. **The request.** `systemctl` is only a messenger. It asks PID 1 and waits for the answer.
+    2. **The plan.** PID 1 collects what `Wants=` and `Requires=` bring along, sorts by `After=`, and puts a start job for each into the queue.
+    3. **The group.** `/sys/fs/cgroup/system.slice/shop.service` is created. `MemoryMax=` becomes the number in `memory.max`, and `TasksMax=` the one in `pids.max`.
+    4. **The process.** PID 1 creates a child in this group. It opens the journal as its output, reads the environment files and credentials, enters the directory, builds the private view of the file system, changes the user and gives up rights. Each step has its own exit code from 200 on.
+    5. **`execve`.** The child becomes Java. With `Type=exec`, the unit is active at this moment. With `simple`, it was already before step 4.
+
+    What follows from it:
+
+    - **No shell** takes part. So there's no `.bashrc`, no `PATH` of yours and no wildcard.
+    - Your SSH session isn't the parent. You can log out.
+    - Everything that Java starts is born in the same cgroup. That's how `stop` finds all of it, and how the memory is added up.
+    - The limits are in force **before** the first line of your program runs.
+
+    ```bash
+    systemctl show shop -p ControlGroup -p MainPID
+    cat /sys/fs/cgroup/system.slice/shop.service/memory.max
+    ```
+  followUps:
+    - What happens to orphaned processes, and what does PID 1 do with them?
+    - How can systemd replace itself during an update without stopping the services?
+  mistakes:
+    - Thinking that the service is a child of systemctl or of your shell.
+    - Starting the program with sudo in a shell and expecting the same environment.
+  docs: https://man7.org/linux/man-pages/man5/systemd.service.5.html#DESCRIPTION
+  tags: [internals, cgroups, pid1]
+
+- id: sysd-unit-or-container
+  level: advanced
+  type: scenario
+  question: "A team runs one Spring Boot application, a Next.js site and PostgreSQL on one server. Should they use systemd units or containers? Compare what each really gives, and name mistakes when both are mixed."
+  short: >-
+    Both use the same kernel features, cgroups and namespaces. A unit isolates as much as you write down and uses the Java of the server. A container brings its own files and runs the same everywhere. For one server, both are fine. Containers win with several machines, different versions and a pipeline that builds images.
+  answer: |
+    | | systemd unit | Container |
+    |---|---|---|
+    | Memory and CPU limits | cgroup | cgroup, the same |
+    | Own file system | no, only parts are locked | yes, from the image |
+    | Java version | that of the server | in the image |
+    | Same on the laptop and the server | roughly | yes |
+    | Start at boot, restart | systemd | the restart policy of Docker |
+    | Logs | journal, with a limit | JSON files, **without** a limit unless you set one |
+    | Security updates of Java | `apt upgrade` for all | build a new image |
+    | What you need to know | Linux | Linux **and** containers |
+    | Back to the old version | link and restart | the old image tag |
+
+    For this team: units are simple, light, and easy to debug. Containers are better as soon as a second server, a second Java version or a test environment that's "exactly like production" comes along. The next topic of this section goes that way.
+
+    PostgreSQL from the package is a good choice in both cases: it has its own unit, and updates come with the system.
+
+    **Mixing them up goes wrong like this:**
+
+    - A unit with `docker run` **and** a restart policy in Docker. Two managers want the same thing. The documentation of Docker warns about it. Choose one.
+    - `docker run` in a unit: systemd watches the **client**, not the container. The limits of the unit don't apply to the container either, because that's a child of the Docker daemon.
+    - systemd **inside** a container, to run three programs. Make three containers.
+  followUps:
+    - What does Podman do differently here?
+    - Who starts the containers after a reboot, and in which order?
+  mistakes:
+    - Saying that a service has no isolation at all. It has as much as you ask for.
+    - Choosing containers and leaving the log files without a limit.
+  docs: https://docs.docker.com/engine/containers/start-containers-automatically/#use-a-process-manager
+  tags: [containers, docker, trade-offs]
+
+- id: sysd-migration-and-two-versions
+  level: advanced
+  type: scenario
+  question: "Version 1.5 renames the column `name` to `full_name`. Two instances are updated one after the other, and Flyway runs at the start of the application. Play it through. What breaks, and how do you plan it in systemd and in the database?"
+  short: >-
+    The first new instance renames the column while the old one still serves half of the requests, and those fail. A rollback then fails too. Split the change into several releases, in which the database always fits both versions. Run the migration once, as its own oneshot unit, before the first restart.
+  answer: |
+    What happens with the simple plan:
+
+    1. `shop@8081` starts with 1.5. Flyway renames the column.
+    2. `shop@8082` still runs 1.4 and asks for `name`. **Half of all requests fail.**
+    3. The health check of 8081 fails for another reason. The script goes back to 1.4, and now **nothing** works, because the column has gone.
+
+    Better in three releases:
+
+    | Release | Database | Program |
+    |---|---|---|
+    | 1.5 | adds `full_name`, copies the values | writes **both**, reads `name` |
+    | 1.6 | copies what's left | reads `full_name`, still writes both |
+    | 1.7 | deletes `name` | knows only `full_name` |
+
+    At each step, the version before it still works. So each step can also go back.
+
+    The migration as a unit of its own:
+
+    ```ini
+    # /etc/systemd/system/shop-migrate@.service
+    [Service]
+    Type=oneshot
+    User=shop
+    WorkingDirectory=/srv/shop/releases/%i
+    LoadCredential=db.password:/etc/shop/db.password
+    ExecStart=/srv/shop/releases/%i/migrate.sh
+    ```
+
+    `systemctl start shop-migrate@1.5.0` waits until it's done and returns an error if it fails. Then nothing else is touched. A `oneshot` has **no** start timeout by default, so a long migration isn't cut off. It can also use a database user with more rights than the application has.
+
+    If Flyway stays in the application, that works too: it [locks its table](https://documentation.red-gate.com/fd/frequently-asked-questions-277579363.html), so two instances don't get in each other's way. But then the start takes as long as the migration, and the start timeout and the health check must allow for that.
+  followUps:
+    - Why can adding a column with a default value or an index block a large table?
+    - Who cleans up the old column, and how do you make sure that it happens?
+  mistakes:
+    - Believing that the rollback script also brings back the database.
+    - Running the migration in ExecStartPre of both instances.
+  docs: https://docs.spring.io/spring-boot/how-to/data-initialization.html#howto.data-initialization.migration-tool.flyway
+  tags: [migration, rollback, zero-downtime]
