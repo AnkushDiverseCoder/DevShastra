@@ -1,0 +1,318 @@
+## TL;DR
+
+- **JPA** is the standard, **Hibernate** does the work, **Spring Data** saves you from writing repositories.
+- Inside a transaction, loaded objects are **managed**. A setter is enough. Hibernate compares at the end and sends the update.
+- SQL is sent at the **flush**: before the commit, and before a query that needs it.
+- Only the side with the foreign key counts, so the one **without** `mappedBy`.
+- Set every `@ManyToOne` and `@OneToOne` to `LAZY`. Say in the query what you need.
+- **N+1** is the most frequent problem: one query for the list, then one for each row.
+- Entities are for changing, **records** for showing.
+- Use a sequence, not `IDENTITY`. Otherwise, there are no batches.
+- Look at the SQL. Always.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["Repository<br/>Spring Data"] --> B["Persistence context<br/>managed objects"]
+  B -- flush --> C["SQL<br/>Hibernate, JDBC"]
+  C --> D["PostgreSQL"]
+```
+
+A database has rows and foreign keys, Java has objects and references. An **object-relational mapper** translates. You work with objects, and it finds out which statements are needed. That saves much code, and it hides when SQL is sent. Most problems with JPA come from the second part.
+
+This small program sends four statements, and only one of them is visible in the code:
+
+```java
+public class Demo {
+    @Entity(name = "Book")
+    static class Book {
+        @Id @GeneratedValue Long id;
+        String title = "Java";
+    }
+
+    public static void main(String[] args) {
+        Db db = Db.start(Book.class);
+        db.tx(em -> em.persist(new Book()));
+        db.tx(em -> em.find(Book.class, 1L).title = "Java 21");
+    }
+}
+```
+
+```text
+> select nextval('book_seq')
+> insert into book (title,id) values (?,?)
+> select b1_0.id,b1_0.title from book b1_0 where b1_0.id=?
+> update book set title=? where id=?
+```
+
+`Db` is a helper that prints each statement. You find it at the end.
+
+## Under the hood
+
+### 1. Four states
+
+| State | Hibernate knows it | How it gets there |
+|---|---|---|
+| **new** | no | `new Book()` |
+| **managed** | yes, changes are saved | `persist`, `find`, a query, the result of `merge` |
+| **detached** | no longer | end of the transaction, `clear`, `detach` |
+| **removed** | until the flush | `remove` |
+
+The **persistence context** holds the managed objects, normally for one transaction. It does three things:
+
+- **Identity:** one object for each row. A second `find` returns the same object without SQL. That's the first-level cache.
+- **Dirty checking:** it keeps the loaded values and compares them at the flush.
+- **Write-behind:** it collects changes and sends them together.
+
+### 2. Flush
+
+| When | What is flushed |
+|---|---|
+| before the commit | everything |
+| before a JPQL query | if its tables have waiting changes |
+| before a native query | everything |
+| before SQL with `JdbcClient` | **nothing**. Call `flush()` yourself |
+
+The order is fixed: inserts, updates, then deletes. So *delete and create again* can break a unique constraint. What transactions, propagation and locks add is in [Transactions](/full-stack-java/transactions).
+
+### 3. Mapping
+
+```java
+@Entity(name = "Order")
+@jakarta.persistence.Table(name = "orders")
+class Order {
+    @Id @GeneratedValue private Long id;
+    private String customer;
+    @OneToMany(mappedBy = "order", cascade = CascadeType.ALL, orphanRemoval = true)
+    private List<Line> lines = new ArrayList<>();
+
+    protected Order() { }
+    Order(String customer) { this.customer = customer; }
+
+    void add(String item, int count) { lines.add(new Line(this, item, count)); }     // both sides
+    void rename(String customer) { this.customer = customer; }
+    List<Line> lines() { return Collections.unmodifiableList(lines); }
+}
+
+@Entity(name = "Line")
+class Line {
+    @Id @GeneratedValue private Long id;
+    @ManyToOne(fetch = FetchType.LAZY, optional = false) private Order order;       // the column
+    private String item;
+    private int count;
+
+    protected Line() { }
+    Line(Order order, String item, int count) { this.order = order; this.item = item; this.count = count; }
+}
+```
+
+- The class needs a constructor without parameters, at least `protected`, and must not be `final`. A record can't be an entity.
+- **Ids:** `@GeneratedValue` takes a sequence on PostgreSQL. Its step must be 50, like `allocationSize`. One call then gives 50 ids.
+- **Enums:** `@Enumerated(EnumType.STRING)`, or `@EnumeratedValue` for an own code. The default stores the position.
+- **Values:** `@Embeddable record Money(…)` puts its columns into the same table.
+- **JSON:** `@JdbcTypeCode(SqlTypes.JSON)` makes it `jsonb`.
+
+Boot turns `createdAt` into `created_at`. The tables themselves come from migrations, not from Hibernate.
+
+### 4. Relationships
+
+`Line.order` has the foreign key, so it's the **owning side**. `mappedBy` marks the other one as a mirror. A change only in the mirror isn't saved. That's why `add` sets both.
+
+| Mapping | Result |
+|---|---|
+| `@ManyToOne` alone | often enough, and the simplest |
+| `@OneToMany(mappedBy = …)` in addition | fine for small lists |
+| `@OneToMany` without `mappedBy` | an extra table, or extra updates |
+| `@ManyToMany` with a `List` | each change rewrites all rows. Take a `Set` |
+| an own entity in the middle | best, as more columns will come |
+
+`cascade` passes an operation on to the children. `orphanRemoval` also deletes a child that's taken out of the list. Use both only for real parts, like lines of an order.
+
+`equals` and `hashCode`: compare the id with `instanceof` and a getter, and return a constant hash code. Or use a natural key that never changes. Without a `Set` or detached objects, you don't need them.
+
+### 5. Fetching
+
+`@ManyToOne` and `@OneToOne` are **EAGER** by default, collections are lazy. A lazy object is a **proxy**, which loads at the first method call. If the session is closed by then, you get a [LazyInitializationException](/errors/lazy-initialization-exception).
+
+| You need | Take |
+|---|---|
+| data for a page | a **record** as a projection |
+| an entity with one association | `join fetch` or `@EntityGraph` |
+| several collections | one query for each, or batch fetching |
+| a safety net | `hibernate.default_batch_fetch_size=50` |
+
+Two lists in one join multiply their rows. Hibernate refuses that with a `MultipleBagFetchException`. And the side with `mappedBy` of a `@OneToOne` is never lazy.
+
+**Open in view** keeps the session open until the answer is written. It hides missing fetches, and it holds a connection the whole time. It's on by default. Set `spring.jpa.open-in-view=false`.
+
+### 6. Repositories
+
+```java
+record OrderRow(Long id, String customer, long lines) { }
+
+interface Orders extends JpaRepository<Order, Long> {
+    List<Order> findByCustomerOrderById(String customer);
+
+    @Query("select o from Order o left join fetch o.lines where o.id = :id")
+    Optional<Order> findWithLines(Long id);
+
+    @Query("select o.id, o.customer, count(l) from Order o left join o.lines l group by o.id, o.customer")
+    Slice<OrderRow> findRows(Pageable page);
+
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("update Order o set o.customer = :to where o.customer = :from")
+    int renameAll(String from, String to);
+}
+```
+
+- **`save`** calls `persist` for new objects and `merge` for others. New means that the id or the `@Version` is null. With an id set by hand, it first selects and may overwrite.
+- **`findById`** asks the database. **`getReferenceById`** only gives a proxy, which is enough for a foreign key.
+- **`@Modifying`** goes past the loaded objects. Clear them afterwards.
+- **`Page`** counts all rows, **`Slice`** doesn't, **`Window`** continues after the last key.
+- **Specifications** build conditions for optional filters. Query by example can only compare for equality.
+
+### 7. Inheritance, auditing, soft delete
+
+- **`SINGLE_TABLE`** is the default and the fastest. `JOINED` needs a join for each subclass, `TABLE_PER_CLASS` a union.
+- **`@MappedSuperclass`** shares columns without a common table. Good for `@CreatedDate` and `@LastModifiedBy`.
+- **`@SoftDelete`** turns a delete into an update. Unique indexes must then be partial.
+
+### 8. Many rows
+
+```properties
+spring.jpa.properties.hibernate.jdbc.batch_size=50
+spring.jpa.properties.hibernate.order_inserts=true
+spring.jpa.properties.hibernate.order_updates=true
+```
+
+Batches need one transaction around everything. `save` in a loop without one means a commit for each row. For imports, `StatelessSession.insertMultiple` works without a persistence context. For a change by a rule, one `update` is enough.
+
+The **second-level cache** is shared by all sessions. It needs an extra library and only answers lookups by id. Use it for small tables that hardly ever change.
+
+### 9. When not JPA
+
+Reports, `on conflict`, window functions and bulk loads are easier in SQL, with `JdbcClient` or jOOQ. Both work in the same transaction. Indexes and `EXPLAIN` are the subject of [SQL and PostgreSQL](/full-stack-java/sql-and-postgresql).
+
+## Code
+
+The programs in the questions use this helper. It starts Spring Data JPA on an **empty** database, with the naming rules of Spring Boot, and wraps the connection to print what reaches the driver. It deletes everything in that database.
+
+```java
+final class Db {
+    interface Work { void run(EntityManager em) throws Exception; }
+    private interface Call { Object run(Method method, Object[] args) throws Exception; }
+    @EnableTransactionManagement static class Config { }
+
+    private static final DataSource REAL = new DriverManagerDataSource("jdbc:postgresql://127.0.0.1:54372/lab?user=lab");
+    private final AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext();
+    boolean loud;
+    int statements;
+
+    static Db start(Class<?>... types) { return start(Map.of(), types); }
+
+    static Db start(Map<String, ?> settings, Class<?>... types) {
+        new JdbcTemplate(REAL).execute("drop schema public cascade; create schema public");     // deletes everything!
+        Db db = new Db();
+        DataSource watched = new DelegatingDataSource(REAL) {
+            @Override public Connection getConnection() throws SQLException { return db.watch(REAL.getConnection()); }
+        };
+        var factory = new LocalContainerEntityManagerFactoryBean();
+        factory.setDataSource(watched);
+        factory.setJpaVendorAdapter(new HibernateJpaVendorAdapter());
+        factory.setManagedTypes(PersistenceManagedTypes.of(Stream.of(types).filter(t -> Stream.of(t.getAnnotations())
+                .anyMatch(a -> a.annotationType().getName().startsWith("jakarta.persistence."))).map(Class::getName).toArray(String[]::new)));
+        factory.getJpaPropertyMap().putAll(Map.of("hibernate.hbm2ddl.auto", "create", "hibernate.physical_naming_strategy",
+                "org.hibernate.boot.model.naming.PhysicalNamingStrategySnakeCaseImpl"));
+        factory.getJpaPropertyMap().putAll(settings);
+        db.context.register(Config.class);
+        db.context.registerBean("dataSource", DataSource.class, () -> watched);
+        db.context.registerBean("entityManagerFactory", LocalContainerEntityManagerFactoryBean.class, () -> factory);
+        db.context.registerBean("transactionManager", JpaTransactionManager.class);
+        for (Class<?> type : types) {
+            if (Repository.class.isAssignableFrom(type)) db.context.registerBean(type.getName(), JpaRepositoryFactoryBean.class, type);
+            if (type.isAnnotationPresent(Configuration.class)) db.context.register(type);
+        }
+        db.context.refresh();
+        db.loud = true;
+        return db;
+    }
+
+    <T> T get(Class<T> type) { return context.getBean(type); }
+
+    void tx(Work work) {
+        new TransactionTemplate(get(PlatformTransactionManager.class)).executeWithoutResult(status -> {
+            try { work.run(get(EntityManager.class)); }
+            catch (RuntimeException e) { throw e; }
+            catch (Exception e) { throw new IllegalStateException(e); }
+        });
+    }
+
+    void quiet(Work work) { loud = false; tx(work); loud = true; }
+
+    private void sent(String sql) {
+        if (loud) System.out.println("> " + sql);
+        statements++;
+    }
+
+    private Connection watch(Connection real) {
+        return proxy(Connection.class, (method, args) -> {
+            Object result = method.invoke(real, args);
+            return result instanceof PreparedStatement p ? watch(p, (String) args[0]) : result;
+        });
+    }
+
+    private PreparedStatement watch(PreparedStatement real, String sql) {
+        int[] rows = {0};
+        return proxy(PreparedStatement.class, (method, args) -> {
+            switch (method.getName()) {
+                case "addBatch" -> rows[0]++;
+                case "executeBatch" -> { sent(rows[0] == 1 ? sql : sql + "   [batch of " + rows[0] + "]"); rows[0] = 0; }
+                case "execute", "executeQuery", "executeUpdate" -> sent(sql);
+                default -> { }
+            }
+            return method.invoke(real, args);
+        });
+    }
+
+    private static <T> T proxy(Class<T> type, Call call) {
+        return type.cast(Proxy.newProxyInstance(Db.class.getClassLoader(), new Class<?>[] {type}, (self, method, args) -> {
+            try { return call.run(method, args); }
+            catch (InvocationTargetException e) { throw e.getCause(); }
+        }));
+    }
+}
+```
+
+In a project, these settings show the same:
+
+```properties
+logging.level.org.hibernate.SQL=debug
+logging.level.org.hibernate.orm.jdbc.bind=trace
+spring.jpa.properties.hibernate.log_slow_query=50
+```
+
+The second one shows values, so never use it in production.
+
+## Gotchas
+
+- **The setter for the display:** a changed managed object is saved, even if nobody meant it.
+- **`save` returns another object** after a merge. Work with the returned one.
+- **An entity from a request body:** `merge` also copies each `null`.
+- **The field of a proxy** is always null. Use getters, also in `equals`.
+- **`@Data` of Lombok** on an entity: endless `toString`, a changing hash code.
+- **EAGER isn't a join.** In JPQL, it's one select for each row.
+- **A test without `em.clear()`** reads from memory and proves nothing.
+- **`Stream` without a fetch size:** the driver still loads everything.
+- **After an exception** from Hibernate, the session is broken. Start a new transaction.
+- **`ddl-auto=update`** never removes or renames anything. Take migrations.
+
+## What changed
+
+- **JPA 3.2:** `@EnumeratedValue`, `union` in JPQL, `getSingleResultOrNull`, records as embeddables.
+- **Hibernate 7.0:** `save`, `update` and `saveOrUpdate` are gone. `@EmbeddedColumnNaming`, `insertMultiple`. Batch settings no longer apply to a `StatelessSession`.
+- **7.3:** Jackson 3 for JSON columns.
+- **7.4:** a limit together with `join fetch` is done in the database. Before, it was done in memory.
+- **Spring Data JPA 4.0:** `PredicateSpecification`, derived queries as text, JPA 3.2 as the minimum.
+- **4.2:** a wrong name of a named query in `@Query` stops the start.
+- **Spring Boot 4.0:** Hibernate 7. **Spring Boot 4.2** brings Hibernate 7.4.

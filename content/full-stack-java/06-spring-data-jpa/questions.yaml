@@ -1,0 +1,3870 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Every output below was run on JDK 21 with Hibernate 7.4.15, Spring Data JPA 4.2.0, Spring Framework 7.1.0
+# and PostgreSQL 17. Answers that name Spring Boot were run on Spring Boot 4.2.0.
+# Db is the small helper from the lesson. It starts Spring Data JPA on an empty database.
+# A line with > is a statement that reached the JDBC driver. tx(…) runs one transaction,
+# quiet(…) the same without printing the statements.
+
+- id: jpa-who-does-what
+  level: medium
+  type: concept
+  question: >-
+    JPA, Hibernate, Spring Data JPA and the PostgreSQL driver are all in the same project. What does each of them do when this line runs, and which one can you leave out?
+  code: |
+    Optional<Customer> c = customers.findByEmail("asha@example.com");
+  codeLang: java
+  short: >-
+    Spring Data turns the name of the method into a query. JPA is the standard, so only interfaces and annotations. Hibernate implements it, writes the SQL and builds the objects. The driver sends the SQL to PostgreSQL. Spring Data is optional, and for some parts of a project you need none of the three.
+  answer: |
+    | Layer | Package | Its part in this line |
+    |---|---|---|
+    | **Spring Data JPA** | `org.springframework.data.jpa` | creates the class behind the interface, turns `findByEmail` into JPQL, wraps the result in an `Optional` |
+    | **JPA** (Jakarta Persistence 3.2) | `jakarta.persistence` | only the rules: `@Entity`, `EntityManager`, the language JPQL |
+    | **Hibernate 7** | `org.hibernate` | does the work: JPQL to SQL, rows to objects, remembers what was loaded |
+    | **JDBC and the driver** | `java.sql`, `org.postgresql` | sends the text and the values, returns rows |
+
+    ```mermaid
+    flowchart LR
+      A["Spring Data<br/>repository"] --> B["Hibernate<br/>as EntityManager"]
+      B --> C["JDBC driver"]
+      C --> D["PostgreSQL"]
+    ```
+
+    What you can leave out:
+
+    - **Spring Data**: yes. An `EntityManager` can do everything that a repository does, with more lines.
+    - **Hibernate**: you could take EclipseLink, another implementation. Hardly anybody changes it, and most projects use annotations of Hibernate as well.
+    - **All three**: also possible. `JdbcClient` or jOOQ with plain SQL and records.
+
+    Why does it matter who does what? Because of the error messages and the documentation. A `PropertyReferenceException` comes from Spring Data, as the name of the method doesn't fit. A `LazyInitializationException` comes from Hibernate. An `ERROR: duplicate key value` comes from PostgreSQL.
+
+    One more name leads to confusion: **Spring Data JDBC** is a different project without Hibernate. It has no lazy loading and no dirty checking.
+  followUps:
+    - Who starts the transaction if you call the EntityManager yourself?
+    - What is the difference between JPQL and HQL?
+  mistakes:
+    - Saying that JPA is a library that runs SQL.
+    - Mixing up Spring Data JPA and Spring Data JDBC.
+  docs: https://docs.hibernate.org/orm/7.4/introduction/html_single/#hibernate-and-jpa
+  tags: [jpa, hibernate, spring-data, basics]
+
+- id: jpa-four-states
+  level: medium
+  type: concept
+  question: >-
+    Name the state of the object after each line. In which of these states does a changed field reach the database?
+  code: |
+    Book book = new Book("Java");      // 1
+    em.persist(book);                  // 2
+    em.flush();                        // 3
+    em.detach(book);                   // 4
+    Book other = em.merge(book);       // 5: book and other
+    em.remove(other);                  // 6
+  codeLang: java
+  short: >-
+    New, managed, still managed, detached. After merge, book stays detached and other is managed. After remove, other is marked as removed. Only changes to managed objects are written, at the next flush. Everything else is a normal Java object that nobody watches.
+  answer: |
+    | Line | State | Hibernate knows it | Row in the table |
+    |---|---|---|---|
+    | 1 | **new** (transient) | no | no |
+    | 2 | **managed** (persistent) | yes | not yet, with a sequence |
+    | 3 | managed | yes | yes |
+    | 4 | `book` is **detached** | no | yes |
+    | 5 | `book` detached, `other` managed | only `other` | yes |
+    | 6 | `other` is **removed** | yes | until the next flush |
+
+    ```mermaid
+    flowchart LR
+      N["new"] -- persist --> M["managed"]
+      M -- "detach, clear, end" --> D["detached"]
+      D -- "merge: a copy" --> M
+      M -- remove --> R["removed"]
+    ```
+
+    The **persistence context** is the set of managed objects. Hibernate calls it the session. With Spring, it normally lives as long as the transaction. When that ends, all objects become detached at once.
+
+    - `find` and queries return **managed** objects. So a setter inside the transaction is enough, and no `save` is needed.
+    - After the end of the transaction, a setter changes only the Java object.
+    - `merge` doesn't attach your object. It loads or creates a managed one, copies the values and returns that one.
+    - `persist` with a detached object throws an `EntityExistsException` in Hibernate 7, *Detached entity passed to persist*.
+
+    How does Hibernate tell *new* from *detached*? By the id and the version. A generated id that's already filled means that the object must have been in the database.
+
+    The state isn't a field of the object. `em.contains(book)` answers whether it's managed.
+  followUps:
+    - What state do objects have that a controller receives from a service?
+    - What happens to the associated objects when you call persist?
+  mistakes:
+    - Thinking that merge makes the passed object managed.
+    - Changing a detached object and waiting for an update.
+  docs: https://docs.hibernate.org/orm/7.4/introduction/html_single/#persistence-contexts
+  tags: [entity-states, persistence-context, merge, basics]
+
+- id: jpa-dirty-checking
+  level: medium
+  type: output
+  question: >-
+    Nobody calls save. What does this print, and how many updates are sent in total? A line with > is a statement that reaches the database.
+  code: |
+    import jakarta.persistence.*;
+
+    public class DirtyChecking {
+        @Entity(name = "Book")
+        static class Book {
+            @Id @GeneratedValue Long id;
+            String title;
+            int price;
+            protected Book() { }
+            Book(String title, int price) { this.title = title; this.price = price; }
+        }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Book.class);
+            db.quiet(em -> em.persist(new Book("Java", 30)));
+
+            db.tx(em -> {
+                Book a = em.find(Book.class, 1L);
+                Book b = em.find(Book.class, 1L);
+                System.out.println("same object: " + (a == b));
+                a.price = 25;
+                a.price = 20;
+                System.out.println("end of the method");
+            });
+            db.tx(em -> {
+                Book a = em.find(Book.class, 1L);
+                a.price = 99;
+                a.price = 20;
+                System.out.println("end of the method");
+            });
+        }
+    }
+  codeLang: java
+  short: >-
+    The second find needs no SQL and returns the same object. Two changes of one field become one update, sent at the end of the transaction. In the second transaction, the price is the same as at the start, so there's no update at all. One update in total.
+  answer: |
+    ```text
+    > select b1_0.id,b1_0.price,b1_0.title from book b1_0 where b1_0.id=?
+    same object: true
+    end of the method
+    > update book set price=?,title=? where id=?
+    > select b1_0.id,b1_0.price,b1_0.title from book b1_0 where b1_0.id=?
+    end of the method
+    ```
+
+    Three things happen here:
+
+    1. **Identity.** Within one persistence context, there's exactly one object for each row. The second `find` looks into the **first-level cache**, which is a map with the id as its key. That's why `a == b`.
+    2. **Dirty checking.** When loading, Hibernate keeps a copy of all values. At the **flush**, it compares. Only what differs *then* counts. The 25 was never sent.
+    3. **Write-behind.** The update comes *after* the last line of the method, as the commit triggers the flush.
+
+    In the second transaction, 99 was only an intermediate value. At the flush, 20 equals 20, so nothing is sent.
+
+    The update names **all** columns, `price=?,title=?`, although only one has changed. So Hibernate can prepare this text once and use it for each change. With `@DynamicUpdate`, it lists only the changed ones. That helps for tables with very many columns or expensive indexes.
+
+    What follows for your code:
+
+    ```java
+    @Transactional
+    public void changePrice(long id, int price) {
+        Book book = books.findById(id).orElseThrow();
+        book.setPrice(price);               // enough. save(book) would change nothing
+    }
+    ```
+
+    Without `@Transactional`, this method does nothing useful. The object is detached as soon as `findById` returns.
+
+    The dangerous side: a setter that was only meant for the display, such as masking a card number, is written to the table as well.
+  followUps:
+    - What does repository.save do for an object that's managed already?
+    - How do you load objects that will never be changed?
+  mistakes:
+    - Expecting one update for each setter.
+    - Calling a setter on a managed entity just to prepare the output.
+  docs: https://docs.hibernate.org/orm/7.4/introduction/html_single/#flush
+  tags: [dirty-checking, first-level-cache, flush, identity]
+
+- id: jpa-entity-and-repository
+  level: medium
+  type: code
+  question: >-
+    Write the entity and the repository for this table. What does Hibernate demand of the class, and why shouldn't there be a setter for each field?
+  code: |
+    create sequence customer_seq increment by 50;
+    create table customer (
+        id         bigint primary key,
+        email      text not null unique,
+        full_name  text,
+        created_at timestamptz not null
+    );
+  codeLang: sql
+  short: >-
+    An @Entity class with an @Id, a constructor without parameters that is at least protected, and not final. The names become snake case by themselves with Spring Boot. Give it a real constructor for what must be there, and methods for the changes that make sense. The repository is only an interface.
+  answer: |
+    ```java
+    @Entity
+    @Table(name = "customer")
+    class Customer {
+        @Id
+        @GeneratedValue(strategy = GenerationType.SEQUENCE)
+        private Long id;
+
+        @Column(nullable = false)
+        private String email;
+
+        private String fullName;
+
+        @Column(nullable = false, updatable = false)
+        private Instant createdAt = Instant.now();
+
+        protected Customer() { }                          // for Hibernate
+
+        Customer(String email, String fullName) {
+            this.email = Objects.requireNonNull(email);
+            this.fullName = fullName;
+        }
+
+        Long getId() { return id; }
+        String getEmail() { return email; }
+        void rename(String fullName) { this.fullName = fullName; }
+    }
+
+    interface Customers extends JpaRepository<Customer, Long> {
+        Optional<Customer> findByEmail(String email);
+    }
+    ```
+
+    What Hibernate needs:
+
+    | Rule | Reason |
+    |---|---|
+    | `@Entity` and one `@Id` | otherwise it isn't an entity |
+    | a constructor without parameters, `protected` is enough | it creates the object first and fills it afterwards |
+    | not `final`, and no `final` methods | a lazy proxy is a subclass. With a final class, the object is loaded immediately |
+    | no record | the fields of a record are final |
+
+    Where `@Id` stands decides how Hibernate reads the values. On a field, it uses the fields. Then getters can do what they like, and there need to be none.
+
+    **Names.** Spring Boot sets a strategy that turns `fullName` into `full_name`. So `@Column(name = …)` is only necessary if the table follows other rules. `nullable = false` is used when Hibernate creates the tables.
+
+    **The sequence** belongs to the entity by its name, `customer_seq`, and by its step of 50. Both are the defaults of Hibernate.
+
+    **Why no setters for everything?** Because the class then can't keep any promise. `setId` and `setCreatedAt` would be wrong at any time. `rename` says what's meant, and there's a place for the rules. Only managed objects are written, so each setter is a possible update.
+
+    In production, don't let Hibernate create the tables. Use migrations, and `spring.jpa.hibernate.ddl-auto=validate`, which compares at the start.
+  followUps:
+    - What does Instant become in PostgreSQL?
+    - When would you put the annotations on the getters?
+  mistakes:
+    - Forgetting the constructor without parameters after adding another one.
+    - Filling a generated id by hand. The object then counts as one that was saved before.
+  docs: https://docs.hibernate.org/orm/7.4/introduction/html_single/#entity-clases
+  tags: [entity, repository, naming-strategy, constructor]
+
+- id: jpa-record-as-entity
+  level: medium
+  type: debug
+  question: >-
+    The application starts, and the first insert works. Reading fails. Explain why it breaks so late, and say where records do belong in JPA.
+  code: |
+    @Entity
+    record Book(@Id Long id, String title) { }
+
+    em.persist(new Book(1L, "Java"));      // works
+    // in the next transaction:
+    em.find(Book.class, 1L);
+    // org.hibernate.InstantiationException:
+    //     No default constructor for entity 'Book'
+  codeLang: java
+  short: >-
+    To write, Hibernate only has to read the fields. To load, it needs a constructor without parameters and fields that it can fill later. A record has neither, and it can't be a proxy or change. Use records for embeddables, for ids with several columns, and for query results.
+  answer: |
+    For the insert, Hibernate reads `id` and `title`. That works with a record. For `find`, it does this:
+
+    1. create an empty object,
+    2. put it into the persistence context, so that other objects can already refer to it,
+    3. fill the fields.
+
+    A record can only be created complete, and its fields are final. The specification forbids it in any case: an entity must not be a record and must not be final.
+
+    It also doesn't fit the idea. An entity has an **identity** and changes over time. Two books with the same title are two books. A record *is* its values.
+
+    Where records are right:
+
+    | Use | Example |
+    |---|---|
+    | value inside an entity | `@Embeddable record Money(BigDecimal amount, String currency)` |
+    | composite id | `@Embeddable record LineId(Long orderId, int position)` |
+    | result of a query | `record BookRow(Long id, String title)` as a projection |
+    | JSON column | `@JdbcTypeCode(SqlTypes.JSON) Settings settings` |
+    | body of a request or a response | `record NewBook(@NotBlank String title)` |
+
+    The entity itself becomes a class:
+
+    ```java
+    @Entity
+    class Book {
+        @Id private Long id;
+        private String title;
+
+        protected Book() { }
+        Book(Long id, String title) { this.id = id; this.title = title; }
+    }
+    ```
+
+    The lesson about testing: a test that only saves doesn't find this. Save, call `em.flush()` and `em.clear()`, then load again. Without `clear`, the object comes from the first-level cache, and the error stays hidden there too.
+  followUps:
+    - Why does the same error appear if you only add a constructor with parameters?
+    - Can an embeddable record contain a collection?
+  mistakes:
+    - Testing only the insert, or reading within the same persistence context.
+    - Making the fields of an entity final.
+  docs: https://docs.hibernate.org/orm/7.4/introduction/html_single/#entity-clases
+  tags: [records, entity, constructor, embeddable]
+
+- id: jpa-enum-mapping
+  level: medium
+  type: output
+  question: >-
+    Three enums are stored in three ways. Then a new version of the program gets one more constant at the beginning. What does this print?
+  code: |
+    import java.util.*;
+    import jakarta.persistence.*;
+
+    public class EnumMapping {
+        enum State { NEW, PAID, SENT }
+
+        enum Priority {
+            LOW("L"), HIGH("H");
+            @EnumeratedValue final String code;
+            Priority(String code) { this.code = code; }
+        }
+
+        @Entity(name = "Parcel")
+        static class Parcel {
+            @Id int id = 1;
+            State number = State.PAID;
+            @Enumerated(EnumType.STRING) State text = State.PAID;
+            @Enumerated(EnumType.STRING) Priority priority = Priority.HIGH;
+        }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Parcel.class);
+            db.quiet(em -> em.persist(new Parcel()));
+            db.quiet(em -> {
+                Object[] row = (Object[]) em.createNativeQuery("select number, text, priority from parcel").getSingleResult();
+                for (Object value : row) System.out.println(value.getClass().getSimpleName() + " " + value);
+
+                List<String> nextVersion = List.of("DRAFT", "NEW", "PAID", "SENT");     // one new constant
+                System.out.println("the next version reads " + nextVersion.get((Short) row[0]));
+            });
+            try {
+                db.quiet(em -> em.createNativeQuery("update parcel set text = 'LOST'").executeUpdate());
+            } catch (RuntimeException e) {
+                System.out.println("the database refuses LOST");
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Without an annotation, the position is stored, so PAID is the number 1. With STRING it's the name, and with EnumeratedValue a code of your own. After a new constant at the beginning, the 1 means NEW, and nobody notices. Hibernate also creates check constraints, so the database refuses an unknown name.
+  answer: |
+    ```text
+    Short 1
+    String PAID
+    String H
+    the next version reads NEW
+    the database refuses LOST
+    ```
+
+    | Mapping | In the table | New constant in front | Renamed constant |
+    |---|---|---|---|
+    | nothing, or `ORDINAL` | `1` | **all old rows mean something else** | no problem |
+    | `EnumType.STRING` | `PAID` | no problem | old rows can't be read |
+    | `@EnumeratedValue` | `H` | no problem | no problem |
+
+    The ordinal is the default of JPA, for historical reasons. It's the worst choice. No error appears: the paid parcels are simply new again. Hibernate's own guide says that JPA picked the wrong default and recommends `STRING`.
+
+    `@EnumeratedValue` is new in JPA 3.2. It marks the field of the enum whose value is stored. A text needs `EnumType.STRING`, a number the default. Before, an `AttributeConverter` was necessary for that:
+
+    ```java
+    @Converter(autoApply = true)
+    class PriorityConverter implements AttributeConverter<Priority, String> {
+        public String convertToDatabaseColumn(Priority p) { return p == null ? null : p.code; }
+        public Priority convertToEntityAttribute(String code) { return code == null ? null : Priority.ofCode(code); }
+    }
+    ```
+
+    Converters are still the right tool for your own types, such as an `Email` record in a text column.
+
+    **The check constraint** only exists if Hibernate creates the table. If you use migrations, write it yourself. And remember: each new constant then needs a migration as well. Deploy that one *before* the new program.
+
+    How do you repair an existing ordinal column? Add a text column, fill it with `case number when 0 then 'NEW' …`, switch the mapping, then delete the old one.
+  followUps:
+    - What happens when a name in the table no longer exists in the enum?
+    - When is a table for the states better than an enum?
+  mistakes:
+    - Leaving out the annotation.
+    - Sorting the constants alphabetically in a class that's stored by position.
+  docs: https://docs.hibernate.org/orm/7.4/introduction/html_single/#enums
+  tags: [enums, mapping, converter, jpa-3-2]
+
+- id: jpa-derived-queries
+  level: medium
+  type: output
+  question: >-
+    Five methods without a body. What does this print? Watch the percent sign and the query for existsBy.
+  code: |
+    import java.util.*;
+    import jakarta.persistence.*;
+    import org.springframework.data.repository.ListCrudRepository;
+
+    public class Derived {
+        @Entity(name = "Book")
+        static class Book {
+            @Id int id;
+            String title;
+            int price;
+            protected Book() { }
+            Book(int id, String title, int price) { this.id = id; this.title = title; this.price = price; }
+            public String toString() { return title; }
+        }
+
+        interface Books extends ListCrudRepository<Book, Integer> {
+            List<Book> findByPriceLessThanOrderByTitle(int price);
+            List<Book> findByTitleContainingIgnoreCase(String part);
+            Optional<Book> findFirstByOrderByPriceDesc();
+            boolean existsByTitle(String title);
+            long countByPriceBetween(int from, int to);
+        }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Book.class, Books.class);
+            db.quiet(em -> {
+                em.persist(new Book(1, "Spring", 40));
+                em.persist(new Book(2, "Java", 30));
+                em.persist(new Book(3, "100% SQL", 20));
+            });
+            Books books = db.get(Books.class);
+            System.out.println(books.findByPriceLessThanOrderByTitle(40));
+            System.out.println(books.findByTitleContainingIgnoreCase("%"));
+            System.out.println(books.findFirstByOrderByPriceDesc());
+            System.out.println(books.existsByTitle("Go"));
+            System.out.println(books.countByPriceBetween(20, 30));
+        }
+    }
+  codeLang: java
+  short: >-
+    Each name becomes one statement. Containing looks for a real percent sign, as Spring Data escapes it, so only one title is found. findFirst limits in the database. existsBy selects only the id with a limit of one. The names are checked at the start of the application.
+  answer: |
+    ```text
+    > select b1_0.id,b1_0.price,b1_0.title from book b1_0 where b1_0.price<? order by b1_0.title
+    [100% SQL, Java]
+    > select b1_0.id,b1_0.price,b1_0.title from book b1_0 where upper(b1_0.title) like upper(?) escape '\'
+    [100% SQL]
+    > select b1_0.id,b1_0.price,b1_0.title from book b1_0 order by b1_0.price desc fetch first ? rows only
+    Optional[Spring]
+    > select b1_0.id from book b1_0 where b1_0.title=? fetch first ? rows only
+    false
+    > select count(b1_0.id) from book b1_0 where b1_0.price between ? and ?
+    2
+    ```
+
+    How a name is read:
+
+    | Part | Meaning |
+    |---|---|
+    | `find…By`, `exists…By`, `count…By`, `delete…By` | what should happen |
+    | `First`, `Top3` before `By` | a limit |
+    | `Price`, `Title`, `AuthorName` | properties, also across an association |
+    | `LessThan`, `Between`, `In`, `IsNull`, `Containing`, `StartingWith` | comparison |
+    | `And`, `Or`, `IgnoreCase`, `OrderByPriceDesc` | the rest |
+
+    - **`Containing`** puts `%` around your text and **escapes** a `%` or `_` in it. That's why only *100% SQL* matches. With `findByTitleLike`, you write the pattern yourself, and a user who types `%` finds everything.
+    - **`IgnoreCase`** becomes `upper(title) like upper(?)`. A normal index on `title` doesn't help there.
+    - **`existsBy`** stops at the first row. That's better than `countBy… > 0`.
+
+    A typing mistake such as `findByTitel` is found at the **start**: *No property 'titel' found for type 'Book'*. That's the great advantage over a text in the code.
+
+    The limits of this style:
+
+    - `And` and `Or` can't have parentheses.
+    - From three conditions on, the name is hard to read. Take `@Query`, and choose a name that says what it's for.
+    - Optional conditions don't work. `findByTitle(null)` asks for `title is null`, not for everything. That's what specifications are for.
+
+    `deleteBy…` is a special case: it first loads the rows and then deletes them one by one.
+  followUps:
+    - What is returned if findByTitle finds two rows but the return type is Optional?
+    - What does findByAuthorNameIn do with an empty list?
+  mistakes:
+    - Using Like with text from a user.
+    - Building names with five conditions.
+  docs: https://docs.spring.io/spring-data/jpa/reference/jpa/query-methods.html#jpa.query-methods.query-creation
+  tags: [spring-data, derived-queries, like, exists]
+
+- id: jpa-owning-side
+  level: medium
+  type: output
+  question: >-
+    One book is only added to the list of the author, the other only gets its author field. What does this print?
+  code: |
+    import java.util.*;
+    import jakarta.persistence.*;
+
+    public class OwningSide {
+        @Entity(name = "Author")
+        static class Author {
+            @Id int id;
+            @OneToMany(mappedBy = "author", cascade = CascadeType.PERSIST)
+            List<Book> books = new ArrayList<>();
+        }
+
+        @Entity(name = "Book")
+        static class Book {
+            @Id int id;
+            @ManyToOne(fetch = FetchType.LAZY) Author author;
+            protected Book() { }
+            Book(int id) { this.id = id; }
+        }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Author.class, Book.class);
+            db.quiet(em -> {
+                Author author = new Author();
+                author.id = 1;
+                em.persist(author);
+
+                Book first = new Book(10);
+                author.books.add(first);            // only the list
+
+                Book second = new Book(20);
+                second.author = author;             // only the field
+                em.persist(second);
+
+                System.out.println("in memory: " + author.books.stream().map(b -> b.id).toList());
+            });
+            db.quiet(em -> {
+                Author author = em.find(Author.class, 1);
+                System.out.println("from the database: " + author.books.stream().map(b -> b.id).toList());
+                System.out.println("book 10 exists: " + (em.find(Book.class, 10) != null));
+            });
+        }
+    }
+  codeLang: java
+  short: >-
+    In memory, the list has book 10. In the database, it's book 20. Only the owning side decides what is in the foreign key column, and that's the side without mappedBy. Book 10 exists, but its author is null. So set both sides, best in one method.
+  answer: |
+    ```text
+    in memory: [10]
+    from the database: [20]
+    book 10 exists: true
+    ```
+
+    The relationship has two sides in Java, but only **one** column in the database: `book.author_id`. Hibernate needs to know which side to believe. That's the **owning side**.
+
+    | | `Book.author` | `Author.books` |
+    |---|---|---|
+    | Annotation | `@ManyToOne` | `@OneToMany(mappedBy = "author")` |
+    | Side | **owning** | inverse, a mirror |
+    | Written to the database | yes | never |
+
+    `mappedBy = "author"` says: *look at the field `author` in the other class*. Changes in the list alone are ignored, without a warning. Book 10 was saved because of `cascade`, but with an empty foreign key.
+
+    With `second.author = author`, the row is right. But the list in memory doesn't contain book 20. It only becomes right when the author is loaded again.
+
+    So keep both sides equal, in one place:
+
+    ```java
+    class Author {
+        private final List<Book> books = new ArrayList<>();
+
+        void add(Book book) {
+            books.add(book);
+            book.author = this;
+        }
+        void remove(Book book) {
+            books.remove(book);
+            book.author = null;
+        }
+    }
+    ```
+
+    Make the list private and return only an unmodifiable view. Then nobody can forget it.
+
+    A `not null` on the column would have found this error immediately. Put it there whenever a book can't exist without an author.
+
+    And do you need the list at all? `@ManyToOne` is enough for the database. With thousands of books, `books.findByAuthor(author, page)` is better than a list that's loaded as a whole.
+  followUps:
+    - Which side owns a many-to-many?
+    - What happens if you leave out mappedBy?
+  mistakes:
+    - Setting only the list.
+    - Thinking that mappedBy contains the name of a column.
+  docs: https://docs.hibernate.org/orm/7.4/introduction/html_single/#many-to-one
+  tags: [associations, mappedby, owning-side, cascade]
+
+- id: jpa-lazy-or-eager
+  level: medium
+  type: concept
+  question: >-
+    Which of these associations are loaded immediately if you write nothing? Which setting do you choose for them, and why can't you correct a wrong choice in a query?
+  code: |
+    @Entity class Order {
+        @ManyToOne  Customer customer;
+        @OneToOne   Invoice invoice;
+        @OneToMany(mappedBy = "order") List<Line> lines;
+        @ManyToMany Set<Tag> tags;
+    }
+  codeLang: java
+  short: >-
+    Everything that ends with ToOne is eager, everything that ends with ToMany is lazy. Set the ToOne ones to LAZY too. A query can add what a lazy association leaves out, with join fetch or an entity graph. It can't switch off an eager one.
+  answer: |
+    | Annotation | Default | Recommended |
+    |---|---|---|
+    | `@ManyToOne` | **EAGER** | `fetch = FetchType.LAZY` |
+    | `@OneToOne` | **EAGER** | `LAZY`, works only on the side with the foreign key |
+    | `@OneToMany` | LAZY | stay |
+    | `@ManyToMany` | LAZY | stay |
+    | `@ElementCollection` | LAZY | stay |
+
+    The reason for these defaults is old: when JPA 1.0 was written, not every implementation was expected to have proxies. The guide of Hibernate says that eager fetching is almost always a bad choice.
+
+    **Lazy** means for a single object: you get a **proxy**, a generated subclass that loads on the first method call. For a collection: a wrapper of Hibernate that loads at the first access.
+
+    Why LAZY everywhere is the better start:
+
+    - An eager association is always loaded, in **every** query. Somebody who only needs the date of an order pays for the customer and the invoice.
+    - Chains grow: the customer has an eager address, the address an eager country.
+    - In JPQL, an eager association that isn't fetched is loaded afterwards, with one select for each object. So EAGER doesn't prevent N+1. It causes it.
+
+    A query can only **add**:
+
+    ```java
+    @Query("select o from Order o join fetch o.customer where o.id = :id")
+    Optional<Order> findWithCustomer(@Param("id") long id);
+    ```
+
+    There's no *don't fetch* for an association that's mapped as EAGER.
+
+    The price of LAZY is that you must load what you need while the session is open. Otherwise, there's a [LazyInitializationException](/errors/lazy-initialization-exception). That's uncomfortable, but it shows the gap during development, and not as a slow page in production.
+  followUps:
+    - Is LAZY a promise or a hint for the implementation?
+    - What does fetch LAZY do on a normal text column?
+  mistakes:
+    - Setting EAGER to get rid of a LazyInitializationException.
+    - Believing that EAGER always means a join.
+  docs: https://docs.hibernate.org/orm/7.4/userguide/html_single/#best-practices-fetching-associations
+  tags: [fetching, lazy, eager, associations]
+
+- id: jpa-n-plus-one
+  level: medium
+  type: output
+  question: >-
+    Three books, two authors. What does this print? How many statements would it be for 100 books by 100 authors?
+  code: |
+    import java.util.*;
+    import jakarta.persistence.*;
+    import org.springframework.data.jpa.repository.*;
+
+    public class NPlusOne {
+        @Entity(name = "Author")
+        static class Author {
+            @Id int id;
+            String name;
+            protected Author() { }
+            Author(int id, String name) { this.id = id; this.name = name; }
+            String getName() { return name; }
+        }
+
+        @Entity(name = "Book")
+        static class Book {
+            @Id int id;
+            @ManyToOne(fetch = FetchType.LAZY) Author author;
+            protected Book() { }
+            Book(int id, Author author) { this.id = id; this.author = author; }
+        }
+
+        interface Books extends JpaRepository<Book, Integer> { }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Author.class, Book.class, Books.class);
+            db.quiet(em -> {
+                Author asha = new Author(1, "Asha"), ben = new Author(2, "Ben");
+                em.persist(asha);
+                em.persist(ben);
+                em.persist(new Book(10, asha));
+                em.persist(new Book(11, ben));
+                em.persist(new Book(12, asha));
+            });
+            db.tx(em -> {
+                for (Book book : db.get(Books.class).findAll()) {
+                    System.out.println(book.id + " " + book.author.getName());
+                }
+            });
+        }
+    }
+  codeLang: java
+  short: >-
+    One select for the books, then one for each author that isn't in the persistence context yet. The third book needs none, since Asha is already loaded. That's three here, and 101 for 100 different authors. That is the N+1 problem. Say in the query that you need the author.
+  answer: |
+    ```text
+    > select b1_0.id,b1_0.author_id from book b1_0
+    > select a1_0.id,a1_0.name from author a1_0 where a1_0.id=?
+    10 Asha
+    > select a1_0.id,a1_0.name from author a1_0 where a1_0.id=?
+    11 Ben
+    12 Asha
+    ```
+
+    `findAll` loads only the books. In place of each author, there's a proxy that knows the id. `getName()` needs more, so the proxy loads its row. For book 12, Hibernate finds Asha in the persistence context.
+
+    In general: **1** query for the list plus **up to N** for the associated objects. Each of them is fast, perhaps 1 ms. That's why a log for slow queries doesn't show it. But 101 round trips take their time, and for a list of 1000, the page is broken.
+
+    The typical hiding places:
+
+    - a loop in the service, as here,
+    - writing an entity as JSON, which calls all getters,
+    - `toString()` in a log line,
+    - a mapper that copies `book.getAuthor().getName()` into a record.
+
+    The simplest repair for this case:
+
+    ```java
+    interface Books extends JpaRepository<Book, Integer> {
+        @EntityGraph(attributePaths = "author")
+        List<Book> findAll();
+    }
+    ```
+
+    Now it's one statement with a join. If the page only shows the id and the name, a projection is better still, as it doesn't load entities at all.
+
+    How to **notice** it: switch on the SQL log while developing, and look for the same statement many times in a row. For important pages, count the statements in a test.
+
+    A lesson of the SQL track shows the same problem [with the database in focus](/learn/database/interview/the-n-plus-1-problem).
+  followUps:
+    - Why isn't a join fetch the answer for every association?
+    - What changes if the field is read directly instead of through the getter?
+  mistakes:
+    - Looking only at the duration of single queries.
+    - Changing the association to EAGER. With a JPQL query, that gives the same 101 statements.
+  docs: https://docs.hibernate.org/orm/7.4/introduction/html_single/#association-fetching
+  tags: [n-plus-one, lazy, performance, entity-graph]
+
+- id: jpa-write-the-queries
+  level: medium
+  type: code
+  question: >-
+    Write a repository with three queries. Books from one country below a price, the countries with the most books, and the dearest book of each author. Which one needs native SQL?
+  code: |
+    @Entity class Author { @Id int id; String country; }
+    @Entity class Book {
+        @Id int id;
+        String title;
+        int price;
+        @ManyToOne(fetch = FetchType.LAZY) Author author;
+    }
+  codeLang: java
+  short: >-
+    JPQL uses the names of classes and fields, so b.author.country becomes a join by itself. Values go in as named parameters. A Limit parameter restricts the number of rows. Distinct on exists only in PostgreSQL, so that one is a native query, which has to return all columns of the entity.
+  answer: |
+    ```java
+    interface Books extends JpaRepository<Book, Integer> {
+        @Query("select b from Book b where b.author.country = :country and b.price < :max order by b.title")
+        List<Book> cheapFrom(@Param("country") String country, @Param("max") int max);
+
+        @Query("select b.author.country as country, count(*) as books from Book b group by b.author.country order by count(*) desc")
+        List<CountryCount> countByCountry(Limit limit);
+
+        @Query(value = """
+                select distinct on (author_id) * from book
+                order by author_id, price desc""", nativeQuery = true)
+        List<Book> dearestOfEachAuthor();
+    }
+
+    interface CountryCount { String getCountry(); long getBooks(); }
+    ```
+
+    The SQL that was sent for the first two:
+
+    ```text
+    > select b1_0.id,b1_0.author_id,b1_0.price,b1_0.title from book b1_0 join author a1_0 on a1_0.id=b1_0.author_id where a1_0.country=? and b1_0.price<? order by b1_0.title
+    > select a1_0.country,count(*) from book b1_0 join author a1_0 on a1_0.id=b1_0.author_id group by a1_0.country order by count(*) desc fetch first ? rows only
+    ```
+
+    - **JPQL speaks about classes.** `Book`, not `book`, and `b.author.country`, not `author_id`. Each step across an association becomes an inner join. Books without an author are missing in the result. If you want them, write `left join b.author a`.
+    - **Parameters** are never pasted into the text. That protects against SQL injection, and the database can reuse the plan. `@Param` can be left out if the code is compiled with `-parameters`, as Spring Boot's plugins do.
+    - **`Limit`**, `Sort` or `Pageable` can be added to any of these methods. They aren't part of the query.
+    - **Names in the interface:** `as country` has to fit `getCountry()`.
+
+    JPQL queries are checked at the start of the application. A wrong field name means that it doesn't start. Native queries are only checked by the database when they run. So each native query needs a test.
+
+    When native? For `distinct on`, `@>` on `jsonb`, recursive queries or hints. Before that, look into the guide of Hibernate: its HQL knows window functions, `with`, `union` and `limit`.
+
+    For more than a handful of complicated native queries, `JdbcClient` or jOOQ is the better tool.
+  followUps:
+    - How do you pass a list of ids?
+    - Why does a native query with only three columns fail for an entity?
+  mistakes:
+    - Writing table and column names in JPQL.
+    - Joining text from the user into the query.
+  docs: https://docs.spring.io/spring-data/jpa/reference/jpa/query-methods.html#jpa.query-methods.at-query
+  tags: [query, jpql, native-query, limit]
+
+- id: jpa-projection-kinds
+  level: medium
+  type: output
+  question: >-
+    The table has a long text in notes. Which of the three projections load it, and what does this print?
+  code: |
+    import java.util.*;
+    import jakarta.persistence.*;
+    import org.springframework.beans.factory.annotation.Value;
+    import org.springframework.data.repository.Repository;
+
+    public class Projections {
+        @Entity(name = "Person")
+        static class Person {
+            @Id int id;
+            String firstName;
+            String lastName;
+            String notes;
+            public String getFirstName() { return firstName; }
+            public String getLastName() { return lastName; }
+        }
+
+        interface Name { String getFirstName(); String getLastName(); }
+        record LastName(String lastName) { }
+        interface FullName {
+            @Value("#{target.firstName + ' ' + target.lastName}") String getFullName();
+        }
+
+        interface People extends Repository<Person, Integer> {
+            List<Name> findByLastName(String name);
+            <T> List<T> findById(int id, Class<T> type);
+        }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Person.class, People.class);
+            db.quiet(em -> {
+                Person p = new Person();
+                p.id = 1;
+                p.firstName = "Asha";
+                p.lastName = "Rao";
+                p.notes = "a very long text";
+                em.persist(p);
+            });
+            People people = db.get(People.class);
+            System.out.println(people.findByLastName("Rao").getFirst().getFirstName());
+            System.out.println(people.findById(1, LastName.class));
+            System.out.println(people.findById(1, FullName.class).getFirst().getFullName());
+        }
+    }
+  codeLang: java
+  short: >-
+    The interface with getters and the record select only their own columns. The interface with a Value expression needs the whole entity, as Spring Data can't know what the expression will use. So it loads notes as well. The type can also be a parameter of the method.
+  answer: |
+    ```text
+    > select p1_0.first_name,p1_0.last_name from person p1_0 where p1_0.last_name=?
+    Asha
+    > select p1_0.last_name from person p1_0 where p1_0.id=?
+    [LastName[lastName=Rao]]
+    > select p1_0.id,p1_0.first_name,p1_0.last_name,p1_0.notes from person p1_0 where p1_0.id=?
+    Asha Rao
+    ```
+
+    | Kind | Columns | Good for |
+    |---|---|---|
+    | Interface with getters (*closed*) | only those | a few columns, no class needed |
+    | **Record** | only those | the usual choice, and it can go straight into the response |
+    | Interface with `@Value` (*open*) | **all** | almost never |
+    | `Class<T>` as a parameter (*dynamic*) | depends on `T` | the same filter with several views |
+
+    Why is this so much better than loading entities for a list?
+
+    - Less data. `notes` stays in the database.
+    - No persistence context. There's no copy for dirty checking, and nothing can be changed by accident.
+    - No lazy associations, so no N+1.
+
+    The values of a record must have the names and the types of the properties. `lastName` in the record belongs to `Person.lastName`.
+
+    With `@Query`, write only the columns. Spring Data adds the constructor call:
+
+    ```java
+    @Query("select p.firstName, p.lastName from Person p where p.id < :max")
+    List<Name> firstPeople(int max);          // record Name(String firstName, String lastName)
+    ```
+
+    If a full name is needed, use a `default` method in the interface or a method in the record. Both work with the closed form.
+
+    Entities are for **changing** something. Projections are for **showing** something. If you remember only one rule about performance with JPA, take this one.
+  followUps:
+    - How do you get a column of an associated entity into a record?
+    - What does an interface projection look like at runtime?
+  mistakes:
+    - Loading entities and copying them into records for a list.
+    - Using Value expressions and expecting a smaller select.
+  docs: https://docs.spring.io/spring-data/jpa/reference/repositories/projections.html#projections.interfaces
+  tags: [projections, records, performance, spring-data]
+
+- id: jpa-which-repository
+  level: medium
+  type: concept
+  question: >-
+    Which interface do you extend? For each of the three cases, say what you get and what you'd rather not have.
+  code: |
+    interface A extends JpaRepository<Invoice, Long> { }
+    interface B extends ListCrudRepository<Invoice, Long> { }
+    interface C extends Repository<Invoice, Long> {
+        Invoice save(Invoice invoice);
+        Optional<Invoice> findById(Long id);
+    }
+  codeLang: java
+  short: >-
+    JpaRepository has everything, also flush, getReferenceById, deleteAllInBatch and paging. ListCrudRepository has only the basic operations and returns lists. Repository has nothing, and only what you declare exists. An invoice that must never be deleted shouldn't have a delete method.
+  answer: |
+    | Interface | What it adds |
+    |---|---|
+    | `Repository` | nothing, it's only a marker |
+    | `CrudRepository` | `save`, `findById`, `findAll`, `count`, `delete`, with `Iterable` |
+    | `ListCrudRepository` | the same with `List` |
+    | `ListPagingAndSortingRepository` | `findAll(Sort)` and `findAll(Pageable)` |
+    | `JpaRepository` | all of these, plus `flush`, `saveAndFlush`, `getReferenceById`, `deleteAllInBatch`, query by example |
+    | `JpaSpecificationExecutor` | an addition for specifications |
+
+    Most projects take `JpaRepository` out of habit. That's fine, but each service can then call `deleteAll()`.
+
+    With `Repository`, the interface is a list of what's **allowed**. `C` offers no way to delete an invoice. Spring Data finds `save` and `findById` in its own base class, as their signatures match.
+
+    Who implements the methods? Spring creates a proxy at the start. The standard methods end in `SimpleJpaRepository`, which has about what you would write by hand:
+
+    ```java
+    @Transactional
+    public <S extends T> S save(S entity) {
+        if (entityInformation.isNew(entity)) {
+            entityManager.persist(entity);
+            return entity;
+        }
+        return entityManager.merge(entity);
+    }
+    ```
+
+    Your own code, for example with `JdbcClient`, comes in through a second interface:
+
+    ```java
+    interface InvoiceReports { List<MonthRow> monthly(int year); }
+
+    class InvoiceReportsImpl implements InvoiceReports {      // found by the ending Impl
+        private final JdbcClient jdbc;
+        InvoiceReportsImpl(JdbcClient jdbc) { this.jdbc = jdbc; }
+        public List<MonthRow> monthly(int year) { return queryMonths(jdbc, year); }
+    }
+
+    interface Invoices extends Repository<Invoice, Long>, InvoiceReports { }
+    ```
+
+    One repository for each **aggregate** is enough. Order lines are saved with their order. They don't need a repository.
+  followUps:
+    - Which transaction settings do the methods of SimpleJpaRepository have?
+    - How does one interface for all your repositories work, with NoRepositoryBean?
+  mistakes:
+    - Creating a repository for each table.
+    - Returning Iterable from CrudRepository and then converting it everywhere.
+  docs: https://docs.spring.io/spring-data/jpa/reference/repositories/query-methods-details.html#repositories.query-methods.query-creation
+  tags: [spring-data, repository, design, simplejparepository]
+
+- id: jpa-see-the-sql
+  level: medium
+  type: code
+  question: >-
+    You want to see which SQL Hibernate sends, with the values, how many statements there are, and which ones are slow. Write the settings. Why is show-sql not the best choice?
+  code: |
+    # application-dev.properties
+    spring.jpa.show-sql=true
+  codeLang: properties
+  short: >-
+    Use the log categories instead. org.hibernate.SQL on debug shows the statements, org.hibernate.orm.jdbc.bind on trace the values. generate_statistics counts, log_slow_query reports what takes too long. show-sql writes to the console past the logging, so it can't be filtered and has no time or thread.
+  answer: |
+    ```properties
+    logging.level.org.hibernate.SQL=debug
+    logging.level.org.hibernate.orm.jdbc.bind=trace
+    spring.jpa.properties.hibernate.generate_statistics=true
+    spring.jpa.properties.hibernate.log_slow_query=50
+    ```
+
+    With these settings, a Spring Boot 4.2 application wrote this, shortened at the front:
+
+    ```text
+    DEBUG org.hibernate.SQL          : insert into purchase_order (customer_name,id) values (?,?)
+    TRACE org.hibernate.orm.jdbc.bind : binding parameter (1:VARCHAR) <- [Asha]
+    TRACE org.hibernate.orm.jdbc.bind : binding parameter (2:BIGINT) <- [1]
+    INFO  org.hibernate.SQL_SLOW     : Slow query took 2 milliseconds [insert into purchase_order …
+    ```
+
+    | Setting | Shows | In production |
+    |---|---|---|
+    | `org.hibernate.SQL` | each statement | no, too much |
+    | `org.hibernate.orm.jdbc.bind` | the values | **never**, as there are names and e-mail addresses in it |
+    | `org.hibernate.orm.jdbc.batch` on trace | use of batches | no |
+    | `generate_statistics` | numbers, also through Actuator | possible, costs a little |
+    | `log_slow_query` | statements above a number of milliseconds | yes |
+
+    Old articles name `org.hibernate.type.descriptor.sql` for the values. That was Hibernate 5. Since version 6, it's `org.hibernate.orm.jdbc.bind`.
+
+    What the log doesn't tell you: **where** in your code a statement comes from, and what the database does with it. For the first, `hibernate.use_sql_comments=true` writes the JPQL text into the SQL. For the second, PostgreSQL has `pg_stat_statements` and `EXPLAIN`, see [SQL and PostgreSQL](/full-stack-java/sql-and-postgresql).
+
+    Don't judge by the log alone. A batch of 50 inserts appears as 50 lines, although it's one round trip. Statistics count it as one prepared statement.
+  followUps:
+    - How do you find the service method that causes a statement?
+    - How do you use the statistics in a test?
+  mistakes:
+    - Logging the values in production.
+    - Counting lines in the log and taking them for round trips.
+  docs: https://docs.hibernate.org/orm/7.4/introduction/html_single/#logging-generated-sql
+  tags: [logging, sql, statistics, configuration]
+
+- id: jpa-embeddable
+  level: medium
+  type: output
+  question: >-
+    An order has an amount and two addresses, all of them records. What does this print? Look at the second address, and at whether there's an update.
+  code: |
+    import java.math.BigDecimal;
+    import jakarta.persistence.*;
+    import org.hibernate.annotations.EmbeddedColumnNaming;
+
+    public class Embedded {
+        @Embeddable
+        record Money(BigDecimal amount, String currency) { }
+
+        @Embeddable
+        record Address(String street, String city) { }
+
+        @Entity(name = "Purchase")
+        static class Purchase {
+            @Id int id;
+            Money total;
+            @EmbeddedColumnNaming("bill_%s") Address billTo;
+            @EmbeddedColumnNaming("ship_%s") Address shipTo;
+        }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Purchase.class);
+            db.quiet(em -> {
+                Purchase p = new Purchase();
+                p.id = 1;
+                p.total = new Money(new BigDecimal("9.50"), "INR");
+                p.billTo = new Address("MG Road 1", "Pune");
+                p.shipTo = new Address(null, null);
+                em.persist(p);
+            });
+            db.tx(em -> {
+                Purchase p = em.find(Purchase.class, 1);
+                System.out.println(p.billTo);
+                System.out.println(p.shipTo);
+                p.total = new Money(new BigDecimal("9.50"), "INR");
+            });
+            System.out.println("end");
+        }
+    }
+  codeLang: java
+  short: >-
+    All fields are columns in the same table, with the prefixes bill and ship. The second address comes back as null, because all its columns are null. The new Money object is equal to the old one in each column, so nothing is updated.
+  answer: |
+    ```text
+    > select p1_0.id,p1_0.bill_street,p1_0.bill_city,p1_0.ship_street,p1_0.ship_city,p1_0.amount,p1_0.currency from purchase p1_0 where p1_0.id=?
+    Address[street=MG Road 1, city=Pune]
+    null
+    end
+    ```
+
+    An **embeddable** is a value without an identity of its own. It lives in the table of the entity, needs no join and no id.
+
+    - **Two of the same type** would have the same column names. `@EmbeddedColumnNaming("bill_%s")`, in Hibernate since 7.0 and still marked as incubating, gives each a pattern. With plain JPA, you write an `@AttributeOverride` for each column.
+    - **All columns null** means that the whole object is null. An `Address(null, null)` was saved, and `null` came back. So code that calls `p.shipTo.city()` after loading fails, although it worked before saving.
+    - **A new object with the same values** isn't a change. Hibernate compares column by column.
+
+    Why are records so good here? They can't be changed. With a mutable class, two entities could share one `Address`, and changing the city of one would change both.
+
+    ```java
+    purchase.moveTo(new Address(purchase.billTo.street(), "Delhi"));     // a new value, not a setter
+    ```
+
+    Typical candidates: an amount with its currency, a period with start and end, coordinates, an address. Each of them also gets the methods that belong to it, such as `Money.plus`.
+
+    When is it an entity instead? If others refer to it, if it has a history of its own, or if the same address must change for everybody at once.
+
+    An embeddable can also be the id, with `@EmbeddedId`. And as a whole, it can be stored as JSON.
+  followUps:
+    - How do you enforce that either all or none of the columns are filled?
+    - How do you query for the city in JPQL?
+  mistakes:
+    - Giving each small value its own table and id.
+    - Forgetting that an object full of nulls comes back as null.
+  docs: https://docs.hibernate.org/orm/7.4/userguide/html_single/#embeddable-column-naming
+  tags: [embeddable, records, value-object, mapping]
+
+- id: jpa-flush-before-query
+  level: hard
+  type: output
+  question: >-
+    When is each of the three inserts sent? What does this print?
+  code: |
+    import jakarta.persistence.*;
+
+    public class FlushBefore {
+        @Entity(name = "Book")
+        static class Book {
+            @Id int id;
+            String title;
+            protected Book() { }
+            Book(int id, String title) { this.id = id; this.title = title; }
+        }
+
+        @Entity(name = "Author")
+        static class Author { @Id int id; }
+
+        static Object count(EntityManager em, String jpql) { return em.createQuery(jpql).getSingleResult(); }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Book.class, Author.class);
+            db.tx(em -> {
+                em.persist(new Book(1, "Java"));
+                System.out.println("1 persist is done");
+                count(em, "select count(a) from Author a");
+                System.out.println("2 books: " + count(em, "select count(b) from Book b"));
+                em.persist(new Book(2, "SQL"));
+                System.out.println("3 find: " + em.find(Book.class, 2).title);
+                System.out.println("4 native: " + em.createNativeQuery("select count(*) from author").getSingleResult());
+                em.setFlushMode(FlushModeType.COMMIT);
+                em.persist(new Book(3, "Git"));
+                System.out.println("5 books: " + count(em, "select count(b) from Book b"));
+            });
+        }
+    }
+  codeLang: java
+  short: >-
+    A JPQL query causes a flush only if it reads a table with waiting changes. So the count of authors doesn't, the count of books does. A native query always flushes, as Hibernate can't know its tables. With flush mode COMMIT, the query returns an old result, 2 instead of 3.
+  answer: |
+    ```text
+    1 persist is done
+    > select count(a1_0.id) from author a1_0
+    > insert into book (title,id) values (?,?)
+    > select count(b1_0.id) from book b1_0
+    2 books: 1
+    3 find: SQL
+    > insert into book (title,id) values (?,?)
+    > select count(*) from author
+    4 native: 0
+    > select count(b1_0.id) from book b1_0
+    5 books: 2
+    > insert into book (title,id) values (?,?)
+    ```
+
+    | Number | What happens |
+    |---|---|
+    | 1 | `persist` only marks the object. The id was given, so there's nothing to ask the database for |
+    | 2 | the query for `Author` doesn't touch the table `book`, so no flush. The query for `Book` does |
+    | 3 | `find` looks into the persistence context first and finds the book there. No SQL at all |
+    | 4 | native SQL is only text. To be safe, everything is flushed |
+    | 5 | `COMMIT` forbids it. The result is **2**, although three books were persisted |
+
+    The normal mode is **AUTO**: before a query, as far as necessary, and before the commit.
+
+    The modes of Hibernate: `AUTO`, `COMMIT`, `ALWAYS`, and `MANUAL`, where only `flush()` itself writes. Spring sets `MANUAL` for a transaction with `readOnly = true`. That's why changes in it are lost without an error.
+
+    When does the automatic flush hurt? If a loop changes an entity and asks a query in each round. Each query first compares **all** managed objects. With 10,000 objects and 1000 rounds, that's ten million comparisons. Load what you need before the loop.
+
+    Flush isn't commit. The rows are in the database, but nobody else sees them, and a rollback removes them.
+
+    Calling `flush()` yourself makes sense in few cases: to see the error of a constraint at a certain place, before a stored procedure or `JdbcClient` reads the data, and to keep the order between a delete and an insert.
+  followUps:
+    - How do you tell Hibernate which tables a native query reads?
+    - Where does the exception for a broken constraint appear if you never flush?
+  mistakes:
+    - Believing that persist sends the insert.
+    - Switching to COMMIT for speed and getting old results.
+  docs: https://docs.hibernate.org/orm/7.4/userguide/html_single/#flushing-auto
+  tags: [flush, flush-mode, native-query, persistence-context]
+
+- id: jpa-flush-order
+  level: hard
+  type: output
+  question: >-
+    Seat 12A is removed and created again, in one transaction. There's a unique constraint on the number. What does this print, and why isn't the order of the lines in the code enough?
+  code: |
+    import jakarta.persistence.*;
+
+    public class FlushOrder {
+        @Entity(name = "Seat")
+        static class Seat {
+            @Id @GeneratedValue Long id;
+            @Column(unique = true) String number;
+            protected Seat() { }
+            Seat(String number) { this.number = number; }
+        }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Seat.class);
+            db.quiet(em -> em.persist(new Seat("12A")));
+
+            for (boolean flush : new boolean[] {false, true}) {
+                System.out.println("flush between: " + flush);
+                try {
+                    db.tx(em -> {
+                        em.remove(em.find(Seat.class, 1L));
+                        if (flush) em.flush();
+                        em.persist(new Seat("12A"));
+                    });
+                    System.out.println("saved");
+                } catch (RuntimeException e) {
+                    System.out.println(e.getClass().getSimpleName());
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The first try fails. At the flush, Hibernate sends inserts first, then updates, and deletes at the end. So the new seat arrives while the old one is still there. A flush between the two lines sends the delete earlier. Better is to change the existing row.
+  answer: |
+    ```text
+    flush between: false
+    > select s1_0.id,s1_0.number from seat s1_0 where s1_0.id=?
+    > select nextval('seat_seq')
+    > insert into seat (number,id) values (?,?)
+    DataIntegrityViolationException
+    flush between: true
+    > select s1_0.id,s1_0.number from seat s1_0 where s1_0.id=?
+    > delete from seat where id=?
+    > insert into seat (number,id) values (?,?)
+    saved
+    ```
+
+    Hibernate doesn't send the statements in the order of your calls. It collects them and has a fixed order:
+
+    1. removal of orphans, and inserts
+    2. updates
+    3. changes of collections
+    4. deletes
+
+    This avoids errors with foreign keys in most cases: a new parent exists before somebody refers to it, and a row is only deleted when nobody refers to it anymore. And equal statements stand together, which is good for batches.
+
+    With a **unique** constraint, it's the wrong order.
+
+    Ways out:
+
+    - **Change instead of replace.** Usually, the row can stay and only gets new values. Its id stays as well, and so do all references to it.
+    - **`flush()`** after the `remove`, as in the second run. A repository has `flush()` as well.
+    - **A deferrable constraint** in PostgreSQL, `unique (number) deferrable initially deferred`. It's only checked at the commit. Such a constraint can't be the target of `on conflict`.
+
+    The same happens more hidden with collections: `order.getLines().clear()` and then adding new lines with the same position. Compare the old with the new list, and change only the differences.
+
+    In the log, you see the insert but no delete. That's the sign: the delete would have come later, and the transaction had already failed.
+  followUps:
+    - Why does the second run get no new value from the sequence?
+    - What do you do if two rows should exchange their unique numbers?
+  mistakes:
+    - Trusting the order of the lines in the code.
+    - Calling flush everywhere as a precaution.
+  docs: https://docs.hibernate.org/orm/7.4/userguide/html_single/#flushing-order
+  tags: [flush, unique-constraint, action-queue, ordering]
+
+- id: jpa-identity-or-sequence
+  level: hard
+  type: output
+  question: >-
+    Two entities, one with IDENTITY and one with a sequence. Batching is on for both. What does this print, and why do the last three inserts need no nextval?
+  code: |
+    import java.util.*;
+    import jakarta.persistence.*;
+
+    public class IdentityOrSequence {
+        @Entity(name = "Auto")
+        static class Auto {
+            @Id @GeneratedValue(strategy = GenerationType.IDENTITY) Long id;
+            String name = "x";
+        }
+
+        @Entity(name = "Seq")
+        static class Seq {
+            @Id @GeneratedValue(strategy = GenerationType.SEQUENCE) Long id;
+            String name = "x";
+        }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Map.of("hibernate.jdbc.batch_size", "50"), Auto.class, Seq.class);
+            db.tx(em -> {
+                for (int i = 0; i < 3; i++) em.persist(new Auto());
+                System.out.println("before the commit");
+            });
+            System.out.println();
+            db.tx(em -> {
+                for (int i = 0; i < 3; i++) em.persist(new Seq());
+                System.out.println("before the commit");
+            });
+            System.out.println();
+            db.tx(em -> {
+                for (int i = 0; i < 3; i++) em.persist(new Seq());
+            });
+        }
+    }
+  codeLang: java
+  short: >-
+    IDENTITY inserts immediately, one by one, as the id is only known after the insert. Batching is impossible. The sequence is asked first, and one call gives 50 ids, so all three inserts go out in one batch at the commit. The next ids come from memory.
+  answer: |
+    ```text
+    > insert into auto (name) values (?)
+    > insert into auto (name) values (?)
+    > insert into auto (name) values (?)
+    before the commit
+
+    > select nextval('seq_seq')
+    > select nextval('seq_seq')
+    before the commit
+    > insert into seq (name,id) values (?,?)   [batch of 3]
+
+    > insert into seq (name,id) values (?,?)   [batch of 3]
+    ```
+
+    A managed object needs an id, as that's the key in the persistence context. With `IDENTITY`, the database creates it during the insert. So `persist` **has to** insert at once. Hibernate switches off batches for such entities, without a message.
+
+    With a sequence, the id comes first. The insert can wait and be sent together with others. Here, one round trip replaced three. With 1000 rows and a network, that's the difference between seconds and a moment.
+
+    **Why two times `nextval`?** The sequence counts in steps of 50, the `allocationSize`. The first call returned 1, the start value. The second returned 51 and covers the ids from 2 to 51. From then on, one call is enough for 50 objects. That's the *pooled* optimizer.
+
+    | Strategy | Insert | Batch | Note |
+    |---|---|---|---|
+    | `IDENTITY` | at `persist` | no | the column is `generated … as identity` |
+    | `SEQUENCE` | at the flush | yes | first choice for PostgreSQL |
+    | `UUID` | at the flush | yes | id without the database, 16 bytes |
+    | `TABLE` | at the flush | yes | slow because of locks. Avoid it |
+    | `AUTO` | depends | | on PostgreSQL a sequence, for `UUID` fields a UUID |
+
+    Batching has to be switched on, as the default is off: `spring.jpa.properties.hibernate.jdbc.batch_size=50`, and `hibernate.order_inserts=true` if several entities are mixed.
+
+    For UUIDs, `@UuidGenerator(style = UuidGenerator.Style.VERSION_7)` creates values that grow with time. Random ones, version 4, are spread over the whole index, and each insert touches another page.
+
+    Gaps in the ids are normal: a restart loses the rest of the 50. If you need invoice numbers without gaps, an id is the wrong place for them.
+  followUps:
+    - What does the same test do on MySQL, which has no sequences?
+    - How do two instances of the application share a sequence?
+  mistakes:
+    - Setting batch_size and using IDENTITY.
+    - Taking the id as the number of the customer, or as an order in time.
+  docs: https://docs.hibernate.org/orm/7.4/userguide/html_single/#identifiers-generators-identity
+  tags: [identity, sequence, batching, id-generation, uuid]
+
+- id: jpa-allocation-size
+  level: hard
+  type: debug
+  question: >-
+    A migration created the sequence, and the application doesn't start. What does the message mean, what would happen without this check, and how do you repair it with data in the table?
+  code: |
+    -- V1__ticket.sql
+    create sequence ticket_seq;
+    create table ticket (id bigint primary key);
+
+    // Ticket.java
+    @Id @GeneratedValue Long id;
+
+    org.hibernate.MappingException: The increment size of the [ticket_seq] sequence is set to
+    [50] in the entity mapping but the mapped database sequence increment size is [1]
+  codeLang: text
+  short: >-
+    Hibernate takes one value and uses 50 ids from it, but the sequence moves on by only 1. So it would give out the same ids again. Without the check, ids become negative and can collide. Change the sequence to increment by 50, or the entity to an allocationSize of 1.
+  answer: |
+    Hibernate reads a value from the sequence and concludes: *the 50 ids up to this value are mine*. If the sequence only counts by 1, the next value is 1 higher, and the two ranges overlap.
+
+    With the check switched off, the first four tickets in a test got these ids:
+
+    ```text
+    1, -47, -46, -45
+    ```
+
+    The second `nextval` returned 2, and 2 − 50 + 1 is −47. After a restart, or with a second instance, the same numbers come again, and there's a *duplicate key*.
+
+    **Repair 1, recommended:** the sequence counts by 50.
+
+    ```sql
+    alter sequence ticket_seq increment by 50;
+    ```
+
+    With 120 existing tickets, the next `nextval` returns 170. Hibernate then uses 121 to 170. In a test, the next ids were 121, 122 and 123. So nothing collides, if the sequence had been used for the old rows.
+
+    **Repair 2:** the entity counts by 1.
+
+    ```java
+    @Id
+    @GeneratedValue
+    @SequenceGenerator(name = "ticket_seq", sequenceName = "ticket_seq", allocationSize = 1)
+    Long id;
+    ```
+
+    That costs one `select nextval` for each new object, but other programs can use the sequence as they like.
+
+    If somebody else inserts with `nextval` into a sequence with steps of 50, they simply get one number out of each block. That's wasteful but correct.
+
+    The setting `hibernate.id.sequence.increment_size_mismatch_strategy` can be `log` or `fix` instead of the exception. `log` only hides the problem. `fix` takes the step of the database, here 1.
+
+    A `bigserial` column creates a sequence with step 1 as well, called `ticket_id_seq`. Hibernate looks for `ticket_seq`. So in the migration, write the sequence yourself.
+  followUps:
+    - How do you set the sequence after an import that brought its own ids?
+    - Which name does Hibernate expect for a class OrderLine?
+  mistakes:
+    - Setting the strategy to log because the application then starts.
+    - Writing allocationSize = 1 everywhere and wondering about slow imports.
+  docs: https://docs.hibernate.org/orm/7.4/userguide/html_single/#identifiers-generators-optimizer
+  tags: [sequence, allocation-size, migration, startup-error]
+
+- id: jpa-save-with-given-id
+  level: hard
+  type: output
+  question: >-
+    The ids of countries and currencies are set by hand. What does this print, and which of the two behaviours is dangerous?
+  code: |
+    import jakarta.persistence.*;
+    import org.springframework.data.domain.Persistable;
+    import org.springframework.data.jpa.repository.JpaRepository;
+
+    public class GivenId {
+        @Entity(name = "Country")
+        static class Country {
+            @Id String code;
+            String name;
+            protected Country() { }
+            Country(String code, String name) { this.code = code; this.name = name; }
+        }
+
+        @Entity(name = "Coin")
+        static class Coin implements Persistable<String> {
+            @Id String code;
+            String name;
+            @Transient boolean fresh;
+            protected Coin() { }
+            Coin(String code, String name) { this.code = code; this.name = name; this.fresh = true; }
+            @Override public String getId() { return code; }
+            @Override public boolean isNew() { return fresh; }
+        }
+
+        interface Countries extends JpaRepository<Country, String> { }
+        interface Coins extends JpaRepository<Coin, String> { }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Country.class, Coin.class, Countries.class, Coins.class);
+            Countries countries = db.get(Countries.class);
+            Coins coins = db.get(Coins.class);
+
+            Country in = new Country("IN", "India");
+            System.out.println("same object: " + (countries.save(in) == in));
+            countries.save(new Country("IN", "Bharat"));
+
+            Coin inr = new Coin("INR", "Rupee");
+            System.out.println("same object: " + (coins.save(inr) == inr));
+            try {
+                coins.save(new Coin("INR", "Rupiya"));
+            } catch (RuntimeException e) {
+                System.out.println(e.getClass().getSimpleName());
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The id isn't null, so Spring Data takes the country for an old object and calls merge, which first selects. The second save overwrites India without an error. The currency says itself that it's new, so persist is called, there's no select, and a duplicate fails. Overwriting silently is the dangerous one.
+  answer: |
+    ```text
+    > select c1_0.code,c1_0.name from country c1_0 where c1_0.code=?
+    > insert into country (name,code) values (?,?)
+    same object: false
+    > select c1_0.code,c1_0.name from country c1_0 where c1_0.code=?
+    > update country set name=? where code=?
+    > insert into coin (name,code) values (?,?)
+    same object: true
+    > insert into coin (name,code) values (?,?)
+    DataIntegrityViolationException
+    ```
+
+    `save` has to decide between `persist` and `merge`. In this order, it asks:
+
+    1. Does the entity implement `Persistable`? Then `isNew()` decides.
+    2. Is there a `@Version` field that isn't primitive? `null` means new.
+    3. Otherwise: an id of `null` means new.
+
+    With an id set by hand, answer 3 is always *not new*. Then `merge`:
+
+    - reads the row, which costs one select for **each** new object,
+    - **overwrites** what's there. *India* became *Bharat*, and nobody asked,
+    - returns another object. `in` itself isn't managed.
+
+    The repairs:
+
+    | Solution | Effect |
+    |---|---|
+    | `@Version Integer version` | `null` means new. And you get optimistic locking |
+    | `Persistable` with a transient flag | as above. Set the flag back with `@PostPersist` and `@PostLoad` |
+    | `em.persist(x)` in an own method | says exactly what's meant |
+    | let Hibernate generate the id | the problem doesn't exist |
+
+    The version is the simplest one. It also concerns **UUIDs** that are created in the constructor: for Spring Data, they look like old objects.
+
+    The opposite case is interesting as well: an entity with a **generated** id of 77, which isn't in the table. `save` finds no row. Since Hibernate 6.6, this throws an `ObjectOptimisticLockingFailureException`, as the row must have been deleted in the meantime. Before, it was inserted again under a new id.
+  followUps:
+    - Why is a version of type int not enough for the decision?
+    - What does saveAll do with 1000 objects that have an id?
+  mistakes:
+    - Expecting an error for a duplicate id from save.
+    - Continuing to work with the object that was passed to save.
+  docs: https://docs.spring.io/spring-data/jpa/reference/jpa/entity-persistence.html#jpa.entity-persistence.saving-entities.strategies
+  tags: [save, merge, persist, persistable, assigned-id]
+
+- id: jpa-merge-copies
+  level: hard
+  type: output
+  question: >-
+    A form sends a book with a new title, but the form has no field for the price. What does this print?
+  code: |
+    import jakarta.persistence.*;
+
+    public class MergeCopies {
+        @Entity(name = "Book")
+        static class Book {
+            @Id int id;
+            String title;
+            Integer price;
+            protected Book() { }
+            Book(int id, String title, Integer price) { this.id = id; this.title = title; this.price = price; }
+            public String toString() { return title + " " + price; }
+        }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Book.class);
+            db.quiet(em -> em.persist(new Book(1, "Java", 30)));
+
+            db.tx(em -> {
+                Book mine = new Book(1, "Java 21", null);       // from a form without a price
+                Book managed = em.merge(mine);
+                System.out.println("same: " + (managed == mine) + ", managed: " + em.contains(mine));
+                mine.title = "lost";
+                managed.title = "kept";
+            });
+            db.quiet(em -> System.out.println(em.find(Book.class, 1)));
+        }
+    }
+  codeLang: java
+  short: >-
+    merge loads the row, copies all values into that object and returns it. The passed object stays detached, so the title lost goes nowhere. And the null for the price is copied as well, so the price is gone. Load the entity and set only what the form contains.
+  answer: |
+    ```text
+    > select b1_0.id,b1_0.price,b1_0.title from book b1_0 where b1_0.id=?
+    same: false, managed: false
+    > update book set price=?,title=? where id=?
+    kept null
+    ```
+
+    What `merge` does:
+
+    1. Look for a managed object with this id. If there's none, **select** it.
+    2. Copy **every** attribute from the passed object into it, also each `null`.
+    3. Return the managed object. The passed one stays what it was.
+
+    Two traps are in these few lines:
+
+    - `mine.title = "lost"` comes after the merge and changes a normal Java object. The result of `merge` and of `save` must be used.
+    - `price` was 30 and is now `null`. Hibernate can't know whether `null` means *delete it* or *I didn't have this field*.
+
+    The second one has a typical shape: a mapper builds an entity from a request and calls `save`. It works until somebody adds a column that the request doesn't know. From then on, each change through the form deletes that value.
+
+    The safe way:
+
+    ```java
+    @Transactional
+    public void change(int id, BookChange change) {          // record BookChange(String title)
+        Book book = books.findById(id).orElseThrow();
+        book.rename(change.title());
+    }
+    ```
+
+    The number of statements is the same, one select and one update. And only what was meant is changed.
+
+    With collections, `merge` is even more unpleasant: an empty list in the passed object with `orphanRemoval` deletes all children.
+
+    What's `merge` good for then? For objects that really were detached and come back complete, such as in an import or a desktop application.
+  followUps:
+    - What protects you if somebody else has changed the row in the meantime?
+    - What does merge do with associations that have no cascade?
+  mistakes:
+    - Ignoring the return value of save.
+    - Building an entity from a request and saving it.
+  docs: https://docs.hibernate.org/orm/7.4/userguide/html_single/#pc-merge
+  tags: [merge, detached, save, lost-update]
+
+- id: jpa-cascade-or-orphan
+  level: hard
+  type: output
+  question: >-
+    A trip has notes with cascade ALL and stops with cascade ALL plus orphanRemoval. One of each is taken out of its list, then the trip is removed. What does this print?
+  code: |
+    import java.util.*;
+    import jakarta.persistence.*;
+
+    public class CascadeOrOrphan {
+        @Entity(name = "Trip")
+        static class Trip {
+            @Id int id;
+            @OneToMany(mappedBy = "trip", cascade = CascadeType.ALL)
+            List<Note> notes = new ArrayList<>();
+            @OneToMany(mappedBy = "trip", cascade = CascadeType.ALL, orphanRemoval = true)
+            List<Stop> stops = new ArrayList<>();
+        }
+
+        @Entity(name = "Note")
+        static class Note { @Id int id; @ManyToOne(fetch = FetchType.LAZY) Trip trip; }
+
+        @Entity(name = "Stop")
+        static class Stop { @Id int id; @ManyToOne(fetch = FetchType.LAZY) Trip trip; }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Trip.class, Note.class, Stop.class);
+            db.quiet(em -> {
+                Trip trip = new Trip();
+                trip.id = 1;
+                for (int i = 1; i <= 2; i++) {
+                    Note note = new Note(); note.id = i; note.trip = trip; trip.notes.add(note);
+                    Stop stop = new Stop(); stop.id = i; stop.trip = trip; trip.stops.add(stop);
+                }
+                em.persist(trip);
+            });
+            db.tx(em -> {
+                Trip trip = em.find(Trip.class, 1);
+                trip.notes.size();
+                trip.stops.size();
+                System.out.println("remove one from each list");
+                trip.notes.removeFirst();
+                trip.stops.removeFirst();
+            });
+            db.tx(em -> {
+                Trip trip = em.find(Trip.class, 1);
+                System.out.println("remove the trip");
+                em.remove(trip);
+            });
+        }
+    }
+  codeLang: java
+  short: >-
+    Taking a stop out of the list deletes its row. Taking a note out does nothing at all, since the list is the inverse side and the note still points to the trip. Removing the trip deletes all children in both cases, one by one.
+  answer: |
+    ```text
+    > select t1_0.id from trip t1_0 where t1_0.id=?
+    > select n1_0.trip_id,n1_0.id from note n1_0 where n1_0.trip_id=?
+    > select s1_0.trip_id,s1_0.id from stop s1_0 where s1_0.trip_id=?
+    remove one from each list
+    > delete from stop where id=?
+    > select t1_0.id from trip t1_0 where t1_0.id=?
+    remove the trip
+    > select n1_0.trip_id,n1_0.id from note n1_0 where n1_0.trip_id=?
+    > select s1_0.trip_id,s1_0.id from stop s1_0 where s1_0.trip_id=?
+    > delete from note where id=?
+    > delete from note where id=?
+    > delete from stop where id=?
+    > delete from trip where id=?
+    ```
+
+    | | `cascade = REMOVE` (in `ALL`) | `orphanRemoval = true` |
+    |---|---|---|
+    | the parent is removed | children are deleted | children are deleted |
+    | a child is taken out of the list | **nothing** | the child is **deleted** |
+    | meaning | *do the same to my children* | *a child without me makes no sense* |
+
+    After the first transaction, both notes are still there, as the second one shows with its two deletes. In memory, the list had one note. In the table, there were two.
+
+    **When which?** Ask whether the child can exist alone. An order line can't, so `ALL` plus `orphanRemoval`. A book belongs to an author but is a thing of its own, so no `REMOVE`.
+
+    The other values of `cascade`: `PERSIST` saves new children with the parent, `MERGE` copies them too. Without `PERSIST`, a new child in a field gives a `TransientPropertyValueException`, *references an unsaved transient instance*.
+
+    Never put `cascade` on `@ManyToOne` or `@ManyToMany`. With `REMOVE`, deleting one order would delete its customer, or a tag that a hundred other posts use.
+
+    Look at the number of statements: the trip was loaded, then all children, and then each was deleted on its own. With 10,000 children, that's slow. Then let the database do it, with a foreign key `on delete cascade`, in Hibernate `@OnDelete(action = OnDeleteAction.CASCADE)`. Hibernate then sends only the delete for the trip. As long as `REMOVE` is in the cascade too, it still loads the children first.
+  followUps:
+    - What happens if you replace the whole list by a new one?
+    - Does a JPQL delete use cascade?
+  mistakes:
+    - Writing CascadeType.ALL everywhere.
+    - Removing a child from the list without orphanRemoval and expecting a delete.
+  docs: https://docs.hibernate.org/orm/7.4/userguide/html_single/#pc-cascade-remove
+  tags: [cascade, orphan-removal, delete, associations]
+
+- id: jpa-one-to-many-alone
+  level: hard
+  type: output
+  question: >-
+    Two lists without a counterpart in the other class. Each has three entries and gets a fourth. What does this print?
+  code: |
+    import java.util.*;
+    import jakarta.persistence.*;
+
+    public class OneToManyAlone {
+        @Entity(name = "Item") static class Item { @Id int id; Item() { } Item(int id) { this.id = id; } }
+        @Entity(name = "Part") static class Part { @Id int id; Part() { } Part(int id) { this.id = id; } }
+
+        @Entity(name = "Cart")
+        static class Cart {
+            @Id int id = 1;
+            @OneToMany(cascade = CascadeType.ALL)
+            List<Item> items = new ArrayList<>();
+        }
+
+        @Entity(name = "Kit")
+        static class Kit {
+            @Id int id = 1;
+            @OneToMany(cascade = CascadeType.ALL) @JoinColumn(name = "kit_id")
+            List<Part> parts = new ArrayList<>();
+        }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Map.of("hibernate.jdbc.batch_size", "50"), Cart.class, Item.class, Kit.class, Part.class);
+            db.quiet(em -> {
+                Cart cart = new Cart();
+                Kit kit = new Kit();
+                for (int i = 1; i <= 3; i++) {
+                    cart.items.add(new Item(i));
+                    kit.parts.add(new Part(i));
+                }
+                em.persist(cart);
+                em.persist(kit);
+            });
+            System.out.println("join table:");
+            db.tx(em -> em.find(Cart.class, 1).items.add(new Item(4)));
+            System.out.println("join column:");
+            db.tx(em -> em.find(Kit.class, 1).parts.add(new Part(4)));
+        }
+    }
+  codeLang: java
+  short: >-
+    Without anything else, Hibernate creates a third table. For one more entry, it deletes all its rows and inserts four again. With a join column, there's no extra table, but the new row is inserted without a parent and then updated. Both load the whole list first. Map the many side instead.
+  answer: |
+    ```text
+    join table:
+    > select c1_0.id from cart c1_0 where c1_0.id=?
+    > select i1_0.cart_id,i1_1.id from cart_item i1_0 join item i1_1 on i1_1.id=i1_0.items_id where i1_0.cart_id=?
+    > insert into item (id) values (?)
+    > delete from cart_item where cart_id=?
+    > insert into cart_item (cart_id,items_id) values (?,?)   [batch of 4]
+    join column:
+    > select k1_0.id from kit k1_0 where k1_0.id=?
+    > select p1_0.kit_id,p1_0.id from part p1_0 where p1_0.kit_id=?
+    > insert into part (id) values (?)
+    > update part set kit_id=? where id=?
+    ```
+
+    **Join table.** `Item` has no field for the cart, so Hibernate takes an extra table, `cart_item`. A `List` without an order is a *bag*: it may contain the same entry twice, and a single row can't be identified. So with a change, everything is deleted and written again. With 1000 entries, that's 1001 rows for one.
+
+    **Join column.** The foreign key is in `part`, as it should be. But the list owns the relationship. First comes the insert of the part, without a parent, and then an update for the foreign key. If `kit_id` is `not null`, write `@JoinColumn(name = "kit_id", nullable = false)`. Then the insert contains it, but in a test, the update came as well.
+
+    **The better mapping** puts the association where the column is:
+
+    ```java
+    @Entity
+    class Part {
+        @Id int id;
+        @ManyToOne(fetch = FetchType.LAZY, optional = false) Kit kit;
+    }
+    ```
+
+    Adding one is now a single insert, without loading the other parts:
+
+    ```java
+    Part part = new Part();
+    part.id = 4;
+    part.kit = em.getReference(Kit.class, 1);
+    em.persist(part);
+    ```
+
+    If the kit also needs the list, add `@OneToMany(mappedBy = "kit")`. That changes nothing in the database.
+
+    The guide of Hibernate sees one good use for the one-sided form: if the same kind of child, such as a comment, belongs to many different kinds of parents.
+  followUps:
+    - What changes with a Set instead of the List?
+    - What does an OrderColumn change?
+  mistakes:
+    - Forgetting mappedBy and wondering about a third table.
+    - Using a list as the owner because it looks natural in Java.
+  docs: https://docs.hibernate.org/orm/7.4/introduction/html_single/#unidirectional-one-to-many
+  tags: [one-to-many, join-table, bag, mapping]
+
+- id: jpa-many-to-many-with-more
+  level: hard
+  type: code
+  question: >-
+    Students enrol in courses, and the date of the enrolment must be stored. Write the mapping. Why is an own entity better than ManyToMany even without the date?
+  code: |
+    create table enrolment (
+        student_id bigint references student,
+        course_id  bigint references course,
+        since      date not null,
+        primary key (student_id, course_id)
+    );
+  codeLang: sql
+  short: >-
+    The table in the middle becomes an entity with two ManyToOne associations. Its id is an embeddable with both keys, and MapsId connects them. Sooner or later, such a table gets another column. Then ManyToMany has to be replaced anyway.
+  answer: |
+    ```java
+    @Entity(name = "Student")
+    class Student {
+        @Id @GeneratedValue Long id;
+        @OneToMany(mappedBy = "student", cascade = CascadeType.ALL, orphanRemoval = true)
+        private Set<Enrolment> enrolments = new HashSet<>();
+
+        void enrol(Course course, LocalDate since) {
+            enrolments.add(new Enrolment(this, course, since));
+        }
+        void leave(Course course) {
+            enrolments.removeIf(e -> e.course.equals(course));
+        }
+    }
+
+    @Embeddable
+    record EnrolmentId(Long studentId, Long courseId) { }
+
+    @Entity(name = "Enrolment")
+    class Enrolment {
+        @EmbeddedId EnrolmentId id;
+        @ManyToOne(fetch = FetchType.LAZY) @MapsId("studentId") Student student;
+        @ManyToOne(fetch = FetchType.LAZY) @MapsId("courseId") Course course;
+        LocalDate since;
+
+        protected Enrolment() { }
+        Enrolment(Student student, Course course, LocalDate since) {
+            this.id = new EnrolmentId(student.id, course.id);
+            this.student = student;
+            this.course = course;
+            this.since = since;
+        }
+    }
+    ```
+
+    - **`@MapsId("studentId")`** says: the foreign key and this part of the id are the same column. So no column appears twice in the mapping, and setting the association is enough.
+    - **The record as an id** brings `equals` and `hashCode`, which every composite id needs.
+    - **`orphanRemoval`** makes `leave` a delete. In the test, `leave` sent this:
+
+    ```text
+    > select s1_0.id from student s1_0 where s1_0.id=?
+    > select e1_0.student_id,e1_0.course_id,e1_0.since from enrolment e1_0 where e1_0.student_id=?
+    > delete from enrolment where student_id=? and course_id=?
+    ```
+
+    Simpler and just as good: a generated `id` for the enrolment and a unique constraint on both columns. Then `@EmbeddedId` and `@MapsId` aren't needed, and other tables can refer to an enrolment with one column.
+
+    Why not `@ManyToMany`?
+
+    - Date, role, position, who did it: one of them comes almost always. The guide of Hibernate calls such an association *an entity in disguise*.
+    - With a `List`, removing one entry rewrites all rows.
+    - You can't query the table in the middle. With the entity, `select e from Enrolment e where e.since > :day` is normal JPQL.
+
+    `@ManyToMany` is fine for simple labels that only are there or aren't. Then use a `Set`, no `cascade` except perhaps `PERSIST`, and `mappedBy` on one side.
+  followUps:
+    - How do you load a student with all courses in one query?
+    - What must be true of the two ids when the constructor runs?
+  mistakes:
+    - Using a composite id without equals and hashCode.
+    - Mapping the foreign keys twice, as columns and as associations.
+  docs: https://docs.hibernate.org/orm/7.4/userguide/html_single/#associations-many-to-many-bidirectional-with-link-entity
+  tags: [many-to-many, embedded-id, mapsid, design]
+
+- id: jpa-bag-or-set
+  level: hard
+  type: output
+  question: >-
+    A post has the same four tags as a List and as a Set, plus four words as an element collection. One entry is removed from each. What does this print after the line remove one from each?
+  code: |
+    import java.util.*;
+    import jakarta.persistence.*;
+
+    public class BagOrSet {
+        @Entity(name = "Tag")
+        static class Tag { @Id int id; Tag() { } Tag(int id) { this.id = id; } }
+
+        @Entity(name = "Post")
+        static class Post {
+            @Id int id = 1;
+            @ManyToMany @JoinTable(name = "post_list") List<Tag> list = new ArrayList<>();
+            @ManyToMany @JoinTable(name = "post_set") Set<Tag> set = new HashSet<>();
+            @ElementCollection List<String> words = new ArrayList<>();
+        }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Map.of("hibernate.jdbc.batch_size", "50"), Post.class, Tag.class);
+            db.quiet(em -> {
+                Post post = new Post();
+                for (int i = 1; i <= 4; i++) {
+                    Tag tag = new Tag(i);
+                    em.persist(tag);
+                    post.list.add(tag);
+                    post.set.add(tag);
+                    post.words.add("w" + i);
+                }
+                em.persist(post);
+            });
+            db.tx(em -> {
+                Post post = em.find(Post.class, 1);
+                Tag first = em.getReference(Tag.class, 1);
+                post.list.size();
+                post.set.size();
+                post.words.size();
+                System.out.println("remove one from each");
+                post.list.remove(first);
+                post.set.remove(first);
+                post.words.remove("w1");
+            });
+        }
+    }
+  codeLang: java
+  short: >-
+    For the Set, one row is deleted. For the List, all rows are deleted and the remaining three are inserted again, and the same happens with the words. A List without an order column may contain duplicates, so Hibernate can't address one row.
+  answer: |
+    ```text
+    > select p1_0.id from post p1_0 where p1_0.id=?
+    > select l1_0.post_id,l1_1.id from post_list l1_0 join tag l1_1 on l1_1.id=l1_0.list_id where l1_0.post_id=?
+    > select s1_0.post_id,s1_1.id from post_set s1_0 join tag s1_1 on s1_1.id=s1_0.set_id where s1_0.post_id=?
+    > select w1_0.post_id,w1_0.words from post_words w1_0 where w1_0.post_id=?
+    remove one from each
+    > delete from post_list where post_id=?
+    > insert into post_list (post_id,list_id) values (?,?)   [batch of 3]
+    > delete from post_set where post_id=? and set_id=?
+    > delete from post_words where post_id=?
+    > insert into post_words (post_id,words) values (?,?)   [batch of 3]
+    ```
+
+    | Java type | Hibernate calls it | Removing one entry | Key of the table |
+    |---|---|---|---|
+    | `Set` | set | `delete … where post_id=? and set_id=?` | both columns |
+    | `List` | **bag** | all out, all others in again | none |
+    | `List` with `@OrderColumn` | list | changes the positions behind it | post and position |
+    | `List` with `mappedBy` | bag, not the owner | nothing. The other side writes | |
+
+    So this only concerns collections that **own** the relationship: `@ManyToMany`, `@ElementCollection` and a `@OneToMany` without `mappedBy`.
+
+    With four tags, nobody notices. With 5000, each small change writes 5000 rows, and all of them appear in the log that replicas and backups read.
+
+    - `@ManyToMany`: always a `Set`.
+    - `@ElementCollection`: a `Set` too, if the elements are never null. Then the element is part of the key.
+    - If the order matters, `@OrderBy("name")` sorts while reading and needs no column.
+
+    An **element collection** is meant for a few simple values that only belong to their entity, such as telephone numbers. It has no id, so nobody can refer to an element. As soon as it needs a second field or is searched, make it an entity. In PostgreSQL, an array column `text[]` is often the simplest solution. Hibernate maps a `List<String>` without any annotation to it.
+  followUps:
+    - Why does a Set need a good equals method in the element?
+    - Why may two bags not be fetched in one query?
+  mistakes:
+    - Using a List for a many-to-many association.
+    - Storing large lists as an element collection.
+  docs: https://docs.hibernate.org/orm/7.4/userguide/html_single/#associations-many-to-many
+  tags: [bag, set, many-to-many, element-collection]
+
+- id: jpa-equals-and-hashcode
+  level: hard
+  type: output
+  question: >-
+    Class A uses the id as an IDE generates it. Class B does it differently. What does this print, and why is a constant hash code not a mistake?
+  code: |
+    import java.util.*;
+    import jakarta.persistence.*;
+
+    public class EqualsHash {
+        @Entity(name = "A")
+        static class A {
+            @Id @GeneratedValue Long id;
+            @Override public boolean equals(Object o) { return o instanceof A a && Objects.equals(id, a.id); }
+            @Override public int hashCode() { return Objects.hash(id); }
+        }
+
+        @Entity(name = "B")
+        static class B {
+            @Id @GeneratedValue Long id;
+            Long getId() { return id; }
+            @Override public boolean equals(Object o) { return this == o || o instanceof B b && id != null && id.equals(b.getId()); }
+            @Override public int hashCode() { return B.class.hashCode(); }
+        }
+
+        public static void main(String[] args) {
+            Db db = Db.start(A.class, B.class);
+            db.quiet(em -> {
+                A a = new A();
+                Set<A> as = new HashSet<>(List.of(a));
+                as.add(new A());
+                System.out.println("A, two new objects: " + as.size());
+                em.persist(a);
+                System.out.println("A, after persist: " + as.contains(a));
+
+                B b = new B();
+                Set<B> bs = new HashSet<>(List.of(b));
+                bs.add(new B());
+                System.out.println("B, two new objects: " + bs.size());
+                em.persist(b);
+                System.out.println("B, after persist: " + bs.contains(b));
+            });
+            db.quiet(em -> {
+                B proxy = em.getReference(B.class, 1L);
+                B other = new B();
+                other.id = 1L;
+                System.out.println("B, with a proxy: " + other.equals(proxy) + " " + proxy.equals(other));
+                System.out.println("same class: " + (proxy.getClass() == B.class));
+            });
+        }
+    }
+  codeLang: java
+  short: >-
+    With A, two new objects count as equal since both ids are null, and after persist the set doesn't find its own element. B treats objects without an id as different and keeps its hash code for life. It uses instanceof and the getter, so it also works with a proxy, whose class is another one.
+  answer: |
+    ```text
+    A, two new objects: 1
+    A, after persist: false
+    B, two new objects: 2
+    B, after persist: true
+    B, with a proxy: true true
+    same class: false
+    ```
+
+    **What's wrong in A?**
+
+    - `Objects.equals(null, null)` is true. So two new objects are one for the set.
+    - `persist` sets the id, and with it the hash code changes. The set looks into the wrong bucket.
+
+    **What B does:**
+
+    | Detail | Reason |
+    |---|---|
+    | `this == o` first | a new object is equal to itself |
+    | `id != null &&` | two new objects are never equal |
+    | `instanceof`, not `getClass()` | a proxy is a subclass |
+    | `b.getId()`, not `b.id` | the **field** of a proxy is empty |
+    | constant `hashCode` | it must not change when the id appears |
+
+    Isn't a constant hash code slow? All objects of the class are in one bucket, which becomes a tree from a certain size. In a collection of an entity with a few hundred elements, that's not measurable. Somebody with 100,000 entities in one set has another problem.
+
+    **The best solution**, if there is one: a *natural key* that's known from the beginning and never changes, such as an ISBN or an e-mail address that's never edited. Then both methods use only this field. A UUID that's set in the constructor works the same way.
+
+    **Do you need it at all?** Within one persistence context, there's one object for each row, so `==` is right. It's needed when entities are in a `Set`, or if you compare objects from different transactions.
+
+    Never use associations or changing fields in these methods.
+  followUps:
+    - What does the specification of hashCode demand?
+    - Which of these rules does a record as an id fulfil by itself?
+  mistakes:
+    - Comparing with getClass in an entity.
+    - Letting the IDE or Lombok create both methods from all fields.
+  docs: https://docs.hibernate.org/orm/7.4/introduction/html_single/#equals-and-hash
+  tags: [equals, hashcode, proxy, set]
+
+- id: jpa-data-on-an-entity
+  level: hard
+  type: debug
+  question: >-
+    Since somebody added a log line, the application fails with a StackOverflowError. Before, the same line was only slow. What does Lombok generate here, and what do you write instead?
+  code: |
+    @Data @Entity
+    class Team {
+        @Id Long id;
+        @OneToMany(mappedBy = "team") List<Player> players = new ArrayList<>();
+    }
+
+    @Data @Entity
+    class Player {
+        @Id Long id;
+        String name;
+        @ManyToOne(fetch = FetchType.LAZY) Team team;
+    }
+
+    log.info("loaded {}", player);
+  codeLang: java
+  short: >-
+    Data generates toString, equals and hashCode with all fields. So the player prints the team, the team prints its players, and so on without an end. On the way, lazy associations are loaded. Use only getters, and write toString with the id and simple fields.
+  answer: |
+    `toString()` of the player calls `toString()` of the team, this one calls it for each player in the list, and so on.
+
+    The methods were written by hand here as Lombok would generate them. The line sent this before it failed:
+
+    ```text
+    > select t1_0.id from team t1_0 where t1_0.id=?
+    > select p1_0.team_id,p1_0.id,p1_0.name from player p1_0 where p1_0.team_id=?
+    class java.lang.StackOverflowError
+    ```
+
+    So even without the circle, a log line would load the team and all its players. If the session is closed already, it's a `LazyInitializationException` instead.
+
+    With a `Set` instead of the `List`, the test failed differently, with a `ConcurrentModificationException`: while the set was being filled, `hashCode` of a player asked for the team, and the team for the same set.
+
+    What `@Data` contains and what it does to an entity:
+
+    | Part | Problem |
+    |---|---|
+    | `@ToString` | loads associations, circles |
+    | `@EqualsAndHashCode` | uses all fields, the hash code changes with each setter |
+    | `@Setter` | each field can be changed from everywhere, even the id |
+    | `@Getter` | fine |
+    | `@RequiredArgsConstructor` | replaces the constructor without parameters if there are final fields |
+
+    Better:
+
+    ```java
+    @Entity
+    @Getter
+    @NoArgsConstructor(access = AccessLevel.PROTECTED)
+    class Player {
+        @Id Long id;
+        String name;
+        @ManyToOne(fetch = FetchType.LAZY) Team team;
+
+        @Override public String toString() { return "Player " + id + " " + name; }
+    }
+    ```
+
+    The same circle appears if such an entity is written as JSON. The solution there is a record for the response.
+
+    For records and DTOs, nothing speaks against generated methods. They have no proxies and no session.
+  followUps:
+    - Why does it help only partly to exclude the association from toString?
+    - Which of these methods does a debugger call without asking you?
+  mistakes:
+    - Repairing the circle with JsonIgnore and keeping Data.
+    - Including lazy associations in toString.
+  docs: https://docs.hibernate.org/orm/7.4/userguide/html_single/#mapping-model-pojo-equalshashcode
+  tags: [lombok, tostring, stackoverflow, lazy]
+
+- id: jpa-what-a-proxy-knows
+  level: hard
+  type: output
+  question: >-
+    getReferenceById returns something without asking the database. What does this print? Look at the lines with field.
+  code: |
+    import java.util.*;
+    import jakarta.persistence.*;
+    import org.hibernate.Hibernate;
+    import org.springframework.data.jpa.repository.JpaRepository;
+
+    public class ProxyKnows {
+        @Entity(name = "Author")
+        static class Author {
+            @Id Integer id;
+            String name;
+            protected Author() { }
+            Author(int id, String name) { this.id = id; this.name = name; }
+            public Integer getId() { return id; }
+            public String getName() { return name; }
+        }
+
+        @Entity(name = "Book")
+        static class Book {
+            @Id Integer id;
+            @ManyToOne(fetch = FetchType.LAZY) Author author;
+            protected Book() { }
+            Book(int id, Author author) { this.id = id; this.author = author; }
+        }
+
+        interface Authors extends JpaRepository<Author, Integer> { }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Author.class, Book.class, Authors.class);
+            Authors authors = db.get(Authors.class);
+            db.quiet(em -> em.persist(new Author(1, "Asha")));
+            db.tx(em -> {
+                Author asha = authors.getReferenceById(1);
+                em.persist(new Book(10, asha));
+                em.flush();
+                System.out.println("id: " + asha.getId() + ", loaded: " + Hibernate.isInitialized(asha));
+                System.out.println("field: " + asha.name);
+                System.out.println("method: " + asha.getName());
+                System.out.println("field: " + asha.name);
+                System.out.println("real class: " + Hibernate.getClass(asha).getSimpleName() + ", same: " + (asha.getClass() == Author.class));
+            });
+            db.tx(em -> {
+                Author nobody = authors.getReferenceById(99);
+                System.out.println("no error yet");
+                try { nobody.getName(); }
+                catch (EntityNotFoundException e) { System.out.println(e.getClass().getSimpleName()); }
+            });
+        }
+    }
+  codeLang: java
+  short: >-
+    The reference is a proxy that knows only the id. For a foreign key, that's enough, so the book is saved without a select for the author. A method loads the real object, but the field of the proxy stays null forever. If the row doesn't exist, the error comes only with the first method call.
+  answer: |
+    ```text
+    > insert into book (author_id,id) values (?,?)
+    id: 1, loaded: false
+    field: null
+    > select a1_0.id,a1_0.name from author a1_0 where a1_0.id=?
+    method: Asha
+    field: null
+    real class: Author, same: false
+    no error yet
+    > select a1_0.id,a1_0.name from author a1_0 where a1_0.id=?
+    EntityNotFoundException
+    ```
+
+    A **proxy** is a generated subclass of `Author`. It contains the id and, after the first call, a reference to the real object. Its own fields are never filled.
+
+    | Access | Effect |
+    |---|---|
+    | `getId()` | no SQL |
+    | `getName()` | loads once, then passes the call on |
+    | the field `name` | **always null**, without an error |
+    | `getClass()` | the generated class |
+    | `Hibernate.getClass(x)` | the real class, loads if necessary |
+    | `Hibernate.isInitialized(x)` | asks without loading |
+
+    The row with *field: null* even after loading is a nasty error. Within one class, Java allows `other.name`, for example in `equals` or `compareTo`. Use getters there.
+
+    **What it's good for:** setting a relationship, when you only have the id.
+
+    ```java
+    Book book = new Book(10, authors.getReferenceById(request.authorId()));
+    books.save(book);                 // one insert, no select for the author
+    ```
+
+    If the author doesn't exist, the foreign key of the database refuses the insert. You have to translate that into a good message. With `findById`, you pay for one select and can answer with a 404.
+
+    - `findById`: returns the object or an empty `Optional`. Asks the database, or the first-level cache.
+    - `getReferenceById`: never returns null. The `EntityNotFoundException` comes late, perhaps in another class.
+
+    The names `getOne` and `getById` in old code mean the same as `getReferenceById`.
+  followUps:
+    - What happens with the proxy after the end of the transaction?
+    - Why does instanceof fail for a lazy association to an abstract class?
+  mistakes:
+    - Using getReferenceById to check whether something exists.
+    - Reading fields of another entity directly.
+  docs: https://docs.hibernate.org/orm/7.4/introduction/html_single/#proxies-and-lazy-fetching
+  tags: [proxy, getreferencebyid, lazy, foreign-key]
+
+- id: jpa-fetch-what-you-need
+  level: hard
+  type: code
+  question: >-
+    A page shows 100 sales with the name of the customer and the number of lines. With findAll, it needs 201 statements. Write three better queries for different purposes, and say when you'd take which.
+  code: |
+    @Entity class Sale {
+        @Id int id;
+        @ManyToOne(fetch = FetchType.LAZY) Customer customer;
+        @OneToMany(mappedBy = "sale") Set<Line> lines;
+        String note;
+    }
+  codeLang: java
+  short: >-
+    join fetch in JPQL if you need entities with one association. An entity graph if the same query should sometimes load more. And for a page that only shows something, a query with a record, which counts in the database. default_batch_fetch_size is the safety net for the rest.
+  answer: |
+    ```java
+    record SaleRow(int id, String customer, long lines) { }
+
+    interface Sales extends JpaRepository<Sale, Integer> {
+        @Query("select s from Sale s join fetch s.customer")
+        List<Sale> findAllWithCustomer();
+
+        @EntityGraph(attributePaths = {"customer", "lines"})
+        List<Sale> findByIdLessThan(int id);
+
+        @Query("""
+                select s.id, c.name, count(l)
+                from Sale s join s.customer c left join s.lines l
+                group by s.id, c.name order by s.id""")
+        List<SaleRow> findRows();
+    }
+    ```
+
+    Measured with 100 sales, 100 customers and 200 lines:
+
+    | Way | Statements |
+    |---|---|
+    | `findAll()` and then the getters | 201 |
+    | the same with `default_batch_fetch_size=50` | 5 |
+    | join fetch of the customer | 1 |
+    | entity graph with customer and lines | 1 |
+    | record | 1 |
+
+    **The record** is the right answer here. The page shows three values. It loads no `note` and no lines, only their number. Nothing is managed, and nothing can be lazy. Spring Data builds the constructor call from the columns.
+
+    **join fetch** is for changing: you need the entity *and* its customer in the same transaction. It's an inner join, so sales without a customer are missing. Use `left join fetch` if that's possible.
+
+    **The entity graph** doesn't change the query, only what's loaded with it. It works with derived names and with specifications. It uses a left join wherever the association may be empty.
+
+    **One collection at most.** Customer and lines together are fine: each sale appears twice in the result, and Hibernate turns that into one object. Two collections would be multiplied with each other.
+
+    **The batch size** belongs in every project:
+
+    ```properties
+    spring.jpa.properties.hibernate.default_batch_fetch_size=50
+    ```
+
+    It turns N+1 into N/50+1 wherever somebody has forgotten something. It isn't a reason to stop thinking, but it's the difference between slow and broken.
+  followUps:
+    - Why isn't it allowed to add a where condition on the fetched lines?
+    - How does paging change the choice?
+  mistakes:
+    - Loading entities for a list that's only displayed.
+    - Fetching two collections in one query.
+  docs: https://docs.spring.io/spring-data/jpa/reference/jpa/query-methods.html#jpa.entity-graph
+  tags: [join-fetch, entity-graph, projections, batch-fetching]
+
+- id: jpa-batch-or-subselect
+  level: hard
+  type: output
+  question: >-
+    Nine rooms with two collections each. One has a batch size of 4, the other uses a subselect. How many statements are sent, and what do they look like?
+  code: |
+    import java.util.*;
+    import jakarta.persistence.*;
+    import org.hibernate.annotations.*;
+
+    public class BatchOrSubselect {
+        @Entity(name = "Room")
+        static class Room {
+            @Id int id;
+            @OneToMany @JoinColumn(name = "batch_id") @BatchSize(size = 4) Set<Chair> batch = new HashSet<>();
+            @OneToMany @JoinColumn(name = "sub_id") @Fetch(FetchMode.SUBSELECT) Set<Chair> sub = new HashSet<>();
+        }
+
+        @Entity(name = "Chair") static class Chair { @Id int id; }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Room.class, Chair.class);
+            db.quiet(em -> {
+                for (int i = 1; i <= 10; i++) {
+                    Room room = new Room();
+                    room.id = i;
+                    em.persist(room);
+                }
+            });
+            db.tx(em -> {
+                List<Room> rooms = em.createQuery("from Room where id <= 9", Room.class).getResultList();
+                System.out.println("batch:");
+                rooms.forEach(r -> r.batch.size());
+                System.out.println("subselect:");
+                rooms.forEach(r -> r.sub.size());
+            });
+        }
+    }
+  codeLang: java
+  short: >-
+    Batch fetching loads the collections of four rooms at a time, so 4, 4 and 1, which is three statements. Subselect repeats the first query inside and loads everything with one statement. Without both, it would be nine statements for each collection.
+  answer: |
+    ```text
+    > select r1_0.id from room r1_0 where r1_0.id<=9
+    batch:
+    > select b1_0.batch_id,b1_0.id from chair b1_0 where b1_0.batch_id = any (?)
+    > select b1_0.batch_id,b1_0.id from chair b1_0 where b1_0.batch_id = any (?)
+    > select b1_0.batch_id,b1_0.id from chair b1_0 where b1_0.batch_id=?
+    subselect:
+    > select s1_0.sub_id,s1_0.id from chair s1_0 where s1_0.sub_id in (select r1_0.id from room r1_0 where r1_0.id<=9)
+    ```
+
+    **Batch fetching.** When the first collection is needed, Hibernate looks which other rooms in the persistence context are also waiting, and takes up to 4 of them along. On PostgreSQL, it sends the ids as **one array** with `= any (?)`. So the text of the statement is the same for 2 and for 4 ids, and the database can reuse the plan. Other databases get `in (?, ?, …)`.
+
+    **Subselect.** Hibernate remembers the query that loaded the rooms and puts it into the condition. One statement is enough for all.
+
+    | | Batch | Subselect | Join fetch |
+    |---|---|---|---|
+    | Statements for N parents | N / size | 1 | 0 extra |
+    | Rows | no duplicates | no duplicates | parent repeated for each child |
+    | Several collections | fine | fine | they multiply |
+    | Works for `@ManyToOne` | yes | no | yes |
+    | Chosen | in the mapping or for everything | in the mapping | in the query |
+
+    Subselect has a trap: it runs the original condition **again**. If that query was expensive, it's paid twice. And it always loads the collections of *all* rooms, even if you only look at the first one.
+
+    For most projects, this is a good rule: `hibernate.default_batch_fetch_size` between 16 and 100 for everything, join fetch or a record where you know what you need, and subselect as an exception.
+
+    The size isn't critical. Too large only means that perhaps more is loaded than necessary.
+  followUps:
+    - What does the batch size do for a lazy ManyToOne?
+    - Is this the same as hibernate.jdbc.batch_size?
+  mistakes:
+    - Mixing up the batch size for reading with the one for writing.
+    - Using subselect after a query with a limit, without looking at the SQL.
+  docs: https://docs.hibernate.org/orm/7.4/introduction/html_single/#batch-subselect-fetch
+  tags: [batch-fetching, subselect, n-plus-one, postgresql]
+
+- id: jpa-modifying-query
+  level: hard
+  type: output
+  question: >-
+    All prices go up by 10 with one JPQL statement, while a book is already loaded. What does this print? Two of the lines surprise most people.
+  code: |
+    import jakarta.persistence.Entity;
+    import jakarta.persistence.Id;
+    import org.springframework.data.jpa.repository.*;
+
+    public class StaleObjects {
+        @Entity(name = "Book")
+        static class Book {
+            @Id int id;
+            int price;
+            protected Book() { }
+            Book(int id, int price) { this.id = id; this.price = price; }
+        }
+
+        interface Books extends JpaRepository<Book, Integer> {
+            @Modifying
+            @Query("update Book b set b.price = b.price + 10")
+            int raise();
+
+            @Modifying(flushAutomatically = true, clearAutomatically = true)
+            @Query("update Book b set b.price = b.price + 10")
+            int raiseAndClear();
+        }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Book.class, Books.class);
+            Books books = db.get(Books.class);
+            db.quiet(em -> em.persist(new Book(1, 100)));
+            db.quiet(em -> {
+                Book book = books.findById(1).orElseThrow();
+                System.out.println("rows: " + books.raise());
+                System.out.println("same object: " + book.price);
+                System.out.println("find again: " + books.findById(1).orElseThrow().price);
+                System.out.println("JPQL for the entity: " + em.createQuery("from Book", Book.class).getSingleResult().price);
+                System.out.println("JPQL for the column: " + em.createQuery("select b.price from Book b").getSingleResult());
+
+                books.raiseAndClear();
+                System.out.println("after clearing: " + books.findById(1).orElseThrow().price + ", old object: " + book.price);
+            });
+            try {
+                books.raise();
+            } catch (RuntimeException e) {
+                System.out.println(e.getClass().getSimpleName());
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The update goes past the persistence context. The loaded object keeps 100, findById returns the same object, and even a new JPQL query for the entity does. Only the query for the column shows 110. With clearAutomatically, the next find loads again. Without a transaction, such a method fails.
+  answer: |
+    ```text
+    rows: 1
+    same object: 100
+    find again: 100
+    JPQL for the entity: 100
+    JPQL for the column: 110
+    after clearing: 120, old object: 100
+    InvalidDataAccessApiUsageException
+    ```
+
+    A bulk statement changes the table directly. Hibernate doesn't compare it with the objects in memory.
+
+    The surprising line is *JPQL for the entity: 100*. The query **does** run and returns 110. But for id 1, there's already a managed object. Identity is more important than the new value, so Hibernate gives you the old object and throws the row away.
+
+    What the two attributes do:
+
+    - **`flushAutomatically`**: changes that are still waiting are sent first. Hibernate does that by itself for the table of the query, but `clear` would lose changes to *other* entities.
+    - **`clearAutomatically`**: afterwards, the persistence context is emptied. All objects are detached, also those of the caller. `book` therefore keeps its 100, and changes to it are no longer saved.
+
+    That's why `clear` isn't the default. Design it so that the bulk statement comes first in the transaction, or is alone in it.
+
+    When is it the right tool? For many rows with the same rule. One statement instead of loading 10,000 objects.
+
+    What's missing:
+
+    - `@PreUpdate`, `@LastModifiedDate` and other callbacks don't run.
+    - The version isn't increased, except with `update versioned Book …` in HQL.
+    - `cascade` and `orphanRemoval` don't work for a bulk delete.
+
+    The last line: the methods of `JpaRepository` have a transaction, but your own query methods get none. Put `@Transactional` on the service.
+  followUps:
+    - How do you load fresh values for one object without clearing everything?
+    - What would happen with a changed but not flushed entity of another class?
+  mistakes:
+    - Continuing with objects that were loaded before the bulk update.
+    - Forgetting Modifying, and getting an error about the query.
+  docs: https://docs.spring.io/spring-data/jpa/reference/jpa/query-methods.html#jpa.modifying-queries
+  tags: [modifying, bulk-update, persistence-context, clear]
+
+- id: jpa-page-or-slice
+  level: hard
+  type: output
+  question: >-
+    Five books, two on each page. Page, Slice and Window are used. What does this print? When is there no count query for a Page?
+  code: |
+    import java.util.*;
+    import java.util.stream.IntStream;
+    import jakarta.persistence.*;
+    import org.springframework.data.domain.*;
+    import org.springframework.data.repository.Repository;
+
+    public class PageOrSlice {
+        @Entity(name = "Book")
+        static class Book {
+            @Id int id;
+            protected Book() { }
+            Book(int id) { this.id = id; }
+            public String toString() { return "" + id; }
+        }
+
+        interface Books extends Repository<Book, Integer> {
+            Page<Book> findPageBy(Pageable p);
+            Slice<Book> findSliceBy(Pageable p);
+            Window<Book> findFirst2ByOrderById(ScrollPosition p);
+        }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Book.class, Books.class);
+            db.quiet(em -> IntStream.rangeClosed(1, 5).forEach(i -> em.persist(new Book(i))));
+            Books books = db.get(Books.class);
+            Sort byId = Sort.by("id");
+
+            Page<Book> first = books.findPageBy(PageRequest.of(0, 2, byId));
+            System.out.println(first.getContent() + " of " + first.getTotalElements());
+            Page<Book> last = books.findPageBy(PageRequest.of(2, 2, byId));
+            System.out.println(last.getContent() + " of " + last.getTotalElements());
+            Slice<Book> slice = books.findSliceBy(PageRequest.of(0, 2, byId));
+            System.out.println(slice.getContent() + " more: " + slice.hasNext());
+
+            Window<Book> one = books.findFirst2ByOrderById(ScrollPosition.keyset());
+            Window<Book> two = books.findFirst2ByOrderById(one.positionAt(1));
+            System.out.println(two.getContent() + " more: " + two.hasNext());
+        }
+    }
+  codeLang: java
+  short: >-
+    The first page needs a second statement for the count. The last page has one book although two would fit, so Spring Data knows the total and saves the count. A Slice asks for one row more and only knows whether there's a next one. A Window continues after the last key.
+  answer: |
+    ```text
+    > select b1_0.id from book b1_0 order by b1_0.id fetch first ? rows only
+    > select count(b1_0.id) from book b1_0
+    [1, 2] of 5
+    > select b1_0.id from book b1_0 order by b1_0.id offset ? rows fetch first ? rows only
+    [5] of 5
+    > select b1_0.id from book b1_0 order by b1_0.id fetch first ? rows only
+    [1, 2] more: true
+    > select b1_0.id from book b1_0 order by b1_0.id fetch first ? rows only
+    > select b1_0.id from book b1_0 where b1_0.id>? order by b1_0.id fetch first ? rows only
+    [3, 4] more: true
+    ```
+
+    | Return type | Statements | You know | Good for |
+    |---|---|---|---|
+    | `Page` | 2, often | the total | a table with page numbers |
+    | `Slice` | 1 | whether there's more | *load more*, jobs |
+    | `Window` with keyset | 1 | whether there's more, and the position | feeds, exports, deep pages |
+    | `List` with `Pageable` | 1 | nothing | a top 10 |
+
+    - **Slice** reads `size + 1` rows, here 3, and cuts off the last one. You don't see that in the SQL because the number is a parameter.
+    - **The count** is left out if the page isn't full. Then the total follows from offset plus rows.
+    - **Keyset** has `where id>?` instead of an offset. It stays fast at any depth, and new rows don't move anything.
+
+    The count is often the **more expensive** of the two queries. It has to go through all matching rows, while the page stops after 20. For your own `@Query`, Spring Data derives the count. In a test, it left out the `left join fetch` by itself. If a derived count is still too slow, write one:
+
+    ```java
+    @Query(value = "select o from Order o left join fetch o.customer",
+           countQuery = "select count(o) from Order o")
+    Page<Order> allWithCustomer(Pageable page);
+    ```
+
+    Always sort by something **unique** in the end, such as `Sort.by("date", "id")`. Otherwise, rows with the same date may appear on two pages or on none.
+
+    Limit the size of a page on the server. In Spring Boot, `spring.data.web.pageable.max-page-size` does that for `Pageable` in a controller. Its default is 2000.
+  followUps:
+    - Why is offset slow for late pages?
+    - What can you show instead of an exact total?
+  mistakes:
+    - Returning a Page although nobody shows the total.
+    - Sorting by a column that isn't unique.
+  docs: https://docs.spring.io/spring-data/jpa/reference/repositories/query-methods-details.html#repositories.scrolling.guidance
+  tags: [pagination, page, slice, keyset, window]
+
+- id: jpa-scroll-through-all
+  level: hard
+  type: code
+  question: >-
+    A job goes through millions of events, newest first, in blocks. Write it with keyset scrolling, so that the last block is as fast as the first. Which index does it need, and what must be true of the sort columns?
+  code: |
+    @Entity class Event { @Id int id; int day; String text; }
+
+    // 2/7, 2/6, 1/5, 1/4, …   day and id, both descending
+  codeLang: java
+  short: >-
+    The method returns a Window and takes a ScrollPosition. WindowIterator asks for the next block when one is used up. Sort by day and id, with an index on both in the same order. The columns must not be null, and together they must be unique.
+  answer: |
+    ```java
+    interface Events extends Repository<Event, Integer> {
+        Window<Event> findFirst3ByDayLessThan(int day, ScrollPosition after, Sort sort);
+    }
+
+    static void printAll(Events events) {
+        Sort newestFirst = Sort.by(Sort.Order.desc("day"), Sort.Order.desc("id"));
+        WindowIterator<Event> all = WindowIterator.of(position -> events.findFirst3ByDayLessThan(100, position, newestFirst))
+                .startingAt(ScrollPosition.keyset());
+        all.forEachRemaining(System.out::println);
+    }
+    ```
+
+    The first and the second statement:
+
+    ```text
+    > select e1_0.id,e1_0.day from event e1_0 where e1_0.day<? order by e1_0.day desc,e1_0.id desc fetch first ? rows only
+    > select e1_0.id,e1_0.day from event e1_0 where (e1_0.day<?) and (e1_0.day<? or e1_0.day=? and e1_0.id<?) order by e1_0.day desc,e1_0.id desc fetch first ? rows only
+    ```
+
+    The second one contains the last key: days before it, or the same day with a smaller id. Spring Data adds the id to the sorting by itself if you forget it. Written out, the intention is clearer.
+
+    **The index** has both columns in this order:
+
+    ```sql
+    create index on event (day desc, id desc);
+    ```
+
+    **The rules:**
+
+    - The sort columns must not be `null`, as `null < 5` is neither true nor false in SQL. Spring Data's documentation says so explicitly.
+    - Don't sort by a value that changes while the job runs. Rows would be skipped or come twice.
+    - All sort columns must be in the result. With a projection, they have to be part of it.
+
+    **For an API**, the position has to go to the client and back:
+
+    ```java
+    Map<String, Object> keys = ((KeysetScrollPosition) window.positionAt(window.size() - 1)).getKeys();
+    ScrollPosition next = ScrollPosition.forward(keys);
+    ```
+
+    Put the keys into an opaque text, and check them when they come back.
+
+    **For a job**, there's one more point: after each block, call `em.clear()` or use a transaction for each block. Otherwise, all events stay in the persistence context, and the memory fills up. Better still is a record as the element of the `Window`.
+
+    Compared with one long stream, blocks have an advantage: the job can stop and continue later at the saved position, and there's no transaction that's open for an hour.
+  followUps:
+    - How do you scroll backwards?
+    - Why can PostgreSQL use the index better with a row comparison?
+  mistakes:
+    - Sorting only by the day.
+    - Reading millions of entities without ever clearing.
+  docs: https://docs.spring.io/spring-data/jpa/reference/jpa/query-methods.html#repositories.scrolling.keyset
+  tags: [scrolling, keyset, window, batch-job]
+
+- id: jpa-optional-filters
+  level: hard
+  type: code
+  question: >-
+    A search for flats has three optional filters, and more will come. Write it without a method for each combination and without joining text. What are specifications good for, and when do you take query by example?
+  code: |
+    GET /flats?city=Pune&maxRent=15000
+    GET /flats?minRooms=3
+    GET /flats
+  codeLang: http
+  short: >-
+    Each filter that is set becomes one PredicateSpecification, and allOf connects them with and. An empty list means no condition. findBy with slice returns one page without a count. Query by example can only compare for equality, so it isn't enough for a maximum.
+  answer: |
+    ```java
+    record Filter(String city, Integer maxRent, Integer minRooms) { }
+
+    interface Flats extends JpaRepository<Flat, Integer>, JpaSpecificationExecutor<Flat> { }
+
+    static PredicateSpecification<Flat> matching(Filter f) {
+        var all = new ArrayList<PredicateSpecification<Flat>>();
+        if (f.city() != null) all.add((flat, cb) -> cb.equal(flat.get("city"), f.city()));
+        if (f.maxRent() != null) all.add((flat, cb) -> cb.le(flat.get("rent"), f.maxRent()));
+        if (f.minRooms() != null) all.add((flat, cb) -> cb.ge(flat.get("rooms"), f.minRooms()));
+        return PredicateSpecification.allOf(all);
+    }
+
+    static Slice<Flat> search(Flats flats, Filter filter, Pageable page) {
+        return flats.findBy(matching(filter), q -> q.slice(page));
+    }
+    ```
+
+    With `Pune` and 15000, this was sent:
+
+    ```text
+    > select f1_0.id,f1_0.city,f1_0.rent,f1_0.rooms from flat f1_0 where f1_0.city=? and f1_0.rent<=? order by f1_0.rent,f1_0.id offset ? rows fetch first ? rows only
+    ```
+
+    A **specification** is a function that returns a condition. So conditions can be named, tested and combined:
+
+    ```java
+    static PredicateSpecification<Flat> cheap() { return (flat, cb) -> cb.lt(flat.get("rent"), 10_000); }
+
+    flats.findAll(cheap().and(matching(filter)));
+    ```
+
+    `PredicateSpecification` is new in Spring Data JPA 4.0. It fits queries, updates and deletes. `Specification` still exists, for cases that need the query itself, such as `distinct`.
+
+    The names of the fields are texts here. With Hibernate's annotation processor, `Flat_.rent` is checked by the compiler.
+
+    **The alternative with one query** looks shorter and is often worse:
+
+    ```sql
+    where (:city is null or city = :city) and (:maxRent is null or rent <= :maxRent)
+    ```
+
+    The database gets one plan for all cases, and the index on `city` may not be used.
+
+    **Query by example** takes an object with values and searches for the same:
+
+    ```java
+    flats.findAll(Example.of(probe, ExampleMatcher.matching().withIgnorePaths("id", "rent", "rooms")));
+    ```
+
+    It can only do equality, and matching parts of texts. No ranges, no joins with conditions. And primitive fields are never null: without `withIgnorePaths`, the query looked for `rent=0` and found nothing.
+
+    For very free searches over many tables, look at jOOQ. Its conditions are built in the same way, but closer to SQL.
+  followUps:
+    - How do you add a condition on an associated table?
+    - Why is the list of allowed sort fields important?
+  mistakes:
+    - Writing a derived method for each combination.
+    - Passing null for a condition. Since version 4, that's an exception.
+  docs: https://docs.spring.io/spring-data/jpa/reference/jpa/specifications.html#predicate-specification
+  tags: [specifications, dynamic-queries, query-by-example, criteria]
+
+- id: jpa-open-in-view
+  level: hard
+  type: scenario
+  question: >-
+    At the start, Spring Boot writes this warning. Under load, requests fail because no connection is free, although the SQL is fast. What's the connection between the two, and how do you switch it off in an existing project?
+  code: |
+    WARN JpaBaseConfiguration$JpaWebConfiguration : spring.jpa.open-in-view is enabled by
+    default. Therefore, database queries may be performed during view rendering. Explicitly
+    configure spring.jpa.open-in-view to disable this warning
+
+    HikariPool-1 - Connection is not available, request timed out after 30000ms
+  codeLang: text
+  short: >-
+    With open in view, the session stays open until the answer is written, and it keeps its database connection. So a slow call to another service after the query blocks a connection too. Set it to false. Then all missing fetches appear as LazyInitializationException, and you repair them one by one.
+  answer: |
+    The interceptor opens the session before the controller and closes it after the JSON is written. Hibernate gets a connection at the first query and **keeps it until the session closes**, even after the commit.
+
+    Measured with Spring Boot 4.2, in a controller right after a call of a `@Transactional` service:
+
+    | `spring.jpa.open-in-view` | Connections in use | `order.lines.size()` in the controller |
+    |---|---|---|
+    | `true` (default) | **1** | works, with one more select |
+    | `false` | 0 | `LazyInitializationException` |
+
+    An example: the controller loads an order in 3 ms and then asks a payment service, which takes 800 ms. The connection is blocked for 803 ms. With 10 connections, which is the default of Hikari, the application manages about 12 requests per second. Without open in view, it would be thousands.
+
+    The second cost is hidden: lazy loading while writing the JSON. Nobody sees the N+1 in the service, as it happens outside.
+
+    **Switching it off in an existing project:**
+
+    1. In **tests** and in development, set it to `false` at once.
+    2. Collect the exceptions. Each is a place that loaded something in secret.
+    3. Repair them: fetch in the query, and build the record **inside** the service.
+    4. Set it to `false` in production when the tests are quiet.
+
+    ```java
+    @Transactional(readOnly = true)
+    public OrderView find(long id) {
+        return OrderView.of(orders.findWithLines(id).orElseThrow());      // everything is loaded here
+    }
+    ```
+
+    The [page about LazyInitializationException](/errors/lazy-initialization-exception) shows the ways in detail.
+
+    Don't use `hibernate.enable_lazy_load_no_trans`. It opens a new session and a new connection for each lazy access.
+
+    For a small application with HTML templates and few users, open in view is convenient and harmless. Then write `true` explicitly, and the warning is gone.
+  followUps:
+    - Why doesn't a larger pool solve the problem?
+    - Does a call to another service inside the transaction have the same effect?
+  mistakes:
+    - Ignoring the warning.
+    - Setting it to false on a Friday in production without tests.
+  docs: https://docs.spring.io/spring-boot/reference/data/sql.html#data.sql.jpa-and-spring-data.open-entity-manager-in-view
+  tags: [open-in-view, connection-pool, lazy, configuration]
+
+- id: jpa-multiple-bags
+  level: advanced
+  type: debug
+  question: >-
+    A query should load a post with its comments and its pictures. What is a bag, why does Hibernate refuse, and why is changing both lists to sets only half a solution?
+  code: |
+    @OneToMany(mappedBy = "post") List<Comment> comments;
+    @OneToMany(mappedBy = "post") List<Picture> pictures;
+
+    select p from Post p left join fetch p.comments left join fetch p.pictures
+
+    org.hibernate.loader.MultipleBagFetchException:
+        cannot simultaneously fetch multiple bags: [Post.comments, Post.pictures]
+  codeLang: text
+  short: >-
+    A bag is a List without an order column, so duplicates are allowed. Two joins multiply, 20 comments and 20 pictures give 400 rows, and Hibernate couldn't tell real duplicates from multiplied ones. With sets, the error disappears, but the 400 rows stay. Load one collection for each query instead.
+  answer: |
+    The join delivers each comment together with each picture:
+
+    | Comments | Pictures | Rows |
+    |---|---|---|
+    | 20 | 0 | 20 |
+    | 20 | 20 | **400** |
+    | 200 | 200 | **40,000** |
+
+    That's for **one** post. In a bag, the same entry may be there twice on purpose. In these 400 rows, each comment appears 20 times, and nobody can say whether that was intended.
+
+    **With `Set`**, Hibernate can throw the duplicates away, and the exception is gone. But the database still builds 400 rows and sends them. What was an error is now a slow query. That's the worse state, since nobody sees it.
+
+    **Two queries**, one for each collection:
+
+    ```java
+    List<Post> posts = em.createQuery("from Post p left join fetch p.comments where p.id = 1", Post.class).getResultList();
+    em.createQuery("from Post p left join fetch p.pictures where p in :posts", Post.class)
+            .setParameter("posts", posts).getResultList();
+    ```
+
+    The second query looks useless, as its result is ignored. But the posts are already in the persistence context. Hibernate fills the second collection of the **same** objects. That gives 20 + 20 rows. Both queries must run in one transaction.
+
+    **Or let it happen by itself:** with `default_batch_fetch_size`, fetch nothing or only one collection. Each other collection costs one more statement for 50 posts.
+
+    The rule: **one** `…ToMany` in a query at most. Any number of `…ToOne` is fine, as they don't multiply rows.
+
+    And ask once more whether the page needs entities. For a post with its comments and pictures, two projections, two small queries, are easy to read and to measure. PostgreSQL can even return both as JSON in one row, with `jsonb_agg`.
+  followUps:
+    - Is a comment with its answers, so a collection in a collection, the same problem?
+    - Why doesn't the second query replace the loaded posts by new objects?
+  mistakes:
+    - Changing List to Set only to get rid of the message.
+    - Writing both fetches into an entity graph. That's the same query.
+  docs: https://docs.hibernate.org/orm/7.4/userguide/html_single/#fetching-strategies-dynamic-fetching
+  tags: [multiplebagfetchexception, join-fetch, cartesian-product, bag]
+
+- id: jpa-page-with-join-fetch
+  level: advanced
+  type: output
+  question: >-
+    Three authors with three books each. The first two authors are wanted, together with their books. What does this print, and what did Hibernate do here before version 7.4?
+  code: |
+    import java.util.*;
+    import jakarta.persistence.*;
+
+    public class PageWithJoinFetch {
+        @Entity(name = "Author")
+        static class Author {
+            @Id int id;
+            @OneToMany(mappedBy = "author", cascade = CascadeType.ALL)
+            List<Book> books = new ArrayList<>();
+        }
+
+        @Entity(name = "Book")
+        static class Book { @Id int id; @ManyToOne(fetch = FetchType.LAZY) Author author; }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Author.class, Book.class);
+            db.quiet(em -> {
+                for (int i = 1; i <= 3; i++) {
+                    Author author = new Author();
+                    author.id = i;
+                    for (int k = 1; k <= 3; k++) {
+                        Book book = new Book();
+                        book.id = 10 * i + k;
+                        book.author = author;
+                        author.books.add(book);
+                    }
+                    em.persist(author);
+                }
+            });
+            db.tx(em -> {
+                List<Author> page = em.createQuery("from Author a left join fetch a.books order by a.id", Author.class)
+                        .setMaxResults(2).getResultList();
+                for (Author a : page) System.out.println(a.id + " " + a.books.stream().map(b -> b.id).toList());
+            });
+        }
+    }
+  codeLang: java
+  short: >-
+    One statement. The limit stands in a subquery on the authors, and the books are joined outside. So there are two complete authors. Before 7.4, Hibernate read all rows, cut in memory and only wrote the warning HHH90003004. In those versions, you first page the ids and then fetch.
+  answer: |
+    ```text
+    > select a1_0.id,b1_0.author_id,b1_0.id from (select a1_0.id from author a1_0 order by a1_0.id offset ? rows fetch first ? rows only) a1_0(id) left join book b1_0 on a1_0.id=b1_0.author_id order by a1_0.id
+    1 [11, 12, 13]
+    2 [21, 22, 23]
+    ```
+
+    What's the problem at all? A limit counts **rows**, but the page counts **authors**. The join has nine rows. `limit 2` at the end would deliver one author with two of three books.
+
+    | Version | What happens |
+    |---|---|
+    | up to 7.3 | loads **all** rows, builds the objects, takes two. Warning `HHH90003004`, *applying in memory* |
+    | since 7.4 | limit in a subquery, as above |
+
+    With 50,000 authors, the old way means 50,000 authors in memory for a page of 20. In the test, it's fast. In production, it's an `OutOfMemoryError`. Spring Boot 4.2 brings Hibernate 7.4. In older projects, set `hibernate.query.fail_on_pagination_over_collection_fetch=true`, and you get an exception instead of the warning.
+
+    The way for older versions, which is also fine today:
+
+    ```java
+    List<Long> ids = em.createQuery("select a.id from Author a order by a.id", Long.class)
+            .setMaxResults(20).getResultList();
+    List<Author> page = em.createQuery(
+            "select a from Author a left join fetch a.books where a.id in :ids order by a.id", Author.class)
+            .setParameter("ids", ids).getResultList();
+    ```
+
+    Don't forget the second `order by`. The order of an `in` list means nothing.
+
+    Or without any trick: page the authors without a fetch, and let `default_batch_fetch_size` load the books. That's two statements, both simple.
+
+    Look at the subquery: it contains the sorting and the limit, but your `where` may also refer to the books. Read the SQL of such queries once with `EXPLAIN`.
+  followUps:
+    - Why isn't this a problem for a fetched ManyToOne?
+    - What does Spring Data use for the count of such a query?
+  mistakes:
+    - Ignoring the warning in the log of an older version.
+    - Repeating today that Hibernate always pages in memory.
+  docs: https://docs.hibernate.org/orm/7.4/whats-new/#limit-fetch-join
+  tags: [pagination, join-fetch, hibernate-7-4, memory]
+
+- id: jpa-inside-dirty-checking
+  level: advanced
+  type: internals
+  question: >-
+    How does Hibernate know that only the price has changed? Describe what it keeps for each loaded object, what a flush costs with 20,000 objects, and three ways to make it cheaper.
+  code: |
+    @Transactional
+    public void report() {
+        List<Book> all = books.findAll();        // 20,000
+        for (Book b : all) {
+            lines.add(format(b, discounts.findByCategory(b.category)));    // one query each
+        }
+    }
+  codeLang: java
+  short: >-
+    For each managed object, it keeps an array with the values from loading, the snapshot. A flush compares every object with it, and a query can trigger a flush. So here, 20,000 objects are compared 20,000 times. Read-only queries or projections keep no snapshot, and fewer objects in the context help most.
+  answer: |
+    The persistence context has an `EntityEntry` for each object. This is how it looks inside:
+
+    ```java
+    db.tx(em -> {
+        SessionImplementor session = em.unwrap(SessionImplementor.class);
+        Book book = session.find(Book.class, 1);
+        book.price = 20;
+        EntityEntry entry = session.getPersistenceContext().getEntry(book);
+        System.out.println("snapshot: " + Arrays.toString(entry.getLoadedState()));
+        System.out.println("now: " + Arrays.toString(entry.getPersister().getValues(book)));
+
+        session.setReadOnly(book, true);
+        System.out.println("read-only: " + Arrays.toString(entry.getLoadedState()));
+    });
+    ```
+
+    ```text
+    > select b1_0.id,b1_0.price,b1_0.title from book b1_0 where b1_0.id=?
+    snapshot: [30, Java]
+    now: [20, Java]
+    read-only: null
+    price: 30
+    ```
+
+    At a flush, Hibernate goes through **all** managed objects and compares each attribute with the snapshot. Setters aren't observed. That's why a change through the field or by reflection is also found.
+
+    The loop above is the expensive case. `findByCategory` may trigger the automatic flush before each query. That's 20,000 × 20,000 comparisons, although nothing has changed. The profiler then shows time in `DefaultFlushEntityEventListener`, and the database is bored.
+
+    | Way | Effect |
+    |---|---|
+    | **projection** | nothing is managed. Best for a report |
+    | `@Transactional(readOnly = true)` | flush mode `MANUAL`, and Spring sets the session to read-only, so there are no snapshots |
+    | query hint `org.hibernate.readOnly` | no snapshots for this query |
+    | `em.clear()` after each block | fewer objects |
+    | `@Immutable` on the entity | never compared, never updated |
+    | bytecode enhancement | the class notes its own changes |
+
+    In the output above, the price is still 30 in the database: the object was set to read-only before the flush, so the change was ignored without a message. The same happens in a read-only transaction.
+
+    **Bytecode enhancement** is a plugin of the build. It adds code to the setters, so that an object knows whether it's dirty. That's from the documentation and wasn't run here.
+
+    What about memory? The snapshot is an array with references to the same values, so the values aren't doubled. But the entry, the array and the key in the map come on top of each object.
+  followUps:
+    - Why do converters for mutable types cost more?
+    - Does read-only also apply to collections?
+  mistakes:
+    - Looking for the slow part only in the database.
+    - Loading entities for a report.
+  docs: https://docs.hibernate.org/orm/7.4/userguide/html_single/#BytecodeEnhancement-dirty-tracking
+  tags: [dirty-checking, snapshot, flush, read-only, performance]
+
+- id: jpa-eager-and-jpql
+  level: advanced
+  type: output
+  question: >-
+    The city has no fetch setting, so it's EAGER. The same entity is loaded in three ways. What does this print?
+  code: |
+    import java.util.*;
+    import jakarta.persistence.*;
+
+    public class EagerJpql {
+        @Entity(name = "City") static class City { @Id int id; City() { } City(int id) { this.id = id; } }
+
+        @Entity(name = "Shop")
+        static class Shop {
+            @Id int id;
+            @ManyToOne City city;
+            protected Shop() { }
+            Shop(int id, City city) { this.id = id; this.city = city; }
+        }
+
+        public static void main(String[] args) {
+            Db db = Db.start(City.class, Shop.class);
+            db.quiet(em -> {
+                for (int i = 1; i <= 3; i++) {
+                    City city = new City(i);
+                    em.persist(city);
+                    em.persist(new Shop(i, city));
+                }
+            });
+            db.tx(em -> em.find(Shop.class, 1));
+            System.out.println();
+            db.tx(em -> em.createQuery("select s.id from Shop s", Integer.class).getResultList());
+            System.out.println();
+            db.tx(em -> em.createQuery("from Shop s", Shop.class).getResultList());
+        }
+    }
+  codeLang: java
+  short: >-
+    find uses one statement with a join. The query for a single column doesn't touch the city. The JPQL query for the entity loads the shops and then each city on its own, so four statements. JPQL says what to select, and EAGER only says that the city must be there at the end.
+  answer: |
+    ```text
+    > select s1_0.id,c1_0.id from shop s1_0 left join city c1_0 on c1_0.id=s1_0.city_id where s1_0.id=?
+
+    > select s1_0.id from shop s1_0
+
+    > select s1_0.id,s1_0.city_id from shop s1_0
+    > select c1_0.id from city c1_0 where c1_0.id=?
+    > select c1_0.id from city c1_0 where c1_0.id=?
+    > select c1_0.id from city c1_0 where c1_0.id=?
+    ```
+
+    Many people think EAGER means *join*. It only means **immediately**. *How* depends on the way:
+
+    | Way | Who writes the SQL | EAGER becomes |
+    |---|---|---|
+    | `em.find`, `findById` | Hibernate | a left join |
+    | JPQL, `@Query`, derived names, `findAll` | your query | extra selects |
+    | specification | your conditions | extra selects |
+
+    Hibernate takes your JPQL literally: `from Shop` is a select on `shop`. After that, it sees that each shop needs its city **now**, before the result is returned. So it loads them one by one.
+
+    The bad thing is that the code never touches the city. The statements come from the mapping alone, and every query for shops has them. You can't switch it off in a query, only add `join fetch` to each one.
+
+    With LAZY, the third block would be one statement. And whoever needs the city says so.
+
+    What about `findById` in Spring Data? It calls `em.find`, so there's a join. As soon as somebody replaces it by `@Query("select s from Shop s where s.id = :id")`, it's two statements. That's how small changes make a page slower.
+
+    `hibernate.default_batch_fetch_size` also applies here: the three cities would come with one statement. Use it while you're changing an old project from EAGER to LAZY, one association after the other.
+
+    `@Fetch(FetchMode.JOIN)` doesn't change this. It's ignored by JPQL as well.
+  followUps:
+    - How do you find all eager associations in a large project?
+    - What does an eager association to a deleted row do?
+  mistakes:
+    - Expecting a join in JPQL because of EAGER.
+    - Testing only with findById.
+  docs: https://docs.hibernate.org/orm/7.4/userguide/html_single/#fetching-direct-vs-query
+  tags: [eager, jpql, n-plus-one, fetching]
+
+- id: jpa-json-column
+  level: advanced
+  type: code
+  question: >-
+    The settings of an account have many optional fields that change often. Store them as jsonb, typed in Java. How do you find all accounts with a dark theme, and what should you know about changes inside the value?
+  code: |
+    create table account (
+        id       integer primary key,
+        settings jsonb not null,
+        extra    jsonb not null
+    );
+  codeLang: sql
+  short: >-
+    Annotate the field with JdbcTypeCode JSON. Hibernate uses Jackson to write and read it, for records, lists and maps. Search with the operator @> in a native query, and give the column a GIN index. Changes inside a map are found, but the whole document is written again.
+  answer: |
+    ```java
+    record Settings(String theme, List<String> languages) { }
+
+    @Entity(name = "Account")
+    class Account {
+        @Id int id;
+        @JdbcTypeCode(SqlTypes.JSON) Settings settings;
+        @JdbcTypeCode(SqlTypes.JSON) Map<String, Object> extra = new HashMap<>();
+    }
+    ```
+
+    ```java
+    List<Account> dark = em.createNativeQuery(
+            "select * from account where settings @> '{\"theme\": \"dark\"}'", Account.class).getResultList();
+    ```
+
+    - On PostgreSQL, the column becomes `jsonb`. Nothing else has to be registered. Jackson must be on the class path. Hibernate supports version 3 since 7.3.
+    - **A record** is the best type. It can't be changed, so a change is always a new value, and the structure is visible in the code.
+    - **A mutable map** works too. Hibernate keeps a copy and noticed `extra.put("beta", false)` at the flush:
+
+    ```text
+    > update account set extra=?,settings=? where id=?
+    ```
+
+    The whole document is written, and two users who change different fields overwrite each other. A `@Version` protects against that.
+
+    **Searching:** `@>` means *contains*, and a GIN index supports it:
+
+    ```sql
+    create index on account using gin (settings jsonb_path_ops);
+    ```
+
+    HQL has functions like `json_value` as well. They were still a preview in version 7.4 and have to be switched on with `hibernate.query.hql.json_functions_enabled`.
+
+    **When JSON, when columns?**
+
+    | JSON | Columns |
+    |---|---|
+    | settings, answers from other systems, forms with different fields | everything you filter, sort or join by |
+    | read and written as a whole | values with constraints or foreign keys |
+
+    What's often forgotten: old rows keep the old structure. If a field is renamed in the record, old documents have the old name. So treat it like a public format. Only add fields, and allow missing ones.
+  followUps:
+    - What does a missing field become in a record with a primitive int?
+    - How do you turn one JSON field into a real column later?
+  mistakes:
+    - Hiding data in JSON that's needed in every where condition.
+    - Storing it as text and parsing it by hand.
+  docs: https://docs.hibernate.org/orm/7.4/userguide/html_single/#basic-mapping-json
+  tags: [json, jsonb, postgresql, records, mapping]
+
+- id: jpa-three-inheritance-tables
+  level: advanced
+  type: output
+  question: >-
+    Three families of classes, three strategies. What SQL is sent for a subclass and for each base class? Which columns can't be NOT NULL?
+  code: |
+    import jakarta.persistence.*;
+
+    public class Inheritances {
+        @Entity(name = "Pay") @Inheritance(strategy = InheritanceType.SINGLE_TABLE)
+        static abstract class Pay { @Id int id; }
+        @Entity(name = "Card") static class Card extends Pay { String last4; }
+        @Entity(name = "Cash") static class Cash extends Pay { String desk; }
+
+        @Entity(name = "Pet") @Inheritance(strategy = InheritanceType.JOINED)
+        static abstract class Pet { @Id int id; }
+        @Entity(name = "Cat") static class Cat extends Pet { int lives; }
+        @Entity(name = "Dog") static class Dog extends Pet { int tricks; }
+
+        @Entity(name = "Shape") @Inheritance(strategy = InheritanceType.TABLE_PER_CLASS)
+        static abstract class Shape { @Id int id; }
+        @Entity(name = "Circle") static class Circle extends Shape { int radius; }
+        @Entity(name = "Square") static class Square extends Shape { int side; }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Pay.class, Card.class, Cash.class, Pet.class, Cat.class, Dog.class, Shape.class, Circle.class, Square.class);
+            for (String name : new String[] {"Card", "Pay", "Pet", "Shape"}) {
+                System.out.println(name);
+                db.tx(em -> em.createQuery("from " + name, Object.class).getResultList());
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    SINGLE_TABLE has one table with a type column, so every query is simple, but the columns of subclasses must allow null. JOINED has a table for each class and joins all of them for the base class. TABLE_PER_CLASS repeats the common columns and needs a union. One table is the normal choice.
+  answer: |
+    ```text
+    Card
+    > select c1_0.id,c1_0.last4 from pay c1_0 where c1_0.dtype='Card'
+    Pay
+    > select p1_0.id,p1_0.dtype,p1_0.last4,p1_0.desk from pay p1_0
+    Pet
+    > select p1_0.id,case when p1_1.id is not null then 1 when p1_2.id is not null then 2 end,p1_1.lives,p1_2.tricks from pet p1_0 left join cat p1_1 on p1_0.id=p1_1.id left join dog p1_2 on p1_0.id=p1_2.id
+    Shape
+    > select s1_0.id,s1_0.clazz_,s1_0.radius,s1_0.side from (select id, radius, cast(null as integer) as side, 1 as clazz_ from circle union all select id, cast(null as integer) as radius, side, 2 as clazz_ from square) s1_0
+    ```
+
+    | | `SINGLE_TABLE` (default) | `JOINED` | `TABLE_PER_CLASS` |
+    |---|---|---|---|
+    | Tables | 1 with `dtype` | base plus one for each class | one for each concrete class |
+    | Query for the base class | one table | a join for **each** subclass | union of all |
+    | Insert | 1 | 2 | 1 |
+    | `NOT NULL` for subclass columns | no | yes | yes |
+    | Foreign key to the base class | yes | yes | **impossible** |
+    | Id with `IDENTITY` | yes | yes | no, ids must be unique over all tables |
+
+    **SINGLE_TABLE** is fast and simple. Empty columns cost almost nothing in PostgreSQL. What's missing, a check constraint can do: `check (dtype <> 'Card' or last4 is not null)`. Since 7.1, Hibernate writes such constraints itself when it creates the tables.
+
+    **JOINED** looks clean and is right if the subclasses have many own fields with strict rules. With ten subclasses, a query for the base class has ten joins.
+
+    **TABLE_PER_CLASS** is rarely a good idea. The `Shape` query reads all tables, and a limit can't help much.
+
+    **Is it inheritance at all?** Often, only some columns are the same, such as `id` and `createdAt`. That's `@MappedSuperclass`: each entity has its own table, and there's no query for the base class.
+
+    And often, **an enum with a few nullable columns**, or an association to a detail table, is easier than a class hierarchy. Objects can't change their class, rows can: if a *lead* becomes a *customer*, you can't express that with inheritance.
+
+    Lazy associations to the base class have a special trap: the proxy is a subclass of the **base class**, so `payment instanceof Card` is false. `@ConcreteProxy` on the base class solves that, or `Hibernate.unproxy(payment)`.
+  followUps:
+    - How do you query only for one subclass in JPQL?
+    - Why is the name of the class in dtype a risk when renaming?
+  mistakes:
+    - Choosing JOINED because it looks like the class diagram.
+    - Using inheritance only to share two columns.
+  docs: https://docs.hibernate.org/orm/7.4/userguide/html_single/#entity-inheritance
+  tags: [inheritance, single-table, joined, polymorphism]
+
+- id: jpa-soft-delete
+  level: advanced
+  type: output
+  question: >-
+    A member is deleted with SoftDelete and then registers again with the same address. What does this print? What is missing in the database, and what does such a column cost in the long run?
+  code: |
+    import java.util.*;
+    import jakarta.persistence.*;
+    import org.hibernate.annotations.*;
+    import org.springframework.data.jpa.repository.JpaRepository;
+
+    public class SoftDeletes {
+        @Entity(name = "Member")
+        @SoftDelete
+        static class Member {
+            @Id @GeneratedValue Long id;
+            @Column(unique = true) String email;
+            protected Member() { }
+            Member(String email) { this.email = email; }
+        }
+
+        interface Members extends JpaRepository<Member, Long> {
+            Optional<Member> findByEmail(String email);
+        }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Member.class, Members.class);
+            Members members = db.get(Members.class);
+            db.quiet(em -> em.persist(new Member("asha@example.com")));
+
+            db.tx(em -> members.delete(members.findByEmail("asha@example.com").orElseThrow()));
+            System.out.println("found: " + members.findByEmail("asha@example.com").isPresent());
+            db.tx(em -> System.out.println("rows: " + em.createNativeQuery("select count(*) from member").getSingleResult()));
+            try {
+                members.save(new Member("asha@example.com"));
+            } catch (RuntimeException e) {
+                System.out.println(e.getClass().getSimpleName());
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The delete becomes an update, and each query gets the condition deleted=false. The row is still there, so the unique constraint on the address refuses the new registration. PostgreSQL needs a partial unique index for the rows that aren't deleted. Native queries still see everything.
+  answer: |
+    ```text
+    > select m1_0.id,m1_0.email from member m1_0 where m1_0.email=? and m1_0.deleted=false
+    > update member set deleted=true where id=? and deleted=false
+    > select m1_0.id,m1_0.email from member m1_0 where m1_0.email=? and m1_0.deleted=false
+    found: false
+    > select count(*) from member
+    rows: 1
+    > select nextval('member_seq')
+    > insert into member (email,deleted,id) values (?,false,?)
+    DataIntegrityViolationException
+    ```
+
+    `@SoftDelete` exists since Hibernate 6.4. Before, people wrote `@SQLDelete` and `@SQLRestriction` by hand, with the same effect.
+
+    - The column `deleted` isn't a field of the class. You can't query for it in JPQL.
+    - Since 7.0, it can also be a time: `@SoftDelete(strategy = SoftDeleteType.TIMESTAMP)`.
+
+    **Repair the constraint:**
+
+    ```sql
+    alter table member drop constraint member_email_key;
+    create unique index member_email_active on member (email) where not deleted;
+    ```
+
+    Also make the other indexes partial. Then deleted rows don't make them larger.
+
+    **The costs** that only show later:
+
+    | Cost | Example |
+    |---|---|
+    | Native SQL, reports, other programs | forget the condition and count too many |
+    | Foreign keys | no longer protect. An order can point to a deleted customer |
+    | Size | the table grows forever |
+    | Data protection | somebody who wants to be deleted is **not deleted** |
+
+    So first ask **why**. To restore something by mistake? A history table, or moving the row to an archive, does that too. To know who did what? That's auditing. Because other rows refer to it? Then it's a normal state such as `CLOSED`, with a name that the business also uses.
+
+    A real state is often better than a technical flag: *closed account* can be shown, filtered and explained.
+  followUps:
+    - How do you restore a member?
+    - How do you really delete after 90 days?
+  mistakes:
+    - Keeping the normal unique constraint.
+    - Using soft delete as an answer to a request for deletion of personal data.
+  docs: https://docs.hibernate.org/orm/7.4/userguide/html_single/#soft-delete
+  tags: [soft-delete, unique-index, partial-index, design]
+
+- id: jpa-auditing-columns
+  level: advanced
+  type: code
+  question: >-
+    Each table should contain who created a row and when, and who changed it last. Build it once for all entities. In which cases do these columns lie?
+  code: |
+    created_at timestamptz not null,
+    created_by text        not null,
+    changed_at timestamptz not null,
+    changed_by text        not null
+  codeLang: sql
+  short: >-
+    A mapped superclass with four annotated fields and the AuditingEntityListener, EnableJpaAuditing, and a bean AuditorAware that returns the current user. The listener runs when Hibernate saves an entity. So bulk updates, native SQL and other programs change rows without touching these columns.
+  answer: |
+    ```java
+    @MappedSuperclass
+    @EntityListeners(AuditingEntityListener.class)
+    abstract class Audited {
+        @CreatedDate @Column(updatable = false) Instant createdAt;
+        @CreatedBy @Column(updatable = false) String createdBy;
+        @LastModifiedDate Instant changedAt;
+        @LastModifiedBy String changedBy;
+    }
+    ```
+
+    ```java
+    @Configuration
+    @EnableJpaAuditing
+    class AuditConfig {
+        @Bean AuditorAware<String> auditor() { return () -> Optional.ofNullable(user); }   // the user from the login
+    }
+    ```
+
+    With Spring Security, the user comes from the context:
+
+    ```java
+    return () -> Optional.ofNullable(SecurityContextHolder.getContext().getAuthentication())
+            .filter(Authentication::isAuthenticated)
+            .map(Authentication::getName);
+    ```
+
+    A test: Asha creates an invoice at 10:00, Ben changes it at 11:00, then Chen sets all amounts to zero with an `@Modifying` query. The row before and after that:
+
+    ```text
+    2027-01-02T10:00:00Z asha, 2027-01-02T11:00:00Z ben
+    2027-01-02T10:00:00Z asha, 2027-01-02T11:00:00Z ben
+    ```
+
+    Chen isn't there. The listener hangs on the life cycle of entities, and a JPQL `update` has none. So write the columns into the statement as well: `set i.cents = 0, i.changedAt = :now, i.changedBy = :user`.
+
+    More gaps:
+
+    - **Jobs** have no logged-in user. Return a fixed name such as `system`. Otherwise, the field is empty and the `not null` fails.
+    - **Other threads**, for example with `@Async`, don't have the security context by default.
+    - **Only the last change** is there. *Who set it to zero in March?* can't be answered.
+
+    | You need | Use |
+    |---|---|
+    | created, last changed | these columns |
+    | only times | `@CreationTimestamp` and `@UpdateTimestamp` of Hibernate, without any configuration |
+    | all versions | Envers, or `@Audited` of Hibernate itself, new in 7.4 and still incubating |
+    | every change, no matter who makes it | a trigger in the database |
+
+    For tests, a bean `DateTimeProvider` with a fixed clock makes the times predictable.
+  followUps:
+    - Why is updatable = false useful on the first two columns?
+    - Does changing only a collection count as a change of the entity?
+  mistakes:
+    - Expecting auditing for bulk updates.
+    - Taking these columns as a legal proof of who did something.
+  docs: https://docs.spring.io/spring-data/jpa/reference/auditing.html#auditing.annotations
+  tags: [auditing, mapped-superclass, entity-listener, bulk-update]
+
+- id: jpa-three-ways-to-insert
+  level: advanced
+  type: output
+  question: >-
+    200 events are saved in four ways, with a batch size of 50 and a sequence that gives 100 ids for each call. What does this print, roughly? Each execution counts, and a batch counts as one.
+  code: |
+    import java.util.*;
+    import java.util.stream.IntStream;
+    import jakarta.persistence.*;
+    import org.hibernate.SessionFactory;
+    import org.springframework.data.jpa.repository.JpaRepository;
+
+    public class ThreeWays {
+        @Entity(name = "Event")
+        static class Event {
+            @Id @GeneratedValue @SequenceGenerator(name = "event_seq", allocationSize = 100) Long id;
+            String text = "x";
+        }
+
+        interface Events extends JpaRepository<Event, Long> { }
+
+        static List<Event> events() { return IntStream.range(0, 200).mapToObj(i -> new Event()).toList(); }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Map.of("hibernate.jdbc.batch_size", "50"), Event.class, Events.class);
+            Events events = db.get(Events.class);
+            SessionFactory sessions = db.get(EntityManagerFactory.class).unwrap(SessionFactory.class);
+            var ways = new LinkedHashMap<String, Runnable>();
+            ways.put("save in a loop", () -> events().forEach(events::save));
+            ways.put("saveAll", () -> events.saveAll(events()));
+            ways.put("stateless, insert", () -> sessions.inStatelessTransaction(s -> events().forEach(s::insert)));
+            ways.put("stateless, insertMultiple", () -> sessions.inStatelessTransaction(s -> s.insertMultiple(events())));
+
+            db.loud = false;
+            ways.forEach((name, way) -> {
+                db.statements = 0;
+                way.run();
+                System.out.println(name + ": " + db.statements);
+            });
+        }
+    }
+  codeLang: java
+  short: >-
+    save in a loop has a transaction of its own for each call, so there's nothing to collect and over 200 statements. saveAll has one transaction and sends four batches. The stateless session ignores the batch setting and sends each insert at once, except with insertMultiple.
+  answer: |
+    ```text
+    save in a loop: 203
+    saveAll: 6
+    stateless, insert: 202
+    stateless, insertMultiple: 5
+    ```
+
+    On top of the inserts come two or three calls of the sequence.
+
+    - **`save` in a loop:** each call is a transaction with its own commit, so also 200 times writing to disk. If one in the middle fails, the first ones stay. With `@Transactional` around the loop, it's as good as `saveAll`.
+    - **`saveAll`:** 200 / 50 = 4 batches, plus the sequence.
+    - **`StatelessSession`:** no persistence context, no dirty checking, no cascade. Since Hibernate 7, `hibernate.jdbc.batch_size` has no effect there. `insertMultiple` is the way, and the list is the batch.
+
+    Now a million rows from a file. What changes?
+
+    ```java
+    for (List<Event> block : blocksOf(1000)) {
+        sessions.inStatelessTransaction(s -> s.insertMultiple(block));
+    }
+    ```
+
+    1. **Memory.** `saveAll` with a million objects keeps them all in the persistence context. With a normal session, call `flush()` and `clear()` after each block.
+    2. **Transactions.** One for everything is simple but long. One for each block needs a way to continue after an error, such as the line number of the last block.
+    3. **Ids.** A sequence with `allocationSize = 1000` for an import, or UUIDs. With `IDENTITY`, all of this is useless.
+
+    Add `reWriteBatchedInserts=true` to the JDBC address. Then the PostgreSQL driver turns a batch into inserts with several rows.
+
+    And if it's only about rows, without rules in Java: PostgreSQL's `COPY` is usually the fastest way. The driver offers it as `CopyManager`. Load into an empty table first, check there, then `insert … select`.
+  followUps:
+    - What does a stateless session do with a lazy association?
+    - How do you make the import repeatable?
+  mistakes:
+    - Calling save in a loop without a transaction.
+    - Setting a batch size of 10,000 and expecting more speed.
+  docs: https://docs.hibernate.org/orm/7.4/userguide/html_single/#batch-session-batch-insert
+  tags: [batch-insert, saveall, statelesssession, import, performance]
+
+- id: jpa-upgrade-to-seven
+  level: advanced
+  type: scenario
+  question: >-
+    A project goes from Spring Boot 3.5 with Hibernate 6.6 to Spring Boot 4.2 with Hibernate 7.4. Where do you expect work in the persistence layer, what does the compiler find, and what only appears while running?
+  code: |
+    session.saveOrUpdate(customer);
+    @Where(clause = "archived = false")
+    Specification.where(null).and(hasCity(city));
+    @Query(value = "…", countName = "Customer.countActive")
+  codeLang: java
+  short: >-
+    The compiler finds the removed methods and annotations, such as save, update, saveOrUpdate and Where. Only at the start or while running appear null specifications, missing named count queries, stricter rules for detached objects and other types from native queries. Tests against a real PostgreSQL find most of it.
+  answer: |
+    **The compiler finds:**
+
+    | Old | New |
+    |---|---|
+    | `Session.save` | `persist` |
+    | `update`, `saveOrUpdate` | `merge`, or nothing if it's managed |
+    | `delete`, `load` | `remove`, `getReference` |
+    | `@Where`, `@OrderBy` of Hibernate | `@SQLRestriction`, `@SQLOrder` |
+    | `@EntityScan` in `…boot.autoconfigure.domain` | the same name in `…boot.persistence.autoconfigure` |
+
+    **The start finds:**
+
+    - `countName` or `name` in `@Query` without such a named query. Since Spring Data 2026.1, that's an error. Before, another query was used silently.
+    - Misplaced annotations, and JPQL that's no longer accepted.
+
+    **Only the running program shows:**
+
+    - `Specification.where(null)` throws *Specification must not be null*. Use `Specification.unrestricted()`.
+    - An object with cascade `PERSIST` to a **detached** object throws an `EntityExistsException`, where it was accepted before. Replace the detached object with `getReference`.
+    - Native queries return `java.time` types instead of `java.sql.Timestamp` and `Date`. Casts to the old ones fail.
+    - `hibernate.jdbc.batch_size` has no effect on a `StatelessSession` anymore, and this session now uses the second-level cache.
+    - Collections of read-only entities can't be changed anymore.
+
+    **What gets better without work:** paging with a join fetch is done in the database. Derived queries are built as text instead of with the Criteria API, which the Spring Data team measured as clearly faster. `getSingleResultOrNull` replaces catching a `NoResultException`.
+
+    **The way:** first update to the last 3.5 and remove everything that's marked as deprecated. Then step to 4.0, and then to 4.2. Read the migration guides of Hibernate for each version in between, from 7.0 to 7.4. They're short. Compare the SQL of your ten most important pages before and after, with a test that counts statements.
+  followUps:
+    - Which of these points does your test suite not cover?
+    - What changes for JSON columns with Jackson 3?
+  mistakes:
+    - Jumping over several versions and reading only the last guide.
+    - Testing with H2 and running on PostgreSQL.
+  docs: https://docs.hibernate.org/orm/7.0/migration-guide/
+  tags: [upgrade, hibernate-7, spring-boot-4, migration]
+
+- id: jpa-second-level-cache
+  level: advanced
+  type: concept
+  question: >-
+    Two caches have almost the same name. Compare the first and the second level. For which of these four entities would you switch on the second one, and what does it not help with?
+  code: |
+    Country       250 rows, changes once a year, read with every address
+    Product       50,000 rows, prices change daily, also changed by an import with SQL
+    Account       balance, changes with each booking
+    AuditEntry    only written, hardly ever read
+  codeLang: text
+  short: >-
+    The first level is the persistence context, always on, for one transaction. The second level is shared by all sessions and needs a provider and an annotation. Country is the good case. Products would be wrong after each SQL import. The balance must never be old. And queries aren't answered from it, only lookups by id.
+  answer: |
+    | | First level | Second level |
+    |---|---|---|
+    | Is | the persistence context | a cache beside the sessions |
+    | Lives | one session, usually one transaction | as long as configured |
+    | Contains | managed **objects** | the **values** of the columns |
+    | On | always | only with a provider and `@Cache` |
+    | Answers | `find`, associations by id | the same. Queries only with the query cache |
+
+    - **Country:** yes, as `READ_ONLY` or `NONSTRICT_READ_WRITE`. Small, often used, rarely changed.
+    - **Product:** better not. The import goes past Hibernate, and nobody tells the cache.
+    - **Account:** no. Money from a cache is an error that's waiting to happen.
+    - **AuditEntry:** no. It only costs memory.
+
+    ```java
+    @Entity
+    @Cache(usage = CacheConcurrencyStrategy.READ_ONLY)
+    class Country {
+        @Id String code;
+        String name;
+    }
+    ```
+
+    In addition, `hibernate-jcache` and a provider such as Caffeine or Ehcache are needed. This part comes from the documentation and wasn't run here.
+
+    What many expect and don't get:
+
+    - `select c from Country c` still goes to the database. The **query cache** is a second switch. It's thrown away with every change of one of its tables. The guide of Hibernate calls it *only rarely an efficient thing to do*.
+    - With several instances of the application, each has its own cache. Changes in one are unknown in the others until the entry expires, unless the provider is distributed.
+    - Collections need an `@Cache` of their own, and store only ids.
+
+    **Before that, compare it with `@Cacheable` of Spring** on a service method: it stores finished records, is visible in the code, and you decide when it's emptied. For a list of countries, that's simpler.
+
+    And before any cache: has the query an index, and is it called once instead of a hundred times?
+  followUps:
+    - What does a modifying query do to the second-level cache?
+    - How do you measure whether the cache is useful?
+  mistakes:
+    - Hiding N+1 behind a cache.
+    - Caching entities that other programs change.
+  docs: https://docs.hibernate.org/orm/7.4/introduction/html_single/#second-level-cache
+  tags: [second-level-cache, query-cache, caching, consistency]
+
+- id: jpa-one-to-one-not-lazy
+  level: advanced
+  type: output
+  question: >-
+    Both sides of the OneToOne are marked LAZY. Three people, one of them with a passport. What does this print, and why is one of the two LAZY ignored?
+  code: |
+    import java.util.*;
+    import jakarta.persistence.*;
+
+    public class OneToOneNotLazy {
+        @Entity(name = "Person")
+        static class Person {
+            @Id int id;
+            @OneToOne(mappedBy = "person", fetch = FetchType.LAZY) Passport passport;
+        }
+
+        @Entity(name = "Passport")
+        static class Passport {
+            @Id int id;
+            @OneToOne(fetch = FetchType.LAZY) Person person;
+        }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Person.class, Passport.class);
+            db.quiet(em -> {
+                for (int i = 1; i <= 3; i++) {
+                    Person person = new Person();
+                    person.id = i;
+                    em.persist(person);
+                    if (i == 1) {
+                        Passport passport = new Passport();
+                        passport.id = 7;
+                        passport.person = person;
+                        em.persist(passport);
+                    }
+                }
+            });
+            System.out.println("people:");
+            db.tx(em -> em.createQuery("from Person", Person.class).getResultList());
+            System.out.println("passports:");
+            db.tx(em -> em.createQuery("from Passport", Passport.class).getResultList());
+        }
+    }
+  codeLang: java
+  short: >-
+    The passports need one statement, the people four. The table person has no column that says whether there's a passport, and a proxy can't be null. So Hibernate must look for each person. Only the side with the foreign key can be lazy. Remove the other side, or share the primary key with MapsId.
+  answer: |
+    ```text
+    people:
+    > select p1_0.id from person p1_0
+    > select p1_0.id,p1_0.person_id from passport p1_0 where p1_0.person_id=?
+    > select p1_0.id,p1_0.person_id from passport p1_0 where p1_0.person_id=?
+    > select p1_0.id,p1_0.person_id from passport p1_0 where p1_0.person_id=?
+    passports:
+    > select p1_0.id,p1_0.person_id from passport p1_0
+    ```
+
+    | Side | What the row knows | Lazy |
+    |---|---|---|
+    | `Passport.person` | `person_id` is there: null or a number | works |
+    | `Person.passport`, `mappedBy` | **nothing** about a passport | doesn't work |
+
+    When a person is loaded, Hibernate must put something into the field `passport`: either `null` or a proxy. A proxy for a passport that doesn't exist would be wrong, since `person.passport != null` would be true. So it has to ask, **for each person**. And then it has loaded the passport anyway.
+
+    For a collection, this problem doesn't exist. An empty list is a good answer until somebody looks inside.
+
+    **Solution 1, usually the best:** leave out the field in `Person`, and share the key.
+
+    ```java
+    @Entity(name = "Person")
+    class Person { @Id int id; }
+
+    @Entity(name = "Passport")
+    class Passport {
+        @Id int id;                                                 // the same number as the person
+        @OneToOne(fetch = FetchType.LAZY) @MapsId Person person;
+    }
+    ```
+
+    The table `passport` then has only the column `person_id`, which is both primary and foreign key. Whoever needs the passport calls `em.find(Passport.class, personId)`. In a test, the list of people took one statement.
+
+    **Solution 2:** fetch it where a list is loaded, with `left join fetch p.passport`. That must happen in **every** query for people.
+
+    **Solution 3:** bytecode enhancement at build time. Then the field itself notices the access.
+
+    `optional = false` is a fourth possibility if each person really has a passport. Then a proxy is always right, but only as long as that's true.
+
+    And the question before all that: why two tables? If each person has at most one, and both are always needed together, columns in `person` or an embeddable are simpler. Two tables make sense for large or rarely used parts, or for different access rights.
+  followUps:
+    - How would you find this problem in an existing project?
+    - Why doesn't default_batch_fetch_size help with every version of this?
+  mistakes:
+    - Trusting LAZY on the side with mappedBy.
+    - Modelling OneToOne in both directions as a matter of habit.
+  docs: https://docs.hibernate.org/orm/7.4/introduction/html_single/#one-to-one-pk
+  tags: [one-to-one, lazy, proxy, mapsid, n-plus-one]
+
+- id: jpa-count-the-statements
+  level: advanced
+  type: code
+  question: >-
+    Write a test that fails as soon as somebody brings an N+1 into the list of orders. It shouldn't break with each small change of the query. Which line is forgotten most often?
+  code: |
+    interface Orders extends JpaRepository<PurchaseOrder, Long> { }
+
+    @Entity class PurchaseOrder {
+        @Id @GeneratedValue Long id;
+        @OneToMany(mappedBy = "order", cascade = CascadeType.ALL) List<Line> lines;
+    }
+  codeLang: java
+  short: >-
+    Switch on the statistics of Hibernate, run the same code with 3 and with 30 orders, and compare the number of prepared statements. They must be equal. So the test doesn't depend on the exact number. The forgotten line is clear, without it everything is already in memory.
+  answer: |
+    ```java
+    @DataJpaTest(properties = "spring.jpa.properties.hibernate.generate_statistics=true")
+    @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)     // a real PostgreSQL
+    class SqlCountTest {
+        @Autowired Orders orders;
+        @Autowired TestEntityManager em;
+        @Autowired EntityManagerFactory factory;
+
+        @Test
+        void theNumberOfStatementsDoesNotGrow() {
+            assertThat(statementsFor(3)).isEqualTo(statementsFor(30));
+        }
+
+        private long statementsFor(int count) {
+            orders.deleteAll();
+            IntStream.range(0, count).forEach(i -> em.persist(orderWithTwoLines()));
+            em.flush();
+            em.clear();                                          // otherwise everything is in memory already
+
+            Statistics statistics = factory.unwrap(SessionFactory.class).getStatistics();
+            statistics.clear();
+            orders.findAll().forEach(order -> order.lines.size());
+            return statistics.getPrepareStatementCount();
+        }
+    }
+    ```
+
+    Without batch fetching, the test failed:
+
+    ```text
+    expected: 31L
+     but was: 4L
+    ```
+
+    That's 1 + 30 and 1 + 3. With `hibernate.default_batch_fetch_size=50`, it passed.
+
+    **Why compare instead of `isEqualTo(2)`?** A fixed number breaks when somebody adds a harmless query. The comparison tests the real requirement: *the number doesn't grow with the data*. For a critical page, an additional upper limit makes sense, such as `isLessThan(6)`.
+
+    **Why `flush` and `clear`?** In a `@DataJpaTest`, test and repository share one transaction and one persistence context. Without `clear`, `findAll` finds all objects with their filled lists. The test is then green, whatever the mapping looks like. The same trap hides wrong mappings and missing cascades.
+
+    **Why PostgreSQL?** `Replace.NONE` uses the configured database instead of one in memory. On a build server, Testcontainers starts one. SQL, sequences and types are then the ones from production.
+
+    `getPrepareStatementCount` counts a batch as one. Statements from `JdbcClient` don't appear at all, since they go past Hibernate. If you need these too, wrap the `DataSource`, as the helper in the lesson does.
+
+    The statistics belong to the whole application. So such tests mustn't run in parallel with others in the same context.
+  followUps:
+    - How do you check the same for a whole HTTP request?
+    - What does getEntityLoadCount tell you in addition?
+  mistakes:
+    - Forgetting clear, and testing the first-level cache.
+    - Testing with a single order, where N+1 looks like 2.
+  docs: https://docs.hibernate.org/orm/7.4/userguide/html_single/#statistics-jdbc
+  tags: [testing, statistics, n-plus-one, datajpatest]
+
+- id: jpa-jdbc-client-sees-nothing
+  level: advanced
+  type: output
+  question: >-
+    Hibernate and JdbcClient work in the same transaction. What does this print? For which parts of an application is JdbcClient or jOOQ the better tool anyway?
+  code: |
+    import javax.sql.DataSource;
+    import jakarta.persistence.*;
+    import org.springframework.jdbc.core.simple.JdbcClient;
+
+    public class SeesNothing {
+        @Entity(name = "Book")
+        static class Book {
+            @Id int id;
+            int price;
+            protected Book() { }
+            Book(int id, int price) { this.id = id; this.price = price; }
+        }
+
+        public static void main(String[] args) {
+            Db db = Db.start(Book.class);
+            JdbcClient jdbc = JdbcClient.create(db.get(DataSource.class));
+            db.quiet(em -> {
+                em.persist(new Book(1, 30));
+                System.out.println("before the flush: " + jdbc.sql("select count(*) from book").query(Integer.class).single());
+                em.flush();
+                System.out.println("after the flush: " + jdbc.sql("select count(*) from book").query(Integer.class).single());
+
+                jdbc.sql("update book set price = 99").update();
+                Book book = em.find(Book.class, 1);
+                System.out.println("entity: " + book.price);
+                em.refresh(book);
+                System.out.println("refreshed: " + book.price);
+            });
+        }
+    }
+  codeLang: java
+  short: >-
+    JdbcClient uses the same connection, but Hibernate knows nothing about its statements. So nothing is flushed before, and the count is 0. And an update through JDBC doesn't reach the loaded object until refresh. Use SQL tools for reports, bulk work and special features of PostgreSQL, and JPA for changing objects with rules.
+  answer: |
+    ```text
+    before the flush: 0
+    after the flush: 1
+    entity: 30
+    refreshed: 99
+    ```
+
+    `JpaTransactionManager` offers its connection to other tools too. So both are in **one** transaction, and a rollback covers both. What they don't share is the memory:
+
+    - **Hibernate → JDBC:** call `em.flush()` first, if the SQL must see the changes.
+    - **JDBC → Hibernate:** objects that are already loaded are old. Call `em.refresh(book)`, or `em.clear()`, or do the SQL part first.
+
+    **Which tool for what?**
+
+    | Task | Tool |
+    |---|---|
+    | load an order, check rules, change, save | JPA |
+    | a list for a page | projection, or `JdbcClient` |
+    | report with groups, windows, several levels | `JdbcClient` or jOOQ |
+    | search with many optional conditions | specifications, or jOOQ |
+    | import, `insert … on conflict`, `returning`, queues | `JdbcClient` or jOOQ |
+
+    ```java
+    record Month(LocalDate month, long orders, BigDecimal total) { }
+
+    List<Month> months(int year) {
+        return jdbc.sql("""
+                select date_trunc('month', created_at)::date as month, count(*) as orders, sum(total) as total
+                from purchase_order
+                where extract(year from created_at) = :year
+                group by 1 order by 1""")
+                .param("year", year).query(Month.class).list();
+    }
+    ```
+
+    **jOOQ** generates Java classes from the schema. So a renamed column is an error of the compiler, and conditions can be combined. It's an extra step in the build. Look at its licence: the open source edition supports open source databases such as PostgreSQL. jOOQ wasn't run here.
+
+    The best projects mix them: JPA for writing, SQL for reading. Both behind the same repository interface, so that the service doesn't notice.
+
+    If an application has almost only reports and hardly any rules for changes, leave JPA out. What isn't there can't surprise you with a flush.
+  followUps:
+    - Why does a native query of the EntityManager behave differently here?
+    - How do you bring your own JdbcClient code into a Spring Data repository?
+  mistakes:
+    - Mixing both in one method without a flush.
+    - Forcing each report into JPQL.
+  docs: https://docs.spring.io/spring-boot/reference/data/sql.html#data.sql.jdbc-client
+  tags: [jdbcclient, jooq, flush, refresh, tool-choice]
+
+- id: jpa-stream-a-table
+  level: advanced
+  type: debug
+  question: >-
+    An export uses a Stream so that the events aren't all in memory. Still, it ends with an OutOfMemoryError. Two different places keep all the rows. Which ones, and what does the repaired version look like?
+  code: |
+    interface Events extends JpaRepository<Event, Integer> {
+        @Query("from Event e order by e.id")
+        Stream<Event> streamAll();
+    }
+
+    @Transactional(readOnly = true)
+    public void export(Writer out) {
+        events.streamAll().forEach(e -> write(out, e));
+    }
+  codeLang: java
+  short: >-
+    Without a fetch size, the PostgreSQL driver reads the whole result before the first row arrives. And Hibernate keeps each event in the persistence context until the end. Set a fetch size and clear regularly, or stream a record instead of the entity. Close the stream with try, and keep the transaction open.
+  answer: |
+    **Place 1, the driver.** PostgreSQL sends all rows, and the driver collects them. It only reads in blocks if three things are true: a fetch size is set, autocommit is off, so there's a transaction, and the result is read forward only.
+
+    **Place 2, the persistence context.** Each `Event` is managed and stays until the session is closed.
+
+    Used memory with 60,000 events of about 200 bytes, measured at the first and at the last row. The numbers differ a little with each run:
+
+    | Version | First row | Last row |
+    |---|---|---|
+    | as above | 16 MB | 48 MB |
+    | with a fetch size of 500 | 1 MB | 32 MB |
+    | with fetch size and `clear` | 1 MB | 2 MB |
+
+    The 16 MB at the first row are place 1. What grows after that is place 2.
+
+    ```java
+    interface Events extends JpaRepository<Event, Integer> {
+        @Query("from Event e order by e.id")
+        @QueryHints({@QueryHint(name = "org.hibernate.fetchSize", value = "500"),
+                     @QueryHint(name = "org.hibernate.readOnly", value = "true")})
+        Stream<Event> streamAll();
+    }
+    ```
+
+    ```java
+    @Transactional(readOnly = true)
+    public void export(Writer out) {
+        try (Stream<Event> all = events.streamAll()) {
+            Iterator<Event> it = all.iterator();
+            for (int n = 1; it.hasNext(); n++) {
+                write(out, it.next());
+                if (n % 500 == 0) em.clear();
+            }
+        }
+    }
+    ```
+
+    - **`try`:** the stream holds a result set and a cursor. It must be closed, also after an error.
+    - **Without a transaction**, Spring Data refuses with an `InvalidDataAccessApiUsageException`: *You're trying to execute a streaming query method without a surrounding transaction*.
+    - **A record** instead of the entity makes `clear` unnecessary, as nothing is managed.
+
+    The cost of a long stream: a connection and a transaction stay open all the time. In PostgreSQL, a long transaction also keeps `vacuum` from removing old row versions. If the receiver is slow, such as a download over a phone, all that lasts for minutes.
+
+    So for long exports, keyset scrolling in blocks is often better: each block is a short transaction. Or `COPY … TO STDOUT` if it's only about a CSV file.
+  followUps:
+    - Why isn't it enough that the query is read-only?
+    - What happens if somebody calls toList on the stream?
+  mistakes:
+    - Thinking that Stream alone saves memory.
+    - Returning the stream from a transactional method, and reading it outside.
+  docs: https://docs.spring.io/spring-data/jpa/reference/repositories/query-methods-details.html#repositories.query-streaming
+  tags: [streaming, fetch-size, memory, export, postgresql]
