@@ -1,0 +1,424 @@
+## TL;DR
+
+- **DNS** turns the name into an address, **nginx** is the only door to the internet, **TLS** proves the name and encrypts. Your application listens only on `127.0.0.1`.
+- DNS doesn't spread. Old answers run out in caches, each at its own time. Lower the **TTL** before a move, not during it.
+- In nginx, the longest prefix is remembered, but a regular expression beats it.
+- A single `add_header` or `proxy_set_header` in a location throws away **all** of them from above.
+- `502`: the application isn't there. `504`: it's too slow. `499`: the visitor gave up. `413`: the upload is too big.
+- Always `nginx -t`, then `reload`. Never `restart`.
+- A renewed certificate does nothing until nginx is reloaded. Check the date from **outside**.
+- **HSTS** can lock people out for years. Start with five minutes.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["Browser"] -->|"1. which address?"| B["DNS"]
+  A -->|"2. HTTPS, port 443"| C["nginx"]
+  C -->|"3. HTTP, 127.0.0.1"| D["Spring Boot<br/>Next.js"]
+```
+
+Think of an office building. DNS is the address book. nginx is the reception: one door, it checks who comes in, knows which room is meant, and takes parcels so that nobody upstairs has to wait for a slow courier. The certificate is the sign at the door that can't be forged. The rooms have no door to the street.
+
+What happens when somebody opens `https://example.com/api/orders`:
+
+1. The browser asks a resolver for the address of `example.com`.
+2. It opens a connection to port 443.
+3. In the TLS handshake, nginx shows the certificate for this name.
+4. The browser sends `GET /api/orders` with `Host: example.com`.
+5. nginx picks a `server` by the name, and a `location` by the path.
+6. nginx sends the request to `127.0.0.1:8080` and the answer back.
+
+Each step has its own error. So the error tells you where to look.
+
+This page needs a server with a firewall, as in [A Server from Zero](/deployment/server-from-zero). Everything about nginx was run with the image `nginx:alpine` (version 1.31.11) and certificates made for the tests. What stands here about Let's Encrypt, certbot, Cloudflare, Caddy and Traefik comes from their documentation, read in December 2026.
+
+## Under the hood
+
+### 1. Who is who in DNS
+
+| Part | Job |
+|---|---|
+| **Registrar** | sells you the name, and tells the registry of `.com` which name servers are yours |
+| **Name server** | knows your zone and gives the true answers |
+| **Zone** | all records of `example.com` |
+| **Resolver** | asks around for the browser and keeps the answers. Run by your provider, your company, or a public one |
+
+Registrar and name servers can be two companies. If you change a record and nothing happens, you may be editing it at the wrong one. `dig +short NS example.com` shows who's responsible.
+
+A resolver that knows nothing starts at the top: the root names the servers of `com`, these name the servers of `example.com`, and those know the address. `dig +trace example.com` shows this way.
+
+| Record | Says |
+|---|---|
+| `A`, `AAAA` | IPv4 and IPv6 address |
+| `CNAME` | "I'm another name for …". Nothing else may stand beside it |
+| `MX` | takes the mail |
+| `TXT` | free text, for proofs and mail rules |
+| `NS` | name servers of this zone |
+| `CAA` | which authorities may issue certificates |
+| `SOA` | data about the zone itself |
+
+**The top of the zone**, `example.com` without anything in front, can't have a `CNAME`, since SOA and NS already stand there. Providers solve that with an *ALIAS* or [flattening](https://developers.cloudflare.com/dns/cname-flattening/): they look up the target themselves and answer with addresses.
+
+**A wildcard** `*.example.com` answers for names that don't exist. As soon as `shop.example.com` has any record, even a `TXT`, the star no longer helps it.
+
+### 2. TTL, caches and "propagation"
+
+```text
+$ dig +noall +answer example.com
+example.com.   104   IN   A   104.20.23.154
+```
+
+This is from December 2026. The 104 is the time in seconds that this resolver may still keep the answer. Ask again, and it's smaller.
+
+People say that a change "propagates". Nothing does. The name server has the new value at once. All others keep the old one until their time is up. So:
+
+- **Before a move**, lower the TTL to 300, and wait as long as the **old** TTL was.
+- **"Doesn't exist" is kept too**, for a time that stands in the SOA record. Create a name first, then open it in the browser.
+- If you change the **name servers**, the TTL of the registry counts. For `com`, it's two days.
+
+A move without a gap: prepare the new server, test it with `curl --resolve example.com:443:203.0.113.80 https://example.com/`, let the old nginx pass everything on to the new one, then change `A` and `AAAA`. Leave the old one running until its log is quiet.
+
+### 3. nginx: one master, several workers
+
+The **master** reads the configuration, opens the ports and starts the **workers**. Each worker serves thousands of connections in one loop, without a thread for each. That's why slow visitors cost it so little.
+
+```text
+http {                 # for all sites
+  server {             # one site
+    location /api/ {   # one part of its paths
+```
+
+Values are inherited from the outside to the inside. Single values, such as `client_max_body_size`, are overwritten. **Lists are replaced as a whole:**
+
+```nginx
+server {
+  add_header X-Frame-Options DENY;
+  location /b { add_header Cache-Control no-store; }   # X-Frame-Options is gone here
+}
+```
+
+The same holds for `proxy_set_header`. So put the whole set into a file and `include` it in each location. Since 1.29.3, there's also `add_header_inherit merge`.
+
+### 4. Which server, which location
+
+The name in `Host` picks the **server**: the exact name first, then a star in front, a star at the end, then regular expressions. If nothing fits, the **default server** answers: the first one in the file, unless another says `default_server`. So a foreign name that points to your address shows your first site, if you don't forbid it.
+
+The path picks the **location**:
+
+| Form | Order |
+|---|---|
+| `location = /login` | wins at once |
+| `location ^~ /files/` | wins if it's the longest prefix, no expression is tried |
+| `location ~ \.js$`, `~*` | the first one that fits, in the order of the file |
+| `location /api/` | the longest prefix, if no expression fits |
+
+The match works on the cleaned path, without the query string.
+
+### 5. Passing requests on
+
+| `location` | `proxy_pass` | `/api/users` becomes |
+|---|---|---|
+| `/api/` | `http://127.0.0.1:8080` | `/api/users` |
+| `/api/` | `http://127.0.0.1:8080/` | `/users` |
+| `/api` | `http://127.0.0.1:8080/` | `//users` |
+
+With a path in `proxy_pass`, even a single slash, nginx exchanges the matched part. Leave it out if the application can live with the full path.
+
+`try_files $uri $uri/index.html @app;` looks for a file first. The last entry is the answer if nothing was found.
+
+The application sees only nginx. Who the visitor is must be told:
+
+| Header | Value |
+|---|---|
+| `Host` | `$host` |
+| `X-Forwarded-Proto` | `$scheme` |
+| `X-Forwarded-For` | `$remote_addr`, if nginx is the first in the row |
+
+The usual `$proxy_add_x_forwarded_for` **appends** to what the visitor sent. An application that reads the first entry then believes an invented address. If a CDN stands in front, tell nginx whom to trust, and `$remote_addr` becomes the visitor:
+
+```nginx
+set_real_ip_from 192.0.2.0/24;      # the addresses of the CDN, never 0.0.0.0/0
+real_ip_header   X-Forwarded-For;
+real_ip_recursive on;
+```
+
+**Spring Boot** ignores these headers until you say so. The property has a [new name since 4.2](https://docs.spring.io/spring-boot/how-to/webserver.html#howto.webserver.use-behind-a-proxy-server):
+
+```yaml
+server:
+  address: 127.0.0.1
+  request:
+    header:
+      forwarded:
+        strategy: web-server     # up to 4.1: server.forward-headers-strategy: native
+```
+
+`web-server` lets Tomcat read the list from the right, and only if the sender has a private address. `framework` uses a filter that takes the **first** entry from everybody.
+
+**Next.js** runs with `next start -H 127.0.0.1`. It compares `Origin` with `X-Forwarded-Host` or `Host` before a [Server Action](https://nextjs.org/docs/app/api-reference/config/next-config-js/serverActions#allowedorigins), so a wrong host breaks forms. Pages that are streamed need the header `X-Accel-Buffering: no`.
+
+### 6. Connections and times
+
+| Setting | Default | Measures |
+|---|---|---|
+| `proxy_connect_timeout` | 60 s | opening the connection |
+| `proxy_read_timeout` | 60 s | the **pause** between two reads, not the whole answer |
+| `client_max_body_size` | 1 MB | the body of a request |
+
+| Code | Who is to blame |
+|---|---|
+| `502` | nobody listens, or the application hung up |
+| `504` | the application didn't answer in time. It may still be working |
+| `499` | the visitor closed the connection. Stands only in the log |
+| `413` | the body is too big. The application never sees it |
+
+**Keep-alive.** Since 1.29.7, nginx keeps connections to the application open by itself. Older versions need `keepalive` in the `upstream`, `proxy_http_version 1.1` and an empty `Connection` header. The side that sends requests must give up idle connections **first**. nginx keeps them for 60 seconds, Node.js for about 6, and Tomcat for 60. Otherwise, there are rare 502 in quiet hours. Set `keepalive_timeout` in the `upstream` below the value of the application.
+
+**If a server fails**, nginx tries the next one in the `upstream`. A POST that was already sent isn't repeated, as it could order twice.
+
+**WebSocket** needs the headers `Upgrade` and `Connection` passed on, and a sign of life at least once a minute.
+
+**Server-sent events** arrive in one lump, because nginx collects answers. `proxy_buffering off` for this path, or `X-Accel-Buffering: no` from the application, cures it. For all other pages, buffering is good: the application is free again while nginx serves the slow phone.
+
+### 7. Faster and safer
+
+- **Compression:** `gzip on` alone covers only HTML. Add `gzip_types` for CSS, JavaScript and JSON.
+- **Files with a hash in the name:** `Cache-Control: public, max-age=31536000, immutable`. The HTML that names them: `no-cache`.
+- **`proxy_cache`** keeps answers of the application. Even one second helps under load, and `proxy_cache_use_stale` shows the old page during an outage. Only for pages that are the same for everybody.
+- **`limit_req`** works like a bucket with a hole. `rate=10r/m` means one every six seconds, and `burst=5 nodelay` lets five more pass at once.
+- **`alias`** and its `location` both need a slash at the end. Without it, `/img../secret.txt` reaches the folder above.
+
+### 8. What HTTPS proves
+
+A certificate says: whoever has the private key belonging to this public key controlled this **name**. It doesn't say that the owner is honest.
+
+```mermaid
+flowchart LR
+  A["Your certificate"] -->|signed by| B["Intermediate"]
+  B -->|signed by| C["Root<br/>known to the browser"]
+```
+
+The server must send the first **two**. With certbot, that's `fullchain.pem`. If the one in the middle is missing, your browser may still be happy, while Java and `curl` refuse.
+
+The handshake of TLS 1.3, in short:
+
+1. The browser sends its half of a key exchange, and the name it wants (**SNI**).
+2. The server sends its half. From here on, everything is encrypted.
+3. The server sends the certificate, and a signature that proves that it has the private key.
+4. The browser checks both and sends the request. That was one round trip.
+
+SNI lets many names share one address. An unknown name gets the certificate of the default server, unless `ssl_reject_handshake on` refuses it.
+
+### 9. Let's Encrypt and ACME
+
+ACME is the protocol in which a program proves that you control the name, and gets the certificate.
+
+| | HTTP-01 | DNS-01 |
+|---|---|---|
+| Proof | a file on port 80 | a TXT record `_acme-challenge` |
+| Wildcard | no | yes |
+| Server not public | no | yes |
+| Needs | port 80 open | a key for the API of your DNS, which is powerful |
+
+Numbers, as [read in December 2026](https://letsencrypt.org/docs/rate-limits/):
+
+- A certificate holds for 90 days. The default falls to [64 days on 10 February 2027 and 45 days on 16 February 2028](https://letsencrypt.org/2025/12/02/from-90-to-45). So "renew every 60 days" in an old script will break.
+- 50 new certificates per registered domain in 7 days, and 5 for exactly the same set of names.
+- 5 failed checks per name and hour. Use the test system while you try (`--dry-run`).
+- No more mails before the end. That [stopped in June 2025](https://letsencrypt.org/2025/06/26/expiration-notification-service-has-ended).
+
+```bash
+sudo certbot certonly --webroot -w /var/www/acme -d example.com -d www.example.com
+sudo certbot renew --dry-run
+```
+
+certbot brings a timer. It renews when less than a third of the time is left. What it doesn't do in this form is reload nginx. That's the job of a **deploy hook**:
+
+```bash
+#!/bin/sh
+# /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh (must be executable)
+nginx -t && systemctl reload nginx
+```
+
+nginx doesn't start if the files of a certificate are missing. So on a new server, begin with the block for port 80 only, get the certificate, then add the rest.
+
+### 10. Good settings, and HSTS
+
+Take the TLS settings from [Mozilla's generator](https://ssl-config.mozilla.org/), not from old posts. Its level *intermediate* means TLS 1.2 and 1.3, which is also the default of nginx today. For TLS 1.2, it adds a short list of ciphers for `ssl_ciphers`. TLS 1.3 needs none.
+
+**HSTS** tells the browser: "for this time, come only by HTTPS, and accept no certificate error". That closes the gap of the very first `http://` request. It also means that a mistake can't be clicked away. `includeSubDomains` hits every forgotten internal tool, and `preload` takes months to undo. Go from 300 seconds to a week, a month, and a year.
+
+**OCSP stapling** stands in many old guides. Let's Encrypt [switched OCSP off](https://letsencrypt.org/2025/08/06/ocsp-service-has-reached-end-of-life) in August 2025, so the setting does nothing with its certificates. Delete it.
+
+**HTTP/2** is one line: `http2 on;`. **HTTP/3** runs over UDP and needs `listen 443 quic`, the header `Alt-Svc` and an open UDP port. The nginx documentation still calls it experimental.
+
+### 11. A CDN in front
+
+With Cloudflare, each record is either *DNS only* (the address of your server is public) or *proxied* (visitors get the address of the CDN).
+
+- **Mode:** take [Full (strict)](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/full-strict/). *Flexible* speaks plain HTTP with your server, and together with a redirect to https, it turns in a circle.
+- **Address of the visitor:** `CF-Connecting-IP`, and `set_real_ip_from` with all ranges of the CDN. Otherwise, all visitors share one limit.
+- **The way around:** let the firewall accept web traffic only from the CDN.
+
+### 12. Caddy and Traefik
+
+[Caddy](https://caddyserver.com/docs/automatic-https) gets and renews certificates by itself, and its file for one site has three lines. [Traefik](https://doc.traefik.io/traefik/) finds containers by their labels. Both replace nginx, not your knowledge: DNS, headers, timeouts and limits stay the same.
+
+## Code
+
+One domain, Next.js and Spring Boot behind it. First the headers, in one file for all locations:
+
+```nginx
+# /etc/nginx/snippets/proxy.conf
+proxy_http_version 1.1;                       # the default since nginx 1.29.7
+proxy_set_header Host              $host;
+proxy_set_header X-Forwarded-Host  $host;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header X-Forwarded-For   $remote_addr;      # replaces what the visitor sent
+proxy_set_header X-Request-Id      $request_id;
+proxy_set_header Upgrade           $http_upgrade;
+proxy_set_header Connection        $connection_upgrade;
+proxy_connect_timeout 3s;
+```
+
+```nginx
+# /etc/nginx/snippets/tls.conf
+ssl_certificate     /etc/letsencrypt/live/example.com/fullchain.pem;
+ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
+ssl_protocols       TLSv1.2 TLSv1.3;
+ssl_session_cache   shared:TLS:10m;
+```
+
+```nginx
+# /etc/nginx/conf.d/shop.conf
+map $http_upgrade $connection_upgrade { default upgrade; '' ''; }
+
+upstream api { server 127.0.0.1:8080; keepalive 16; }     # Spring Boot
+upstream web { server 127.0.0.1:3000; keepalive 16; }     # Next.js
+
+limit_req_zone $binary_remote_addr zone=login:10m rate=10r/m;
+
+log_format timed '$remote_addr "$request" $status $body_bytes_sent '
+                 'total=$request_time connect=$upstream_connect_time '
+                 'app=$upstream_response_time id=$request_id';
+
+server {                                      # plain HTTP: certbot and a redirect
+  listen 80 default_server;
+  listen [::]:80 default_server;
+  location /.well-known/acme-challenge/ { root /var/www/acme; }
+  location / { return 301 https://example.com$request_uri; }
+}
+
+server {                                      # unknown names get no certificate at all
+  listen 443 ssl default_server;
+  listen [::]:443 ssl default_server;
+  ssl_reject_handshake on;
+}
+
+server {                                      # one name is the real one
+  listen 443 ssl;
+  listen [::]:443 ssl;
+  server_name www.example.com;
+  include snippets/tls.conf;
+  return 301 https://example.com$request_uri;
+}
+
+server {
+  listen 443 ssl;
+  listen [::]:443 ssl;
+  http2 on;
+  server_name example.com;
+  include snippets/tls.conf;
+
+  access_log /var/log/nginx/shop.log timed;
+  server_tokens off;
+  client_max_body_size 10m;
+  gzip on;
+  gzip_types text/css application/javascript application/json image/svg+xml;
+  add_header Strict-Transport-Security "max-age=300" always;       # raise it step by step
+
+  location / {
+    include snippets/proxy.conf;
+    proxy_pass http://web;
+  }
+  location /api/ {                            # /api/orders arrives as /api/orders
+    include snippets/proxy.conf;
+    proxy_pass http://api;
+  }
+  location = /api/login {
+    limit_req zone=login burst=5 nodelay;
+    limit_req_status 429;
+    include snippets/proxy.conf;
+    proxy_pass http://api;
+  }
+  location /api/events {                      # server-sent events and WebSocket
+    include snippets/proxy.conf;
+    proxy_pass http://api;
+    proxy_buffering off;
+    proxy_read_timeout 1h;
+  }
+}
+```
+
+This was run with two small servers in place of the applications. The results:
+
+| Request | Result |
+|---|---|
+| `http://example.com/a?b=1` | `301` to `https://example.com/a?b=1` |
+| `https://` with an unknown name | the handshake is refused |
+| `/page`, `/api/orders` | arrive at Next.js and Spring Boot with the full path |
+| with a made-up `X-Forwarded-For` | the application sees only the real address |
+| eight quick requests to `/api/login` | six pass, two get `429` |
+
+Older packages of nginx, before 1.25.1, don't know `http2 on`. There, it's `listen 443 ssl http2`. Look at `nginx -v`.
+
+### Look first
+
+```bash
+dig +short example.com AAAA                       # also the forgotten one
+curl -vI https://example.com/                     # DNS, TLS, headers
+curl -i http://127.0.0.1:8080/api/orders          # the application without nginx
+sudo nginx -T | less                              # the whole active configuration
+sudo tail -f /var/log/nginx/error.log
+echo | openssl s_client -connect example.com:443 -servername example.com 2>/dev/null \
+  | openssl x509 -noout -enddate
+```
+
+In the log, compare `total` with `app`. Both large: the application is slow. Only `total` large: the visitor's line or a big answer.
+
+## Gotchas
+
+- **An old `AAAA` record** leads a part of the visitors to another server, and you never see it yourself.
+- **`localhost` in `proxy_pass`** can also mean `::1`. Write `127.0.0.1`.
+- **A name in `proxy_pass`** is resolved once, at the start. A new container with a new address gives 502 until the next reload.
+- **The application redirects to https too.** Without a believed `X-Forwarded-Proto`, that's an endless circle.
+- **`add_header` without `always`** is missing on error pages.
+- **Old workers stay** after a reload, as long as a WebSocket is open. `worker_shutdown_timeout` limits it.
+- **A 301 is remembered.** Use 302 until you're sure.
+- **Port 8080 open to the world** makes every rule in nginx useless.
+- **Port 80 closed "for security"** breaks the redirect and the renewal.
+
+### Checklist before going live
+
+1. `A` and `AAAA` are right, and `CAA` allows your authority.
+2. Only 22, 80 and 443 are open. The applications listen on `127.0.0.1`.
+3. An unknown name gets no page and no certificate.
+4. `http` and `www` lead to one name.
+5. The full chain is sent, checked with `openssl s_client`.
+6. `certbot renew --dry-run` works, and the deploy hook was tested.
+7. Something outside warns 14 days before the end of the certificate.
+8. The application sees the right host, protocol and address.
+9. Limits for login and uploads are set.
+10. HSTS starts small.
+
+## What changed
+
+- **nginx 1.25.1** (2023): `http2 on` as its own line. Server push was removed.
+- **nginx 1.29.3** (2025): `add_header_inherit`. **1.29.7** (March 2026): HTTP/1.1 and keep-alive to the application by default.
+- **nginx has an [ACME module](https://nginx.org/en/docs/http/ngx_http_acme_module.html)** and can get certificates without certbot.
+- **Spring Boot 4.2:** `server.request.header.forwarded.strategy` replaces `server.forward-headers-strategy`.
+- **Let's Encrypt:** mails ended in June 2025, OCSP in August 2025. Shorter lifetimes start in February 2027.
+- **All public authorities:** at most 200 days since March 2026, 100 from March 2027, 47 from March 2029, by the [rules of the CA/Browser Forum](https://cabforum.org/working-groups/server/baseline-requirements/requirements/).
+
+How to watch such a server is in [Monitoring](/devops/monitoring).
