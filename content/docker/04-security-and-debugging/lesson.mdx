@@ -1,0 +1,527 @@
+## TL;DR
+
+- A container is a process behind several walls. The **kernel** behind them is shared by all.
+- Most break-ins don't go through the walls but through open doors: `--privileged`, a mounted `docker.sock`, a mounted `/`.
+- **Few rights:** a normal user, `cap_drop: [ALL]`, `no-new-privileges`, a read-only file system, and limits for memory and processes.
+- Whoever may talk to the Docker daemon is **root on the host**. `:ro` on the socket changes nothing.
+- What was once in an image stays readable. If a secret got in, **change the secret**, then the image.
+- A scanner finds known holes in known packages. It says nothing about your code and your start options.
+- **Debugging:** state, exit code, log, settings, inside, network, resources. In this order, and before the restart.
+- "Connection refused" means somebody said no. A **timeout** means nobody said anything.
+- 137 means killed, and the events tell you by whom.
+
+## The idea
+
+Security and debugging need the same knowledge: what a container really is, and what it can see and do. If you know which wall stops a program, you can build it, and you can find out why something bounces off it.
+
+```mermaid
+flowchart LR
+  A["Attacker or bug<br/>in the program"] --> B["Few rights<br/>in the container"]
+  B --> C["Walls<br/>of Linux"]
+  C --> D["Host<br/>and kernel"]
+```
+
+Each step should hold even if the one before it has failed. None of them is perfect.
+
+This page builds on [Images and Containers](/docker/images-and-containers), [Dockerfiles](/docker/dockerfiles) and [Compose, Networks and Data](/docker/compose-networks-data). The commands were run with Docker 29 in a Linux VM with Ubuntu. Not run: scanners, signatures and SBOMs, `docker debug`, rootless mode and user namespaces, SELinux, firewall rules, `prune`, and everything that changes the daemon. What's said about them comes from the documentation, read in December 2026 and January 2027.
+
+## Under the hood
+
+### 1. The walls
+
+| Wall | Limits |
+|---|---|
+| **Namespaces** | what a process sees: files, processes, network, host name |
+| **Cgroups** | how much it uses: memory, CPU, processes |
+| **Capabilities** | which powers of root it has. Docker gives 14 of 41 |
+| **seccomp** | which system calls it may make. About 44 of more than 300 are blocked |
+| **AppArmor** or **SELinux** | a fixed set of rules, whoever asks |
+
+They work together. For `mount`, a container needs the capability `SYS_ADMIN` **and** the consent of AppArmor. One no is enough.
+
+What's shared: the kernel, the clock, the disk, and by default the user numbers. So a hole in the kernel concerns every container, and a new image doesn't cure it. The host needs an update and a **restart**.
+
+For code from strangers, this isn't enough. Take a virtual machine, or a runtime such as gVisor or Kata Containers, which put a second kernel in between.
+
+### 2. Root in the container
+
+Root in a container is user 0 on the host as well. It has fewer powers, but it owns everything that belongs to user 0, also in mounted folders.
+
+| | What it changes |
+|---|---|
+| `USER 10001` in the image | the program isn't root at all. Always do this |
+| `userns-remap` in the daemon | root inside is a powerless number outside. The daemon stays root |
+| **rootless mode** | the daemon has no root rights either |
+
+With a normal user, the kernel takes all capabilities away. Even `--cap-add` gives them nothing back. Port 80 is no reason for root: in a container, every user may open it.
+
+`USER` alone leaves one way open: programs with the **setuid** bit, such as `su`, run as root whoever starts them. `no-new-privileges` closes it.
+
+### 3. Doors that are wide open
+
+| Setting | Gives away |
+|---|---|
+| `--privileged` | all capabilities, all devices, no seccomp, no AppArmor |
+| `-v /var/run/docker.sock:…` | may start any container, and so has root on the host |
+| `-v /:/host`, `-v /etc:…` | the files of the host |
+| `--pid host` | sees all processes, as root also their variables |
+| `--network host` | no wall to the network, reaches what's only on `127.0.0.1` |
+| `--cap-add SYS_ADMIN` | almost the same as privileged |
+| membership in the group `docker` | root, without a password |
+
+The socket is a telephone to the daemon. With `:ro`, nobody can steal the telephone, but everybody can still call. A reading call is enough to see the passwords in the variables of all other containers.
+
+If a tool really needs the socket, put a proxy in front that lets only single requests through. For builds, use a builder of its own.
+
+**The API in the network:** `-H tcp://0.0.0.0:2375` gives root to everybody who reaches the port. Use SSH instead: `docker -H ssh://admin@server ps`.
+
+### 4. Few rights
+
+```bash
+docker run -d --name shop-site \
+  --user 101 --cap-drop ALL --security-opt no-new-privileges \
+  --read-only --tmpfs /run:size=1m,uid=101 --tmpfs /var/cache/nginx:size=16m,uid=101 \
+  --memory 64m --pids-limit 50 --cpus 0.5 \
+  -p 127.0.0.1:8000:80 nginx:alpine
+```
+
+- **Read-only:** `docker diff` on a normal run shows which folders the program needs. Give them a tmpfs or a volume.
+- **A tmpfs is memory** and counts toward the limit. Always write a size.
+- **`--pids-limit`** counts threads, too. 50 is fine for nginx and too small for a JVM.
+- **Test the restart.** Some images work with few rights when the volume is empty, and fail the second time.
+
+If an image starts as root and changes its user, it needs a few capabilities for that: `CHOWN`, `SETUID`, `SETGID`, for PostgreSQL also `FOWNER` and `DAC_OVERRIDE`. Or you start it with the right user at once.
+
+### 5. Networks as walls
+
+- A published port goes **past** `ufw`. `-p 8080:80` is open to the world, `-p 127.0.0.1:8080:80` only to the host.
+- Your own firewall rules belong in the chain `DOCKER-USER`, or better in the firewall of your provider.
+- All containers in one network reach all ports of each other. Separate `front` and `back`.
+- `internal: true` takes away the way out. An intruder can't load tools and can't send data.
+
+### 6. Secrets
+
+| Way in | Who can read it |
+|---|---|
+| `ENV`, `ARG` | everybody with the image: `docker history --no-trunc` |
+| `COPY`, then `rm` | everybody with the image, in the layer |
+| `-e` at the start | everybody who may use `docker inspect`, and every child process |
+| a mounted file | the program. And root on the host |
+
+- While building: `RUN --mount=type=secret`. While running: a file under `/run/secrets`.
+- To find them: `docker history`, and `docker save` to search the layers. Trivy looks for known forms of keys.
+- `docker login` stores the password in `config.json`, only encoded, unless a credential store is set up. Use a token with few rights and an end date.
+
+**If one got out:** change it first, look at what it was used for, then clean up. An image can't be called back.
+
+### 7. Which image do you trust?
+
+| | Says |
+|---|---|
+| tag | a name that can be moved |
+| digest | exactly this content |
+| signature | this identity vouches for this content |
+| provenance | built from this commit, in this way |
+| SBOM | these packages are in it |
+
+Use official or verified images as a base, pinned by digest, with a bot that proposes updates. Let some days pass for new versions. In March 2026, the scanner Trivy itself was [published with malicious code](https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23) for some hours. Whoever had pinned a digest wasn't hit.
+
+**Registry rights:** the server may only pull. Only the pipeline may push, with a short-lived token. Make release tags immutable if the registry can do that.
+
+### 8. Reading a scan
+
+A scanner reads the package lists in the image and compares them with known holes. It doesn't see your own mistakes, holes that nobody knows yet, and `--privileged` in the start command.
+
+200 findings aren't 200 tasks. Sort them:
+
+1. **From the base image?** Build again with `--pull`, or take a smaller base. Most are gone.
+2. **Is there a fixed version?** If not, note it and go on.
+3. **Is it being used already?** The CISA list of exploited holes goes first.
+4. **Can it be reached?** A hole in a tool that nobody calls can wait.
+5. **The rest:** an exception with a reason and an end date.
+
+Let the pipeline stop only for serious findings with a fix. And scan what's **running**: the list grows every day, without a change to the image.
+
+### 9. A method for errors
+
+```mermaid
+flowchart LR
+  A["State and<br/>exit code"] --> B["Log and<br/>events"]
+  B --> C["Settings:<br/>inspect"]
+  C --> D["Inside, network,<br/>resources"]
+```
+
+| Question | Command |
+|---|---|
+| How did it end? | `docker ps -a`, `docker inspect -f '{{json .State}}' api` |
+| What does it say? | `docker logs -n 100 -t api` |
+| What was done to it? | `docker events --since 1h --until 0s --filter container=api` |
+| Was it started as intended? | `docker inspect api` |
+| What runs in it? | `docker top api`, `docker stats --no-stream api` |
+| What did it write? | `docker diff api`, `docker cp api:/app/x .` |
+| What does it look like inside? | `docker exec api …` |
+
+`logs`, `inspect`, `diff` and `cp` also work on a stopped container. `docker rm` deletes everything, also the log.
+
+### 10. Exit codes
+
+| Code | Who | Meaning |
+|---|---|---|
+| 0 | program | done. For a server, that's wrong: it went into the background or had nothing to do |
+| 1, 2, … | program | its own error. Read the log |
+| 125 | Docker | wrong option, name or port taken |
+| 126 | Docker | found, but not executable |
+| 127 | Docker | command not found |
+| 137 | signal 9 | memory limit, `docker kill`, or a stop that took too long |
+| 139 | signal 11 | crash in native code |
+| 143 | signal 15 | normal stop |
+
+If Docker itself reports 126 or 127, the log is empty, as nothing ever ran. The reason is in `.State.Error`. If a shell in the container reports it, the message is in the log.
+
+### 11. It ends at once
+
+1. `docker logs`. Often it's a missing variable.
+2. `docker inspect -f '{{.Config.Entrypoint}} {{.Config.Cmd}}' api`. Is this the command you expect?
+3. Start the same image with a shell: `docker run --rm -it --entrypoint sh shop-api:1`, and type the command by hand.
+4. `docker cp` takes a file out of the dead container. So you see what was really in it.
+
+### 12. An image without a shell
+
+A second container brings the tools and joins the first one:
+
+```bash
+docker run --rm -it --pid container:api --network container:api --user 10001 alpine:3.22
+```
+
+`localhost` is now the other container. Its processes are visible, and its files are under `/proc/1/root`. For that, the helper needs the same user, or `--cap-add SYS_PTRACE`. `docker debug api` does something similar with a ready toolbox, and in a cluster it's `kubectl debug`.
+
+### 13. Connections
+
+Check from the place where the error occurs, step by step:
+
+| Step | Test | If it fails |
+|---|---|---|
+| Name | `nslookup db` | not the same network, default network, spelling |
+| Port | `nc -z -w 2 db 5432` | see below |
+| Answer | `wget -qO- http://api:8080/health` | the program, its path, its log |
+
+| Message | Meaning |
+|---|---|
+| **connection refused** | the machine is there, nobody listens. Wrong port, not ready yet, or listening only on `127.0.0.1` |
+| **timeout** | silence. Wrong address, firewall, or a program that hangs |
+| **short answers work, long ones hang** | the packet size (MTU), often with a VPN |
+
+`docker exec api cat /proc/net/tcp` shows who listens, even without tools.
+
+### 14. Memory, CPU, slow starts
+
+| You see | It's |
+|---|---|
+| `OutOfMemoryError: Java heap space`, container goes on | the **heap** is full |
+| 137, `OOMKilled: true`, nothing in the log | the **container** is full: heap, threads, buffers, tmpfs |
+| `unable to create native thread` | the limit for processes |
+| 95 percent in use, but healthy | page cache. Look at `anon` in `memory.stat` |
+| slow, but the host is idle | the CPU limit. Look at `nr_throttled` in `cpu.stat` |
+
+A start that takes 5 seconds on the laptop and 40 on the server is often the CPU limit, as the JVM compiles a lot in the beginning. A health check without `start_period` then declares the program sick.
+
+### 15. A full disk
+
+`docker system df` shows images, containers, volumes and build cache. It does **not** show the logs, which grow without end with the default driver.
+
+| Command | Deletes |
+|---|---|
+| `docker container prune` | stopped containers, with their log |
+| `docker image prune` | images without a name |
+| `docker image prune -a` | all images that no container uses |
+| `docker builder prune` | build cache |
+| `docker volume prune` | unnamed volumes |
+| `docker volume prune -a` | **named volumes too** |
+| `docker system prune` | the first two, networks, and the cache |
+
+A stopped database container counts as unused. If `df` shows more than `du`, a program is still holding a deleted file open.
+
+### 16. Time, processor, rights
+
+- **Hours off:** a container uses UTC. `TZ` needs the package `tzdata` in Alpine. Keep servers on UTC.
+- **Minutes off:** the clock of the host or the VM. Tokens are "not valid yet".
+- **`exec format error`:** an image for another processor, or a script without `#!`.
+- **`permission denied` on a volume:** `ls -ln` shows the numbers. An old volume keeps the old owner when the image gets a new user.
+
+### 17. Docker itself
+
+If even `docker ps` hangs, look at the disk of the host, then at `journalctl -u docker`. The containers go on without the daemon, but a restart of it stops them, unless `live-restore` is on. Errors in `daemon.json` prevent the start: `dockerd --validate` checks the file.
+
+### 18. What messages mean
+
+| Message | Cause |
+|---|---|
+| `Cannot connect to the Docker daemon` | not running, or `DOCKER_HOST` points somewhere else |
+| `permission denied` … `docker.sock` | your user may not use the daemon |
+| `executable file not found in $PATH` | no such program in the image, often `bash` |
+| `port is already allocated` | another container has this port |
+| `The container name … is already in use` | the old one still exists. `docker rm` |
+| `Are you trying to mount a directory onto a file` | the file didn't exist on the host, and Docker made a folder |
+| `unable to find user` | the name isn't in `/etc/passwd` of the image. Use a number |
+| `Read-only file system` | `--read-only`, or a mount with `:ro` |
+| `Operation not permitted`, as root | a capability, seccomp or AppArmor |
+| `does not provide the specified platform` | no image for this processor |
+| `no space left on device` | disk or inodes |
+
+## Code
+
+### A Compose file with few rights
+
+`compose.yaml`:
+
+```yaml
+name: shop
+
+x-safe: &safe
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  read_only: true
+  pids_limit: 200
+  restart: unless-stopped
+  logging: { driver: local }
+
+services:
+  api:
+    <<: *safe
+    build: .
+    image: shop-api:1
+    user: "10001:10001"
+    tmpfs: ["/tmp:size=16m"]
+    ports: ["127.0.0.1:8080:8080"]
+    environment: { DB_PASSWORD_FILE: /run/secrets/db_password }
+    secrets: [db_password]
+    networks: [front, back]
+    mem_limit: 160m
+    cpus: 1
+
+  db:
+    <<: *safe
+    image: postgres:17-alpine
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    tmpfs: ["/tmp:size=16m", "/run/postgresql:size=1m"]
+    shm_size: 64m
+    environment: { POSTGRES_PASSWORD_FILE: /run/secrets/db_password }
+    secrets: [db_password]
+    volumes: ["data:/var/lib/postgresql/data"]
+    networks: [back]
+    mem_limit: 200m
+
+networks:
+  front:
+  back: { internal: true }
+volumes:
+  data:
+secrets:
+  db_password: { file: ./db_password.txt }
+```
+
+`Dockerfile` and `Api.java`. The program reports what it may do:
+
+```dockerfile
+FROM eclipse-temurin:21-jre
+WORKDIR /app
+COPY *.class ./
+USER 10001
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=50", "-cp", "/app", "Api"]
+```
+
+```java
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.file.*;
+
+public class Api {
+    static String mayWrite(String folder) {
+        try { Files.delete(Files.createTempFile(Path.of(folder), "x", "")); return "yes"; }
+        catch (IOException e) { return "no"; }
+    }
+
+    static String report() throws IOException {
+        var user = Files.getAttribute(Path.of("/proc/self"), "unix:uid");
+        var caps = Files.readAllLines(Path.of("/proc/self/status")).stream()
+                .filter(line -> line.startsWith("CapEff")).findFirst().orElse("").split("\\s+")[1];
+        return """
+               user %s, capabilities %s
+               may write: /app %s, /tmp %s
+               """.formatted(user, caps, mayWrite("/app"), mayWrite("/tmp"));
+    }
+
+    public static void main(String[] args) throws IOException {
+        var server = HttpServer.create(new InetSocketAddress(8080), 0);
+        server.createContext("/", exchange -> {
+            byte[] body = report().getBytes();
+            exchange.sendResponseHeaders(200, body.length);
+            try (var out = exchange.getResponseBody()) { out.write(body); }
+        });
+        server.start();
+    }
+}
+```
+
+```bash
+printf only-local > db_password.txt
+javac --release 21 Api.java
+docker compose up -d --build
+curl http://localhost:8080
+```
+
+```text
+user 10001, capabilities 0000000000000000
+may write: /app no, /tmp yes
+```
+
+PostgreSQL starts as root here and changes its user, hence the five capabilities. Afterwards, its process is user 70 and has none of them either.
+
+### Who breaks the rules?
+
+`audit.py` reads the settings of containers and lists what's risky:
+
+```python
+#!/usr/bin/env python3
+"""Lists risky settings of containers: audit.py <name> …"""
+import json, subprocess, sys
+
+def findings(c):
+    host, config = c["HostConfig"], c["Config"]
+    if host["Privileged"]: yield "privileged: root on the host"
+    for cap in host["CapAdd"] or []: yield f"extra capability {cap}"
+    if "ALL" not in (host["CapDrop"] or []): yield "keeps the default capabilities"
+    if not any(o.startswith("no-new-privileges") for o in host["SecurityOpt"] or []):
+        yield "setuid programs work"
+    if (config["User"] or "0").split(":")[0] in ("0", "root"): yield "starts as root"
+    if not host["ReadonlyRootfs"]: yield "may change its own files"
+    for kind in ("NetworkMode", "PidMode", "IpcMode"):
+        if host[kind] == "host": yield f"{kind} host: one wall less"
+    for mount in sorted(c["Mounts"], key=lambda m: m["Destination"]):
+        source = mount.get("Source", "")
+        if source.endswith("docker.sock"): yield "has docker.sock: root on the host"
+        elif mount["Type"] == "bind" and source in ("/", "/etc", "/proc", "/sys", "/var/run", "/var/lib/docker"):
+            yield f"sees {source} of the host"
+    for port, targets in (host["PortBindings"] or {}).items():
+        if any(t["HostIp"] in ("", "0.0.0.0", "::") for t in targets): yield f"port {port} is open to everybody"
+    if not host["Memory"]: yield "no memory limit"
+    if (host["PidsLimit"] or 0) <= 0: yield "no limit for processes"
+    for entry in config["Env"] or []:
+        name = entry.split("=")[0]
+        if any(w in name for w in ("PASSWORD", "TOKEN", "SECRET")) and not name.endswith("_FILE"):
+            yield f"secret in the environment: {name}"
+
+for c in json.loads(subprocess.check_output(["docker", "inspect", "--type", "container", *sys.argv[1:]])):
+    print(c["Name"][1:])
+    for text in findings(c) or []: print("  -", text)
+```
+
+```bash
+docker create --name shop-old --privileged -p 8080:80 -e DB_PASSWORD=demo \
+  -v /:/host -v /var/run/docker.sock:/var/run/docker.sock nginx:alpine
+docker create --name shop-new --user 10001 --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --memory 64m --pids-limit 50 -p 127.0.0.1:8080:80 nginx:alpine
+python3 audit.py shop-old shop-new
+```
+
+```text
+shop-old
+  - privileged: root on the host
+  - keeps the default capabilities
+  - setuid programs work
+  - starts as root
+  - may change its own files
+  - sees / of the host
+  - has docker.sock: root on the host
+  - port 80/tcp is open to everybody
+  - no limit for processes
+  - secret in the environment: DB_PASSWORD
+shop-new
+```
+
+Nothing under `shop-new` means nothing found. `create` makes a container without starting it, which is enough for the test. An entry in this list isn't always a mistake, but each one needs a reason.
+
+### First look at a sick container
+
+`why.sh` collects what you need to know first, and changes nothing:
+
+```bash
+#!/usr/bin/env bash
+# usage: ./why.sh <container>     collects what you need to know first
+set -euo pipefail
+c=$1
+
+docker inspect -f 'state:    {{.State.Status}}, exit code {{.State.ExitCode}}, oom {{.State.OOMKilled}}, restarts {{.RestartCount}}
+error:    {{.State.Error}}
+command:  {{json .Config.Entrypoint}} {{json .Config.Cmd}}, user "{{.Config.User}}"
+limits:   memory {{.HostConfig.Memory}}, cpus {{.HostConfig.NanoCpus}}, pids {{.HostConfig.PidsLimit}}
+networks: {{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}
+mounts:   {{range .Mounts}}{{.Type}} {{.Destination}} {{end}}' "$c"
+echo "ports:    $(docker port "$c" | xargs)"
+echo "changed:  $(docker diff "$c" | wc -l | xargs) files"
+echo "last lines of the log:"
+docker logs -n 5 "$c" 2>&1 | sed 's/^/  /'
+```
+
+```bash
+docker run -d --name shop-api --restart on-failure:3 --memory 32m -v shop-data:/data busybox:1.37 \
+  sh -c 'echo "starting"; echo "DB_URL is missing"; exit 78'
+sleep 10
+./why.sh shop-api
+```
+
+```text
+state:    exited, exit code 78, oom false, restarts 3
+error:
+command:  null ["sh","-c","echo \"starting\"; echo \"DB_URL is missing\"; exit 78"], user ""
+limits:   memory 33554432, cpus 0, pids <no value>
+networks: bridge
+mounts:   volume /data
+ports:
+changed:  1 files
+last lines of the log:
+  DB_URL is missing
+  starting
+  DB_URL is missing
+  starting
+  DB_URL is missing
+```
+
+## Checklist
+
+- [ ] Host, kernel and Docker up to date, with a plan for restarts
+- [ ] No `--privileged`, no `docker.sock`, no folders of the system mounted
+- [ ] `USER` with a number in every image of your own
+- [ ] `cap_drop: [ALL]`, `no-new-privileges`, `read_only`
+- [ ] Limits for memory, processes and CPU
+- [ ] Only the proxy is published, everything else on `127.0.0.1` or not at all
+- [ ] No secrets in images, and a way to change each one within minutes
+- [ ] Base images by digest, rebuilt regularly, running images scanned
+- [ ] The server may only pull from the registry
+- [ ] Logs with a limit, and copied to another place
+
+## Gotchas
+
+- **`--cap-add` with a normal user** does nothing.
+- **`--cap-drop ALL`** doesn't stop programs with the setuid bit. `no-new-privileges` does.
+- **`docker exec` is root** if the image only changes its user in the start script.
+- **A tmpfs over a folder of the image** belongs to root. Add `uid=`.
+- **`--rm`** deletes the log together with the container. Leave it out while searching.
+- **`docker logs` is empty** if the program writes to a file, or was never started.
+- **A health check on `localhost`** is green even if the program listens only on `127.0.0.1`.
+- **`ping` works** says nothing about a port.
+- **Changing things with `exec`** repairs it until the next deployment.
+- **A deleted tag** in the registry doesn't delete what others have pulled.
+- **Dangerous options in an image scan**: they aren't there. They're in the start command.
+
+## What changed
+
+- **Docker Content Trust** is being [retired](https://docs.docker.com/engine/security/trust/). Its service was to shut down in December 2026. Sigstore's cosign is the usual way to sign today.
+- **Docker Engine 28** closed a gap: before, neighbours in the same network could reach ports that were published only on `127.0.0.1`.
+- **The firewall** can also be set up with `nftables` since Engine 29, still as an experiment. There's no `DOCKER-USER` there.
+- **`io_uring`** is blocked by the default seccomp profile, as it was used to get out of containers.
+- **runc** had holes in [January 2024](https://github.com/opencontainers/runc/security/advisories/GHSA-xr7r-f8xq-vfvv) and [November 2025](https://github.com/opencontainers/runc/security/advisories/GHSA-9493-h29p-rfm2) through which a container could get out. Updates of Docker aren't optional.
+- **Ports below 1024** need no root in a container any more. Old articles say otherwise.
+
+The same rules in a cluster have other names, see [Kubernetes in production](/devops/kubernetes-in-production). And if a container runs code that a language model has written, read [AI security](/ai/ai-security), too.
