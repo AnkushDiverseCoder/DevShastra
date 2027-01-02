@@ -1,0 +1,2903 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Commands were run with Docker Engine 29 and Compose 5 in a Linux VM on arm64, SSH with an sshd on 127.0.0.1.
+# Not run: GitHub Actions, GHCR, the platforms, Next.js, sudo, a real server. Workflows were checked with actionlint.
+# Facts come from docs.github.com, docs.docker.com, nginx.org, postgresql.org, man.openbsd.org, docs.spring.io,
+# nextjs.org and the platforms' own documentation, read in December 2026 and January 2027.
+
+- id: dpl-from-push-to-live
+  level: medium
+  type: concept
+  question: An application runs with Docker Compose on one server. Describe every step between git push and the moment when visitors see the new version. Which steps may fail without harm?
+  short: >-
+    Test, build one image, push it to the registry, tell the server the digest, pull, migrate, start the new version beside the old one, wait until it's healthy, try a page, switch the proxy, try again from outside, stop the old version. Everything before the switch may fail without visitors noticing, if the migration only adds things.
+  answer: |
+    | Step | Where | If it fails |
+    |---|---|---|
+    | 1. test | pipeline | stop, nobody notices |
+    | 2. build one image, push it | pipeline | stop, nobody notices |
+    | 3. tell the server the digest | pipeline to server | stop, nobody notices |
+    | 4. pull the image | server | stop, nobody notices |
+    | 5. migrate the database | server | stop. The old version must fit the schema that is there now |
+    | 6. start the new version beside the old one, wait for *healthy* | server | remove the new one |
+    | 7. try a real page of the new one | server | remove the new one |
+    | 8. switch the proxy | server | switch back |
+    | 9. try from outside | pipeline | switch back |
+    | 10. stop the old one, note the release | server | – |
+
+    The order isn't accidental. What often fails, such as network, rights, disk space and wrong settings, is tried **before** the switch.
+
+    Two rules carry the whole way:
+
+    - **Build once.** The same image goes through every environment. A second build is another program that nobody has tested.
+    - **The server builds nothing.** It only gets the name of a finished image. So it needs no source, no Maven, no Node, and no memory for a compiler.
+
+    In an interview, name the way back without being asked. "The old image is still there, and the switch takes seconds" shows that you've done this before.
+  followUps:
+    - Where would you put a person who has to approve?
+    - Which of these steps does a plain docker compose up -d leave out?
+  mistakes:
+    - Describing only build, copy and restart, without a check and without a way back.
+    - Letting the server run git pull and build.
+  docs: https://docs.docker.com/compose/how-tos/production/
+  tags: [deployment, pipeline, overview]
+
+- id: dpl-tag-or-digest
+  level: medium
+  type: output
+  question: A pipeline gives each image the tag main and the commit as a second tag. Later, it builds an old commit again. What do the four lines show? Which name always means the same image?
+  code: |
+    build() {        # plays the pipeline: each image gets the tag main and the commit as a second tag
+      printf 'FROM busybox:1.37\nCMD ["echo", "%s"]\n' "$2" | docker build -q -t shop:main -t "shop:$1" - > /dev/null
+    }
+
+    build 7c1f "version 1"
+    digest=$(docker image inspect -f '{{index .RepoDigests 0}}' shop:main)
+    echo "main:   $(docker run --rm shop:main)"
+
+    build a93e "version 2"
+    echo "main:   $(docker run --rm shop:main)"
+    echo "digest: $(docker run --rm "$digest")"
+
+    build 7c1f "version 1, built again with a patched library"
+    echo "commit: $(docker run --rm shop:7c1f)"
+  codeLang: bash
+  short: >-
+    main shows version 1 and, after the next build, version 2. The digest still gives version 1. Even the tag with the commit has moved after the second build. Only the digest can't move, as it's computed from the content.
+  answer: |
+    ```text
+    main:   version 1
+    main:   version 2
+    digest: version 1
+    commit: version 1, built again with a patched library
+    ```
+
+    | Name | Can it move? | Good for |
+    |---|---|---|
+    | `shop:main` | with every build | people, a test environment |
+    | `shop:7c1f` | yes, if somebody builds or pushes again | finding the commit |
+    | `shop@sha256:…` | no | **deployments** |
+
+    The last line surprises many. A re-run of an old workflow builds the same commit with today's base image and pushes it under the same tag. Code is the same, libraries of the system aren't.
+
+    Why this matters on a server:
+
+    - Two servers that pull `main` a minute apart can have different programs.
+    - "Go back to main" means nothing.
+    - With a digest, Docker checks the content while it downloads. Nobody can slip in something else.
+
+    In the workflow, `docker/build-push-action` returns the digest:
+
+    ```yaml
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    ```
+
+    And in the compose file it stands like a tag:
+
+    ```yaml
+    image: ghcr.io/acme/shop@sha256:98dc332db161b43fcef11ff1f7f4e466f69c135a9c9f2a630a4b5784a8d6cede
+    ```
+
+    Keep the tag with the commit too. A digest tells the machine which image, the tag tells a person which code.
+  followUps:
+    - Why do two builds of the same commit have different digests?
+    - Which image do you deploy when a hole in the base image has to be closed?
+  mistakes:
+    - Thinking that a tag with a commit hash can't change.
+    - Building again for production instead of taking over the tested image.
+  docs: https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#pull-by-digest
+  tags: [images, digest, tags]
+
+- id: dpl-what-the-server-needs
+  level: medium
+  type: concept
+  question: A colleague has cloned the repository to the server and runs git pull and docker compose up --build there. What speaks against it? What belongs on the server and what doesn't?
+  short: >-
+    The build takes memory and CPU from the running application, nobody tested its result, and the whole source with its history lies on a machine on the internet. The server needs a compose file, the proxy's settings, secrets, the deploy script and the list of releases. Source and build tools belong in the pipeline.
+  answer: |
+    What goes wrong with a build on the server:
+
+    - **Memory.** `next build` or Maven can need more than the application itself. Then the kernel kills something, maybe the database.
+    - **Another program.** The pipeline tested one image, and the server builds a second one from libraries of another moment.
+    - **No way back** without building the old version again, in the worst minute.
+    - **More to steal.** Source, history and a Git login lie on the machine that the whole internet can reach.
+    - **Changes by hand.** Somebody edits a file in the clone. The next `git pull` fails with a conflict, in the middle of a release.
+
+    | On the server | Not on the server |
+    |---|---|
+    | `compose.yaml`, settings of nginx | source, `.git` |
+    | `.env` with the image of this moment | Maven, Node, compilers |
+    | secret files with narrow rights | secrets of staging or of the laptop |
+    | the deploy script, owned by root | tokens that may push |
+    | `releases.log` | the only copy of any file |
+
+    The compose file still has its home in Git. How does it get to the server? For a small team, a person with `sudo` copies it when it changes. That's rare. If the pipeline may send it, know what that means: one line such as `volumes: ["/:/host"]` gives the whole server to whoever can change it.
+
+    So a good border is: the pipeline chooses **which version**, and only people change **how it runs**.
+  followUps:
+    - How do you notice that somebody has changed the compose file on the server?
+    - How do you set up the same server again after a total loss?
+  mistakes:
+    - Copying the .env of the laptop to the server.
+    - Keeping the only version of the nginx file on the server.
+  docs: https://docs.docker.com/compose/how-tos/production/#modify-your-compose-file-for-production
+  tags: [server, compose, build]
+
+- id: dpl-which-version-runs
+  level: medium
+  type: output
+  question: A container is started from shop:main. Then a newer image gets the same tag, and nobody restarts anything. What do the four lines show? How do you find out for sure which version is running?
+  code: |
+    build() {
+      printf 'FROM busybox:1.37\nLABEL revision=%s\nCMD sleep 600\n' "$1" | docker build -q -t shop:main - > /dev/null
+    }
+
+    build 7c1f
+    docker run -d --name shop-app --init shop:main > /dev/null
+    build a93e                                       # a newer image arrives, nobody restarts anything
+
+    echo "name in docker ps:  $(docker ps --filter name=shop-app --format '{{.Names}}')"
+    echo "name of the image:  $(docker inspect -f '{{.Config.Image}}' shop-app)"
+    echo "image shop:main:    $(docker image inspect -f '{{.Config.Labels.revision}}' shop:main)"
+    echo "running container:  $(docker inspect -f '{{.Config.Labels.revision}}' shop-app)"
+  codeLang: bash
+  short: >-
+    docker inspect shows the name shop:main, and that name now belongs to the newer image a93e. The running container is still 7c1f. Only something inside the container or on it tells the truth, for example the label with the commit.
+  answer: |
+    ```text
+    name in docker ps:  shop-app
+    name of the image:  shop:main
+    image shop:main:    a93e
+    running container:  7c1f
+    ```
+
+    The container keeps the image it was started with. The name in `docker ps` is only the word that was used at the start. So these two questions are different:
+
+    - Which image does `shop:main` mean **now**?
+    - Which image does this **container** have?
+
+    "The new image is on the server" is therefore not the same as "the new version is running". A `docker compose pull` without an `up -d` gives exactly this picture.
+
+    Three ways to a sure answer:
+
+    1. **A label**, set at the build, as above. The usual name is `org.opencontainers.image.revision`.
+    2. **An address of the application**, such as `/api/version`. It also works from outside, through all proxies and caches.
+    3. **The digest** in `.env` and in the list of releases.
+
+    ```dockerfile
+    ARG REVISION=unknown
+    LABEL org.opencontainers.image.revision=$REVISION
+    ENV APP_REVISION=$REVISION
+    ```
+
+    ```yaml
+    build-args: REVISION=${{ github.sha }}
+    ```
+
+    Write these lines at the end of the Dockerfile. Each commit changes them, and everything after them is built anew.
+
+    The second way is the best last step of a pipeline: ask the real address, and compare the answer with the commit. Then green means "visitors have it".
+  followUps:
+    - Is it a risk to show the commit to everybody?
+    - Why can /api/version still show the old commit for a while?
+  mistakes:
+    - Reading the version from docker image ls.
+    - Trusting a green pipeline that only ran docker compose pull.
+  docs: https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#labelling-container-images
+  tags: [version, labels, containers]
+
+- id: dpl-wait-for-healthy
+  level: medium
+  type: output
+  question: Version "broken" starts, but never gets ready. It's released once with up -d and once with up -d --wait. Which exit codes does a pipeline see, and which version is running at the end of each step?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      api:
+        image: busybox:1.37
+        init: true
+        command: sh -c '[ "$$VERSION" = broken ] || touch /tmp/ready; sleep 600'
+        environment: { VERSION: "${VERSION:-none}" }
+        healthcheck: { test: test -f /tmp/ready, interval: 1s, retries: 2 }
+    EOF
+    running() { docker compose exec api sh -c 'echo "running: $VERSION"'; }
+
+    VERSION=1 docker compose up -d --wait;       echo "exit code $?"; running
+    VERSION=broken docker compose up -d;         echo "exit code $?"; running
+    VERSION=1 docker compose up -d --wait;       echo "exit code $?"
+    VERSION=broken docker compose up -d --wait;  echo "exit code $?"; running
+  codeLang: bash
+  short: >-
+    up -d ends with 0 although the new version is broken, as Compose only waits for the start. With --wait, the exit code is 1. But in both cases the broken version is running, because Compose has already removed the old container. --wait reports the damage, it doesn't prevent it.
+  answer: |
+    ```text
+    exit code 0
+    running: 1
+    exit code 0
+    running: broken
+    exit code 0
+    exit code 1
+    running: broken
+    ```
+
+    | | Exit code | The old version |
+    |---|---|---|
+    | `up -d` | 0 | gone |
+    | `up -d --wait` | 1 | gone |
+    | second copy, `--wait`, then switch | 1 | **still runs** |
+
+    Without `--wait`, the pipeline is green and the site is down. That's the worst combination, as nobody looks.
+
+    With `--wait`, the pipeline is red, and the site is still down. `up` **replaces**: first it stops the old container, then it starts the new one. Somebody has to put the old version back:
+
+    ```bash
+    if ! TAG=$new docker compose up -d --wait api; then
+      docker compose logs --tail 50 api
+      TAG=$old docker compose up -d --wait api
+      exit 1
+    fi
+    ```
+
+    That's enough for an internal tool where a minute doesn't matter. For everything else, start the new version **beside** the old one, and switch only when it's healthy.
+
+    `--wait` needs a health check, either in the compose file or in the image. Without one, "running" counts as good. Set `--wait-timeout` too, so that a container that is always *starting* can't hold the script forever.
+  followUps:
+    - What does the health check have to test so that --wait means something?
+    - Why does the old version disappear even though the new one isn't healthy?
+  mistakes:
+    - Writing sleep 30 after up -d instead of waiting for the check.
+    - Believing that --wait brings the old version back.
+  docs: https://docs.docker.com/reference/cli/docker/compose/up/
+  tags: [compose, healthcheck, exit-code]
+
+- id: dpl-next-up-goes-back
+  level: medium
+  type: output
+  question: The release is done with TAG=2 in front of the command. Later, a colleague changes only the log level. Which version is running after each step?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      api:
+        image: busybox:1.37
+        init: true
+        command: sleep 600
+        environment: { VERSION: "${TAG:-1}", LOG_LEVEL: "${LOG_LEVEL:-info}" }
+    EOF
+    running() { docker compose exec api sh -c 'echo "version $VERSION, log level $LOG_LEVEL"'; }
+
+    TAG=2 docker compose up -d;           running    # the release
+    LOG_LEVEL=debug docker compose up -d; running    # a colleague looks for an error
+
+    echo "TAG=2" > .env
+    LOG_LEVEL=debug docker compose up -d; running
+    docker compose up -d;                 running
+  codeLang: bash
+  short: >-
+    The release runs version 2. The colleague's up doesn't know TAG, takes the default 1, and brings the old version back without a word. Once the version is in .env, each later up keeps it.
+  answer: |
+    ```text
+    version 2, log level info
+    version 1, log level debug
+    version 2, log level debug
+    version 2, log level info
+    ```
+
+    `TAG=2 docker compose up -d` sets the variable for this one command. Nothing remembers it. The next `up` reads the file again, finds no `TAG`, and takes `1`. For Compose, that's a normal change of the settings. So it replaces the container, and nobody gets a warning.
+
+    It happens with every later `up`: a colleague's, one in a script, one after a change of another service.
+
+    The wanted version must be **stored on the server**:
+
+    ```bash
+    sed "s|^TAG=.*|TAG=$1|" .env > .env.new
+    mv .env.new .env
+    docker compose up -d --wait
+    ```
+
+    The new file is written beside the old one and then renamed. If the disk is full or the script is stopped, there's never half an `.env`.
+
+    Better than a default is no default:
+
+    ```yaml
+    image: ghcr.io/acme/shop@${DIGEST:?no version chosen}
+    ```
+
+    Then an `up` without a version stops with this message, instead of starting something.
+
+    A reboot is no problem, by the way. The daemon starts the existing containers again and doesn't read the compose file.
+  followUps:
+    - When should .env be written, before or after the up?
+    - What does docker compose config show in such a situation?
+  mistakes:
+    - Using latest as the default in the compose file.
+    - Exporting the variable in the shell and thinking that the server remembers it.
+  docs: https://docs.docker.com/compose/how-tos/environment-variables/envvars-precedence/
+  tags: [compose, env, versions]
+
+- id: dpl-two-at-once
+  level: medium
+  type: output
+  question: Two deployments start nearly at the same time, a third one comes later. The lock file stays on the disk. What's printed, and why isn't C refused?
+  code: |
+    deploy() {
+      (
+        flock -n 9 || { echo "$1: another deployment is running"; exit 75; }
+        echo "$1: start"
+        sleep 1
+        echo "$1: end"
+      ) 9> deploy.lock
+    }
+
+    deploy A &
+    sleep 0.4
+    deploy B; echo "B ended with $?"
+    wait
+    ls deploy.lock
+    deploy C; echo "C ended with $?"
+  codeLang: bash
+  short: >-
+    A gets the lock. B comes while A is working, is refused, and ends with 75. After A, the file is still there, but nobody holds the lock, so C works. The lock belongs to the open file of a process, not to the existence of the file.
+  answer: |
+    ```text
+    A: start
+    B: another deployment is running
+    B ended with 75
+    A: end
+    deploy.lock
+    C: start
+    C: end
+    C ended with 0
+    ```
+
+    `exec 9> file` or `9> file` opens the file under the number 9. `flock -n 9` asks the kernel for the lock on it. The kernel gives it back when the last process that holds this open file ends, **also after a crash or a `kill -9`**.
+
+    The homemade way is worse:
+
+    ```bash
+    [ -e lock ] && exit 1      # two scripts can pass this line at the same time
+    touch lock                 # and after a crash, the file stays forever
+    ```
+
+    | | Second one |
+    |---|---|
+    | `flock -n 9` | gives up at once |
+    | `flock -w 60 9` | waits for up to a minute |
+    | `flock 9` | waits without an end |
+
+    For a deployment, giving up is usually right. If the second one waits, it deploys a version that may be old by then.
+
+    Is `concurrency` in GitHub Actions not enough? It only knows GitHub's own jobs. It doesn't know the colleague with an SSH session, the timer, or a second workflow with another group name. So use both.
+
+    A trap: child processes inherit the open file. If the script starts something in the background that goes on running, this process keeps the lock too. Close it there with `9>&-`.
+  followUps:
+    - What happens if the lock file is deleted while A is working?
+    - Why do you use a separate exit code for "another one is running"?
+  mistakes:
+    - Deleting the lock file at the end of the script.
+    - Locking only in the pipeline and not on the server.
+  docs: https://man7.org/linux/man-pages/man1/flock.1.html#EXAMPLES
+  tags: [lock, flock, bash]
+
+- id: dpl-key-for-one-command
+  level: medium
+  type: output
+  question: The pipeline has an SSH key for the server. In authorized_keys, a command stands in front of the key. What happens with the four requests?
+  code: |
+    ssh-keygen -q -t ed25519 -N '' -f host; ssh-keygen -q -t ed25519 -N '' -f key
+    cat > gate <<'EOF'
+    #!/bin/sh
+    case "$SSH_ORIGINAL_COMMAND" in
+      "deploy "*) echo "starting: $SSH_ORIGINAL_COMMAND" ;;
+      *)          echo "refused: ${SSH_ORIGINAL_COMMAND:-a shell}"; exit 1 ;;
+    esac
+    EOF
+    chmod +x gate
+    echo "restrict,command=\"$PWD/gate\" $(cat key.pub)" > authorized_keys
+
+    # a small sshd for the test, only on this machine
+    printf '%s\n' "Port 18423" "ListenAddress 127.0.0.1" "HostKey $PWD/host" \
+      "AuthorizedKeysFile $PWD/authorized_keys" "StrictModes no" > sshd.conf
+    /usr/sbin/sshd -D -f "$PWD/sshd.conf" -E "$PWD/sshd.log" & sleep 1
+    echo "[127.0.0.1]:18423 $(cat host.pub)" > known_hosts
+
+    go() { ssh -T -F none -i key -p 18423 -o UserKnownHostsFile=known_hosts 127.0.0.1 "$@"; echo "  exit code $?"; }
+    go deploy 1.4.2
+    go cat /etc/passwd
+    go "deploy 1.4.2; cat /etc/passwd"
+    go
+    kill %1
+  codeLang: bash
+  short: >-
+    sshd always starts gate, whatever the client asks for. The wish arrives only as text in SSH_ORIGINAL_COMMAND. Two requests begin with deploy and pass, and the other two are refused, also the one for a shell. In the third one, cat isn't executed, but the gate hasn't noticed it either.
+  answer: |
+    ```text
+    starting: deploy 1.4.2
+      exit code 0
+    refused: cat /etc/passwd
+      exit code 1
+    starting: deploy 1.4.2; cat /etc/passwd
+      exit code 0
+    refused: a shell
+      exit code 1
+    ```
+
+    That's a **forced command**. A stolen key of the pipeline then isn't a login, only a button.
+
+    | In `authorized_keys` | Effect |
+    |---|---|
+    | `command="…"` | always start this, and ignore the wish of the client |
+    | `restrict` | no tunnels, no agent, no terminal |
+    | `from="203.0.113.0/24"` | only from these addresses |
+
+    Look at the third request. The text `deploy 1.4.2; cat /etc/passwd` passed the check, as the gate looks only at the beginning. Nothing bad happened, because the text was only printed. With one of these lines, it would be a hole:
+
+    ```bash
+    eval "$SSH_ORIGINAL_COMMAND"                 # runs everything
+    bash -c "deploy.sh ${SSH_ORIGINAL_COMMAND#deploy }"   # the same
+    ```
+
+    So check the **whole** text, and pass it on as one argument in quotes:
+
+    ```bash
+    [[ "$SSH_ORIGINAL_COMMAND" =~ ^deploy\ (sha256:[0-9a-f]{64})$ ]] || exit 1
+    exec sudo /usr/local/bin/shop-deploy deploy "${BASH_REMATCH[1]}"
+    ```
+
+    The user `deploy` must not be able to change the gate or `authorized_keys`. Let both belong to root, and don't put the user into the group `docker`, as that's the same as root.
+  followUps:
+    - How does a person with an own key log in normally as the same user?
+    - Does scp still work with this key?
+  mistakes:
+    - Using a personal key with sudo rights for the pipeline.
+    - Passing the client's text to eval or to an unquoted variable.
+  docs: https://man.openbsd.org/sshd.8#command=_command_
+  tags: [ssh, security, forced-command]
+
+- id: dpl-push-or-pull
+  level: medium
+  type: concept
+  question: How can a pipeline at GitHub reach one server? Compare SSH from the pipeline, a self-hosted runner, a server that asks by itself, and a platform such as Dokploy or Coolify.
+  short: >-
+    SSH is simple and shows the result in the log, but needs an open port and a key at GitHub. A self-hosted runner needs neither, but then every workflow can run code on the server. If the server asks the registry, nobody has to come in, but GitHub doesn't see the result. A platform does a lot for you and is one more system to look after.
+  answer: |
+    | | Who opens the connection | Secret at GitHub | Result in the workflow |
+    |---|---|---|---|
+    | SSH | the pipeline | a key | yes |
+    | self-hosted runner | the server | none | yes |
+    | timer on the server | the server | none | no |
+    | platform | its webhook or API | a token or an app | depends |
+
+    **SSH** is a good start for one server. Limit the key to one command, and check the server's host key. GitHub's own runners [have no fixed addresses](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#ip-addresses), so you can't close port 22 to others, except with a VPN.
+
+    **A self-hosted runner** connects to GitHub by itself, so no port is open. But it runs what the workflows say. Whoever can change a workflow, or can open a pull request that starts one, can run programs on that machine. For public repositories, GitHub advises against it. If you need one, take a separate machine, not the production server.
+
+    **The server asks:** every minute, it compares the digest of a tag with the running one. It's safe and simple, and works behind a firewall. The price: a failed deployment shows up only if the server reports it, and the approval at GitHub has to come before the tag moves.
+
+    **A platform** brings a console, certificates, logs and previews. It runs with root rights and wants updates and backups too.
+
+    For one application and a small team: SSH with a limited key. If nobody may come in from outside: the server asks.
+  followUps:
+    - Which way would you take for a server in a company network without public access?
+    - How does a server that asks by itself report a failure?
+  mistakes:
+    - Putting a runner on the production server because it saves the SSH key.
+    - Calling the pull variant GitOps if nobody can see in Git what should run.
+  docs: https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners
+  tags: [ssh, runner, pull, platforms]
+
+- id: dpl-where-secrets-live
+  level: medium
+  type: concept
+  question: A deployment has a password for the database, an SSH key, a token for the registry and the address of a payment service. Where does each of them belong, and where should none of them ever be?
+  short: >-
+    The database password lies only on the server, in a file that the container can read. The SSH key lies in the GitHub environment production. The registry token lies on the server and may only read. The address isn't secret and goes into the settings. None of them belongs in the image, in Git, in the log or in the arguments of a command.
+  answer: |
+    Ask for each value: **who needs it?** It lies there and nowhere else.
+
+    | Value | Needed by | Lies in |
+    |---|---|---|
+    | password of the database | the application | `/srv/shop/secrets/db_password` |
+    | SSH key for deployments | the deploy job | secret of the environment `production` |
+    | token for the registry | Docker on the server | `/root/.docker/config.json`, only `read:packages` |
+    | address of the payment service | the application | `compose.yaml`, in Git |
+
+    The pipeline doesn't need the database password at all. Many workflows still store it at GitHub and write it into a file on the server at each release. Then it's in two places, and everybody who can change the workflow can read it.
+
+    Never in:
+
+    - **the image.** Everybody who can pull it can read it, also in old layers
+    - **Git**, not even in a private repository, and not even for a minute
+    - **`NEXT_PUBLIC_…`**, as that's sent to every browser
+    - **arguments**, as in `mysql -pSECRET`. They're visible in `ps` and often in the log
+    - **a build argument.** It stays in the history of the image
+
+    In Compose, a secret is a mounted file:
+
+    ```yaml
+    secrets:
+      db_password: { file: ./secrets/db_password }
+    ```
+
+    It isn't encrypted. Its protection is the right to read it, and that it doesn't show up in `docker inspect`.
+
+    Write down where each secret is, and how it's changed. On a bad day, you'll need exactly this list.
+  followUps:
+    - How do secrets get to a new server after a total loss?
+    - Why is a secret at the level of the repository weaker than one in an environment?
+  mistakes:
+    - Storing everything as repository secrets because it's convenient.
+    - Printing the environment in the log while looking for an error.
+  docs: https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html
+  tags: [secrets, github, compose]
+
+- id: dpl-environment-production
+  level: medium
+  type: concept
+  question: 'What does the line "environment: production" in a job of GitHub Actions do? What can you set there, and what depends on your plan?'
+  short: >-
+    The job then belongs to an environment with its own secrets, variables and rules. It waits until the rules are fulfilled, for example the right branch or an approval, and only then gets the secrets. On Free, Pro and Team, required reviewers and wait timers exist only for public repositories.
+  answer: |
+    ```yaml
+    jobs:
+      production:
+        runs-on: ubuntu-latest
+        environment:
+          name: production
+          url: https://shop.example.com
+    ```
+
+    | Setting | Effect |
+    |---|---|
+    | secrets and variables | only jobs with this environment get them |
+    | deployment branches and tags | for example only `main` |
+    | required reviewers | up to six people or teams, **one** of them has to agree |
+    | wait timer | a pause before the job starts |
+    | `url` | a link on the page of the run and in the pull request |
+
+    The most important line for a small team is the second one. A secret of the **repository** is open to every workflow on every branch. Whoever can push a branch can write a workflow that sends it away. With an environment that allows only `main`, this needs a merge.
+
+    What depends on the plan, [as read in December 2026](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments):
+
+    - **Required reviewers** and **wait timers** in a private repository need GitHub Enterprise. Free, Pro and Team have them only for public ones.
+    - **Environment secrets** and the limit on branches in a private repository need at least Pro or Team.
+
+    Without reviewers, you can take `workflow_dispatch`: the image is built by itself, and a person starts the deployment with a button. That isn't the same as an approval by a second person, but it's a deliberate step.
+
+    An environment doesn't limit how many jobs run at once. That's the job of `concurrency`, and both names have nothing to do with each other.
+  followUps:
+    - Can the person who started the run also approve it?
+    - What happens if two workflows use the same environment but different concurrency groups?
+  mistakes:
+    - Creating the environment and leaving the secrets in the repository.
+    - Planning an approval step without looking at the plan.
+  docs: https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#deployment-protection-rules
+  tags: [github-actions, environments, approval]
+
+- id: dpl-first-time-by-hand
+  level: medium
+  type: code
+  question: The server is ready and has Docker. Write the steps for the very first start of an application from a private GHCR package, by hand. What do you do once, and what will the deploy script do from then on?
+  short: >-
+    Once - create the folder, put the compose file and the secrets there with narrow rights, log in to GHCR with a token that may only read, write the image with its digest into .env, migrate, and start. The deploy script later does only pull, migrate, start, check and switch.
+  answer: |
+    As root on the server:
+
+    ```bash
+    # 1. the folder, and a secret that only the program can read
+    install -d -m 755 /srv/shop
+    install -d -m 711 /srv/shop/secrets
+    openssl rand -base64 24 | tr -d '\n' > /srv/shop/secrets/db_password
+    chown 10001 /srv/shop/secrets/db_password && chmod 400 /srv/shop/secrets/db_password
+
+    # 2. the login. The token has only the scope read:packages
+    docker login ghcr.io -u shop-bot --password-stdin < token.txt
+    rm token.txt
+
+    # 3. which image
+    cd /srv/shop
+    echo "IMAGE=ghcr.io/acme/shop@sha256:…" > .env
+
+    # 4. is the file right, and is the image there?
+    docker compose config -q
+    docker compose pull
+
+    # 5. tables, then start
+    docker compose run --rm migrate
+    docker compose up -d --wait
+    curl -fsS http://127.0.0.1:8000/api/version
+    ```
+
+    Notes:
+
+    - **`10001`** is the user in the image. A file secret in Compose is a mount, so it keeps the owner and the rights of the server. If it belongs to root with 400, the program gets "Permission denied".
+    - **The digest** is on the page of the package, and in the log of the build.
+    - **`config -q`** finds typing mistakes and missing variables before anything starts.
+    - **A new package is private.** `denied` at the pull means that the login is missing or that the account may not read the package.
+
+    After that, two more things are done once: the key for the pipeline with its forced command, and a **reboot**. If everything comes back by itself, you can start with the script.
+  followUps:
+    - Why is the password created on the server and not at GitHub?
+    - What would you put into a cloud-init file, and what not?
+  mistakes:
+    - Typing the token as an argument, so that it stays in the history of the shell.
+    - Skipping the reboot test.
+  docs: https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-with-a-personal-access-token-classic
+  tags: [setup, ghcr, compose]
+
+- id: dpl-pull-denied
+  level: medium
+  type: debug
+  question: The workflow has built and pushed the image. The deployment on the server ends with this message. On the laptop, the same pull works. What are the possible reasons, and how do you find the right one?
+  code: |
+    $ docker pull ghcr.io/acme/shop@sha256:98dc332d…
+    Error response from daemon: error from registry: denied
+  codeLang: text
+  short: >-
+    The server isn't logged in, is logged in as another user, or its token has expired, can't read packages, or belongs to an account without access to this package. A new package at GHCR is private. Check who pulls, with which login, and whether this account may read the package.
+  answer: |
+    The laptop has your own login, and the server has another one or none. Go through the chain:
+
+    **1. Which user is pulling?** The login lies in the home directory. `docker login` as `anna` doesn't help a script that runs as root with `sudo`.
+
+    ```bash
+    sudo ls -l /root/.docker/config.json
+    sudo docker pull ghcr.io/acme/shop@sha256:98dc332d…
+    ```
+
+    **2. Is there an entry for `ghcr.io`?** Look only for the name, and don't print the file. What stands in it is only encoded:
+
+    ```bash
+    sudo grep -c '"ghcr.io"' /root/.docker/config.json
+    ```
+
+    **3. Is the token right?**
+
+    - Packages need a *personal access token (classic)*. A fine-grained one doesn't work.
+    - Scope `read:packages`.
+    - Not expired.
+
+    **4. May the account read the package?** A new package is private. In the settings of the package, under *Manage access*, the account must be there, or it must be able to read the linked repository.
+
+    **5. Is the name right?** GHCR doesn't tell strangers that a private package exists. So a typing mistake looks the same as a missing right.
+
+    If the **push** in the workflow is refused instead, the job is missing `packages: write`. Or the package was first pushed by hand and isn't connected to the repository.
+
+    Put the end of the token into your calendar. This error comes exactly when you deploy a repair. And let the script pull **first**, so that it stops before it has touched anything.
+  followUps:
+    - How could the server pull without storing any token?
+    - Why is making the package public not always wrong?
+  mistakes:
+    - Using a token with write rights because that one works.
+    - Making the package public in a hurry. It can't be made private again.
+  docs: https://docs.github.com/en/packages/learn-github-packages/about-permissions-for-github-packages#about-scopes-and-permissions-for-package-registries
+  tags: [ghcr, login, permissions]
+
+- id: dpl-green-but-old
+  level: medium
+  type: debug
+  question: The pipeline is green, but the site still shows the old version. These are the last lines of the deployment. Name the possible reasons and the check that would have found each of them.
+  code: |
+    $ docker compose pull
+     Image ghcr.io/acme/shop:main Pulled
+    $ docker compose restart
+     Container shop-api-1 Restarting
+     Container shop-api-1 Started
+    $ echo "deployed"
+    deployed
+  codeLang: text
+  short: >-
+    restart starts the same container again, with the old image. It needs up -d. Other reasons are a tag that wasn't pushed yet, the wrong server, a cache in front, or a second copy that is still in the proxy. The pipeline should ask the real address for the version and compare it with the commit.
+  answer: |
+    Here it's `restart`. It stops and starts the **existing** container. The new image lies beside it, unused. Right is:
+
+    ```bash
+    docker compose up -d --wait
+    ```
+
+    The other usual reasons:
+
+    | Reason | How you see it |
+    |---|---|
+    | tag moved only after the pull, or the build of another branch | deploy by digest |
+    | another project name or folder, so a second set of containers | `docker ps`, two with similar names |
+    | the proxy still points to the old copy | ask the container and the proxy, compare |
+    | CDN or browser cache | `curl -I`, look at `age` and `cache-control` |
+    | DNS points to another server | `dig`, and `curl --resolve` |
+    | wrong variable, so staging was updated | the name of the host in the log |
+
+    Go from the inside to the outside. The first place with the old answer is where the error is:
+
+    ```bash
+    docker compose exec api curl -s localhost:8080/api/version   # the program
+    curl -s http://127.0.0.1:8000/api/version                    # the proxy on the server
+    curl -s https://shop.example.com/api/version                 # what visitors get
+    ```
+
+    And the real repair is in the pipeline. `echo "deployed"` proves nothing. This proves it:
+
+    ```bash
+    version=$(curl -fsS --retry 5 https://shop.example.com/api/version)
+    [ "$version" = "$GITHUB_SHA" ]
+    ```
+
+    A green tick should mean that visitors have the new version, not that the script came to its end.
+  followUps:
+    - When is docker compose restart the right command?
+    - What do you do if the check sometimes hits a cache?
+  mistakes:
+    - Clearing the browser cache first.
+    - Running down and up, which hides the reason and stops the database too.
+  docs: https://docs.docker.com/reference/cli/docker/compose/restart/
+  tags: [compose, restart, verification]
+
+- id: dpl-back-or-forward
+  level: medium
+  type: scenario
+  question: Ten minutes after a release, one of five orders fails. A developer already sees the mistake and says "one line, I'll have it in a moment". Do you go back to the old version or repair forward? What does your answer depend on?
+  short: >-
+    Go back first, then repair in peace. Going back takes seconds and is tested, a repair in a hurry takes build, test and release, and can be wrong too. Repairing forward is right only if the old version can't work any more, for example after a migration that removed something, or if it's worse.
+  answer: |
+    **Go back.** Compare honestly:
+
+    | | Back | Forward |
+    |---|---|---|
+    | Duration | seconds to a minute | fix, review, tests, build, release: 15 minutes and more |
+    | Known result | yes, it ran yesterday | no |
+    | Meanwhile | orders work | each fifth order fails |
+
+    "In a moment" nearly never includes the pipeline. And the line that is written under pressure is also the one that nobody reviews.
+
+    When forward is right:
+
+    - **The database doesn't allow it.** The migration has removed or renamed something that the old version needs.
+    - **New data that the old version can't read**, such as orders with a new status.
+    - **The old version has the worse problem**, for example the security hole that this release closed.
+    - The error sits outside, in a setting, a certificate or another service. Then a rollback changes nothing.
+
+    The order of work:
+
+    1. Tell the others: "Orders fail since 14:10. I'm going back to the version before."
+    2. `rollback`, then look at the number that showed the problem. Is it really falling?
+    3. Take the bad commit out of `main` with a revert. Otherwise, the next release brings it back.
+    4. Repair with a test that fails without the fix.
+    5. Look for the orders that failed. Going back doesn't heal data.
+
+    For this decision to exist at all, two things must be prepared: migrations that fit both versions, and a rollback that somebody has tried on a quiet day.
+  followUps:
+    - Who may decide this at night, and whom do they have to ask?
+    - How would a feature flag change the situation?
+  mistakes:
+    - Discussing the cause while orders keep failing.
+    - Going back on the server and leaving the bad commit on main.
+  docs: https://sre.google/sre-book/managing-incidents/
+  tags: [rollback, incident, decision]
+
+- id: dpl-three-answers-to-a-new-key
+  level: hard
+  type: output
+  question: An SSH client meets a server whose key is unknown, right or wrong. It uses three values of StrictHostKeyChecking. Which of the nine connections are made? Which value belongs in a pipeline?
+  code: |
+    ssh-keygen -q -t ed25519 -N '' -f real; ssh-keygen -q -t ed25519 -N '' -f other; ssh-keygen -q -t ed25519 -N '' -f key
+    echo "restrict,command=\"echo connected\" $(cat key.pub)" > authorized_keys
+    printf '%s\n' "Port 18424" "ListenAddress 127.0.0.1" "HostKey $PWD/real" \
+      "AuthorizedKeysFile $PWD/authorized_keys" "StrictModes no" > sshd.conf
+    /usr/sbin/sshd -D -f "$PWD/sshd.conf" -E "$PWD/sshd.log" & sleep 1
+
+    try() {          # $1 is the setting, $2 is what stands in known_hosts before
+      case $2 in
+        unknown) : > known ;;
+        right)   echo "[127.0.0.1]:18424 $(cat real.pub)" > known ;;
+        wrong)   echo "[127.0.0.1]:18424 $(cat other.pub)" > known ;;
+      esac
+      ssh -T -F none -i key -p 18424 -o BatchMode=yes -o UserKnownHostsFile=known \
+        -o StrictHostKeyChecking="$1" 127.0.0.1 2> /dev/null || echo "refused"
+    }
+    for setting in yes accept-new no; do
+      for known in unknown right wrong; do
+        echo "$setting, $known key: $(try $setting $known)"
+      done
+    done
+    kill %1
+  codeLang: bash
+  short: >-
+    yes connects only with the right stored key. accept-new also takes an unknown key, but refuses a changed one. no connects every time, even with the wrong key. A pipeline starts with an empty known_hosts at each run, so accept-new protects nothing there. It needs yes and a stored key.
+  answer: |
+    ```text
+    yes, unknown key: refused
+    yes, right key: connected
+    yes, wrong key: refused
+    accept-new, unknown key: connected
+    accept-new, right key: connected
+    accept-new, wrong key: refused
+    no, unknown key: connected
+    no, right key: connected
+    no, wrong key: connected
+    ```
+
+    The host key proves that this is **your** server. Without the check, anybody who can redirect the connection gets what you send, and can answer "deployed".
+
+    | Value | Unknown server | Changed key |
+    |---|---|---|
+    | `yes` | refused | refused |
+    | `accept-new` | taken and stored | refused |
+    | `no` | taken | **connected** |
+
+    With a wrong key and `no`, ssh still switches off passwords and forwarding. Commands with a key run all the same.
+
+    **Why `accept-new` doesn't help in a pipeline:** each run is a new machine with an empty `known_hosts`. So each connection is the first one, and every key is new.
+
+    **Why `ssh-keyscan` in the workflow doesn't help either:** it asks the machine that answers for its key, and then believes it. That's the same as no check, only with more lines.
+
+    The right way: read the key once over a safe channel, for example in the web console of the provider, and store the line as a variable of the environment.
+
+    ```bash
+    echo "shop-1.example.com $(cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub)"
+    ```
+
+    ```bash
+    ssh -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=yes …
+    ```
+
+    The key is public, so a variable is enough. It has to be changed when the server is set up again. The pipeline then stops with `Host key verification failed`, and that's exactly what it should do.
+  followUps:
+    - How do you change a host key without stopping deployments for a day?
+    - What would an attacker in the middle get if the check is switched off but the login uses a key?
+  mistakes:
+    - Running ssh-keyscan at the start of each workflow and calling it a check.
+    - Setting StrictHostKeyChecking=no "only until it works".
+  docs: https://man.openbsd.org/ssh_config.5#StrictHostKeyChecking
+  tags: [ssh, known-hosts, security]
+
+- id: dpl-command-is-not-enough
+  level: hard
+  type: output
+  question: The key of the pipeline has a forced command. Somebody steals it. What can they do with the first line in authorized_keys, and what with the second?
+  code: |
+    ssh-keygen -q -t ed25519 -N '' -f host; ssh-keygen -q -t ed25519 -N '' -f key
+    echo "[127.0.0.1]:18425 $(cat host.pub)" > known_hosts
+    printf '%s\n' "Port 18425" "ListenAddress 127.0.0.1" "HostKey $PWD/host" \
+      "AuthorizedKeysFile $PWD/authorized_keys" "StrictModes no" > sshd.conf
+    /usr/sbin/sshd -D -f "$PWD/sshd.conf" -E "$PWD/sshd.log" &
+
+    # plays a database that listens only on the server itself
+    python3 -c 'import socket
+    s = socket.create_server(("127.0.0.1", 15433))
+    while True: c, _ = s.accept(); c.sendall(b"hello from the database\n"); c.close()' &
+    sleep 1
+
+    go() { ssh -T -F none -i key -p 18425 -o BatchMode=yes -o UserKnownHostsFile=known_hosts "$@" 2> /dev/null; }
+    for options in 'command="echo deployed"' 'restrict,command="echo deployed"'; do
+      echo "$options $(cat key.pub)" > authorized_keys
+      echo "$options"
+      echo "  a command: $(go 127.0.0.1 'cat /etc/passwd')"
+      echo "  a tunnel:  $(go -W 127.0.0.1:15433 127.0.0.1 || echo refused)"
+    done
+    kill %1 %2
+  codeLang: bash
+  short: >-
+    In both cases, no other command runs. But with command= alone, the key still opens a tunnel, and the thief talks to the database that listens only on 127.0.0.1. restrict switches off forwarding, so the tunnel is refused.
+  answer: |
+    ```text
+    command="echo deployed"
+      a command: deployed
+      a tunnel:  hello from the database
+    restrict,command="echo deployed"
+      a command: deployed
+      a tunnel:  refused
+    ```
+
+    `command="…"` replaces only the **program** that is started. An SSH connection can do more than start programs, and a tunnel doesn't start any. So the forced command never gets a say.
+
+    For the thief, the server then is a door to everything that it can reach:
+
+    - a database or Redis that is bound to `127.0.0.1`
+    - the console of a platform that is "not public"
+    - the metadata address of the cloud provider
+    - other machines in the private network
+
+    Many people rely on "it only listens on localhost". A key with tunnels makes this sentence wrong.
+
+    | Option | Forbids |
+    |---|---|
+    | `no-port-forwarding` | tunnels |
+    | `no-agent-forwarding` | using the agent |
+    | `no-X11-forwarding` | windows |
+    | `no-pty` | a terminal |
+    | `restrict` | all of these, and what comes in later versions |
+
+    `restrict` is the better habit, as you can't forget one. If you need one thing back, you add it, such as `restrict,pty,…`.
+
+    You can also set it for the user in `sshd_config`, so that a new key without options isn't a hole:
+
+    ```text
+    Match User deploy
+        DisableForwarding yes
+        ForceCommand /usr/local/bin/shop-gate
+    ```
+
+    Test it like the program here. Try the forbidden things with the key of the pipeline, not only the allowed ones.
+  followUps:
+    - Why does it matter who owns the file authorized_keys?
+    - Would from= with an address list help with GitHub's own runners?
+  mistakes:
+    - Testing only that another command is refused.
+    - Thinking that a service on 127.0.0.1 can't be reached by anybody with a key.
+  docs: https://man.openbsd.org/sshd.8#restrict
+  tags: [ssh, tunnel, security]
+
+- id: dpl-file-or-folder
+  level: hard
+  type: output
+  question: A deploy script writes a new file and moves it over the old one. The container has the file mounted twice, once alone and once with its folder. What does the container see after each step?
+  code: |
+    mkdir proxy
+    echo "server blue:8080;" > proxy/live.inc
+    docker run -d --name shop-proxy --init -v "$PWD/proxy/live.inc:/one/live.inc:ro" -v "$PWD/proxy:/all:ro" \
+      busybox:1.37 sleep 600 > /dev/null
+    look() {
+      echo "$1"
+      echo "  file:   $(docker exec shop-proxy cat /one/live.inc)"
+      echo "  folder: $(docker exec shop-proxy cat /all/live.inc)"
+    }
+    look "start"
+
+    echo "server green:8080;" > proxy/live.new
+    mv proxy/live.new proxy/live.inc
+    look "after mv"
+
+    docker restart -t 0 shop-proxy > /dev/null
+    look "after a restart"
+  codeLang: bash
+  short: >-
+    After mv, the file that was mounted alone still shows blue, and the folder shows green. A mount of a single file holds on to the old inode, and mv puts another inode under the name. Only a restart of the container looks up the name again.
+  answer: |
+    ```text
+    start
+      file:   server blue:8080;
+      folder: server blue:8080;
+    after mv
+      file:   server blue:8080;
+      folder: server green:8080;
+    after a restart
+      file:   server green:8080;
+      folder: server green:8080;
+    ```
+
+    A bind mount doesn't connect two **names**. It connects a place in the container with one **inode**. If the folder is mounted, the name is looked up in it each time. If only the file is mounted, the container keeps the old inode, even when no name on the host leads to it any more.
+
+    | How the file changes | File mounted alone | Folder mounted |
+    |---|---|---|
+    | `echo … > file` | sees it | sees it |
+    | `mv new file` | **old content** | sees it |
+    | `sed -i`, many editors, `git checkout` | **old content** | sees it |
+
+    The last line is treacherous, as `sed -i` also writes a new file and renames it.
+
+    For a deployment, it looks like this: the script changes the file, `nginx -t` says *ok*, the reload works, and the visitors still go to the old version. Then the script stops the old version.
+
+    Don't solve it by writing directly into the file. If nginx reads it at that moment, it sees half of it. `mv` within one file system is atomic, and that's what you want. So:
+
+    ```yaml
+    volumes: ["./proxy:/etc/nginx/conf.d:ro"]
+    ```
+
+    And let the script prove the result. Ask through the proxy for `/api/version` before the old copy is stopped.
+  followUps:
+    - Why must the new file be on the same file system as the old one?
+    - What does the same problem look like with a certificate that is renewed?
+  mistakes:
+    - Restarting nginx at every release because the reload "doesn't work".
+    - Trusting nginx -t to show that the right file was read.
+  docs: https://docs.docker.com/engine/storage/bind-mounts/
+  tags: [bind-mount, inode, nginx]
+
+- id: dpl-proxy-needs-both
+  level: hard
+  type: output
+  question: nginx stands in front of blue and green, and green is entered as backup. Usually, only one of them runs. What does nginx -t say in each case? What does it mean for the next restart of the server?
+  code: |
+    mkdir static asked
+    cat > static/shop.conf <<'EOF'
+    upstream app { server blue:8080; server green:8080 backup; }
+    server { listen 80; location / { proxy_pass http://app; } }
+    EOF
+    cat > asked/shop.conf <<'EOF'
+    resolver 127.0.0.11;
+    upstream app { zone app 64k; server blue:8080 resolve; server green:8080 resolve backup; }
+    server { listen 80; location / { proxy_pass http://app; } }
+    EOF
+    docker network create shop-net > /dev/null
+    test_conf() { docker run --rm --network shop-net -v "$PWD/$1:/etc/nginx/conf.d:ro" nginx:alpine nginx -t 2>&1 | grep -oE -m 1 'host not found.*"|test is successful' | head -n 1; }
+
+    docker run -d --name shop-blue --network shop-net --network-alias blue --init busybox:1.37 sleep 600 > /dev/null
+    echo "only blue runs"
+    echo "  static: $(test_conf static)"
+    echo "  asked:  $(test_conf asked)"
+    docker run -d --name shop-green --network shop-net --network-alias green --init busybox:1.37 sleep 600 > /dev/null
+    echo "both run"
+    echo "  static: $(test_conf static)"
+  codeLang: bash
+  short: >-
+    With the static file, nginx refuses to start as long as green doesn't exist, as it looks up all names at the start. With resolver, zone and resolve, the test passes. So a static file with both names works during a release and fails at the next restart of nginx.
+  answer: |
+    ```text
+    only blue runs
+      static: host not found in upstream "green:8080"
+      asked:  test is successful
+    both run
+      static: test is successful
+    ```
+
+    Docker's DNS knows a name only while a container with it is running. nginx resolves the names in an `upstream` when it reads the file. One unknown name, and the whole file is invalid, also for all other sites in it.
+
+    The trap is the time at which it shows:
+
+    1. During the release, both run. `nginx -t` is fine.
+    2. Green or blue is stopped. nginx goes on, as it already has the addresses.
+    3. Weeks later, the server restarts. nginx doesn't come up, with `host not found in upstream`.
+
+    Ways out:
+
+    | Way | Price |
+    |---|---|
+    | only the live name in the file, changed by the script | the script must write the file |
+    | `resolver`, `zone` and `resolve` | a server that is gone is noticed only by time-outs and DNS answers |
+    | both run all the time | twice the memory |
+
+    `resolve` in an upstream needs nginx 1.27.3 or newer. Before that, it was only in the commercial version.
+
+    The `backup` idea has another weakness: nginx goes to green only when blue doesn't answer. That's for failures, not for a switch. In a release, you want to decide the moment, and only after green has been checked.
+
+    The first way is the simplest. One line in one file says what is live. A person can read it, the script can read it, and it survives a restart.
+  followUps:
+    - What happens if the container of the live version gets a new address after a restart?
+    - How do you test that everything comes up again after a reboot?
+  mistakes:
+    - Testing the file only while both versions are running.
+    - Using backup as the switch of a deployment.
+  docs: https://nginx.org/en/docs/http/ngx_http_upstream_module.html#server
+  tags: [nginx, dns, blue-green]
+
+- id: dpl-digest-check
+  level: hard
+  type: output
+  question: The deploy script gets the digest from outside and checks it. Two versions of the check differ only in ^ and $. What do they say to the seven inputs? Why does it matter here?
+  code: |
+    good=sha256:$(printf 'a%.0s' {1..64})
+
+    loose()  { [[ "$1" =~ sha256:[0-9a-f]{64} ]]; }
+    strict() { [[ "$1" =~ ^sha256:[0-9a-f]{64}$ ]]; }
+
+    check() {
+      loose "$2" && l=yes || l=no
+      strict "$2" && s=yes || s=no
+      printf '%-17s loose %-3s  strict %s\n' "$1" $l $s
+    }
+    check "a digest" "$good"
+    check "a tag" "main"
+    check "63 characters" "${good%a}"
+    check "65 characters" "${good}a"
+    check "option in front" "--privileged $good"
+    check "another registry" "evil.example/miner@$good"
+    check "two lines" "$good
+    rm -rf /srv"
+  codeLang: bash
+  short: >-
+    Without ^ and $, the pattern only has to occur somewhere. So an option in front, another registry, a second line and 65 characters all pass. The strict version accepts only the digest itself. The script runs as root, so a loose check gives root to whoever holds the key.
+  answer: |
+    ```text
+    a digest          loose yes  strict yes
+    a tag             loose no   strict no
+    63 characters     loose no   strict no
+    65 characters     loose yes  strict no
+    option in front   loose yes  strict no
+    another registry  loose yes  strict no
+    two lines         loose yes  strict no
+    ```
+
+    `=~` in Bash looks for the pattern **anywhere** in the text. `^` and `$` tie it to the beginning and the end. In Bash, `$` means the end of the whole text, not of a line. That's why "two lines" is refused too. With `grep -E '^…$'`, it would pass, as `grep` checks line by line.
+
+    What the inputs would do in a careless script:
+
+    ```bash
+    docker run $1            # without quotes: --privileged becomes an option
+    docker pull "$1"         # another registry: an image of somebody else
+    bash -c "deploy $1"      # two lines: a second command
+    ```
+
+    Three layers that don't depend on each other:
+
+    1. **Check the whole input** against the narrowest pattern.
+    2. **Put the rest in yourself.** The script adds `ghcr.io/acme/shop@`. The pipeline can't choose a repository.
+    3. **Always in quotes**, and `--` before values if the program knows it.
+
+    Is that exaggerated, as only your pipeline calls the script? The pipeline takes part in many things: actions of others, libraries during the build, colleagues with write access. The script on the server is the border. Behind it stands root.
+
+    A limit remains: the digest may be that of an **old image with a known hole**. It's in your repository and passes each check. Who wants to prevent that checks a signature or an attestation, or keeps a list on the server.
+  followUps:
+    - How would you check the same thing in the gate and in the script, and why in both?
+    - What does the script say if the digest is well-formed but doesn't exist?
+  mistakes:
+    - Checking with grep and forgetting that it works line by line.
+    - Forbidding single characters instead of allowing one form.
+  docs: https://www.gnu.org/software/bash/manual/bash.html#Conditional-Constructs
+  tags: [bash, validation, security]
+
+- id: dpl-not-null-too-early
+  level: hard
+  type: output
+  question: The new version needs a column country. During the release, the old version goes on writing orders and doesn't know the column. Which of the three changes work, and after which one does the old version break?
+  code: |
+    docker run -d --name shop-db -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17-alpine > /dev/null
+    until docker exec shop-db pg_isready -q -h 127.0.0.1; do sleep 0.3; done
+    sql() { docker exec shop-db psql -U postgres -qAt -c "$1" 2>&1 | head -n 1; }
+
+    change() { r=$(sql "alter table orders $1"); echo "${r:-done}"; }
+
+    # the version that's still running knows only these two columns
+    old_insert() { echo "old version: $(sql "insert into orders (id, customer) values ($1, 'Mia') returning 'order $1 saved'")"; }
+
+    sql "create table orders (id int primary key, customer text not null)"
+    old_insert 1
+
+    echo "A: $(change "add column country text not null")"
+    old_insert 2
+    echo "B: $(change "add column country text not null default 'DE'")"
+    old_insert 3
+    echo "C: $(change "alter column country drop default")"
+    old_insert 4
+    docker exec shop-db psql -U postgres -At -c 'select id, country from orders order by id'
+  codeLang: bash
+  short: >-
+    A fails at once, as the existing row has no value. B works, and old inserts get DE. C also works, but it takes the default away, so the next order of the old version fails. Each change may be fine for the table and still wrong for the program that is running.
+  answer: |
+    ```text
+    old version: order 1 saved
+    A: ERROR:  column "country" of relation "orders" contains null values
+    old version: order 2 saved
+    B: done
+    old version: order 3 saved
+    C: done
+    old version: ERROR:  null value in column "country" of relation "orders" violates not-null constraint
+    1|DE
+    2|DE
+    3|DE
+    ```
+
+    | Change | The table says | The old version says |
+    |---|---|---|
+    | A: `NOT NULL`, no default | error, there are rows | goes on |
+    | B: `NOT NULL DEFAULT 'DE'` | fine | fine |
+    | C: remove the default | fine | **each order fails** |
+
+    A is the harmless case, as the migration stops and the release with it. On an **empty** test database, though, A succeeds. So the mistake shows up first in production.
+
+    C is the dangerous one. The migration is green, and the deployment goes on. In the minute until the switch, all orders fail. And after a rollback, they fail for as long as the old version is live.
+
+    In the right order:
+
+    | Release | Migration | Program |
+    |---|---|---|
+    | 1 | column with a default, or nullable | writes `country` |
+    | 2 | fill old rows if needed | reads `country` |
+    | 3 | remove the default | no version without `country` is left, not even for a rollback |
+
+    B doesn't rewrite the table in PostgreSQL, as the default is a fixed value. It's stored once in the catalog. It still needs a short exclusive lock, so set `lock_timeout`.
+
+    Is `DE` true for old orders? That's a question for the business, not for the database. If nobody knows, `NULL` is more honest than an invented country.
+
+    A test for it: run the **old** version's tests against the database **after** the new migration.
+  followUps:
+    - How do you make a column NOT NULL in a large table without a long lock?
+    - Which changes other than NOT NULL break inserts of the old version?
+  mistakes:
+    - Testing migrations only with an empty database.
+    - Packing all three steps into one release.
+  docs: https://www.postgresql.org/docs/17/sql-altertable.html#SQL-ALTERTABLE-NOTES
+  tags: [migrations, postgresql, expand-contract]
+
+- id: dpl-path-of-the-other-machine
+  level: hard
+  type: output
+  question: The docker command runs on a laptop, and the daemon on another machine. Three ways should bring the same file into a container. Which ones work, and why?
+  code: |
+    docker context create shop-server --docker "host=$DOCKER_HOST" > /dev/null     # in real life: host=ssh://deploy@shop-1
+    unset DOCKER_HOST
+    remote() { docker --context shop-server "$@"; }
+
+    mkdir conf; echo "hello from the laptop" > conf/page.txt
+
+    echo "mount: $(remote run --rm --mount "type=bind,source=$PWD/conf,target=/conf" \
+      busybox:1.37 cat /conf/page.txt 2>&1 | grep -o 'bind source path does not exist')"
+
+    echo "stdin: $(remote run --rm -i busybox:1.37 cat < conf/page.txt)"
+
+    printf 'FROM busybox:1.37\nCOPY page.txt /\nCMD cat /page.txt\n' > conf/Dockerfile
+    remote build -q -t shop-page:1 conf > /dev/null
+    echo "build: $(remote run --rm shop-page:1)"
+
+    docker context rm shop-server > /dev/null
+  codeLang: bash
+  short: >-
+    The mount fails, as the path is looked up on the machine with the daemon, and the folder doesn't exist there. Standard input and the build context are sent by the client, so both work. With docker context, mounted files must already be on the server.
+  answer: |
+    ```text
+    mount: bind source path does not exist
+    stdin: hello from the laptop
+    build: hello from the laptop
+    ```
+
+    The client only sends orders. Here, the daemon ran in a virtual machine and was reached through a socket. With `ssh://` it's the same, only farther away.
+
+    | What | Read by |
+    |---|---|
+    | `-v`, `--mount type=bind` | the **daemon**, on its machine |
+    | file secrets and `configs` in Compose | a mount, so the daemon too |
+    | `compose.yaml`, `.env`, `env_file` | the client |
+    | build context, `docker cp`, standard input | the client, and then sent |
+
+    That explains a typical half success. `docker --context shop-1 compose up -d` starts everything, as the compose file is read on the laptop. But `./proxy:/etc/nginx/conf.d` looks for the laptop's path on the server. With the short form `-v`, it's worse: the daemon creates an **empty folder** there, and nginx starts without any site.
+
+    Other limits of this way for deployments:
+
+    - The user needs the socket of Docker, which is the same as root.
+    - There's no lock. Two laptops can deploy at once.
+    - If the line breaks, Compose stops in the middle.
+    - The state of the release is on the laptop, for example in `.env`.
+
+    Use a context to **look**: `ps`, `logs`, `stats`, `exec`. For releases, start a script **on** the server.
+
+    And watch which context is active. `docker context use shop-1` stays in force in every window. A careless `docker compose down -v` then hits production. `--context` in each command, or `DOCKER_CONTEXT` in one window, is safer.
+  followUps:
+    - How would you bring the nginx file to the server instead?
+    - Where is an image stored that you build with this context?
+  mistakes:
+    - Thinking that docker compose copies the mounted files.
+    - Leaving the production context active.
+  docs: https://docs.docker.com/engine/manage-resources/contexts/
+  tags: [docker-context, bind-mount, remote]
+
+- id: dpl-which-images-go
+  level: hard
+  type: output
+  question: A script notes each deployment in a file and takes two decisions from it, where to go back and which images to remove. What do the four lines show? Which mistake do simpler rules make?
+  code: |
+    # time, result and image of each deployment
+    cat > releases.log <<'EOF'
+    12-01 OK shop@a
+    12-03 OK shop@b
+    12-04 FAILED shop@c
+    12-07 OK shop@d
+    12-08 OK shop@b
+    12-10 OK shop@e
+    12-15 OK shop@f
+    EOF
+    now=shop@f
+
+    echo "back to: $(awk -v now="$now" '$2 == "OK" && $3 != now { i = $3 } END { print i }' releases.log)"
+    echo "newest first: $(tac releases.log | awk '!seen[$3]++ { print $3 }' | xargs)"
+    echo "removed with 3 to keep: $(tac releases.log | awk '!seen[$3]++ { print $3 }' | tail -n +4 | xargs)"
+
+    echo "12-16 OK shop@e" >> releases.log; now=shop@e        # somebody went back
+    echo "back to: $(awk -v now="$now" '$2 == "OK" && $3 != now { i = $3 } END { print i }' releases.log)"
+  codeLang: bash
+  short: >-
+    It goes back to shop@e, the last good image that isn't live. The three images used last stay, b among them, as it was deployed a second time. After going back to e, the next rollback leads to f. "The line before" or "sort by build date" would choose wrongly here.
+  answer: |
+    ```text
+    back to: shop@e
+    newest first: shop@f shop@e shop@b shop@d shop@c shop@a
+    removed with 3 to keep: shop@d shop@c shop@a
+    back to: shop@f
+    ```
+
+    **Where to go back.** The rule: the last line with `OK` whose image isn't the live one.
+
+    | Simpler rule | Goes wrong |
+    |---|---|
+    | the line before the last | may be a failed release |
+    | the image of the other colour | may be one that never became healthy |
+    | the commit before | was perhaps never in production |
+
+    Look at the last line. After a rollback from `f` to `e`, the next one leads back to `f`. That's logical, "the last good one before this", but it surprises people who press twice because they want to go further back. So give the script a second way: deploy a chosen digest.
+
+    **Which images to remove.** `tac` turns the file around, and `!seen[$3]++` keeps only the first time an image appears. So `b` counts with its **second** use, and stays.
+
+    Why not `docker image prune -a --filter until=240h`? It looks at the date of the **build**. An image that was built three weeks ago and runs since yesterday is old for it. Running images are safe, but the one you want to go back to isn't.
+
+    Three rules for the cleanup:
+
+    - After the release, and never before. Otherwise the way back is gone when you need it.
+    - It mustn't make a good release fail. So `|| true`.
+    - Only your own images by name, as other projects live on the server too.
+
+    If an image has been removed after all, a rollback pulls it again. So the same rule must apply in the registry: don't delete there what was live in the last weeks.
+  followUps:
+    - How would you note who deployed and for which commit?
+    - What happens with the list if two projects share a server?
+  mistakes:
+    - Running docker system prune -a at the beginning of the deployment.
+    - Keeping the history only in the log of the pipeline.
+  docs: https://docs.docker.com/reference/cli/docker/image/prune/
+  tags: [rollback, cleanup, releases]
+
+- id: dpl-undo-at-every-end
+  level: hard
+  type: output
+  question: A deploy script has set -e and a trap for EXIT. It runs three times, without a fault, with a fault at the pull, and with one at the last check. What's printed? Why is the trap better than an if after each step?
+  code: |
+    cat > deploy.sh <<'EOF'
+    set -euo pipefail
+    old=blue new=green
+    undo() {
+      [ "$?" = 0 ] && return
+      echo "  back: $old" > live
+      echo "  undo"
+    }
+    trap undo EXIT
+
+    step() { echo "  $1"; [ "$1" != "$broken" ]; }
+    step pull
+    step start
+    echo "  live: $new" > live
+    step check
+    step stop-old
+    EOF
+
+    for broken in none pull check; do
+      echo "broken step: $broken"
+      echo "  live: blue" > live
+      broken=$broken bash deploy.sh; code=$?
+      cat live
+      echo "  exit code $code"
+    done
+  codeLang: bash
+  short: >-
+    Without a fault, undo does nothing and green is live. In both other runs, set -e ends the script at the broken step, the trap runs, and blue is live again. The exit code stays 1. The trap catches each end, also those nobody thought of.
+  answer: |
+    ```text
+    broken step: none
+      pull
+      start
+      check
+      stop-old
+      live: green
+      exit code 0
+    broken step: pull
+      pull
+      undo
+      back: blue
+      exit code 1
+    broken step: check
+      pull
+      start
+      check
+      undo
+      back: blue
+      exit code 1
+    ```
+
+    `set -e` ends the script at the first command that fails. `trap undo EXIT` calls the function at **every** end, and `$?` in its first line is the code with which the script ends. The code stays what it was, so the pipeline turns red.
+
+    With an `if` after each step, one is missing sooner or later. And some ends have no `if` at all: an unset variable with `set -u`, a cancelled job, a full disk while writing a file.
+
+    What the function needs:
+
+    - **It can be called at any point.** After a failed pull, nothing was switched. Setting `blue` again does no harm.
+    - **It fails softly.** `set -e` is active in it too. If `docker logs` fails, the rest doesn't run any more. So write `|| true` after everything that isn't essential.
+    - **The most important thing first.** First bring the visitors back, then collect the log, then clean up.
+
+    What `set -e` doesn't see:
+
+    ```bash
+    new=$(make_name | head -n 1)       # only with pipefail
+    local id=$(docker ps -q)           # the code of local counts, not that of docker
+    check && echo "fine"               # a failure here isn't an end
+    if deploy; then echo "ok"; fi      # within deploy, set -e is off
+    ```
+
+    No trap helps against `kill -9` or a power cut. So each step should leave a state from which the next run can start. The next deployment reads what is live from the file and not from its memory.
+  followUps:
+    - What happens with the trap if somebody presses Ctrl+C?
+    - Which steps can't be undone by a function like this?
+  mistakes:
+    - Ending undo with exit 0, so that the pipeline is green.
+    - Rolling back the database in the trap.
+  docs: https://www.gnu.org/software/bash/manual/bash.html#index-trap
+  tags: [bash, trap, rollback]
+
+- id: dpl-five-pushes
+  level: hard
+  type: output
+  question: This program plays the rule of GitHub Actions for a concurrency group. Four pushes come within four minutes, and a deployment takes six. What happens to B, C and D in the three settings? Which one do you take for production?
+  code: |
+    # plays the rule for one concurrency group: one deployment runs, others wait
+    def play(pushes, takes, queue_max=False, cancel_in_progress=False):
+        log, waiting, running, ends = [], [], None, 0
+        for minute in range(0, 60):
+            if running and minute == ends:
+                log.append(f"{running} done")
+                running = None
+            for name, at in pushes:
+                if at == minute:
+                    if running and cancel_in_progress:
+                        log.append(f"{running} STOPPED")
+                        running = None
+                    if waiting and not queue_max:
+                        log.append(f"{waiting.pop()} dropped")
+                    waiting.append(name)
+            if not running and waiting:
+                running, ends = waiting.pop(0), minute + takes
+        return ", ".join(log)
+
+    pushes = [("A", 0), ("B", 2), ("C", 3), ("D", 4)]
+    print("default:           ", play(pushes, takes=6))
+    print("queue: max:        ", play(pushes, takes=6, queue_max=True))
+    print("cancel-in-progress:", play(pushes, takes=6, cancel_in_progress=True))
+  codeLang: python
+  short: >-
+    By default, one runs and one waits, and each newer one replaces the waiting one. So A and D are deployed. With queue max, all four run one after the other. With cancel-in-progress, A, B and C are stopped in the middle, and only D finishes. For production, the default fits best.
+  answer: |
+    ```text
+    default:            B dropped, C dropped, A done, D done
+    queue: max:         A done, B done, C done, D done
+    cancel-in-progress: A STOPPED, B STOPPED, C STOPPED, D done
+    ```
+
+    This is a model of the documented rules, not GitHub itself.
+
+    | Setting | Good for | Problem |
+    |---|---|---|
+    | default | **deployments** | B and C are shown as cancelled, which looks like a fault |
+    | `queue: max` | releases that must all happen, such as migrations one by one | D waits for 18 minutes |
+    | `cancel-in-progress: true` | tests of a pull request | a deployment stops anywhere |
+
+    The default is right because D contains the changes of A, B and C. Nobody needs B in between.
+
+    `cancel-in-progress` is right for tests, as the old result interests nobody. In a deployment, the question is **where** it stops: after the migration, or between the switch and the last check.
+
+    ```yaml
+    concurrency:
+      group: production
+      cancel-in-progress: false
+    ```
+
+    Details that count:
+
+    - Put it on the **job** that deploys. On the whole workflow, the tests wait too.
+    - All workflows that touch the server need the **same** name, also the rollback. Names don't distinguish capital letters.
+    - The order isn't guaranteed. An older commit whose tests took longer can come last.
+    - It counts only within one repository. Two repositories for one server need the lock on the server.
+
+    `queue: max` can't be combined with `cancel-in-progress: true`.
+  followUps:
+    - How do you explain a cancelled run to somebody who sees only the grey symbol?
+    - Where would you keep an older commit from overtaking a newer one?
+  mistakes:
+    - Copying cancel-in-progress from the workflow for tests to the one for deployments.
+    - Using the branch in the group name, so that two branches deploy at once.
+  docs: https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency#using-concurrency-in-different-scenarios
+  tags: [github-actions, concurrency, queue]
+
+- id: dpl-waiting-for-nothing
+  level: hard
+  type: output
+  question: Both services are ready after one second. Both have a health check every 8 seconds. Why does a deployment wait so much longer for one of them?
+  code: |
+    cat > compose.yaml <<'EOF'
+    name: shop
+    services:
+      slow:
+        image: busybox:1.37
+        init: true
+        command: sh -c 'sleep 1; touch /tmp/ready; sleep 600'
+        healthcheck: { test: test -f /tmp/ready, interval: 8s }
+      quick:
+        image: busybox:1.37
+        init: true
+        command: sh -c 'sleep 1; touch /tmp/ready; sleep 600'
+        healthcheck: { test: test -f /tmp/ready, interval: 8s, start_period: 30s, start_interval: 1s }
+    EOF
+    for service in slow quick; do
+      SECONDS=0
+      docker compose up -d --wait $service
+      [ $SECONDS -ge 7 ] && echo "$service: more than 7 seconds" || echo "$service: less than 7 seconds"
+    done
+  codeLang: bash
+  short: >-
+    Docker makes the first check only after one interval, so after 8 seconds. With start_period and start_interval, it checks every second during the start. So up --wait returns soon after the service is ready. Long intervals are fine for the operation, but not for the start.
+  answer: |
+    ```text
+    slow: more than 7 seconds
+    quick: less than 7 seconds
+    ```
+
+    The state is *starting* until the first check succeeds. Nobody asks earlier, so the container is ready and waits for its first check.
+
+    With the default interval of 30 seconds, each deployment takes at least half a minute. With blue and green and a rollback, this time counts twice, and the rollback is the one in a hurry.
+
+    | Setting | Meaning |
+    |---|---|
+    | `interval` | pause between checks in normal operation |
+    | `start_period` | so long, failures don't count |
+    | `start_interval` | pause between checks **during** the start period |
+    | `retries` | failures in a row until *unhealthy* |
+    | `timeout` | how long one check may take |
+
+    For a Spring Boot application, something like this fits:
+
+    ```yaml
+    healthcheck:
+      test: curl -fsS -o /dev/null http://127.0.0.1:8080/actuator/health/readiness
+      interval: 15s
+      start_period: 60s
+      start_interval: 1s
+    ```
+
+    `start_period` isn't a pause. After the first success, it's over at once. So choose it generously: the slowest start that you accept.
+
+    Two limits work together at a release. `start_period` plus the retries decide when a container counts as *unhealthy*. `--wait-timeout` decides when the script gives up. Make the second one larger. Otherwise, you only see "timeout" and not the reason.
+
+    `start_interval` came with Docker Engine 25. Older ones don't know it.
+  followUps:
+    - Why is a check every second a bad idea in normal operation?
+    - How does a slow check look in docker inspect?
+  mistakes:
+    - Shortening interval for everybody so that releases get faster.
+    - Setting start_period so short that a slow start counts as a failure.
+  docs: https://docs.docker.com/reference/compose-file/services/
+  tags: [healthcheck, start-interval, compose]
+
+- id: dpl-chunk-is-gone
+  level: hard
+  type: output
+  question: The JavaScript files of a site have a hash in their name. A visitor opens the page, and then a release comes. What does their browser get for the file of the old page? What does the last line change?
+  code: |
+    # two builds of a site. The names of the files contain a hash of their content
+    mkdir -p v1/static v2/static all/static
+    echo '<script src="/static/app-111.js">' > v1/index.html; echo 'old' > v1/static/app-111.js
+    echo '<script src="/static/app-222.js">' > v2/index.html; echo 'new' > v2/static/app-222.js
+
+    cat > site.conf <<'EOF'
+    server {
+      listen 80;
+      location /        { root /live; }
+      location /static/ { root /all; try_files $uri @live; }      # files of all releases first
+      location @live    { root /live; }
+    }
+    EOF
+    start() {       # $1 is the release
+      docker rm -f shop-web > /dev/null 2>&1
+      docker run -d --name shop-web -v "$PWD/site.conf:/etc/nginx/conf.d/default.conf:ro" \
+        -v "$PWD/$1:/live:ro" -v "$PWD/all:/all:ro" nginx:alpine > /dev/null
+      until docker exec shop-web curl -s -o /dev/null http://localhost/; do sleep 0.2; done
+    }
+    code() { docker exec shop-web curl -s -o /dev/null -w '%{http_code}' "http://localhost/static/$1"; }
+
+    start v1
+    echo "release 1: app-111 $(code app-111.js)"
+    start v2                                    # a visitor still has the page of release 1 open
+    echo "release 2: app-111 $(code app-111.js), app-222 $(code app-222.js)"
+    cp v1/static/* v2/static/* all/static/      # what the deployment should have done before
+    echo "with all:  app-111 $(code app-111.js), app-222 $(code app-222.js)"
+  codeLang: bash
+  short: >-
+    After the release, the old file answers 404, as the new container has only the new files. If the files of all releases lie in one folder that the proxy serves, both pages work. Because of the hash in the name, they never collide.
+  answer: |
+    ```text
+    release 1: app-111 200
+    release 2: app-111 404, app-222 200
+    with all:  app-111 200, app-222 200
+    ```
+
+    A page in a browser lives longer than a container. Somebody opens the shop, goes for lunch, and clicks on "Checkout". The browser loads the part for this page, and its name belongs to the old build. The result is a `ChunkLoadError`, and the click does nothing.
+
+    Even a release without a gap has this problem. No request was lost, and still the page is broken.
+
+    With Next.js, three things help:
+
+    | Measure | Helps with |
+    |---|---|
+    | keep `.next/static` of older releases and serve them from one place | old pages go on working |
+    | `deploymentId` in `next.config` | the browser notices another version, and loads the page fully at the next change |
+    | a CDN that keeps the files | both, for files that somebody has loaded before |
+
+    Copy the files out **before** the switch, when the new image is there:
+
+    ```bash
+    id=$(docker create "$image")
+    docker cp "$id":/app/.next/static/. /srv/shop/static/
+    docker rm "$id"
+    ```
+
+    Since each name contains the hash of the content, nothing is overwritten. Files that haven't been used for some weeks can go.
+
+    The same question exists for the **interface**: the old page calls the new API. If a field has been renamed, the page breaks without any 404. So an API that a browser uses needs the same patience as the database: first add, and remove much later.
+  followUps:
+    - Why isn't it enough to send index.html with no-cache?
+    - How long do you keep the old files?
+  mistakes:
+    - Testing a release only with a freshly loaded page.
+    - Catching the error and loading the page again without a limit, so that it loads in a circle.
+  docs: https://nextjs.org/docs/app/guides/self-hosting#version-skew
+  tags: [nextjs, static-files, version-skew]
+
+- id: dpl-deploy-step-in-the-workflow
+  level: hard
+  type: code
+  question: Write the job that tells one server over SSH to start a new image. It should have no more rights than it needs, know the server, never overlap with another one, and prove that the new version is live.
+  short: >-
+    An environment with the key, permissions empty, a concurrency group without cancelling, the key in a file with narrow rights, a stored host key with StrictHostKeyChecking=yes, one SSH command with the digest, and at the end a question to the public address, whose answer must be the commit.
+  answer: |
+    ```yaml
+    permissions: {}
+
+    jobs:
+      # … test and image, with the output "digest"
+      production:
+        needs: image
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        environment:
+          name: production
+          url: https://shop.example.com
+        concurrency:
+          group: production
+          cancel-in-progress: false
+        steps:
+          - name: Tell the server
+            env:
+              KEY: ${{ secrets.DEPLOY_KEY }}
+              KNOWN_HOSTS: ${{ vars.DEPLOY_KNOWN_HOSTS }}
+              HOST: ${{ vars.DEPLOY_HOST }}
+              DIGEST: ${{ needs.image.outputs.digest }}
+            run: |
+              umask 077
+              printf '%s\n' "$KEY" > key
+              printf '%s\n' "$KNOWN_HOSTS" > known_hosts
+              ssh -i key -o IdentitiesOnly=yes -o BatchMode=yes -o ServerAliveInterval=15 \
+                -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=yes \
+                "deploy@$HOST" "deploy $DIGEST"
+          - name: Look from outside
+            run: |
+              version=$(curl -fsS --retry 5 https://shop.example.com/api/version)
+              [ "$version" = "$GITHUB_SHA" ]
+    ```
+
+    | Line | Why |
+    |---|---|
+    | `permissions: {}` | the job needs nothing from GitHub. It doesn't even check out the code |
+    | `umask 077` | ssh refuses a key that others can read |
+    | `printf '%s\n'` | a key without the last line break is "invalid format" |
+    | values through `env` | nothing from outside is pasted into the script text |
+    | `BatchMode=yes` | an error instead of a question that nobody answers |
+    | `ServerAliveInterval` | the connection isn't cut while the server waits silently |
+    | the last step | green means that visitors have this commit |
+
+    No action from the marketplace is needed for SSH. A third-party action would see the key.
+
+    The exit code of `ssh` is that of the remote command. So a failed deployment makes the job red by itself. 255 means that the connection failed.
+  followUps:
+    - What does the job show if the connection breaks while the server goes on?
+    - How do you get a second attempt without building again?
+  mistakes:
+    - Writing the secret directly into the run block.
+    - Giving the job packages write, although only the build needs it.
+  docs: https://docs.github.com/en/actions/reference/security/secure-use#use-an-intermediate-environment-variable
+  tags: [github-actions, ssh, workflow]
+
+- id: dpl-staging-then-production
+  level: hard
+  type: code
+  question: Each commit on main should go to staging first and then to production, with the same image and without writing the steps twice. How do you build that in GitHub Actions?
+  short: >-
+    One job builds and returns the digest. A reusable workflow gets the environment and the digest as inputs, and is called twice. Production needs staging and takes the digest from the build. Keys and addresses come from the environment of each call.
+  answer: |
+    ```yaml
+    name: staging-then-production
+    on:
+      push:
+        branches: [main]
+
+    permissions: {}
+
+    jobs:
+      image:
+        uses: ./.github/workflows/image.yml         # tests, builds, pushes, returns the digest
+        permissions:
+          contents: read
+          packages: write
+
+      staging:
+        needs: image
+        uses: ./.github/workflows/to-server.yml
+        with:
+          environment: staging
+          digest: ${{ needs.image.outputs.digest }}
+        secrets: inherit
+
+      production:
+        needs: [image, staging]
+        uses: ./.github/workflows/to-server.yml
+        with:
+          environment: production
+          digest: ${{ needs.image.outputs.digest }}
+        secrets: inherit
+    ```
+
+    The part that is used twice:
+
+    ```yaml
+    # .github/workflows/to-server.yml
+    name: to-server
+    on:
+      workflow_call:
+        inputs:
+          environment: { type: string, required: true }
+          digest: { type: string, required: true }
+
+    permissions: {}
+
+    jobs:
+      deploy:
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        environment: ${{ inputs.environment }}
+        concurrency:
+          group: deploy-${{ inputs.environment }}
+          cancel-in-progress: false
+        steps:
+          - env:
+              KEY: ${{ secrets.DEPLOY_KEY }}
+              KNOWN_HOSTS: ${{ vars.DEPLOY_KNOWN_HOSTS }}
+              HOST: ${{ vars.DEPLOY_HOST }}
+              DIGEST: ${{ inputs.digest }}
+            run: |
+              umask 077
+              printf '%s\n' "$KEY" > key
+              printf '%s\n' "$KNOWN_HOSTS" > known_hosts
+              ssh -i key -o IdentitiesOnly=yes -o BatchMode=yes \
+                -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=yes \
+                "deploy@$HOST" "deploy $DIGEST"
+    ```
+
+    Why it works:
+
+    - **One digest.** Both calls take it from the job `image`. Nobody can build production anew by mistake.
+    - **The same names, different values.** `DEPLOY_KEY` and `DEPLOY_HOST` exist in both environments. The line `environment:` decides which ones the job gets.
+    - **Order.** `needs: [image, staging]` stops production if staging fails.
+    - **Rights.** A called workflow can't have more rights than its caller gives it.
+
+    `secrets: inherit` looks as if the caller handed over its own keys. But the values come from the environment that the **called** job names. An environment secret wins over one of the repository with the same name.
+
+    What belongs between both steps? At least a test against staging that logs in and buys something. Without it, staging only shows that the container starts. If a person has to look, put the rule on the environment `production`, not on a job.
+
+    What staging doesn't show: the amount of data, the load, real settings and real certificates. Migrations are the best example, as they take milliseconds on a small table. So try large ones with a restored copy of the data, without personal details.
+  followUps:
+    - How do you keep staging from sending real e-mails?
+    - What do you do when production has to be repaired while something else is in staging?
+  mistakes:
+    - Building one image for each environment.
+    - Having different compose files for staging and production that drift apart.
+  docs: https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows
+  tags: [staging, reusable-workflows, digest]
+
+- id: dpl-who-migrates
+  level: hard
+  type: concept
+  question: Who should run the database migrations on a server with Docker Compose, the application at its start, an own step in the deployment, or a person? What happens when two copies start at the same moment?
+  short: >-
+    For a small application, the start is fine, as Flyway takes a lock and the second copy waits. An own step before the start gives a clear log and allows a separate database user. A person does the few changes that take hours. In all cases, the migration must fit the version that is still running.
+  answer: |
+    | | At the start | Own step | By hand |
+    |---|---|---|---|
+    | Work | none | one line in the script | each time |
+    | Error looks like | "container unhealthy" | the error message itself | the error message itself |
+    | Rights of the application | may change tables | only read and write | only read and write |
+    | Long migration | runs into the limit of the health check | takes as long as it needs | planned |
+
+    **Two copies at once:** with Flyway and PostgreSQL, one copy takes an advisory lock. In a test, two containers started together. One applied the migration, the other waited, found the schema *up to date*, and started. So this case is safe. What isn't safe is the third copy, the **old version**, that is still answering visitors.
+
+    As an own step with Spring Boot, the same image does it:
+
+    ```yaml
+    migrate:
+      image: ${NEXT:-none}
+      restart: "no"
+      command: ["--spring.flyway.enabled=true", "--spring.main.web-application-type=none"]
+    ```
+
+    ```bash
+    NEXT=$image docker compose run --rm -T migrate
+    ```
+
+    `run` returns the exit code of the program. If the migration fails, the script stops, and nothing has been started yet. The application itself has `SPRING_FLYWAY_ENABLED: "false"`.
+
+    The step also allows two database users: one owns the tables and is known only to `migrate`, and the application may only read and write rows. Then a hole in the application can't drop a table.
+
+    Don't let the pipeline connect to the database from outside. That needs an open port and the password at GitHub.
+  followUps:
+    - What do you do if a migration has been applied only halfway?
+    - How do you set up the two database users in Flyway?
+  mistakes:
+    - Starting the migration after the switch.
+    - Giving the service migrate a restart policy, so that a broken migration runs in a circle.
+  docs: https://docs.spring.io/spring-boot/how-to/data-initialization.html#howto.data-initialization.migration-tool.flyway
+  tags: [migrations, flyway, compose]
+
+- id: dpl-one-image-three-places
+  level: hard
+  type: concept
+  question: The same image should run on a laptop, in staging and in production. Where do the differences come from? What about NEXT_PUBLIC variables, and what may never depend on the environment?
+  short: >-
+    Differences come from outside at the start, through environment variables and secret files. The image contains only defaults that are safe. NEXT_PUBLIC values are written into the JavaScript at build time and can't be changed later, so values that differ must be read on the server at runtime.
+  answer: |
+    | Comes with | Examples |
+    |---|---|
+    | the **image** | code, libraries, defaults that hurt nobody |
+    | the **environment** | address of the database, log level, name of the environment |
+    | a **secret file** | passwords, keys |
+    | the **database** | settings that people change while it runs |
+
+    The test question: could you take the image from staging and start it in production, without building? If not, something from the environment is baked in.
+
+    **Spring Boot** reads variables and files over `application.yaml`. `SPRING_DATASOURCE_URL` wins over `spring.datasource.url` in the image. Profiles such as `application-production.yaml` in the image work too, but then a new environment needs a new build.
+
+    **Next.js** has two kinds:
+
+    - Variables without a prefix are read on the **server**. They can change at each start, if the page isn't prerendered.
+    - `NEXT_PUBLIC_API_URL` is replaced by its value during `next build`. After that, it's a text in a JavaScript file.
+
+    Solutions for the second kind:
+
+    1. **Don't need it.** Call `/api/…` on the same address, and let the proxy pass it on. That's the best one, and CORS disappears too.
+    2. Read the value in a server component after `connection()`, and pass it to the client component.
+    3. A small address `/config.json` that the page loads.
+
+    What should **never** differ: the code path. `if (env === "staging")` means that you test something else than what you run. Use one switch per behaviour instead, such as `MAIL_ENABLED`.
+
+    Check required values at the start and stop with a clear message. A missing variable should end in the deployment, not in the first order.
+  followUps:
+    - How do you show in the browser that somebody is on staging?
+    - Why is a value in a prerendered page also fixed at build time?
+  mistakes:
+    - Building one image per environment because of a single address.
+    - Falling back to a production address when a variable is missing.
+  docs: https://nextjs.org/docs/app/guides/environment-variables#runtime-environment-variables
+  tags: [configuration, nextjs, spring-boot]
+
+- id: dpl-cancelled-halfway
+  level: hard
+  type: debug
+  question: Since this morning, no deployment works. Each one ends with the same message. Yesterday evening, two pushes came shortly after each other. What happened, and what do you change?
+  code: |
+    # workflow
+    concurrency:
+      group: deploy
+      cancel-in-progress: true
+
+    # deploy.sh on the server
+    [ -e /srv/shop/lock ] && { echo "another deployment is running"; exit 1; }
+    touch /srv/shop/lock
+    docker compose pull
+    docker compose up -d --wait
+    rm /srv/shop/lock
+
+    # log of today
+    another deployment is running
+  codeLang: text
+  short: >-
+    The second push cancelled the first deployment while it was running. The script was stopped before rm, so the lock file stayed. Use flock, whose lock ends with the process, don't cancel deployments, and make the script finish even if the connection breaks.
+  answer: |
+    Three weaknesses come together:
+
+    **1. The run is cancelled.** `cancel-in-progress: true` ends the job, and with it the SSH client. On the server, the script loses its output and dies at the next `echo` or as soon as a program can't write any more.
+
+    **2. The lock is a file.** Nobody removes it after such an end. Now it says "running" forever.
+
+    **3. Nobody knows the state.** Was it between `pull` and `up`, or in the middle of `up`?
+
+    First find out what is there, and only then remove the file:
+
+    ```bash
+    pgrep -af deploy.sh        # is one really running?
+    docker compose ps          # which containers, which state?
+    curl -s http://127.0.0.1:8000/api/version
+    ```
+
+    Then repair it:
+
+    ```bash
+    exec 9> /srv/shop/deploy.lock
+    flock -n 9 || { echo "another deployment is running" >&2; exit 75; }
+    exec > >(tee -ap deploy.log) 2>&1
+    ```
+
+    - The lock of `flock` belongs to the process. After a crash, it's gone by itself. The file may stay, as it means nothing.
+    - `tee -p` goes on writing to the file when the connection is gone. So the script comes to its end.
+
+    ```yaml
+    concurrency:
+      group: production
+      cancel-in-progress: false
+    ```
+
+    An `rm` in a trap would be better than nothing. But it doesn't help with `kill -9` or a power cut, and two scripts can still pass the line `[ -e … ]` at once.
+
+    And `timeout-minutes` cancels too. Set it clearly higher than all waiting times of the script together.
+  followUps:
+    - How does a person see whether the cancelled deployment came to its end?
+    - Why does the run of GitHub turn red although the server has finished?
+  mistakes:
+    - Deleting the lock file and going on without looking at the containers.
+    - Deleting the lock file automatically after ten minutes.
+  docs: https://man7.org/linux/man-pages/man1/flock.1.html#DESCRIPTION
+  tags: [concurrency, lock, debugging]
+
+- id: dpl-healthy-but-broken
+  level: hard
+  type: debug
+  question: The deployment is green, all containers are healthy, and every page with data fails. Spring Boot runs with its default health settings. Why didn't the check notice, and would you change the check?
+  code: |
+    $ docker compose ps --format '{{.Service}} {{.Status}}'
+    green Up 2 minutes (healthy)
+    $ curl -s localhost:8080/actuator/health/readiness
+    {"status":"UP"}
+    $ curl -sm 5 -o /dev/null -w '%{http_code}\n' localhost:8080/api/products
+    000
+  codeLang: text
+  short: >-
+    The readiness group contains no external systems by default, so it stays UP without a database. That's sensible for an operating application, but not enough for a release. Keep the health check, and let the deploy script try a page that needs the database before it switches.
+  answer: |
+    `000` from `curl` means no answer at all. The request waits for a connection from the pool, and `curl` gives up after five seconds.
+
+    Spring Boot doesn't put the database into `readiness` by itself. The reason is written in its documentation: if a shared database has a short problem, **all** copies would report "not ready" at the same time. Then nobody answers, not even the pages that don't need the database.
+
+    So there are two questions with two answers:
+
+    | Question | Who asks | What it may contain |
+    |---|---|---|
+    | Is this process able to work? | Docker, every 15 seconds | itself |
+    | Is this **release** good? | the script, once | database, settings, a real page |
+
+    The second one belongs in the script, before the switch:
+
+    ```bash
+    docker compose up -d --no-deps --wait "$new"
+    docker compose exec -T proxy curl -fsS -m 5 -o /dev/null "http://$new:8080/api/products"
+    ```
+
+    `-f` makes an error out of 500, and `-m 5` out of silence. Choose a page that reads from the database and changes nothing.
+
+    You could extend the group:
+
+    ```properties
+    management.endpoint.health.group.readiness.include=readinessState,db
+    ```
+
+    With a single copy and a single database, that's defensible. But then a short pause of the database marks the container *unhealthy*, and every deployment at this time fails. The page in the script is the better place.
+
+    For the reason itself, look at the log of the new version: wrong address, wrong password, network `data` missing, too many connections.
+  followUps:
+    - Why should the database never be part of the liveness check?
+    - Which page would you take if all pages need a login?
+  mistakes:
+    - Putting every external service into the health check.
+    - Testing only the start page, which comes from a cache.
+  docs: https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.kubernetes-probes.external-state
+  tags: [health, readiness, smoke-test]
+
+- id: dpl-fork-wants-a-preview
+  level: hard
+  type: scenario
+  question: An open-source project wants a preview of every pull request on its own server, also for contributions from strangers. What do you allow, what not, and how do you build it?
+  short: >-
+    Code from strangers is a program that runs on your machine. A fork's pull request gets no secrets, and that's right. Show previews for branches of the team, and for forks only static files without own code on the server, or after a person has read the change, on a separate machine without secrets.
+  answer: |
+    Ask what the stranger gets. A preview **runs their code** with your network, your memory and your domain.
+
+    | Danger | Example |
+    |---|---|
+    | stealing secrets | the build prints all variables |
+    | using the server | a miner in a `postinstall` script |
+    | reaching neighbours | the preview talks to production's database |
+    | abusing the name | a false login page under `pr-12.example.com` |
+
+    GitHub protects you with its default: a workflow of a fork's `pull_request` gets **no secrets** and a read-only token. The dangerous step is a way around it, such as `pull_request_target` together with a checkout of the foreign code.
+
+    A plan:
+
+    1. **Forks:** only tests, on GitHub's own runners, without secrets. The built site can be kept as an artifact that a reviewer downloads.
+    2. **Branches of the team:** automatic preview. Whoever can push has your trust already.
+    3. **A fork that needs a preview:** a maintainer reads the change, and then pushes it to a branch of their own. A new commit needs a new look.
+
+    And the machine for it:
+
+    - separate from production, without any production secret
+    - on another domain, not a subdomain of the shop, so that no cookies reach it
+    - a small empty database per preview, limits for memory and CPU
+    - removed when the pull request is closed, and in any case after some days
+
+    The platforms offer previews too. Coolify's documentation warns about exactly this, and can limit them to members of the repository. Leave that limit on.
+
+    A static preview, without code on the server, answers most questions of a reviewer and avoids nearly all of these dangers.
+  followUps:
+    - Why isn't it enough to approve the first contribution of a person?
+    - What does the preview need if the API lives in another repository?
+  mistakes:
+    - Giving forks secrets so that the preview works for everybody.
+    - Running previews beside production because the server has room.
+  docs: https://docs.github.com/en/actions/reference/security/secure-use#mitigating-the-risks-of-untrusted-code-checkout
+  tags: [forks, previews, security]
+
+- id: dpl-runner-on-the-server
+  level: hard
+  type: scenario
+  question: A small company has a private repository and wants to close port 22. Somebody proposes a self-hosted runner on the production server, "as the repository is private anyway". What do you answer, and what do you propose?
+  short: >-
+    The port would be closed, but everyone who can change a workflow could run programs on the production server, and each library in a build too. Private only limits who that is. Better is a server that fetches the new digest by itself, a VPN for SSH, or a runner on a separate small machine that may only call the deploy script.
+  answer: |
+    What is right about the idea: the runner opens the connection itself, and no key lies at GitHub.
+
+    What it overlooks:
+
+    - **Everybody with write access** can add a workflow with `runs-on: self-hosted`. GitHub's documentation even counts those who can only fork and open a pull request.
+    - **The runner isn't cleaned.** What one job leaves behind, the next one finds: files, processes, logins.
+    - **To use Docker, the user of the runner needs the socket.** That's root on the production server.
+    - **Builds run there too**, if somebody writes the label into a test workflow. Then `npm install` runs beside the database.
+
+    "Private" answers the question of strangers. It doesn't answer the question of a stolen account or a manipulated library.
+
+    Proposals, the simplest first:
+
+    | Way | Open port | Who can run something on the server |
+    |---|---|---|
+    | **timer on the server** that compares the digest of `shop:main` | none | whoever can push this image |
+    | **SSH over a VPN**, with the forced command | none in public | the holder of the key, only the script |
+    | **runner on a separate machine** | none in public | workflows run there, and it may only call the script |
+
+    For a small company, take the first one. The server needs a read token for the registry and nothing else. Two things have to be added: a message when a deployment fails, and the approval **before** the tag `main` moves.
+
+    If it has to be a runner: separate machine, runner group or repository limited, started as a fresh one for each job (`--ephemeral`), and the forced command on the production server stays.
+
+    And port 22 with keys only, without root and passwords, isn't a scandal either. Compare the danger honestly with the one you would bring in.
+  followUps:
+    - How does the team see in GitHub which version is running when the server fetches it itself?
+    - What does --ephemeral change, and what not?
+  mistakes:
+    - Treating "private repository" as the same as "trusted code".
+    - Putting the user of the runner into the group docker and calling it a user without rights.
+  docs: https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners
+  tags: [self-hosted-runner, security, network]
+
+- id: dpl-the-line-breaks
+  level: advanced
+  type: output
+  question: A script runs over SSH, and the connection breaks after the first line. In the program, head plays that part. What does each of the two scripts still do on the server? What makes the difference?
+  code: |
+    cat > plain.sh <<'EOF'
+    for step in pull migrate start switch; do
+      echo "$step"
+      echo "$step" >> done.txt
+      sleep 0.3
+    done
+    EOF
+    (echo 'exec > >(tee -ap deploy.log) 2>&1'; cat plain.sh) > logged.sh
+
+    for script in plain.sh logged.sh; do
+      rm -f done.txt
+      echo "$script"
+      bash $script | head -n 1 | sed 's/^/  seen: /'        # head leaves after one line, like a broken connection
+      sleep 2
+      echo "  done: $(xargs < done.txt)"
+    done
+  codeLang: bash
+  short: >-
+    The plain script dies at its second echo, as nobody reads the other end of the pipe any more. So only pull is done. In the second one, all output goes to tee, which with -p goes on writing to the file when the reader is gone. The script comes to its end.
+  answer: |
+    ```text
+    plain.sh
+      seen: pull
+      done: pull
+    logged.sh
+      seen: pull
+      done: pull migrate start switch
+    ```
+
+    Without a terminal, `sshd` gives the program pipes. When the connection ends, `sshd` closes its side. The program itself isn't stopped. It notices only when it **writes**: the kernel sends SIGPIPE, and the default for that is to end.
+
+    So the place of the break depends on the next output. A quiet script would run to its end, and a talkative one stops anywhere, for example between `start` and `switch`.
+
+    What `exec > >(tee -ap deploy.log) 2>&1` changes:
+
+    | Part | Effect |
+    |---|---|
+    | `> >(…)` | the script writes to `tee` and not to the connection |
+    | `-a` | the log stays on the server, one file for all deployments |
+    | `-p` | an error at the pipe doesn't end `tee`. It goes on with the file |
+
+    With a plain `tee -a`, `tee` would die first and then the script, one line later.
+
+    Other ways: `nohup`, `setsid`, or `systemd-run --unit=shop-deploy …`. The last one is the strongest, as the work is a unit of its own, with its log in the journal. But then the pipeline has to wait for the result separately.
+
+    With a **terminal** (`ssh -t`), it's different. There the program gets SIGHUP when the line breaks. So no `-t` in pipelines.
+
+    In the test with a real `sshd`, the client was killed in the middle of a deployment. The script finished, and the new version was live. The pipeline would be red all the same, so look at `status` before you start again.
+  followUps:
+    - How does the trap of the script behave when it gets SIGPIPE?
+    - Why does the lock help the second attempt here?
+  mistakes:
+    - Believing that a program always ends when the SSH connection ends.
+    - Concluding from a red pipeline that nothing was changed on the server.
+  docs: https://www.gnu.org/software/coreutils/manual/html_node/tee-invocation.html
+  tags: [ssh, sigpipe, tee]
+
+- id: dpl-older-run-comes-last
+  level: advanced
+  type: output
+  question: A deploy script compares the number of the run with the last one. Run 99 comes after run 100, as its tests took longer. What happens with each call? What does this rule make difficult?
+  code: |
+    cat > deploy.sh <<'EOF'
+    # usage: deploy.sh RUN_NUMBER VERSION
+    last=$(cat last-run 2> /dev/null || echo 0)
+    if [ "$1" -lt "$last" ]; then
+      echo "run $1 refused, run $last was here before"
+      exit 3
+    fi
+    echo "$1" > last-run
+    echo "$2" > live
+    echo "run $1 deployed $2"
+    EOF
+    echo none > live
+
+    bash deploy.sh 98 a93e
+    bash deploy.sh 100 c04d      # the tests of run 99 take longer today
+    bash deploy.sh 99 b7f2;  echo "  exit code $?, live: $(cat live)"
+    bash deploy.sh 100 c04d; echo "  exit code $?, live: $(cat live)"
+    bash deploy.sh 98 a93e;  echo "  exit code $?, live: $(cat live)"
+  codeLang: bash
+  short: >-
+    Run 99 is refused, as 100 was there before. The same run may come again, for example after a network error. Run 98 is refused too, and that's the price, since going back by starting an old run doesn't work any more. A rollback needs its own way that skips the comparison on purpose.
+  answer: |
+    ```text
+    run 98 deployed a93e
+    run 100 deployed c04d
+    run 99 refused, run 100 was here before
+      exit code 3, live: c04d
+    run 100 deployed c04d
+      exit code 0, live: c04d
+    run 98 refused, run 100 was here before
+      exit code 3, live: c04d
+    ```
+
+    Without the rule, the site would have gone back from `c04d` to `b7f2` without anybody deciding it. Everything would be green. This happens when tests take different lengths of time, when somebody starts a failed job again, or when an approval comes late.
+
+    `concurrency` doesn't help, as it only ensures that two don't run at the **same time**. GitHub doesn't promise an order.
+
+    What you can compare:
+
+    | | Good | Bad |
+    |---|---|---|
+    | `github.run_number` | simple, always grows | counts per workflow. A second workflow has its own numbers |
+    | time of the commit | survives a new workflow | can be wrong or equal |
+    | is the commit still the newest on `main`? | exact | the job needs a question to GitHub |
+
+    The third one fits into the workflow, as the first step of the deployment:
+
+    ```yaml
+    - run: |
+        newest=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+        [ "$newest" = "$GITHUB_SHA" ] || { echo "a newer commit exists"; exit 1; }
+      env: { GH_TOKEN: "${{ github.token }}" }
+    ```
+
+    It needs `contents: read`. But if there's a commit every few minutes, nothing ever gets through with this strict form.
+
+    **The rollback** has to be a separate command with a separate meaning. "Start the old run again" is no longer allowed, and that's good. An old run also brings the old workflow and maybe old settings with it. After a rollback, the next normal deployment has a higher number, so it works without any special case.
+  followUps:
+    - What happens if the workflow file is renamed and the numbers start at 1 again?
+    - How do you stop the next push from undoing a rollback?
+  mistakes:
+    - Thinking that a concurrency group keeps the order of the commits.
+    - Allowing "force" as an option in the normal way of the pipeline.
+  docs: https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#concurrency
+  tags: [order, concurrency, rollback]
+
+- id: dpl-two-users-for-rotation
+  level: advanced
+  type: output
+  question: The password of the database has to be changed while the application is running. First it's done with one user, and then with two. What do the logins say, and what happens with the connection that is already open?
+  code: |
+    docker run -d --name shop-db -e POSTGRES_PASSWORD=admin postgres:17-alpine > /dev/null
+    until docker exec shop-db pg_isready -q -h 127.0.0.1; do sleep 0.3; done
+    admin() { docker exec shop-db psql -U postgres -qc "$1"; }
+    ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' shop-db)
+    login() { docker exec -e PGPASSWORD="$2" shop-db psql -h "$ip" -U "$1" -d postgres -Atc "select 'ok'" 2>&1 | grep -oE '^ok|password authentication failed|not permitted to log in' | head -n 1; }
+
+    admin "create role app_a login password 'old'"
+    docker exec -e PGPASSWORD=old shop-db psql -h "$ip" -U app_a -d postgres -Atc "select pg_sleep(4)" \
+      -c "select 'open connection: still works as ' || current_user" &        # the running application
+    sleep 1
+
+    echo "one user"
+    admin "alter role app_a password 'new'"
+    echo "  old password: $(login app_a old)"
+    echo "  new password: $(login app_a new)"
+
+    echo "two users"
+    admin "create role app_b login password 'next' in role app_a"
+    echo "  app_a: $(login app_a new), app_b: $(login app_b next)"
+    admin "alter role app_a nologin"
+    echo "  app_a: $(login app_a new), app_b: $(login app_b next)"
+    wait
+  codeLang: bash
+  short: >-
+    With one user, the old password is invalid at once, so there's no moment when both work. With two users, both are valid until the application has changed over, and then the first is locked. The open connection goes on in both cases, as PostgreSQL checks the login only at the beginning.
+  answer: |
+    ```text
+    one user
+      old password: password authentication failed
+      new password: ok
+    two users
+      app_a: ok, app_b: ok
+      app_a: not permitted to log in, app_b: ok
+
+    open connection: still works as app_a
+    ```
+
+    **One user** creates a gap that isn't visible at first. The pool goes on with its open connections. HikariCP replaces each one after some time, 30 minutes by default, and the new ones fail. So the failure comes half an hour after the change, when nobody thinks of it any more.
+
+    **Two users** make it a normal release:
+
+    1. Create `app_b` with a new password.
+    2. Write the new secret to the server, and deploy the **same** image. Blue has the old login, and green the new one.
+    3. Green is healthy, switch, stop blue.
+    4. `alter role app_a nologin`, and close what is still open:
+
+    ```sql
+    select pg_terminate_backend(pid) from pg_stat_activity where usename = 'app_a';
+    ```
+
+    The last step is often forgotten. Locking a role doesn't end connections. After a **theft**, this is exactly the connection that matters.
+
+    So that both users see the same tables, the rights should belong to a role without a login:
+
+    ```sql
+    create role shop_app nologin;
+    grant shop_app to app_a, app_b;
+    ```
+
+    Here, `app_b` is a member of `app_a` for the sake of brevity. New tables should be created by one fixed owner, or else `app_a` owns a few things and can't be removed.
+
+    The idea fits every secret: **two valid ones for a while**. Two keys for tokens, with the new one for signing and both for checking. Two API keys at a provider. A system that allows only one forces a gap on you.
+  followUps:
+    - Where does Compose store the new secret, and when does a running container see it?
+    - How do you find out that nobody uses the old user any more?
+  mistakes:
+    - Restarting everything and calling the minute without a login unavoidable.
+    - Thinking that NOLOGIN throws out somebody who is already connected.
+  docs: https://www.postgresql.org/docs/17/sql-alterrole.html#SQL-ALTERROLE-NOTES
+  tags: [secrets, rotation, postgresql]
+
+- id: dpl-ten-percent-first
+  level: advanced
+  type: code
+  question: Blue and green run behind nginx on one server. A risky version should first go to 10 percent of the visitors, and each visitor should always see the same version. How do you build that, and when is it worth it?
+  short: >-
+    Give each visitor a random value in a cookie, and let split_clients choose the version from it. The same value always leads to the same version, and raising the share keeps those who are already on the new one. It's worth it only if you can compare errors per version and have enough visitors.
+  answer: |
+    ```nginx
+    # proxy/default.conf
+    map $cookie_visitor $visitor {
+      ""      $request_id;                 # first visit: a new random value
+      default $cookie_visitor;
+    }
+    include /etc/nginx/conf.d/share.inc;   # sets $version to blue or green
+    upstream blue  { server blue:8080; }
+    upstream green { server green:8080; }
+    server {
+      listen 80;
+      location / {
+        proxy_pass http://$version;
+        add_header Set-Cookie "visitor=$visitor; Path=/; Max-Age=604800; HttpOnly; SameSite=Lax";
+        add_header X-Version $version;
+      }
+    }
+    ```
+
+    ```bash
+    #!/usr/bin/env bash
+    # share.sh PERCENT: so many visitors get green, the others blue
+    set -euo pipefail
+    [[ "${1:-}" =~ ^[0-9]{1,2}$ ]] || { echo "0 to 99" >&2; exit 2; }
+    green=""
+    if [ "$1" -gt 0 ]; then green="$1% green;"; fi
+    printf 'split_clients $visitor $version { %s * blue; }\n' "$green" > proxy/share.new
+    mv proxy/share.new proxy/share.inc
+    docker compose exec -T proxy nginx -t -q
+    docker compose exec -T proxy nginx -s reload
+    ```
+
+    Tried with 1,000 made-up cookies and two containers:
+
+    | `share.sh` | blue | green |
+    |---|---|---|
+    | 0 | 1,000 | 0 |
+    | 10 | 908 | 92 |
+    | 30 | 703 | 297 |
+
+    All 92 from the second line were also among the 297. `split_clients` computes a hash of the value and divides the range of numbers from the beginning. If green stands first, its part only grows.
+
+    The first answer sets the cookie with the same value that decided about it. So the second request already goes to the same version. Without the `map`, all visitors without a cookie would have the same empty value, and would all land in the same version.
+
+    Note: both containers must run, or nginx doesn't accept the file.
+
+    **When is it worth it?**
+
+    - You need numbers **per version**: errors, duration, orders. Put `$version` into the log of nginx.
+    - You need enough traffic. With 200 visitors a day, 10 percent are 20 people. A mistake that hits one in 50 stays invisible.
+    - Old and new must get along for hours instead of a minute: database, sessions, jobs, static files.
+
+    For a small shop, a feature flag is often the better tool. It switches a single function, without a second copy, and can be given to your own account first.
+  followUps:
+    - Why does it need the cookie, and why isn't the IP address enough?
+    - Which numbers would stop the trial automatically?
+  mistakes:
+    - Choosing at random for each request, so that a visitor jumps between versions.
+    - Starting a trial without being able to compare both versions.
+  docs: https://nginx.org/en/docs/http/ngx_http_split_clients_module.html#split_clients
+  tags: [canary, nginx, split-clients]
+
+- id: dpl-server-pulls
+  level: advanced
+  type: code
+  question: Nobody may reach the server from outside over SSH. Write a solution in which the server looks for a new image by itself. How do you avoid trying a broken version again every minute?
+  short: >-
+    A systemd timer starts a small script each minute. It asks the registry for the digest of the tag main and looks for it in the list of releases, where failed ones stand too. Only if it isn't there does it call the normal deploy script, which checks, switches and notes the result.
+  answer: |
+    ```bash
+    #!/usr/bin/env bash
+    # /usr/local/bin/shop-pull: the server looks for a new image by itself
+    set -euo pipefail
+    repo=ghcr.io/acme/shop
+    wanted=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$repo:main")
+
+    grep -qF "$repo@$wanted" /srv/shop/releases.log && exit 0     # it runs, or it was tried before
+    exec /usr/local/bin/shop-deploy deploy "$wanted"
+    ```
+
+    ```ini
+    # /etc/systemd/system/shop-pull.service
+    [Unit]
+    Description=Look for a new version of the shop
+    After=docker.service
+
+    [Service]
+    Type=oneshot
+    ExecStart=/usr/local/bin/shop-pull
+
+    # /etc/systemd/system/shop-pull.timer
+    [Timer]
+    OnBootSec=2min
+    OnUnitInactiveSec=1min
+
+    [Install]
+    WantedBy=timers.target
+    ```
+
+    The script was tried with a stand-in for the registry, and the units were checked with `systemd-analyze verify`. They weren't run with a real registry.
+
+    Points that matter:
+
+    - **The tag only says "look here".** What is started is the digest. If `main` moves during the deployment, nothing mixes.
+    - **Compared with the whole list**, not with the running version. Otherwise, a broken version would be tried each minute, with a migration each time.
+    - **A rollback stays.** `main` still points to the bad version, but it's in the list, so the timer leaves it alone. The next commit has a new digest and is deployed.
+    - **`OnUnitInactiveSec`** counts from the end of the last run. Two never overlap, and the lock protects against people.
+    - **`imagetools inspect`** reads only the description of the image, a few kilobytes.
+
+    What you lose: GitHub doesn't know the result. Add it, for example with `OnFailure=` and a unit that sends a message, and with a check from outside that compares `/api/version` with `main`.
+
+    And the gate moves. Whoever can push `shop:main` decides what runs. So only a protected job may move this tag: build with the commit as the tag first, and set `main` in a second job with an environment and its rules.
+
+    Watchtower did the same for all containers, but it has been archived since December 2025.
+  followUps:
+    - How would you build an approval into this way?
+    - What happens if the registry doesn't answer for an hour?
+  mistakes:
+    - Running docker compose pull and up -d every minute without any check.
+    - Giving the server a token that may also write packages.
+  docs: https://docs.docker.com/reference/cli/docker/buildx/imagetools/inspect/
+  tags: [pull, systemd, timer]
+
+- id: dpl-reload-and-drain
+  level: advanced
+  type: internals
+  question: What exactly happens in nginx at a reload while requests, idle connections and WebSockets are open? Why can a request still be lost at a switch without a gap, and how long do you have to wait before stopping the old version?
+  short: >-
+    The master reads the new file and starts new workers. The old ones stop accepting, finish open requests and close idle connections. A client may send a request on such a connection at the same moment, and it's lost. keepalive_min_timeout softens that. Wait longer than that, and longer than the longest normal request.
+  answer: |
+    1. The master gets `HUP`, and checks and reads the new file. If it's wrong, everything stays as it was.
+    2. It starts new workers and tells the old ones to finish.
+    3. The old ones accept nothing new, and go on with open requests, still at **blue**.
+    4. They close connections that are idle.
+    5. When its last connection is gone, an old worker ends.
+
+    | Open at that moment | What happens |
+    |---|---|
+    | request with a slow answer | is finished by the old worker |
+    | idle keep-alive connection | closed |
+    | WebSocket | the old worker stays, for hours if need be |
+
+    **Where a request gets lost:** at point 4. Server and client don't know about each other. The browser sends on the old connection while the close is on its way. Browsers usually repeat a GET by themselves, but not a POST.
+
+    In the test for this page, one of 2,294 requests was lost that way. With `keepalive_min_timeout 3s`, which exists since nginx 1.27.4, there was none in 3,253. The old worker then keeps idle connections open for this time and answers what still comes.
+
+    **The second place** is the stop of blue. If it ends while an old worker still sends requests to it, you get 502. So the order is: reload, wait longer than `keepalive_min_timeout`, then stop, with a `stop_grace_period` for the slow requests.
+
+    **The third** is time without an end. Old workers with WebSockets need memory, and each reload adds some. `worker_shutdown_timeout 10m;` sets a limit. It has no default.
+
+    You can see old workers with `ps`, as *worker process is shutting down*.
+
+    A short `sleep` in the script isn't bad style here. It waits for something that nobody reports.
+  followUps:
+    - Why doesn't nginx simply repeat a failed POST at the other version?
+    - What changes if the client speaks HTTP/2 to nginx?
+  mistakes:
+    - Stopping the old version in the same second as the reload.
+    - Using nginx -s stop or a restart of the container instead of a reload.
+  docs: https://nginx.org/en/docs/control.html#reconfiguration
+  tags: [nginx, reload, keepalive]
+
+- id: dpl-from-digest-to-commit
+  level: advanced
+  type: internals
+  question: On the server, an image runs whose digest you know. How do you prove from which commit and by which workflow it was built? What is a label worth here, and what does an attestation add?
+  short: >-
+    A label is a text that anybody who builds can write. It helps people, but proves nothing. An attestation is a signed statement with the digest, the repository, the workflow and the commit. GitHub's identity signs it, and gh attestation verify checks it. It says where the image comes from, not that it's good.
+  answer: |
+    | | Says | Who can forge it |
+    |---|---|---|
+    | tag `shop:9f3c1e` | a name | everybody who may push |
+    | label `…image.revision` | a text in the image | everybody who can build and push |
+    | line in the log of the workflow | commit and digest | hard to forge, but gone after some time |
+    | **attestation** | digest, repository, workflow, commit, signed | only somebody who controls the workflow |
+
+    In the workflow, after the push:
+
+    ```yaml
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      # … build and push with the id "push"
+      - uses: actions/attest@v4
+        with:
+          subject-name: ghcr.io/acme/shop
+          subject-digest: ${{ steps.push.outputs.digest }}
+    ```
+
+    The job gets a short-lived identity from GitHub over OIDC. A certificate for a few minutes is issued for it, and with this the statement is signed. No key has to be stored anywhere.
+
+    Checking it:
+
+    ```bash
+    gh attestation verify "oci://ghcr.io/acme/shop@$digest" --repo acme/shop
+    ```
+
+    The check belongs **before** the start and on the side that you trust, so on the server or in a separate job with its own rights. If the same job builds, signs and checks, a manipulated job passes too.
+
+    What it doesn't say: whether the code is good, or whether a library was manipulated. A malicious commit on `main` gets a perfect attestation.
+
+    For private repositories, GitHub offers this only with the Enterprise plan, as read in December 2026. For a small team with one server, the digest from the same run, a protected `main` and a list of releases are a sensible level. Know the step above it, and when it pays.
+  followUps:
+    - What could an attacker with write access to the registry do if nobody checks?
+    - Why is the digest the subject and not the tag?
+  mistakes:
+    - Treating a label as proof.
+    - Creating attestations that nobody ever checks.
+  docs: https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations#generating-build-provenance-for-container-images
+  tags: [provenance, attestation, supply-chain]
+
+- id: dpl-migration-waits-for-itself
+  level: advanced
+  type: debug
+  question: The deployment hangs at the migration, without an error. The migration has one line, create index concurrently. This is what the database shows after a few minutes. Who waits for whom, and how do you solve it?
+  code: |
+    Migrating schema "public" to version "3 - index" [non-transactional]
+
+    select state, wait_event_type, wait_event, query from pg_stat_activity …
+
+    idle in transaction|Client|ClientRead|SELECT COUNT(*) FROM pg_namespace WHERE nspname=$1
+    active|Lock|virtualxid|create index concurrently product_name on product (name)
+  codeLang: text
+  short: >-
+    CREATE INDEX CONCURRENTLY waits until all older transactions have ended. One of them is Flyway's own second connection, which holds the advisory lock in an open transaction. It's waiting for the migration, so both wait forever. Set spring.flyway.postgresql.transactional-lock to false.
+  answer: |
+    Read the two lines as two connections of the **same** program:
+
+    | Connection | Does | Waits for |
+    |---|---|---|
+    | 1, *idle in transaction* | holds Flyway's lock, so that no second copy migrates | the end of the migration |
+    | 2, *active*, `virtualxid` | builds the index | the end of all older transactions, so of connection 1 |
+
+    PostgreSQL doesn't see a deadlock, as connection 1 waits in the program and not in the database. So no error ever comes.
+
+    `CONCURRENTLY` has to wait. The index is built without blocking writes, and for that PostgreSQL must be sure that no old transaction still sees the table without the index.
+
+    The solution is a lock that belongs to the **session** and not to a transaction:
+
+    ```yaml
+    SPRING_FLYWAY_POSTGRESQL_TRANSACTIONAL_LOCK: "false"
+    ```
+
+    In the test, the migration then took a few milliseconds. With a pooler such as PgBouncer in transaction mode, session locks don't work. There, the migration should connect directly.
+
+    Out of the trouble now: stop the migration. An interrupted `CONCURRENTLY` leaves an **invalid** index. It's updated but never used:
+
+    ```sql
+    select indexrelid::regclass from pg_index where not indisvalid;
+    drop index concurrently product_name;
+    ```
+
+    The same picture appears with any forgotten transaction, for example an open `psql` with `begin`. So look at the oldest one first:
+
+    ```sql
+    select pid, now() - xact_start as age, state, query
+    from pg_stat_activity where xact_start is not null order by age desc;
+    ```
+
+    And a limit in the deploy script turns "hangs" into an error: `timeout 15m docker compose run …`.
+  followUps:
+    - Why can't CREATE INDEX CONCURRENTLY run inside a transaction?
+    - What would lock_timeout change here?
+  mistakes:
+    - Ending the waiting connection and starting the migration again without removing the invalid index.
+    - Giving up CONCURRENTLY and blocking all writes to a large table.
+  docs: https://www.postgresql.org/docs/17/sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY
+  tags: [flyway, postgresql, locks]
+
+- id: dpl-rollback-does-not-help
+  level: advanced
+  type: debug
+  question: After a release, something is wrong, and the team goes back to the old version. Now every order page fails, which worked before the release. This is in the log of the old version. What happened, and what do you do right now?
+  code: |
+    OK, blue is live
+
+    ERROR:  column o.customer does not exist
+    LINE 1: select o.id, o.customer from orders o
+                         ^
+  codeLang: text
+  short: >-
+    The release renamed a column, and the rollback brought back only the program, not the database. The old version looks for a name that no longer exists. Either go forward again if the new version is the smaller evil, or rename the column back while only the old version runs. Later, rename in several releases.
+  answer: |
+    The image went back, and the schema didn't. And between the migration and the switch, the old version already had this error. Somebody may find it in the log from before.
+
+    **Now**, choose the faster way:
+
+    | Way | When |
+    |---|---|
+    | deploy the new version again | its error is smaller than this one |
+    | rename back: `alter table orders rename column customer_name to customer;` | no new version is running. It takes milliseconds once it has the lock |
+    | restore the backup | nearly never. All orders since then would be lost |
+
+    ```sql
+    set lock_timeout = '2s';
+    alter table orders rename column customer_name to customer;
+    ```
+
+    Then tell Flyway the truth with a **new** migration, and don't change the old file. Before the next release, the schema and the list of migrations must fit together again. Try it with a copy first.
+
+    What doesn't work: `o.customer` as a second, computed column. Reading works, but the old version can't write into it. PostgreSQL answers `cannot insert a non-DEFAULT value into column "customer"`.
+
+    **For the next time**, a rename is never one step:
+
+    1. Add `customer_name`. The program writes both and reads the old one. Fill the old rows.
+    2. The program reads the new one and still writes both.
+    3. The program doesn't know the old one any more.
+    4. Remove the old column, when nobody wants to go back to 2.
+
+    Often the honest answer is not to rename at all. `@Column(name = "customer")` gives the field a better name in the code and costs nothing.
+
+    And a test that finds it: start the **old** image against the migrated database, and run its tests. That's one more job in the pipeline.
+  followUps:
+    - Why do undo migrations help so little here?
+    - Which other changes are as dangerous as a rename?
+  mistakes:
+    - Going back further and further in the hope that an older version works.
+    - Editing the applied migration, so that the checksum no longer fits.
+  docs: https://www.postgresql.org/docs/17/sql-altertable.html
+  tags: [rollback, migrations, incident]
+
+- id: dpl-leaked-key
+  level: advanced
+  type: scenario
+  question: The deployment key for production stood in a public workflow log for three hours. What do you do in the next hour, and in which order? What does the answer look like with a key for one command, and without?
+  short: >-
+    First remove the key's line from authorized_keys and end open sessions, then look at what was done with it. Only then create a new one. With restrict and a forced command, the worst case is a deployment or a rollback of your own images. Without them, treat the server as taken over and set it up again.
+  answer: |
+    **1. Make it worthless, within minutes.** Delete the line on the server. Deleting the log comes later, as copies may exist.
+
+    ```bash
+    sudoedit /home/deploy/.ssh/authorized_keys     # remove the line
+    sudo pkill -u deploy sshd                      # open connections stay otherwise
+    ```
+
+    **2. Look at what was done.**
+
+    ```bash
+    sudo journalctl -u ssh --since "-6 hours" | grep 'Accepted publickey'
+    sudo tail -n 20 /srv/shop/releases.log
+    ```
+
+    Each login is there with its address and the fingerprint. Compare them with the runs at GitHub.
+
+    **3. Judge the damage.**
+
+    | The key could | Worst case | Do |
+    |---|---|---|
+    | `restrict`, one command, strict check | start an old image of yours, or a rollback | check the live version, done |
+    | one command, but tunnels open | the database was reachable | change its password, read its log |
+    | a shell, group `docker` or `sudo` | **everything** | set up a new server, change all secrets |
+
+    In the last case, don't clean up. Nobody can prove that a server with a stranger as root is clean. Set up a new one, take the data and not the programs, and change every secret that was on it. If data of customers was reachable, ask at once who decides about the duty to report it.
+
+    **4. New key**, stored in the environment `production`. Delete the log and the old secret.
+
+    **5. Find out how it got into the log.** GitHub masks secrets only if they appear exactly as stored. With `set -x`, `base64`, or a single line of a key with many lines, the masking can fail.
+
+    The lasting lesson is in the table. Nobody can promise that a key will never leak. But you choose today which line applies then.
+  followUps:
+    - How do you practise this without a real leak?
+    - How long do you need to change every secret of this server?
+  mistakes:
+    - Deleting the log first and feeling safe.
+    - Creating a new key and leaving the old line in authorized_keys.
+  docs: https://docs.github.com/en/actions/reference/security/secure-use#use-secrets-for-sensitive-information
+  tags: [incident, ssh, secrets]
+
+- id: dpl-sockets-at-release
+  level: advanced
+  type: scenario
+  question: An application with a chat over WebSockets has 2,000 open connections. At each release, all are cut, and for a minute the server is overloaded. What happens there, and how do you design releases for it?
+  short: >-
+    All browsers connect again in the same second, each with a login and a question for missed messages. Let the client wait for a random and growing time, let the server close connections bit by bit before it stops, and make a broken connection harmless by fetching what was missed.
+  answer: |
+    A release can't keep a WebSocket. It lives in a process, and this process ends. So the goal isn't "without a cut", but "without anybody noticing".
+
+    **What happens now:** the old copy stops, and 2,000 browsers notice at once. Each connects again immediately: TLS, login, loading the last messages. The new JVM has just started and is still slow. Some get an error, and try again immediately.
+
+    **The client:**
+
+    ```js
+    const wait = Math.random() * Math.min(30_000, 1000 * 2 ** attempt);
+    setTimeout(connect, wait);
+    ```
+
+    - Random from the **first** attempt on. Growing alone isn't enough, as all would grow in step.
+    - After connecting, ask for everything since the last known message number. Then a gap loses nothing.
+    - Show "connecting…" only after some seconds.
+
+    **The server:**
+
+    1. Switch nginx. New connections go to green, and the old ones stay at blue.
+    2. Blue closes its connections in portions, for example 50 per second, with the code 1001 or 1012. 2,000 take 40 seconds.
+    3. Then stop it. `stop_grace_period` has to be long enough for this.
+
+    **nginx:** the old workers stay as long as a connection is open. `worker_shutdown_timeout` sets a limit.
+
+    **Two copies at once:** during this time, Mia is at blue and Ben at green. A message must reach both, so it has to go through something in common, such as Redis or PostgreSQL's `LISTEN/NOTIFY`. Without that, the chat is split in every release.
+
+    If releases come ten times a day, think about a separate service only for the connections. It changes rarely, and the rest can be released as often as you like.
+
+    Test it: open 2,000 connections, release, and count logins per second.
+  followUps:
+    - What's different with Server-Sent Events?
+    - How do you find out how many connections blue still has?
+  mistakes:
+    - Waiting for all WebSockets to close by themselves before stopping the old version.
+    - Connecting again immediately and without a limit.
+  docs: https://nginx.org/en/docs/ngx_core_module.html#worker_shutdown_timeout
+  tags: [websockets, draining, reconnect]
+
+- id: dpl-big-table-change
+  level: advanced
+  type: scenario
+  question: A table with 80 million rows needs its column total changed from integer to bigint. The shop runs on one server with releases several times a week. Plan the change over several releases, without a visible pause.
+  short: >-
+    ALTER COLUMN TYPE rewrites the table under an exclusive lock, so not that. Add a new column, keep both equal with a trigger or the program, fill old rows in small portions, check, let the program read the new one, and remove the old one later. Each step can be stopped and fits the version before.
+  answer: |
+    Why not in one step? `alter column total type bigint` writes the whole table anew, and no one can even read during that time. It also needs the space twice.
+
+    | Release | Database | Program |
+    |---|---|---|
+    | 1 | `add column total_new bigint`, plus a trigger that copies `total` | unchanged |
+    | between | fill old rows in portions, compare | unchanged |
+    | 2 | – | reads and writes `total_new`. The trigger works in both directions |
+    | 3 | remove the trigger and `total` | no trace of it |
+
+    **The trigger** instead of "the program writes both": it also catches the old version, scripts and people with `psql`. So the columns are equal even after a rollback.
+
+    **Filling**, as a job of its own and not in the migration:
+
+    ```sql
+    update orders set total_new = total
+    where id between 1 and 10000 and total_new is null;
+    ```
+
+    - 10,000 rows per transaction, then a short pause.
+    - Note the last `id`, so that it can go on after an interruption.
+    - Watch the disk, the replicas and autovacuum. Each update leaves a dead row.
+
+    **`not null`** at the end, without a long lock: first `check (total_new is not null) not valid`, then `validate constraint`, then `set not null`. PostgreSQL sees the valid check and doesn't read the table again. Indexes with `concurrently`.
+
+    **Each short `alter` also waits for a lock**, and everybody else queues behind it. So always use `set lock_timeout = '2s'`, and try again.
+
+    Measure on a restored copy first: how long do 10,000 rows take? At one second with a pause, 80 million need over two hours. That's fine, as nobody waits for it.
+
+    And ask at the beginning whether the change is needed at all. If `total` is in cents, `integer` ends at about 21 million euros per order. For an `id`, it's another matter.
+  followUps:
+    - How do you prove before release 2 that both columns are equal everywhere?
+    - What changes if the column is the primary key?
+  mistakes:
+    - Filling 80 million rows in a single UPDATE within the migration.
+    - Removing the old column in the same release in which the program changes over.
+  docs: https://www.postgresql.org/docs/17/sql-altertable.html#SQL-ALTERTABLE-NOTES
+  tags: [migrations, postgresql, large-tables]
+
+- id: dpl-one-server-not-enough
+  level: advanced
+  type: scenario
+  question: A shop runs well on one server with Compose. The boss asks whether it needs Kubernetes "before we grow". Which questions do you ask, which signs count, and which steps come first?
+  short: >-
+    Ask what an hour of downtime costs, how long a restore takes, and what is really at its limit. One server with tested backups is enough for many shops. The first steps are a larger machine, a managed database, and two application servers behind a load balancer. Kubernetes comes when many services and teams need it.
+  answer: |
+    "Grow" mixes two things. **Load** can often be solved by a larger machine for years. **Failure** can't: one server is one server.
+
+    Questions:
+
+    1. What does an hour of downtime cost, during the day and at night?
+    2. When the server is gone, how long does it take until everything runs again? Has anybody measured it?
+    3. What is at its limit: CPU, memory, disk, or a slow query?
+    4. Who looks after it when the one person who knows it is on holiday?
+
+    | Sign | Next step |
+    |---|---|
+    | the database is slow | look at queries and indexes first |
+    | memory is short at each release | a larger machine |
+    | nobody wants to answer for the backup | managed database |
+    | an hour of downtime costs more than a second server per year | two application servers, load balancer |
+    | ten services, several teams, releases all day | Kubernetes, managed |
+
+    The order has a reason. The database is the part that's hard to replace, so it leaves first. After that, the application is a copy among others, and a second server is little work.
+
+    What has to be right for **two** servers, and what you can do today:
+
+    - sessions and uploads aren't on the local disk
+    - jobs run once, not once per copy
+    - the migration runs at one place
+    - the releases go to one server after the other
+
+    Blue and green on one server already demand nearly all of that. Whoever has it can move in days.
+
+    What Kubernetes costs: a cluster with updates several times a year, a new language for everything, and a person who understands it at night. For one shop, that's often more failure than it prevents.
+
+    So a good answer to the boss: "Not yet. First a restore test this month, then a managed database this year. And these are the numbers at which the question comes back."
+  followUps:
+    - Which single point of failure remains with two servers and a managed database?
+    - What would change your mind in favour of Kubernetes?
+  mistakes:
+    - Deciding by company size or fashion instead of by the cost of a failure.
+    - Setting up two servers and leaving the database on one of them without a plan.
+  docs: https://docs.docker.com/compose/how-tos/production/#running-compose-on-a-single-server
+  tags: [scaling, availability, kubernetes]
+
+- id: dpl-design-for-a-small-team
+  level: advanced
+  type: scenario
+  question: Four developers, one Next.js site, one Spring Boot API, one PostgreSQL, one server, releases almost daily. Design the whole way from commit to production. What do you leave out on purpose?
+  short: >-
+    One workflow that tests, builds both images once and sends their digests over a limited SSH key. One script with a lock, migration, blue and green, a check and a way back. Staging as a small second server. Left out on purpose are Kubernetes, a self-hosted runner, previews with data, and canary releases.
+  answer: |
+    ```mermaid
+    flowchart LR
+      A["Pull request<br/>tests, review"] --> B["main<br/>two images"]
+      B --> C["Staging<br/>browser test"]
+      C --> D["Production<br/>same digests"]
+    ```
+
+    **Decisions and reasons:**
+
+    | Topic | Decision | Why |
+    |---|---|---|
+    | images | site and API separately, both with the commit | the same commit means that they fit together |
+    | release | **both together**, as one pair of colours | nobody has to think about which versions get along |
+    | way to the server | SSH, `restrict`, one command, host key stored | simple, with the result in the log |
+    | approval | none, but review before the merge and good tests | daily releases, and the way back takes seconds |
+    | database | own Compose project, migration as an own step, only expand and contract | releases never touch the database container |
+    | static files | kept from older releases | open pages go on working |
+    | configuration | compose file in Git, secrets only on the server | a stolen GitHub account doesn't get the data |
+
+    **Order within the API and the site:** the API first accepts old and new requests, and the site then uses the new ones. Even with both together, open browsers still have the old site.
+
+    **Measured from the beginning:** time from merge to live, share of releases with a rollback, `/api/version` from outside, errors per minute with a mark for each release.
+
+    **Left out on purpose:** Kubernetes, canary, a runner of their own, a deployment of every branch. Each of them solves a problem that this team doesn't have, and somebody would have to look after it.
+
+    **Not left out**, although nobody asks for it: a restore test each quarter, a practised rollback, and a page with five commands for the person who is alone on a Friday evening.
+
+    When does another decision fit better? With a second team, for separate releases. With duties to prove things, for an approval by a second person. If nobody on the team likes servers, for a platform.
+  followUps:
+    - What would you build first if you had only two days?
+    - How does the design change if the site is released ten times as often as the API?
+  mistakes:
+    - Listing tools without naming the reason and the price.
+    - Forgetting the database and the way back in the drawing.
+  docs: https://docs.docker.com/compose/how-tos/production/#running-compose-on-a-single-server
+  tags: [design, pipeline, small-team]
+
+- id: dpl-platform-or-script
+  level: advanced
+  type: concept
+  question: Compare Dokploy, Coolify and Kamal with a deploy script of your own. What do they take off your hands, what stays with you, and what would you look at before choosing one?
+  short: >-
+    They bring certificates, a proxy, a start beside the old version, and a way back, and the first two also a console, logs and previews. Backups with a tested restore, health checks, migrations and updates of the server stay with you. Look at how each treats Compose, what happens when the platform is down, and who can reach its console.
+  answer: |
+    As read in their documentation in December 2026, not tried out here:
+
+    | | Dokploy | Coolify | Kamal | Own script |
+    |---|---|---|---|---|
+    | Runs | on your server | on your server or in their cloud, reaches others over SSH | on a laptop or in CI | on your server |
+    | Settings | console | console | file in Git | file in Git |
+    | Switch without a gap | yes, with a health check | yes, but **not** for Compose applications | yes, after `/up` answers 200 | as well as you write it |
+    | Way back | to an older image | to an older image | `kamal rollback` | as well as you write it |
+    | Previews | yes | yes | no console for it | no |
+
+    **What stays with you** in all cases:
+
+    - migrations that fit both versions
+    - a health check that means something
+    - graceful shutdown and long connections
+    - updates of the operating system, the firewall, the disk
+    - a restore that somebody has tried
+
+    **Look at this before choosing:**
+
+    1. **Compose.** If your application is a compose file with several services, read exactly that page. Some advantages apply only to single images.
+    2. **Who builds?** If the platform builds on the server, it needs memory for that. All of them can take a finished image from a registry.
+    3. **The console is root.** Who gets in controls everything. So put it behind a VPN or at least a second factor, and update it quickly.
+    4. **If the platform is down**, do the applications go on? With Coolify they do, according to its documentation. Try it.
+    5. **Leaving.** With a compose file and images in a registry, you can move to any server. Settings that exist only in the console have to be written down by somebody.
+
+    A rule of thumb: **one application and somebody who likes Bash**, own script. **Ten small applications**, a platform with a console. **Several servers, everything in Git**, Kamal. **Nobody wants to look after a server**, a hosted platform, which then costs more per month and less per night.
+  followUps:
+    - How would you test a platform before moving production to it?
+    - Which parts of your own script would you keep even with a platform?
+  mistakes:
+    - Comparing lists of functions and not the behaviour when something fails.
+    - Believing that a platform makes backups and migrations somebody else's problem.
+  docs: https://coolify.io/docs/knowledge-base/rolling-updates
+  tags: [dokploy, coolify, kamal]

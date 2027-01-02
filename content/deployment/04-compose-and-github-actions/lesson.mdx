@@ -1,0 +1,570 @@
+## TL;DR
+
+- The pipeline builds **one** image, pushes it, and tells the server its **digest**. The server only pulls and starts. It has no source and no build tools.
+- A tag can move. A digest always means the same bytes. Deploy by digest, and write down what ran when.
+- The key of the pipeline may start **one** command: `restrict,command="…"`. Never switch off the check of the host key.
+- A deploy script takes a lock, pulls first, waits for *healthy*, tries a real page, and **puts the old version back** if anything fails.
+- Without a gap: start the new version beside the old one (blue and green), switch nginx, wait, then stop the old one.
+- For some minutes, **both versions use the same database**. First only add, remove in a later release.
+- A cancelled deployment is worse than a slow one: `cancel-in-progress: false`.
+- Code from a fork never runs near your secrets or your server.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["git push"] --> B["GitHub Actions<br/>test, build"]
+  B -->|image| C["Registry<br/>GHCR"]
+  B -->|"SSH: deploy sha256:…"| D["Server<br/>pull, start, switch"]
+  C --> D
+```
+
+| Step | Where | If it fails |
+|---|---|---|
+| test | GitHub | nothing happens |
+| build and push | GitHub | nothing happens |
+| connect, pull | server | the old version goes on |
+| migrate | server | the old version goes on, the schema may have changed |
+| start beside the old one, wait | server | the old version goes on |
+| try a page, switch, try again | server | switch back |
+| stop the old one | server | – |
+
+That's the whole art: **everything that can fail comes before the switch**, and the way back is the same short step.
+
+This page needs a server as in [A Server from Zero](/deployment/server-from-zero), an image as in [Dockerfiles](/docker/dockerfiles), and Compose as in [Compose, Networks and Data](/docker/compose-networks-data). What a good pipeline does in general is in [CI/CD and delivery](/devops/ci-cd-and-delivery).
+
+The compose files and scripts below were run with Docker 29 on Linux, with a small Spring Boot 4.2 application, and the SSH part with a real `sshd`. **Not run:** GitHub Actions, GHCR and `docker pull` from it, the platforms, Next.js, TLS, and `sudo`. That comes from the documentation, read in December 2026 and January 2027. The workflows were checked with `actionlint`, the scripts with `shellcheck`.
+
+## Under the hood
+
+### 1. What belongs on the server
+
+| Yes | No |
+|---|---|
+| the compose file and the nginx file | the source code, a `git clone` |
+| `.env` with the images of this moment | Maven, Node, a compiler |
+| secrets, readable only by those who need them | secrets of other environments |
+| the deploy script, owned by root | the pipeline's token |
+| a list of all releases | data without a backup |
+
+A build on the server takes its memory from the running shop, and nobody tested exactly that result.
+
+Whoever may change the compose file is root, since one line can mount the whole disk. So the pipeline sends **only a digest**. The compose file stands in Git too, and a person copies it when it changes.
+
+### 2. Tag or digest
+
+`shop:main` is a label. Each build moves it. `shop:9f3c1e…` with the commit is better, but it can be overwritten too. `shop@sha256:…` is computed from the content.
+
+With a tag, the server can't know what you mean: a restart with an old copy, a second pipeline run, a rebuild with a patched library. `build-push-action` returns the digest as an output. Hand that on.
+
+**Which version is running?** Not the one in the registry, and not the one that `docker ps` shows with a tag. Ask the container:
+
+```bash
+docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' shop-blue-1
+```
+
+For that, the Dockerfile has these lines at its end:
+
+```dockerfile
+ARG REVISION=unknown
+LABEL org.opencontainers.image.revision=$REVISION
+ENV APP_REVISION=$REVISION
+```
+
+Also answer it over HTTP, for example at `/api/version`. Then the pipeline can ask from outside.
+
+### 3. How the server gets the image
+
+- **Pushing:** `GITHUB_TOKEN` with `packages: write`, only in the job that builds. The package is then linked to the repository.
+- **A new package is private.** A public one can be pulled without a login, and it can't be made private again.
+- **Pulling a private one:** GHCR takes only a [classic token](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry), with the scope `read:packages`. It can read every package that its owner can read. So use an account of its own that sees only this package.
+
+```bash
+sudo docker login ghcr.io -u shop-bot --password-stdin < token.txt && rm token.txt
+```
+
+Docker stores this login in `/root/.docker/config.json`, only [encoded, not encrypted](https://docs.docker.com/reference/cli/docker/login/#credential-stores). That's why it must be allowed to read and nothing else.
+
+### 4. How the pipeline reaches the server
+
+| Way | Good | Bad |
+|---|---|---|
+| **SSH from the pipeline** | simple, the result is in the log | port 22 is open to all, as the runners [have no address of their own](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#ip-addresses). A key lies at GitHub |
+| **Self-hosted runner** on the server | no open port, no key | every workflow of the repository can run code on the server |
+| **The server asks** the registry with a timer | no open port, no key at GitHub | GitHub doesn't know whether it worked |
+| **A platform** | much is done for you | one more system with root rights to look after |
+
+A **self-hosted runner** isn't a fresh machine. GitHub says it should [almost never](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners) be used for public repositories, since anybody can open a pull request. In a private one, everybody with read access is enough. Don't put it on the production server.
+
+**The server asks:** a timer compares the digest of `shop:main` with the running one, and starts the same deploy script. The well-known tool Watchtower is [no longer maintained](https://github.com/containrrr/watchtower) since December 2025, and its authors never recommended it for production.
+
+**For SSH**, two things make the difference. First, a key that can do only one thing:
+
+```text
+# /home/deploy/.ssh/authorized_keys
+restrict,command="/usr/local/bin/shop-gate" ssh-ed25519 AAAA… pipeline
+```
+
+Whatever the client asks for, `sshd` starts `shop-gate`. The wish is in `SSH_ORIGINAL_COMMAND`. `restrict` forbids tunnels. Without it, the same key opens a way to your database.
+
+Second, the server's own key. `StrictHostKeyChecking=no` connects to **everybody** who answers, even if the key has changed. Instead, store the right line once. Read it in the provider's console, not with `ssh-keyscan` from the pipeline, which only asks the possible attacker:
+
+```bash
+echo "shop-1.example.com $(cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub)"
+```
+
+### 5. GitHub's side
+
+- **Environment `production`:** it holds `DEPLOY_KEY`, and only jobs that name it get the key. Allow only the branch `main`. Otherwise, a workflow on any branch can use it.
+- **Approval:** a job can wait for a person. With the plans Free, Pro and Team, *required reviewers* exist [only for public repositories](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#required-reviewers).
+- **`concurrency`:** one deployment at a time. By default, one more waits, and a newer one replaces it. That's good here: the newest wins. Put it on the job, not on the whole workflow, and use the same group for the rollback.
+- **Rights:** `permissions: {}` at the top. The job that deploys needs nothing from GitHub at all.
+- **A fork's pull request** gets a read-only token and no secrets. It may run your tests, but it must not build on your server. See [GitHub Actions](/devops/github-actions).
+
+### 6. What a deploy script must do
+
+1. **Check its input.** The digest comes from outside.
+2. **Lock**, with `flock`. Two people, or a person and the pipeline. The lock goes away with the process, even after a crash.
+3. **`set -euo pipefail`**, and a `trap … EXIT` that puts the old version back, wherever it stops.
+4. **Pull first.** No network, no rights, no space: it all shows before anything has changed.
+5. **Wait for *healthy***, with a limit. `up -d` alone returns as soon as the process exists.
+6. **Try a page that needs the database.** In the test, `/actuator/health/readiness` stayed `UP` while the database was stopped. Spring Boot [does that on purpose](https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.kubernetes-probes).
+7. **Survive a broken connection.** When the SSH client is gone, the next `echo` ends a simple script in the middle. `tee -p` keeps writing to the file.
+8. **Write a line** for each release: time, result, digest.
+9. **Clean up with care.** Keep the last few images. `docker system prune -a` also removes the stopped old container and its image, and with them the quick way back.
+
+### 7. Without a gap
+
+**Blue and green** are two copies, and nginx points to one of them. The next version always goes to the other one. You can try it there before a visitor sees it, and the way back is a switch.
+
+The `update.sh` in [Compose](/docker/compose-networks-data) works with two copies under one name. That's shorter, but both versions get visitors at once, and you can't try the new one first.
+
+What happens at the switch:
+
+1. `nginx -s reload` starts new workers with the new file. They go to green.
+2. The old workers take no new connections, and finish their requests at blue.
+3. Idle connections of browsers are closed. `keepalive_min_timeout` gives them some seconds more, so that a request on its way isn't lost.
+4. The script waits **longer** than that, and then stops blue.
+5. Spring Boot gets SIGTERM, finishes what is open, and ends with 143.
+
+**Long things need a plan.** Downloads and reports have until `stop_grace_period`. WebSockets and event streams are cut when the old copy stops. So the browser must connect again by itself, after a **random** pause, or everybody comes back in the same second.
+
+**Two copies also mean:** sessions belong in the database or a signed cookie, `@Scheduled` jobs need a lock, and the connections of both pools must fit into `max_connections`.
+
+### 8. The database
+
+Old and new run side by side, and after a rollback, the old one is back. So each migration must fit **both**:
+
+| Release | Database | Program |
+|---|---|---|
+| 1 *expand* | new column, empty or with a default | writes both, reads the old one |
+| between | fill old rows in portions | |
+| 2 | – | reads the new one |
+| 3 *contract* | old column away | knows only the new one |
+
+"Only adding" isn't always harmless: `NOT NULL` without a default stops the inserts of the old version.
+
+**Who runs it?**
+
+| | For | Against |
+|---|---|---|
+| the application at its start | nothing to do. Flyway locks, so two copies don't collide | a long migration looks like a failed start, and the application needs the right to change tables |
+| an own step before the start | clear log, can have its own database user | one more step |
+| a person | for very large changes | it's forgotten |
+
+The example uses the second one. A rollback doesn't touch the database. That only works because of the table above. Locks and big tables are in [CI/CD and delivery](/devops/ci-cd-and-delivery).
+
+### 9. Spring Boot and Next.js
+
+**Spring Boot**
+
+- Graceful shutdown is on by default, for up to 30 seconds. Docker waits only 10 and then kills. So `stop_grace_period: 40s`.
+- The signal must reach Java. Use the list form of `ENTRYPOINT`.
+- `configtree:/run/secrets/` turns files into properties.
+- `CREATE INDEX CONCURRENTLY` with Flyway waits for Flyway's own lock, forever. Set `spring.flyway.postgresql.transactional-lock=false`.
+
+**Next.js**
+
+- **Files of the old version:** an open page asks for `app-111.js`, but the new container has only `app-222.js`. Copy `.next/static` of each release into one folder that nginx serves, and delete old files after some weeks.
+- **[`deploymentId`](https://nextjs.org/docs/app/api-reference/config/next-config-js/deploymentId):** the browser notices that the server has another version, and loads the page fully instead of mixing both. It doesn't send visitors to the right copy.
+- **`NEXT_PUBLIC_…`** is written into the JavaScript at build time. So one image for staging and production can't have different ones. Read such values on the server at runtime, and hand them to the page.
+- **Two copies of the same build** share the key for Server Actions. If you build twice, set `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY`.
+
+### 10. Secrets
+
+| Secret | Lies | Who reads it |
+|---|---|---|
+| deployment key | environment `production` at GitHub | the deploy job |
+| password of the database | file on the server | the container |
+| read token for the registry | `/root/.docker` | root |
+| anything in the image, in `.env` in Git, in `NEXT_PUBLIC_…` | **nowhere** | everybody |
+
+Secrets of the application never need to pass through GitHub. In Compose, a file secret keeps the owner and the rights that it has on the server. If the program runs as 10001, that user must be able to read the file.
+
+**Rotating without a gap** needs two valid secrets for a while: create the second database user, deploy with it, then lock the first one. If you only change the password, open connections go on, and every new one fails.
+
+### 11. Staging and previews
+
+- **Same digest** first to staging, then to production. Another build would be another program.
+- **On the same server** it's cheap, with its own project name, database and limits. But it shares memory, disk and Docker version with production, so you can't try an upgrade there.
+- **On a second small server** you can try everything, also a restore.
+- **Previews** for each pull request need a wildcard name, a small database each, and somebody who removes them. And they run code nobody has reviewed: never with production's secrets, never for forks.
+
+### 12. Docker from a distance
+
+```bash
+docker context create shop-1 --docker host=ssh://anna@shop-1.example.com
+docker --context shop-1 compose ps
+```
+
+Handy for looking. For deployments, it has limits: the user needs the Docker socket, which is [root](https://docs.docker.com/engine/install/linux-postinstall/#manage-docker-as-a-non-root-user). Mounted files and file secrets must exist **on the server**. There's no lock, and if the line breaks, it stops in the middle.
+
+### 13. Or a platform?
+
+| | Dokploy | Coolify | Kamal |
+|---|---|---|---|
+| Is | a web console on your server | a web console, reaches servers over SSH | a program on your laptop or in CI |
+| Proxy | Traefik | Traefik or Caddy | kamal-proxy |
+| Without a gap | [start first](https://docs.dokploy.com/docs/core/applications/zero-downtime), with a health check | [rolling](https://coolify.io/docs/knowledge-base/rolling-updates), but not for Compose applications | waits for `/up`, then [switches](https://kamal-deploy.org/docs/installation/) |
+| Previews | yes | yes | no console for it |
+| Settings | in the console | in the console | a file in Git |
+
+All three are open source and need the same from you: a health check, graceful shutdown, compatible migrations, updates of the server, a tested backup. They replace the script, not the thinking. Take one if you run many small applications, or if several people deploy. Take the script if you have one application and want to know each line.
+
+### 14. When one server isn't enough
+
+Good reasons: an hour of downtime costs more than a second server, updates of the kernel may not be seen, or the largest machine is too small. The first step is usually the **database** as a managed service, then two application servers behind a load balancer. After that comes [Kubernetes](/devops/kubernetes-core). "We want to grow" isn't a reason yet.
+
+## Code
+
+Everything on the server:
+
+```text
+/srv/shop/compose.yaml   .env   releases.log   deploy.log
+/srv/shop/proxy/         default.conf   live.inc
+/srv/shop/secrets/       db_password
+/srv/shop-db/            compose.yaml, secrets/. A project of its own, no release touches it
+/usr/local/bin/          shop-gate   shop-deploy
+```
+
+```yaml
+# /srv/shop/compose.yaml
+name: shop
+
+x-app: &app
+  restart: unless-stopped
+  logging: { driver: local }
+  environment:
+    SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/shop
+    SPRING_DATASOURCE_USERNAME: shop
+    SPRING_CONFIG_IMPORT: configtree:/run/secrets/
+    SPRING_FLYWAY_ENABLED: "false"             # only the service migrate does that
+  secrets: [{ source: db_password, target: spring.datasource.password }]
+  healthcheck:
+    test: curl -fsS -o /dev/null http://127.0.0.1:8080/actuator/health/readiness
+    interval: 15s
+    start_period: 60s
+    start_interval: 1s
+  stop_grace_period: 40s                       # longer than the 30 s of Spring Boot
+  networks: [front, data]
+  mem_limit: 512m
+
+services:
+  blue:  { <<: *app, image: "${BLUE:-none}", profiles: [app] }
+  green: { <<: *app, image: "${GREEN:-none}", profiles: [app] }
+
+  migrate:
+    <<: *app
+    image: ${NEXT:-none}
+    profiles: [app]
+    restart: "no"
+    command: ["--spring.flyway.enabled=true", "--spring.main.web-application-type=none"]
+
+  proxy:
+    image: nginx:alpine
+    restart: unless-stopped
+    logging: { driver: local }
+    ports: ["127.0.0.1:8000:80"]
+    volumes: ["./proxy:/etc/nginx/conf.d:ro"]  # the folder, not single files
+    networks: [front]
+    mem_limit: 64m
+
+networks:
+  front:
+  data: { name: shop-data, external: true }    # the database is a project of its own
+
+secrets:
+  db_password: { file: ./secrets/db_password }
+```
+
+```nginx
+# /srv/shop/proxy/default.conf
+upstream app {
+  include /etc/nginx/conf.d/live.inc;          # one line: server blue:8080;
+}
+server {
+  listen 80;
+  keepalive_min_timeout 3s;                    # at a reload, don't hang up at once
+  location / {
+    proxy_pass http://app;
+    proxy_set_header Host $http_host;
+    proxy_connect_timeout 2s;
+  }
+}
+```
+
+The nginx on the host keeps port 443 and the certificate, as in [nginx, DNS and HTTPS](/deployment/nginx-dns-https), and passes on to `127.0.0.1:8000`.
+
+The database, in its own project:
+
+```yaml
+# /srv/shop-db/compose.yaml
+name: shop-db
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: shop
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets: [db_password]
+    volumes: ["data:/var/lib/postgresql/data"]
+    networks: [data]
+    mem_limit: 512m
+
+volumes:
+  data:
+networks:
+  data: { name: shop-data, internal: true }
+secrets:
+  db_password: { file: ./secrets/db_password }
+```
+
+The gate, and the script behind it:
+
+```bash
+#!/usr/bin/env bash
+# /usr/local/bin/shop-gate: all that the key of the pipeline can do
+set -euo pipefail
+case "${SSH_ORIGINAL_COMMAND:-}" in
+  status | rollback) exec sudo /usr/local/bin/shop-deploy "$SSH_ORIGINAL_COMMAND" ;;
+  "deploy sha256:"*) exec sudo /usr/local/bin/shop-deploy deploy "${SSH_ORIGINAL_COMMAND#deploy }" ;;
+  *) echo "refused" >&2; exit 1 ;;
+esac
+```
+
+```bash
+#!/usr/bin/env bash
+# /usr/local/bin/shop-deploy: deploy sha256:… | rollback | status
+set -euo pipefail
+repo=ghcr.io/acme/shop
+page=/api/products                             # a page that needs the database
+cd /srv/shop
+
+exec 9> deploy.lock
+flock -n 9 || { echo "another deployment is running" >&2; exit 75; }
+
+live() { sed -E 's/^server (.*):8080;$/\1/' proxy/live.inc; }
+point() {                                      # from now on, visitors go to $1
+  echo "server $1:8080;" > proxy/live.new
+  mv proxy/live.new proxy/live.inc
+  docker compose exec -T proxy nginx -t -q
+  docker compose exec -T proxy nginx -s reload 2> /dev/null
+}
+ask() { docker compose exec -T proxy curl -fsS -m 5 --retry 2 -o /dev/null "$1$page"; }
+
+old=$(live)
+if [ "$old" = blue ]; then new=green; else new=blue; fi
+now=$(sed -n "s/^${old^^}=//p" .env)            # the image that is live
+
+case "${1:-}" in
+  status)
+    id=$(docker compose ps -q "$old")
+    docker inspect -f "$old {{.State.Health.Status}} {{index .Config.Labels \"org.opencontainers.image.revision\"}}" "$id"
+    exit ;;
+  rollback)                                    # the last good one before this one
+    image=$(awk -v now="$now" '$2 == "OK" && $3 != now { i = $3 } END { print i }' releases.log)
+    [ -n "$image" ] || { echo "nothing to go back to" >&2; exit 2; } ;;
+  deploy)
+    [[ "${2:-}" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "not a digest" >&2; exit 2; }
+    image=$repo@$2 ;;
+  *) echo "deploy sha256:… | rollback | status" >&2; exit 2 ;;
+esac
+
+exec > >(tee -ap deploy.log) 2>&1              # goes on if the connection breaks
+echo "--- $(date -u +%FT%TZ) $* (live: $old)"
+
+note() { echo "$(date -u +%FT%TZ) $1 $image" >> releases.log; }
+undo() {                                       # runs at every end, also after an error
+  [ "$?" = 0 ] && return
+  echo "FAILED, visitors stay with $old"
+  note FAILED
+  [ "$(live)" = "$old" ] || point "$old"
+  docker compose logs --no-log-prefix --tail 20 "$new" || true
+  docker compose stop "$new" || true
+}
+trap undo EXIT
+
+if [ "$1" = deploy ]; then
+  docker pull -q "$image"                      # first, as it can fail without harm
+  NEXT=$image docker compose run --rm -T migrate
+fi
+sed "s|^${new^^}=.*|${new^^}=$image|" .env > .env.new
+mv .env.new .env
+
+docker compose up -d --no-deps --wait --wait-timeout 120 "$new"
+ask "http://$new:8080"                         # nobody else sees it yet
+point "$new"
+sleep 5                                        # longer than keepalive_min_timeout
+ask http://127.0.0.1                           # and now on the visitors' way
+docker compose stop "$old"                     # open requests are finished
+note OK
+echo "OK, $new is live"
+
+# five images stay. Docker refuses to remove those that blue and green use
+tac releases.log | awk '!seen[$3]++ { print $3 }' | sed -n '6,15p' |
+  xargs -r -n 1 docker image rm > /dev/null 2>&1 || true
+```
+
+```text
+# /etc/sudoers.d/shop: the user deploy may do only this
+deploy ALL=(root) NOPASSWD: /usr/local/bin/shop-deploy
+```
+
+The workflow. `ci.yml` holds the tests:
+
+```yaml
+# .github/workflows/deploy.yml
+name: deploy
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/login-action@65b78e6e13532edd9afa3aa52ac7964289d1a9c1
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: push
+        uses: docker/build-push-action@f2a1d5e99d037542a71f64918e516c093c6f3fc4
+        with:
+          context: .
+          push: true
+          tags: ghcr.io/acme/shop:${{ github.sha }}
+          build-args: REVISION=${{ github.sha }}
+
+  production:
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: production
+      url: https://shop.example.com
+    concurrency:
+      group: production
+      cancel-in-progress: false
+    steps:
+      - name: Tell the server
+        env:
+          KEY: ${{ secrets.DEPLOY_KEY }}
+          KNOWN_HOSTS: ${{ vars.DEPLOY_KNOWN_HOSTS }}
+          HOST: ${{ vars.DEPLOY_HOST }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          umask 077
+          printf '%s\n' "$KEY" > key
+          printf '%s\n' "$KNOWN_HOSTS" > known_hosts
+          ssh -i key -o IdentitiesOnly=yes -o BatchMode=yes -o ServerAliveInterval=15 \
+            -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=yes \
+            "deploy@$HOST" "deploy $DIGEST"
+      - name: Look from outside
+        run: |
+          version=$(curl -fsS --retry 5 https://shop.example.com/api/version)
+          [ "$version" = "$GITHUB_SHA" ]
+```
+
+The SHAs are those in GitHub's own examples. Look up the current ones.
+
+**Going back:** `sudo shop-deploy rollback` on the server, or a second workflow with `on: workflow_dispatch`, the same environment, the same concurrency group, and `rollback` instead of `deploy …` in the last line of the SSH command.
+
+**The first time**, by hand and as root, as there's no old version yet:
+
+```bash
+cd /srv/shop
+image=ghcr.io/acme/shop@sha256:…
+printf 'BLUE=%s\nGREEN=none\n' "$image" > .env
+echo "server blue:8080;" > proxy/live.inc
+echo "$(date -u +%FT%TZ) OK $image" > releases.log
+(cd ../shop-db && docker compose up -d --wait)
+NEXT=$image docker compose run --rm migrate
+docker compose up -d --wait blue proxy
+```
+
+**What it does under load.** Three clients asked without a pause, and four more always had a request open that takes three seconds:
+
+| | Requests | Errors | Live afterwards |
+|---|---|---|---|
+| good version | 3,253 | 0 | new |
+| version that doesn't start | 979 | 0 | old |
+| version that starts, but the page is broken | 2,243 | 0 | old |
+| `rollback` | 2,685 | 0 | the one before |
+
+In an earlier run without `keepalive_min_timeout`, one request of 2,294 was lost: nginx had closed a connection that a client was just using again. For this table, `docker pull` was replaced, as there was no registry, and the application ran without the database. The migration was tried separately.
+
+## Typical failures
+
+| You see | Reason | Do |
+|---|---|---|
+| `Permission denied (publickey)` | wrong user, line break missing at the end of the key | `printf '%s\n'`, log of `sshd` |
+| `Host key verification failed` | the server is new, or it isn't your server | compare in the console, then change the variable |
+| `denied` or `unauthorized` at the pull | package private, token expired | new token with `read:packages` |
+| `no matching manifest for linux/arm64` | image built for another processor | build with `platforms` |
+| `no space left on device` | old images, logs | `docker system df`, keep fewer |
+| `container … is unhealthy` | wrong setting, no database, too little time | the log that the script prints |
+| `host not found in upstream` | nginx knows a name that doesn't run | only the live colour in the file |
+| green, but the old version is there | tag instead of digest, other server, cache | ask `/api/version` |
+| `ChunkLoadError` in open pages | files of the old build are gone | keep the static files of older releases |
+
+Backups, logs, monitoring and what to do in an incident are in [Running it](/deployment/running-it).
+
+## Gotchas
+
+- **A file mounted alone** stays the old one after `mv`. Mount the folder.
+- **`TAG=2 docker compose up`** is forgotten at the next `up`. Write the version into `.env`.
+- **`down` before `up`** in a script is a gap with no reason.
+- **A health check every 30 seconds** makes each release wait 30 seconds. Use `start_interval`.
+- **Checks only through `localhost`** don't see DNS, certificate and firewall. One check must come from outside.
+- **Secrets as arguments** stand in `ps` and in the log. Use files or stdin.
+- **Too many messages** are read by nobody. Tell the team about failures and about production, with commit, person and link.
+- **A rollback that nobody has tried** doesn't work. Do one on a quiet day.
+
+## What changed
+
+- **Lock files for actions** are now what GitHub recommends over pinning SHAs by hand.
+- **`queue: max`** lets up to 100 runs wait in a concurrency group.
+- **Watchtower** was archived in December 2025.
+- **nginx 1.27.4** brought `keepalive_min_timeout`.
+- **Next.js 16.2:** with a `deploymentId`, the build ID is constant. The version is recognised by the deployment ID alone.
+- **Spring Boot 4** has the readiness and liveness addresses everywhere, not only in Kubernetes.
+
+If you want the same without containers, see [Java and Node as systemd Services](/deployment/systemd-services).
