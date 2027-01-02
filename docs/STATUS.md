@@ -17,7 +17,7 @@ Counted from `content/` on 2 Jan 2027 (library) and 14 Dec 2026 (portal). Rerun 
 
 | Area | Complete | Partly done | Not started |
 |---|---|---|---|
-| Library sections (14) | Java Core: 31 of 31 pages | Full-Stack Java: 4 of 18 planned topics, AI Engineering: 12 of 12, DevOps: 9 of 9, Docker: 3 of 4, Deployment: 1 of 5 | the other 8 sections |
+| Library sections (14) | Java Core: 31 of 31 pages | Full-Stack Java: 4 of 18 planned topics, AI Engineering: 12 of 12, DevOps: 9 of 9, Docker: 3 of 4, Deployment: 3 of 5 | the other 8 sections |
 | Portal tracks (16) | Cloud, Linux, English, Database (all 4 levels) | Aptitude, DSA, Backend | Foundations, OOP & LLD, Languages, Frontend, Tools & Ops, CS Fundamentals, System Design, Banking pack, Interview skills |
 | Mock tests | 2 mocks | — | — |
 | Library extras | — | 1 entry each in breakdowns, compare, errors, internals; 4 projects | — |
@@ -38,7 +38,7 @@ Counted from `content/` on 2 Jan 2027 (library) and 14 Dec 2026 (portal). Rerun 
 | Linux | not started | — |
 | Docker | **3 of 4 done** | same format; commands run on Docker 29 |
 | AWS | not started | — |
-| Deployment | **1 of 5 done** | same format; no rented server was used: firewall and provider steps come from the docs |
+| Deployment | **3 of 5 done** | same format; nginx and systemd were run in containers and a local VM; firewall, provider, Let's Encrypt and CDN steps come from the docs |
 | First Job Guide | not started | — |
 
 Java Core topics done: 1 How Java runs · 2 JVM memory · 3 Garbage collection · 4 Data types · 5 Strings · 6 Operators, control flow and pattern matching · 7 Arrays · 8 Methods · 9 Classes and objects · 10 Packages, access modifiers and modules · 11 Nested, inner, local and anonymous classes · 12 Enums, records, sealed classes · 13 Interfaces and abstract classes · 14 The `Object` contract · 15 Exceptions · 16 Generics · 17 Collections internals · 18 Ordering and immutable collections · 19 Functional Java · 20 Streams and `Optional` · 21 I/O, NIO.2 and serialization · 22 Threads · 23 Java Memory Model · 24 `java.util.concurrent` · 25 Virtual threads and structured concurrency · 26 Reflection, annotations and proxies · 27 `java.time` · 28 JDBC and connection pools · 29 Build and test tools.
@@ -56,8 +56,8 @@ Complete. Clouds, Argo CD, Flux, Alertmanager, Grafana and the OpenTelemetry pro
 Docker topics done: 1 Images and containers, 2 Dockerfiles, 3 Compose, networks and data.
 Next: 4 *Security and debugging*.
 
-Deployment topics done: 1 A server from zero.
-Next: 2 *nginx, DNS and HTTPS*, 3 *Java and Node as services*, 4 *Compose and GitHub Actions*, 5 *Running it*.
+Deployment topics done: 1 A server from zero, 2 nginx, DNS and HTTPS, 3 Java and Node as systemd services.
+Next: 4 *Compose and GitHub Actions*, 5 *Running it*.
 
 Library extras: breakdown *URL shortener*, compare *ArrayList vs LinkedList*, error *LazyInitializationException*, internals *HashMap under the hood*. Projects: Concurrent LRU Cache, and three starters (Next.js + Express, Next.js full-stack, Spring Boot + PostgreSQL + Next.js).
 

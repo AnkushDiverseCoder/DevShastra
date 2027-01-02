@@ -7,7 +7,7 @@ import { createJavaScriptRegexEngine } from "shiki/engine/javascript";
 /** Languages used in content. Add one here (and to DownloadController's extension map) to support it. */
 export const LANGUAGES = [
   "java", "javascript", "typescript", "tsx", "jsx", "bash", "shellscript", "sql", "yaml", "json",
-  "xml", "properties", "dockerfile", "python", "html", "css", "nginx", "kotlin", "hcl",
+  "xml", "properties", "dockerfile", "python", "html", "css", "nginx", "kotlin", "hcl", "ini",
 ];
 
 let highlighter: Promise<HighlighterCore> | null = null;
@@ -36,6 +36,7 @@ export function getHighlighter() {
       import("@shikijs/langs/nginx"),
       import("@shikijs/langs/kotlin"),
       import("@shikijs/langs/hcl"),
+      import("@shikijs/langs/ini"),
     ],
   });
   return highlighter;

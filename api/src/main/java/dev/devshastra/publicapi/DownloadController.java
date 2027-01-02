@@ -45,7 +45,8 @@ public class DownloadController {
             Map.entry("yaml", "yaml"), Map.entry("yml", "yaml"), Map.entry("json", "json"),
             Map.entry("xml", "xml"), Map.entry("properties", "properties"), Map.entry("dockerfile", "Dockerfile"),
             Map.entry("python", "py"), Map.entry("py", "py"), Map.entry("html", "html"), Map.entry("css", "css"),
-            Map.entry("nginx", "conf"), Map.entry("kotlin", "kt"), Map.entry("hcl", "tf"));
+            Map.entry("nginx", "conf"), Map.entry("kotlin", "kt"), Map.entry("hcl", "tf"),
+            Map.entry("ini", "ini"));
 
     private final ProjectRepository projects;
     private final ProjectCodeRepository projectCode;
