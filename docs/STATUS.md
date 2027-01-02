@@ -17,7 +17,7 @@ Counted from `content/` on 2 Jan 2027 (library) and 14 Dec 2026 (portal). Rerun 
 
 | Area | Complete | Partly done | Not started |
 |---|---|---|---|
-| Library sections (14) | Java Core: 31 of 31 pages | Full-Stack Java: 4 of 18 planned topics, AI Engineering: 12 of 12, DevOps: 9 of 9, Docker: 4 of 4, Deployment: 3 of 5 | the other 8 sections |
+| Library sections (14) | Java Core: 31 of 31 pages | Full-Stack Java: 7 of 18 planned topics, AI Engineering: 12 of 12, DevOps: 9 of 9, Docker: 4 of 4, Deployment: 5 of 5 | the other 8 sections |
 | Portal tracks (16) | Cloud, Linux, English, Database (all 4 levels) | Aptitude, DSA, Backend | Foundations, OOP & LLD, Languages, Frontend, Tools & Ops, CS Fundamentals, System Design, Banking pack, Interview skills |
 | Mock tests | 2 mocks | — | — |
 | Library extras | — | 1 entry each in breakdowns, compare, errors, internals; 4 projects | — |
@@ -27,7 +27,7 @@ Counted from `content/` on 2 Jan 2027 (library) and 14 Dec 2026 (portal). Rerun 
 | Section | Status | Topics |
 |---|---|---|
 | Java Core | **31 of 31 done** | each has lesson, cheat sheet and 50 questions (15 medium / 20 hard / 15 advanced) |
-| Full-Stack Java | **4 of 18 done** | same format; programs run on Spring Boot 4.2 and Framework 7.1 |
+| Full-Stack Java | **7 of 18 done** | same format; programs run on Spring Boot 4.2 and Framework 7.1 |
 | AI Engineering | **12 of 12 done** | same format; no real model was called, facts about providers come from their docs (December 2026) |
 | DevOps | **9 of 9 done** | same format; workflows checked with actionlint, not run on GitHub; Kubernetes run on a local kind cluster, Terraform with OpenTofu and no cloud, Helm on the same cluster, PromQL and alert rules with promtool; Argo CD, Flux, Alertmanager and Grafana from their docs |
 | OOP: The 4 Pillars | not started | — |
@@ -38,14 +38,14 @@ Counted from `content/` on 2 Jan 2027 (library) and 14 Dec 2026 (portal). Rerun 
 | Linux | not started | — |
 | Docker | **4 of 4 done** | same format; commands run on Docker 29; scanners, signatures, rootless mode and firewall rules from the docs only |
 | AWS | not started | — |
-| Deployment | **3 of 5 done** | same format; nginx and systemd were run in containers and a local VM; firewall, provider, Let's Encrypt and CDN steps come from the docs |
+| Deployment | **5 of 5 done** | same format; nginx and systemd were run in containers and a local VM; firewall, provider, Let's Encrypt and CDN steps come from the docs |
 | First Job Guide | not started | — |
 
 Java Core topics done: 1 How Java runs · 2 JVM memory · 3 Garbage collection · 4 Data types · 5 Strings · 6 Operators, control flow and pattern matching · 7 Arrays · 8 Methods · 9 Classes and objects · 10 Packages, access modifiers and modules · 11 Nested, inner, local and anonymous classes · 12 Enums, records, sealed classes · 13 Interfaces and abstract classes · 14 The `Object` contract · 15 Exceptions · 16 Generics · 17 Collections internals · 18 Ordering and immutable collections · 19 Functional Java · 20 Streams and `Optional` · 21 I/O, NIO.2 and serialization · 22 Threads · 23 Java Memory Model · 24 `java.util.concurrent` · 25 Virtual threads and structured concurrency · 26 Reflection, annotations and proxies · 27 `java.time` · 28 JDBC and connection pools · 29 Build and test tools.
 Then the two extra pages: 30 *What Changed: Java 8 → 25* · 31 *Java Cookbook*.
 
-Full-Stack Java topics done: 1 Spring Core · 2 Spring AOP · 3 Spring Boot internals · 4 REST APIs.
-Later: 5 *SQL and PostgreSQL*, 6 *Spring Data JPA and Hibernate*, 7 *Transactions*, 8 *Flyway migrations*, 9 *Spring Security*, 10 *Testing*.
+Full-Stack Java topics done: 1 Spring Core · 2 Spring AOP · 3 Spring Boot internals · 4 REST APIs · 5 SQL and PostgreSQL · 6 Spring Data JPA · 7 Transactions.
+Next: 8 *Flyway migrations*, 9 *Spring Security*, 10 *Testing*.
 
 AI Engineering topics done: 1 How LLMs work · 2 Prompts and LLM APIs · 3 Embeddings and vector search · 4 RAG · 5 Tools and agents · 6 MCP · 7 Testing AI features · 8 AI security · 9 AI in production · 10 Spring AI · 11 Machine learning basics · 12 Fine-tuning and open models.
 Complete. Spring AI is written from its documentation only (2.1.1): the libraries weren't downloaded, so its snippets weren't compiled. No model was downloaded or trained.
@@ -55,8 +55,7 @@ Complete. Clouds, Argo CD, Flux, Alertmanager, Grafana and the OpenTelemetry pro
 
 Docker topics done: 1 Images and containers, 2 Dockerfiles, 3 Compose, networks and data, 4 Security and debugging.
 
-Deployment topics done: 1 A server from zero, 2 nginx, DNS and HTTPS, 3 Java and Node as systemd services.
-Next: 4 *Compose and GitHub Actions*, 5 *Running it*.
+Deployment topics done: 1 A server from zero, 2 nginx, DNS and HTTPS, 3 Java and Node as systemd services, 4 Compose and GitHub Actions, 5 Running it.
 
 Library extras: breakdown *URL shortener*, compare *ArrayList vs LinkedList*, error *LazyInitializationException*, internals *HashMap under the hood*. Projects: Concurrent LRU Cache, and three starters (Next.js + Express, Next.js full-stack, Spring Boot + PostgreSQL + Next.js).
 
