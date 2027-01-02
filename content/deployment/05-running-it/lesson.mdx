@@ -1,0 +1,484 @@
+## TL;DR
+
+- Most of the work is done by timers. What's left is about an hour a month, if you plan it.
+- A backup counts when it's **elsewhere**, **encrypted**, and has been **restored**. All else is hope.
+- `pg_dump` takes one database. Roles and passwords come from `pg_dumpall --globals-only`.
+- The size of a dump and `pg_restore --list` don't show that it's whole. Reading it to the end does.
+- An alarm must come when the sign of life is **missing**. A job that never started reports no error.
+- Give every log a size, and personal data an end.
+- Minor upgrades at once, major ones after a rehearsal with last night's backup.
+- When it's slow, look first, in a fixed order. A restart deletes the evidence.
+- Everything that one person knows belongs on a page that a second person has tried.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["Backup<br/>gets data back"] --> B["Monitoring<br/>tells you early"]
+  B --> C["Runbook<br/>tells you how"]
+  C --> D["Upgrades<br/>keep it alive"]
+```
+
+The application is online. From now on, things happen by themselves: disks fill up, certificates run out, versions lose their support, somebody deletes the wrong row. Running it means that none of this is a surprise.
+
+The example is a small shop: Spring Boot, Next.js, PostgreSQL and nginx on **one** server, looked after by one or two people. It's fine for such a shop to be down for ten minutes. It isn't fine to lose its orders.
+
+| How often | By a timer | By a person |
+|---|---|---|
+| Daily | backup, security updates, health check | read the one mail, if there's one |
+| Weekly | restore test, remove old images | errors in the log, slow queries |
+| Monthly | – | updates with a restart, trend of disk and memory, try one page of the runbook |
+| Yearly | – | rebuild the server from nothing, versions near their end, who has access, what it costs |
+
+The server itself is in [A server from zero](/deployment/server-from-zero), the containers are in [Compose, networks and data](/docker/compose-networks-data). Releases and the way back are in [Compose and GitHub Actions](/deployment/compose-and-github-actions).
+
+Everything about PostgreSQL was run on version 17, and the scripts on Ubuntu 24.04 with Docker. **Not run:** restic, pgBackRest, PostgreSQL 18 and 19, Healthchecks.io, a release upgrade of Ubuntu and a real move. What's said about them comes from their documentation, read in January 2027. Times and sizes in the examples are examples.
+
+## Under the hood
+
+### 1. What belongs in a backup
+
+| What | How | Without it |
+|---|---|---|
+| Database | `pg_dump`, daily or more often | the end of the shop |
+| Roles and rights | `pg_dumpall --globals-only` | the restore stops at the first `GRANT` |
+| Uploads | `tar`, restic, or object storage with versions | orders without invoices |
+| Settings | Git | hours of guessing |
+| Secrets | password manager, with a second person | data that nobody can decrypt |
+| Recipe for the server | Git: cloud-init, `compose.yaml`, notes | days |
+
+The code is in Git, and the images are in the registry. Can you still build the version that's running if the registry is gone?
+
+### 2. pg_dump
+
+```bash
+pg_dump -Fc -f shop.dump shop                 # one database, compressed
+pg_dumpall --globals-only -f globals.sql      # roles, for the whole server
+```
+
+| Format | Restore with | Good for |
+|---|---|---|
+| plain SQL, the default | `psql` | reading, tiny databases |
+| `-Fc`, one file | `pg_restore`, single tables too | **the normal case** |
+| `-Fd`, a folder | `pg_restore` | large ones: `-j 4` dumps in parallel |
+
+- It shows **one moment**, and others go on reading and writing. But it holds a light lock on each table. An `ALTER TABLE` waits for it, and everybody else then waits behind the `ALTER TABLE`. So no migrations during the backup.
+- A role only for this: `create role backup login in role pg_read_all_data`. If you use row-level security, it needs `bypassrls` as well. Without it, `pg_dump` stops with an error.
+- **Is it whole?** A dump that was cut off still shows its complete list of contents, since the list is at the beginning. Only reading to the end finds it: `pg_restore -f /dev/null shop.dump`.
+- Use `pg_dump` in the same version as the server or a newer one.
+
+### 3. To the minute
+
+A dump each night loses up to one day. For less, PostgreSQL's log of all changes, the **WAL**, is copied away all the time. Together with a physical copy of the files, you can go back to any second, also to the one before the wrong `DELETE`. That's **point-in-time recovery**, shown step by step in the [database track](/learn/database/interview/backups-and-recovery).
+
+- A dump can't be combined with WAL. You need `pg_basebackup` or a tool.
+- **If copying the WAL fails, PostgreSQL keeps it.** The disk fills up, and a database with a full disk stops. So alert on `pg_stat_archiver`.
+- Don't write the copying yourself. [pgBackRest](https://pgbackrest.org/user-guide.html) does it, with encryption, checks and cleaning up. It needs access to PostgreSQL's files, so in a container it has to be in the image.
+
+A managed database includes this. For many small teams, it's the best reason to pay for one.
+
+### 4. Where it goes
+
+**3-2-1:** [three copies, on two kinds of storage, one of them elsewhere](https://www.cisa.gov/audiences/small-and-medium-businesses/secure-your-business/back-up-business-data). For one server, that's the live data, a copy on the server for quick help, and one with **another provider and another login**.
+
+**Encryption:** the server gets only the **public** key. It can write backups but can't read old ones, and neither can somebody who breaks in. Keep the private key in two places that aren't this server. If it's lost, all backups are lost.
+
+**A copy that the server can't delete.** Whoever is root there has all its passwords, and deletes the backups first. Ways out:
+
+| Way | How |
+|---|---|
+| The other side fetches | a machine at home logs in and copies. The server has no password for it |
+| Only adding | restic with its [`rest-server --append-only`](https://github.com/restic/rest-server) |
+| Locked for a time | object storage with [Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html) |
+
+**Keeping and deleting:** 7 daily, 4 weekly and 6 monthly copies are about 14 files and reach back half a year. Most damage is noticed late. Delete **by number**, not by age: if the job breaks, "older than 30 days" removes the last good copy after a month.
+
+[restic](https://restic.readthedocs.io/en/stable/040_backup.html#reading-data-from-a-command) stores only what's new, always encrypts, and knows such rules:
+
+```bash
+restic backup --stdin-filename shop.dump --stdin-from-command -- \
+  docker exec shop-db-1 pg_dump -U backup -Fc -Z0 shop
+restic forget --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune      # not from the server itself
+```
+
+`-Z0` switches the compression off, so that restic finds the equal parts. For a repository that only allows adding, its manual recommends [`--keep-within`](https://restic.readthedocs.io/en/stable/060_forget.html#security-considerations-in-append-only-mode), as an attacker could push the good copies out with new, empty ones.
+
+### 5. Two numbers
+
+- **RPO:** how much work may be lost? "Up to one day" means a dump each night.
+- **RTO:** how long may it take? It's the sum of noticing, deciding, finding, restoring and checking.
+
+Ask the person who pays, not the one who programs. Examples are in [Reliability](/devops/reliability).
+
+### 6. Restoring is the real work
+
+An automatic test each week restores the newest copy **from its real place** into an empty database, and looks at the data: enough orders, the newest one from today, no order without a customer.
+
+Three traps, all of them seen while running it:
+
+- **`psql` ends with 0** even if half of the statements failed. Use `-v ON_ERROR_STOP=1`.
+- **`pg_restore`** goes on after errors too, and only says so at the end. Use `--exit-on-error`.
+- **The new database is slow.** A dump contains no statistics for the planner. Only from version 18 on, `pg_dump --statistics` adds them. In a test, it expected 100 rows instead of 19,980 and took the wrong plan. Run `vacuumdb --analyze-only`.
+
+Once a year, rebuild **everything** on a new server, with nothing but the notes, and a clock:
+
+| Step | Example | Yours |
+|---|---|---|
+| Order a server, run cloud-init | 10 min | |
+| Docker, `compose.yaml`, secrets | 15 min | |
+| Fetch the backup and decrypt it | 10 min | |
+| Restore database and uploads | 20 min | |
+| Certificate, DNS, try an order | 15 min | |
+| **Together** | **70 min** | |
+
+The right column is your real RTO. The first time, it's three times as long, since a password is missing.
+
+### 7. Logs on a small server
+
+| Who writes | Limit |
+|---|---|
+| journald | `SystemMaxUse=1G` and `MaxRetentionSec=14day` in `/etc/systemd/journald.conf.d/own.conf` |
+| Containers | `logging: { driver: local }` in Compose: [100 MB each](https://docs.docker.com/engine/logging/drivers/local/), compressed |
+| Files, such as those of nginx | `logrotate`, which Ubuntu sets up |
+
+- A container's log is **gone with the container**, so after every release. With `logging: { driver: journald }`, it's in the journal and stays: `journalctl CONTAINER_NAME=shop-api-1`.
+- Two weeks are enough for looking up errors. What the law wants to see for years, such as invoices, belongs in the database and not in a log.
+- **Personal data:** addresses, names and IP numbers in a log fall under data protection law. In the EU, it must be kept [no longer than necessary](https://commission.europa.eu/law/law-topic/data-protection/information-business-and-organisations/principles-gdpr/how-long-can-data-be-kept-and-it-necessary-update-it_en). Log the customer's number, and write down how long you keep it. That holds for backups too.
+
+What a good line looks like is in [Logs and traces](/devops/logs-and-traces).
+
+### 8. Monitoring that's small enough
+
+Prometheus and Grafana are fine, but they're two more programs to run. One server needs six answers:
+
+| Question | Who asks | When |
+|---|---|---|
+| Does the page work, seen from outside? | a service elsewhere | each minute |
+| How long is the certificate valid, **as it's served**? | health script or the same service | daily |
+| Disk, inodes, memory | health script | every 15 min |
+| How old is the last good backup? | dead man's switch | daily |
+| Do containers and services run? | health script | every 15 min |
+| Are there more errors than usual? | log, or an error tracker | daily |
+
+**The dead man's switch** turns the alarm around. The job reports each success to a service outside. If the report is missing, that service calls. So it also notices when the timer is off, the server is gone or the network is down. [Healthchecks.io](https://healthchecks.io/docs/monitoring_cron_jobs/) works like this, and a check at a friend's server does too.
+
+The page outside should test something real, such as `/api/products`, which needs nginx, Java **and** the database.
+
+**Alerts that one person can live with:**
+
+- **Phone, also at night:** customers can't order, for five minutes. Nothing else.
+- **Mail, by day:** the disk will be full in a week, the certificate has 14 days, the backup is 26 hours old.
+- **Nobody:** CPU at 90 %, one failed login, a restart that worked.
+
+If it rings twice without a reason, change the alert the next morning. An honest promise helps too: "On weekdays from 8 to 18, we answer within an hour." More is in [Monitoring](/devops/monitoring).
+
+### 9. Upgrades
+
+| What | How often | Way back |
+|---|---|---|
+| Ubuntu, security | daily, by itself | – |
+| Ubuntu, the rest, with a restart | monthly | snapshot |
+| Docker | monthly, **with your hand on it** | the previous package |
+| Base images | monthly: build again and release | the previous image |
+| Java | [four times a year](https://adoptium.net/support/), sometimes in between | the previous image |
+| Node.js | with the base image. Take only [LTS versions](https://nodejs.org/en/about/previous-releases) | the previous image |
+| PostgreSQL 17.11 → 17.12 | [at least every two months](https://www.postgresql.org/support/versioning/) | the previous image |
+| PostgreSQL 17 → 18 | once in some years | the old data, untouched |
+| Ubuntu 24.04 → 26.04 | every two to four years | **a new server**, and move |
+
+- **A new image isn't used by itself.** `docker compose pull` only downloads it, and `restart` starts the old one again. `up -d` replaces the container.
+- **An update of Docker stops all containers.** `"live-restore": true` in `daemon.json` lets them run on, but [only for patch releases](https://docs.docker.com/engine/daemon/live-restore/).
+- **Pin the major version:** `postgres:17-alpine`, never `latest`. Stay with Alpine or stay with Debian. They sort text differently, and indexes on text would be wrong after a change.
+
+**The window:** once a month, at the quietest hour, announced. Always in this order:
+
+1. Is last night's backup there? Take a snapshot as well.
+2. Rehearsed on a copy? Then you know how long it takes.
+3. **One thing**, then look. Then the next one.
+4. Set a time at which you turn back, and keep to it.
+5. Write down what you did.
+
+### 10. PostgreSQL, one major version up
+
+| | Dump and restore | `pg_upgrade` | Logical replication |
+|---|---|---|---|
+| Downtime | by size, minutes to hours | minutes | seconds |
+| Old data | untouched | untouched with copying, **lost with `--link`** once the new one has started | untouched |
+| Needs | twice the space | both versions installed | a primary key everywhere, no change of tables |
+| For | **up to some ten GB** | larger ones | when minutes hurt |
+
+With containers, dump and restore is the simplest: a new container with a new volume, `pg_dump` of the **new** version, copy, compare, switch. It's shown in [Compose, networks and data](/docker/compose-networks-data).
+
+`pg_upgrade --check` looks for obstacles and changes nothing. Afterwards, run `vacuumdb --analyze-only`. From [version 18 on](https://www.postgresql.org/docs/18/release-18.html#RELEASE-18-PGUPGRADE), `pg_upgrade` takes most statistics along.
+
+**The point of no return** is the first order in the new database. After that, going back means losing it. So look carefully **before** you let the users in.
+
+### 11. It's slow. The first five minutes
+
+Don't restart yet. Go from the outside to the inside, and write down what you see:
+
+```bash
+uptime                                    # load of the last 1, 5 and 15 minutes
+free -m                                   # the column "available"
+df -h; df -i                              # space, and number of files
+vmstat 1 5                                # r: wait for the CPU, b: wait for the disk
+docker stats --no-stream                  # who takes what?
+journalctl -p err --since -1h             # also: killed by the kernel?
+ss -s                                     # how many connections?
+```
+
+| You see | It's probably |
+|---|---|
+| `r` above the number of CPUs, `us` high | real work: a loop, a report, a robot on the site |
+| `b` above 0, `wa` high, CPU idle | the disk: a query without an index, a backup, swap |
+| `st` high | the neighbours on a shared virtual machine |
+| little memory available, `si` and `so` above 0 | memory: one program too much, or too large a heap |
+| all quiet, but slow | **waiting**: a lock, a full connection pool, another service |
+
+The last one is the most frequent, and the server looks healthy. Then ask the database:
+
+```sql
+select pid, state, wait_event_type, now() - xact_start as open_for,
+       pg_blocking_pids(pid) as blocked_by, left(query, 60) as query
+from pg_stat_activity
+where backend_type = 'client backend' and state <> 'idle'
+order by xact_start;
+```
+
+Load on Linux also counts processes that [wait for the disk](https://man7.org/linux/man-pages/man5/proc_loadavg.5.html). So a load of 8 with an idle CPU is no contradiction.
+
+### 12. Care for PostgreSQL
+
+**Autovacuum** removes dead rows, by default when 50 plus 20 % of a table's rows are dead. For 50 million rows, that's ten million, which is late. Set it lower for the few large tables:
+
+```sql
+alter table orders set (autovacuum_vacuum_scale_factor = 0.02);
+```
+
+- **Bloat:** after deleting 90 %, the file is as large as before. New rows use the space again. Only `VACUUM FULL` gives it back to the disk, and it locks the table and needs space for a second copy. So usually, leave it.
+- **Long transactions** stop all cleaning up. `idle in transaction` is a bug in the application. Set `idle_in_transaction_session_timeout = '5min'`.
+- **Slow queries:** `pg_stat_statements` sorts by **total** time. The query with 3 ms that runs a million times comes before the report with 4 seconds.
+- **Sequences:** `serial` and `int` end at 2,147,483,647. Then every `INSERT` fails. Use `bigint` for new tables, and look at the old ones once a month.
+- **Connections:** 100 by default. Two instances with pools of 40, and one more during a release, are 120. A small pool, 10 for each instance, is usually faster too.
+- **Transaction numbers** must be renewed by vacuum within two billion transactions. Autovacuum does it by itself, if nothing blocks it.
+
+Once a week, five questions:
+
+```sql
+-- the most expensive queries (needs shared_preload_libraries = 'pg_stat_statements')
+select round(total_exec_time) as ms, calls, left(query, 60) as query
+from pg_stat_statements order by total_exec_time desc limit 5;
+
+-- dead rows, and when they were last cleaned up
+select relname, n_live_tup, n_dead_tup, last_autovacuum
+from pg_stat_user_tables order by n_dead_tup desc limit 5;
+
+-- sequences near their end
+select sequencename, round(100.0 * last_value / max_value, 1) as percent
+from pg_sequences where last_value > 0.5 * max_value;
+
+-- indexes that nobody reads
+select indexrelname, pg_size_pretty(pg_relation_size(indexrelid)) as size
+from pg_stat_user_indexes join pg_index using (indexrelid)
+where idx_scan = 0 and not indisunique;
+
+-- the age of the oldest transaction number, warn from 500 million on
+select datname, age(datfrozenxid) from pg_database order by 2 desc;
+```
+
+Why it's built like this is in [MVCC and vacuum](/learn/database/advanced/mvcc-and-vacuum).
+
+### 13. Bigger, or apart?
+
+1. **Repair first.** One missing index can cost more than a whole second server.
+2. **Then a bigger server.** It takes some minutes and a restart, and nothing in the code changes. Do it when the busiest hour uses 70 % of the CPU or memory, or the disk is full in three months.
+3. **Then the database on its own**, when both fight for memory, or when it has to be looked after differently. Each query now crosses the network. With 0.5 ms more and 200 queries for a page, that's 100 ms. So find the [N+1](/learn/database/interview/the-n-plus-1-problem) first.
+
+Count your own hours when you compare prices. A managed database costs more than a server, and less than one evening a month.
+
+### 14. What runs out
+
+| | Warn before | Trap |
+|---|---|---|
+| Certificate | 14 days | renewed, but nginx wasn't reloaded |
+| Domain | 30 days | the credit card of a colleague who has left |
+| API keys, tokens of the pipeline | 14 days | nobody knows where they're used |
+| Passwords of the database | – | change them when somebody leaves |
+| Support of versions | 1 year | PostgreSQL 17: November 2029 |
+
+Let's Encrypt is [shortening its certificates](https://letsencrypt.org/2025/12/02/from-90-to-45) from 90 to 64 days in February 2027, and to 45 in February 2028. A renewal by hand won't do any more.
+
+Put the dates into a calendar that **two** people see. Write down for each secret where it's used and how to change it.
+
+### 15. An incident, start to end
+
+| Time | |
+|---|---|
+| 19:42 | The check outside fails twice. The phone rings |
+| 19:45 | It's confirmed from a mobile phone. On the status page: "Orders don't work. Next message at 20:15" |
+| 19:47 | The list: load low, disk 41 %, 20 connections `idle in transaction` |
+| 19:50 | What changed? A release at 17:30. Back to the last version |
+| 19:54 | Orders work again. The old connections are still there and are ended |
+| 20:15 | Message: "Works again since 19:54" |
+| Next day | Cause: a call to the payment service **inside** a transaction, without a timeout |
+
+First the damage, then the cause. Save the evidence before you go back: the log and the output of the queries.
+
+Half a page the next day is enough: what did customers notice, for how long, what was the cause, what helped, what changes until when. Here: a timeout, `idle_in_transaction_session_timeout`, and an alert on open transactions. [Google's book](https://sre.google/sre-book/postmortem-culture/) explains why nobody is to blame in it.
+
+### 16. Moving to another server
+
+```mermaid
+flowchart LR
+  A["Days before<br/>TTL to 60 s, rehearse"] --> B["Stop writing<br/>final dump"]
+  B --> C["Restore,<br/>compare counts"]
+  C --> D["Change DNS,<br/>old one passes on"]
+```
+
+- Lower the **TTL** early: the old, long one still has to run out everywhere. See [DNS](/deployment/nginx-dns-https).
+- The gap is as long as dump, copy, restore and check. You know it from the rehearsal.
+- **Stop the application** on the old server. `default_transaction_read_only = on` isn't enough, since open connections go on writing.
+- Some clients keep the old address for days. So nginx on the old server passes everything on to the new one.
+- **Back** is simple until the first new order. After that, the data would have to move back too.
+
+### 17. The day you're ill
+
+One page, printed or in the shared password manager. A stranger with basic knowledge must be able to use it:
+
+- What is it, who uses it, what does an hour without it cost?
+- Where is everything: server, domain, DNS, registry, backups, and who pays for them?
+- How do I see whether it works? How do I restart it, go back one version, restore?
+- Whom do I call: provider, payment service, the customer?
+- Which passwords exist, and **where** are they? Never the passwords themselves.
+
+Then give it to somebody and watch silently. Every question is a missing line.
+
+**Switching an application off** is work too: tell the users, give them their data, make a last backup and restore it once, redirect or answer with 410, revoke keys, end timers and payments, and delete the data when its time is over. Keep the domain for some years. Somebody else could buy it and receive the mail.
+
+## Code
+
+The settings, `/etc/shop/ops.conf`. It belongs to root, mode 600:
+
+```bash
+# Settings for backup.sh and health.sh, in /etc/shop/ops.conf
+DB=shop-db-1                                   # the container with PostgreSQL
+DIR=/var/backups/shop                          # the last seven backups, for quick help
+FILES=/srv/shop/uploads
+KEY=/etc/shop/backup.pub                       # the public key. The private one isn't on this server
+SITE=shop.example.com:443
+PING_BACKUP=https://hc-ping.com/your-uuid-1
+PING_HEALTH=https://hc-ping.com/your-uuid-2
+send() { scp -q "$1" backup@other.example.net:in/; }
+```
+
+`backup.sh`. The role `backup` may only read:
+
+```bash
+#!/usr/bin/env bash
+# backup.sh: database, roles and uploads in one encrypted file, checked and copied away
+set -euo pipefail
+umask 077
+# shellcheck source=/dev/null
+. "${1:-/etc/shop/ops.conf}"
+
+exec 9> "$DIR/lock"
+flock -n 9 || { echo "another backup is still running" >&2; exit 1; }
+work=$(mktemp -d "$DIR/work.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+last=$(find "$DIR" -maxdepth 1 -name 'shop-*.tar.gpg' | sort | tail -n 1)
+name=shop-$(date -u +%Y%m%dT%H%M%SZ).tar.gpg
+
+docker exec "$DB" pg_dump -U backup -Fc shop > "$work/shop.dump"
+docker exec "$DB" pg_dumpall -U postgres --globals-only > "$work/globals.sql"
+docker exec -i "$DB" pg_restore -f /dev/null < "$work/shop.dump"       # readable to the last byte?
+tar -C "$FILES" -czf "$work/files.tar.gz" .
+
+cd "$work"
+parts=(shop.dump globals.sql files.tar.gz)
+sha256sum "${parts[@]}" > SHA256SUMS
+tar -cf - "${parts[@]}" SHA256SUMS | gpg --batch --quiet --recipient-file "$KEY" --output "$name" --encrypt
+mv "$name" "$DIR/"                                                     # from here on, it counts as a backup
+cd "$DIR"
+send "$DIR/$name"
+find "$DIR" -maxdepth 1 -name 'shop-*.tar.gpg' | sort | head -n -7 | xargs -r rm --      # keep seven here
+
+size=$(stat -c %s "$name")
+if [ -n "$last" ] && [ -e "$last" ] && [ "$size" -lt $(($(stat -c %s "$last") / 2)) ]; then
+  echo "$name has only $size bytes, less than half of the last one" >&2
+  exit 1                                                               # kept, but no sign of success
+fi
+date +%s > "$DIR/last-success"
+curl -fsS -m 10 --retry 5 -o /dev/null "$PING_BACKUP"
+echo "written and sent: $name"
+```
+
+```text
+written and sent: shop-20270102T023735Z.tar.gpg
+```
+
+What it does on purpose:
+
+- **Only a complete success** reaches the last lines. Each error before ends the script, and the sign of life is missing.
+- **`flock`** prevents two at the same time.
+- **Much smaller than yesterday?** The file is kept and sent, but there's no sign of success.
+- **The other side** should take the file out of `in/` at once. Then this server can't delete it there.
+
+The timer. The service beside it has `Type=oneshot` and `ExecStart=/usr/local/bin/backup.sh`. More about both is in [systemd services](/deployment/systemd-services):
+
+```ini
+# /etc/systemd/system/shop-backup.timer
+[Unit]
+Description=Backup of the shop every night
+
+[Timer]
+OnCalendar=*-*-* 02:30 UTC
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+The script was tried with a good run, two runs at once, a role that may not log in, and a database that had suddenly become almost empty.
+
+Its two partners are in the questions: `restore-test.sh`, which restores the file on **another** machine and looks at the data, and `health.sh`, which answers the questions from section 8.
+
+### A page of the runbook
+
+```text
+RUNBOOK  Orders don't work
+Notice:  check "shop-orders" is red, or customers call
+Look:    1. https://shop.example.com/api/products in a browser
+         2. ssh shop; docker compose ps; df -h; free -m
+         3. docker compose logs --since 30m api | grep -i error
+Stop it: release today?       deploy.sh <last version>, see /opt/shop/releases.txt
+         disk full?           page "Disk full"
+         database waits?      page "Who blocks whom"
+         server is gone?      page "New server", takes 70 minutes
+Tell:    status page, then mail to the office. Again every 30 minutes
+Call:    provider +00 0000 000, contract number in the password manager
+After:   half a page in notes/, until the next day
+Tried:   2026-12-04 by Ben, 12 minutes
+```
+
+The last line is the most important one.
+
+## Gotchas
+
+- **The backup is on the same disk**, or in the same account. One event takes both.
+- **The key to the backups** exists only on the server that burned.
+- **`docker compose down -v`** deletes the database. Without `-v`, it doesn't.
+- **`docker logs` is empty after the release**, exactly when you need the old log.
+- **The certificate is checked in the file**, but nginx still serves the old one. Ask port 443.
+- **A replica, a snapshot, RAID:** none of them brings back a deleted row from last week.
+- **The alert mail** goes through the server that's down.
+- **Restarting first:** it works again, and nobody will ever know why it broke. Until Thursday.
+- **Two upgrades in one evening:** which one was it?
+- **The restored copy sends mails** to real customers. Test without a network.
+
+## What changed
+
+- **PostgreSQL 19** came out in November 2026, and the support for 14 ended in the same month. [New in 19](https://www.postgresql.org/docs/19/release-19.html): `REPACK (CONCURRENTLY)` makes a table smaller without blocking it, and logical replication can take sequences along.
+- **PostgreSQL 18** checks its pages with checksums by default, and `autovacuum_vacuum_max_threshold` limits how late autovacuum comes to large tables.
+- **Node.js:** from version 27 on, there's one major version a year, and [each becomes LTS](https://nodejs.org/en/about/previous-releases).
+- **`transaction_timeout`** in PostgreSQL 17 limits whole transactions, also the busy ones.

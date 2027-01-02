@@ -1,0 +1,3100 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# SQL and the scripts around it were run on PostgreSQL 17.12 (postgres:17-alpine). Unless a program shows otherwise, output is that of psql without row counts.
+# backup.sh, restore-test.sh and health.sh were run on Ubuntu 24.04 with Docker 29, the Java programs with JDK 21.
+# Not run: restic, pgBackRest, PostgreSQL 18 and 19. They follow their documentation, read in January 2027. Outputs in debug questions are shortened examples.
+
+- id: ops-day-week-month-year
+  level: medium
+  type: concept
+  question: Your first application has been online for a week, on one server. A friend asks what there's left to do now. Name the regular work, sort it by how often it's due, and say what a timer can do and what it can't.
+  short: >-
+    Daily a backup, security updates and a health check, weekly a restore test, monthly updates with a restart, yearly a rebuild from nothing and a look at what runs out. Timers do nearly all of the daily and weekly work. A person decides, tries the way back, and notices when a timer has stopped.
+  answer: |
+    | How often | By a timer | By a person |
+    |---|---|---|
+    | Daily | backup, security updates, health check | read a mail, if there is one |
+    | Weekly | restore test, remove old images | errors in the log, the most expensive queries |
+    | Monthly | – | updates with a restart, trend of disk and memory |
+    | Yearly | – | rebuild the server, versions near their end, access, costs |
+
+    With that, it's about an hour a month. Without it, it's nothing for months, and then a whole weekend.
+
+    What a timer **can't** do:
+
+    - **Notice that it's gone.** A timer that was switched off reports nothing. So something outside must wait for its sign of life.
+    - **Decide.** Is this update worth a restart today? Is the larger disk needed, or a cleanup?
+    - **Practise.** The restore at three in the morning works if you've done it before, in daylight.
+
+    Two rules keep the list short:
+
+    1. **What's done twice by hand, gets a script.** What's done by a script, gets a check.
+    2. **Silence is good news.** A daily mail "all is well" isn't read after the second week, and nobody notices when it stops.
+
+    Put the monthly hour into the calendar, with a name. "We do it when there's time" means never.
+  followUps:
+    - Which of these tasks would disappear with a managed platform, and which would stay?
+    - What would you do in the monthly hour if you only had fifteen minutes?
+  mistakes:
+    - Setting everything up once and looking again after the first failure.
+    - Sending a mail for each success.
+  docs: https://sre.google/sre-book/monitoring-distributed-systems/
+  tags: [operations, routine, timers]
+
+- id: ops-what-belongs-in-a-backup
+  level: medium
+  type: concept
+  question: Your server is gone, and the provider can't help. A dump of the database from last night is at another provider. Is that enough to be online again? Say what else you need, and where each part should have been.
+  short: >-
+    The dump brings back the orders, but not the shop. You also need the roles, the uploads, the settings, the secrets and a recipe for the server. Settings and recipe belong in Git, secrets in a password manager that a second person can open, and uploads in the same backup as the database.
+  answer: |
+    | What | Where it should be | Without it |
+    |---|---|---|
+    | Database | backup elsewhere | the end |
+    | Roles and rights, `globals.sql` | beside the dump | the restore stops at the first `GRANT` |
+    | Uploads: photos, invoices | backup elsewhere | orders that point to nothing |
+    | `compose.yaml`, settings of nginx | Git | hours of guessing |
+    | Secrets, API keys | password manager | new keys from five companies |
+    | **Key of the backup** | password manager, and on paper | the dump is worthless |
+    | How the server was made | Git: cloud-init, notes | days |
+    | Images | registry, or built again from Git | – |
+
+    Two parts are forgotten again and again:
+
+    - **The key for the encryption.** It was on the server that's gone.
+    - **Who has the login** for the domain, DNS and the registry. Without DNS, the new server is invisible.
+
+    Database and uploads belong together. If the database is from 02:30 and the files are from last week, an order points to a photo that isn't there. Take the **database first** and the files afterwards. Then there may be a file too many, but none is missing, as long as the application doesn't delete files at that moment.
+
+    What doesn't belong in it: caches, `node_modules`, logs, and the operating system. You get all of these again from elsewhere.
+
+    The test is simple. Take an empty server and only what's **not** on the old one, and try to get the shop running.
+  followUps:
+    - Why can the order of database and files be wrong the other way round?
+    - Where would you keep the key, so that a fire and a forgotten password don't lock you out?
+  mistakes:
+    - Keeping a copy of the .env file in the same archive, without encryption.
+    - Believing that Git contains "everything", because the code is there.
+  docs: https://www.cisa.gov/audiences/small-and-medium-businesses/secure-your-business/back-up-business-data
+  tags: [backup, secrets, disaster-recovery]
+
+- id: ops-roles-are-missing
+  level: medium
+  type: output
+  question: The application logs in to PostgreSQL as shop_app. A dump of the database is restored on a new, empty server. What does the script print, and what does the second file contain that the first one doesn't?
+  code: |
+    psql -Xq shop <<'SQL'
+    create role shop_app login password 'secret';
+    create table orders (id int primary key, total int);
+    insert into orders values (1, 120), (2, 80);
+    grant select, insert on orders to shop_app;
+    SQL
+    pg_dump -Fc -f shop.dump shop                       # one database
+    pg_dumpall --globals-only -f globals.sql            # what belongs to the whole server
+
+    echo "role in the dump:    $(pg_restore -f - shop.dump | grep -c 'CREATE ROLE shop_app')"
+    echo "role in the globals: $(grep -c 'CREATE ROLE shop_app' globals.sql)"
+
+    # a new, empty server
+    psql -Xq -d postgres -c 'drop database shop' -c 'drop role shop_app' -c 'create database shop'
+
+    pg_restore --exit-on-error -d shop shop.dump 2>&1 | grep -o 'role .*'
+    psql -Xq -d shop -f globals.sql 2>&1 | grep -v 'role "postgres" already exists'
+    psql -Xq -d shop -c 'drop table orders'
+    pg_restore --exit-on-error -d shop shop.dump && psql -XAt -d shop -c 'select count(*) from orders'
+    psql -Xq -d postgres -c 'drop database shop' -c 'drop role shop_app' -c 'create database shop'
+  codeLang: bash
+  short: >-
+    The dump doesn't contain the role, and the restore stops with "role shop_app does not exist", at the GRANT. Roles belong to the whole server and not to one database. pg_dumpall --globals-only writes them, with their passwords as hashes. After that, the restore works, and both orders are there.
+  answer: |
+    ```text
+    role in the dump:    0
+    role in the globals: 1
+    role "shop_app" does not exist
+    2
+    ```
+
+    A PostgreSQL server holds several databases, and the roles are **above** them:
+
+    | `pg_dump shop` | `pg_dumpall --globals-only` |
+    |---|---|
+    | tables, data, indexes, functions | roles and their passwords (as a hash) |
+    | rights on tables: `GRANT … TO shop_app` | who's a member of which role |
+    | owner of each table | tablespaces |
+
+    So the dump says "shop_app may read this", but doesn't know who that is.
+
+    The order for a restore:
+
+    1. an empty server
+    2. `globals.sql`. The line `CREATE ROLE postgres` fails, since this role is always there. The script filters this one message out
+    3. `createdb shop`
+    4. `pg_restore --exit-on-error`
+
+    If you only want the data, for a look on your laptop, this needs no roles at all:
+
+    ```bash
+    pg_restore --no-owner --no-acl -d shop shop.dump
+    ```
+
+    For the real thing, don't do that. Everything would belong to `postgres`, and the application would get *permission denied*.
+
+    `globals.sql` contains hashes of the passwords. Treat the file like a secret. With `--no-role-passwords`, they're left out, and you set new ones after the restore.
+  followUps:
+    - Why does the first restore fail only at the GRANT and not at the beginning?
+    - How can the backup role read the hashes, and should it?
+  mistakes:
+    - Noticing it only in an emergency, because the restore was always tried on the same server, where the role exists.
+    - Restoring with --no-owner in production and then giving the application all rights.
+  docs: https://www.postgresql.org/docs/17/app-pg-dumpall.html
+  tags: [postgresql, pg_dump, roles, restore]
+
+- id: ops-which-format
+  level: medium
+  type: output
+  question: The same database is dumped in three formats. What does the script print? Which tool restores which format, and which one would you choose?
+  code: |
+    psql -Xq shop -c 'create table orders as select i as id, i % 7 as amount from generate_series(1, 20000) i'
+
+    pg_dump      -f shop.sql  shop         # plain, the default
+    pg_dump -Fc  -f shop.dump shop         # custom
+    pg_dump -Fd  -f shop.dir  shop         # directory
+
+    head -c 5 shop.dump; echo
+    grep -c '' shop.sql
+    find shop.dir -name '*.dat.gz' | wc -l
+
+    createdb other
+    pg_restore -d other shop.sql
+    psql -Xq -d other -f shop.dump 2>&1 | head -n 2
+    dropdb other
+  codeLang: bash
+  short: >-
+    The custom file begins with PGDMP, the plain one is text with a line for each row, and the folder has one packed file for the one table. pg_restore refuses plain SQL, and psql refuses the custom format. Both say which tool is right. The custom format is the normal choice.
+  answer: |
+    ```text
+    PGDMP
+    20051
+    1
+    pg_restore: error: input file appears to be a text format dump. Please use psql.
+    The input is a PostgreSQL custom-format dump.
+    Use the pg_restore command-line client to restore this dump to a database.
+    ```
+
+    The 20,051 lines are 20,000 rows and the commands around them.
+
+    | | plain | custom `-Fc` | directory `-Fd` |
+    |---|---|---|---|
+    | It is | SQL | one packed file | one file for each table |
+    | Restore | `psql` | `pg_restore` | `pg_restore` |
+    | One table only | search by hand | `-t orders` | `-t orders` |
+    | Restore in parallel | no | `-j 4` | `-j 4` |
+    | **Dump** in parallel | no | no | `-j 4` |
+    | Packed | no | yes | yes |
+
+    Take `-Fc`, until the dump takes too long. Then take `-Fd -j`.
+
+    The custom format also lets you decide **later**. A table of contents shows what's in it, and you can leave things out:
+
+    ```bash
+    pg_restore --list shop.dump > contents.txt      # put ; in front of a line to skip it
+    pg_restore --use-list contents.txt -d shop shop.dump
+    pg_restore -f - shop.dump | less                # as readable SQL
+    ```
+
+    Plain SQL has one advantage: you can read it with any editor, in twenty years too. For a small database in Git, or for a last copy of an application that's switched off, that's worth something.
+
+    All three are **logical** copies. They fit a newer major version and another type of processor.
+  followUps:
+    - Why does a plain dump of a large table restore more slowly than the custom format with -j?
+    - How do you get one deleted table back from a dump, without touching the others?
+  mistakes:
+    - Naming a custom dump shop.sql, so that the next person uses psql.
+    - Packing the custom format again with gzip.
+  docs: https://www.postgresql.org/docs/17/app-pgdump.html#PG-DUMP-OPTIONS
+  tags: [postgresql, pg_dump, pg_restore, formats]
+
+- id: ops-three-apps-two-numbers
+  level: medium
+  type: scenario
+  question: You look after three small applications. A blog with two posts a month, a shop with 50 orders a day, and a booking system for doctors with an appointment each minute. How often do you back up each of them, and how do you explain to the owners what that means?
+  short: >-
+    Ask how much work may be lost and how long the repair may take. The blog is fine with a dump after each change or once a day, the shop with a dump every few hours, and the booking system needs the WAL as well, so that only a minute is lost. The owners decide, and you tell them the price.
+  answer: |
+    Two questions in plain words:
+
+    - "If the server breaks at the worst moment, how much may be missing afterwards?" That's the **RPO**.
+    - "How long may it be closed?" That's the **RTO**.
+
+    | | Blog | Shop | Bookings |
+    |---|---|---|---|
+    | Missing in the worst case | one post, it's still in your mail | orders that somebody has paid for | appointments of real people |
+    | Acceptable loss | a day | some hours | a minute |
+    | So | a dump each night | a dump every 3 hours | WAL archive, or a managed database |
+    | Acceptable pause | days | half a day | an hour |
+    | So | notes | tested restore | rebuild rehearsed, maybe a second server |
+    | Costs | nearly nothing | an evening | a monthly price |
+
+    A dump every three hours is cheap for a small database. Before you build something complicated, look at how long `pg_dump` takes. If it's ten seconds, run it each hour.
+
+    Some losses can be made smaller without a better backup. The mail to the customer contains the order. The payment service knows who has paid. With both, somebody can add the last 20 orders by hand. That's a part of the plan too, so write it down.
+
+    Say it to the owners in their words: "If it breaks on a Saturday at 17:00, all orders since 15:00 are missing in the shop, and we're open again by 20:00. Less than that costs this much more." Then they can decide, and nobody is surprised later.
+  followUps:
+    - Why isn't "nothing may be lost" a useful answer, and how do you go on asking?
+    - How does the answer change if the payments are handled by another company?
+  mistakes:
+    - Deciding it alone and telling nobody.
+    - Giving the same plan to all three, because the script was already there.
+  docs: https://www.postgresql.org/docs/17/continuous-archiving.html
+  tags: [backup, rpo, rto, planning]
+
+- id: ops-old-log-goes-on
+  level: medium
+  type: output
+  question: A program writes into app.log the whole time. Somebody "rotates" the log with mv and touch. Which file do the next lines go to? And what does the second method do differently?
+  code: |
+    ( while [ ! -e stop ]; do echo "a line"; sleep 0.1; done ) >> app.log &      # the program keeps the file open
+    sleep 0.5
+
+    mv app.log app.log.1                                                       # "rotation"
+    touch app.log
+    before=$(wc -l < app.log.1); sleep 1; after=$(wc -l < app.log.1)
+    echo "new file: $(wc -l < app.log) lines"
+    [ "$after" -gt "$before" ] && echo "old file: still growing"
+
+    cp app.log.1 app.log.2 && : > app.log.1                                    # copytruncate: copy, then empty the same file
+    sleep 0.5
+    echo "after copytruncate: copy has $([ "$(wc -l < app.log.2)" -ge "$after" ] && echo everything), program writes on: $([ -s app.log.1 ] && echo yes)"
+    touch stop; wait
+  codeLang: bash
+  short: >-
+    The new file stays empty, and the program goes on writing into app.log.1. It has the file open and doesn't care about the name. The second method copies the content and empties the same file, so the program needs to know nothing. But lines written between copying and emptying are lost.
+  answer: |
+    ```text
+    new file: 0 lines
+    old file: still growing
+    after copytruncate: copy has everything, program writes on: yes
+    ```
+
+    A program opens a file by its name **once**. After that, it holds the file itself. `mv` only changes the name in the folder.
+
+    So after rotating, the program must open its log again. There are three ways:
+
+    | Way | In `logrotate` | For |
+    |---|---|---|
+    | Tell the program | `postrotate` with a signal or a reload | nginx, PostgreSQL |
+    | Copy, then empty | `copytruncate` | programs that can't do it |
+    | No file at all | – | **your own programs**: write to standard output |
+
+    The manual says openly about `copytruncate` that some lines may be lost between the two steps.
+
+    ```text
+    # /etc/logrotate.d/shop
+    /var/log/shop/*.log {
+        daily
+        rotate 14
+        compress
+        delaycompress
+        missingok
+        notifempty
+        copytruncate
+    }
+    ```
+
+    `delaycompress` packs a file only one round later. With a program that still writes into the old file for a moment, that's important.
+
+    The same effect explains a full disk: if you **delete** a log that's still open, the space isn't free until the program closes it. `df` says full, and `du` finds nothing. Empty the file with `: > app.log` instead.
+
+    For services and containers, all of this is unnecessary. journald and Docker rotate by themselves, if you give them a size.
+  followUps:
+    - What happens with copytruncate if the program didn't open the file for appending?
+    - How do you test a logrotate file without waiting for a day?
+  mistakes:
+    - Concluding from the empty new file that the program has stopped.
+    - Writing your own rotation with cron and mv.
+  docs: https://man7.org/linux/man-pages/man8/logrotate.8.html
+  tags: [logs, logrotate, files]
+
+- id: ops-logs-that-disappear
+  level: medium
+  type: output
+  question: A container writes 5,000 lines. Its log may have two files with 100 kB each. What's still there afterwards? And what happens to the log when the container is removed?
+  code: |
+    docker run --name ops-talk --memory 32m --log-driver json-file --log-opt max-size=100k --log-opt max-file=2 \
+      busybox:1.37 sh -c 'for i in $(seq 1 5000); do echo "line $i of the application"; done' > /dev/null
+
+    docker logs ops-talk | tail -n 1
+    docker logs ops-talk | grep -qx 'line 1 of the application' && echo "line 1 is there" || echo "line 1 is gone"
+    [ "$(docker logs ops-talk | wc -l)" -lt 2500 ] && echo "more than half is lost"
+
+    docker rm ops-talk > /dev/null
+    docker logs ops-talk 2>&1 | grep -o 'No such container'
+  codeLang: bash
+  short: >-
+    The last line is there, the first one is gone, and so is more than half. Docker deletes the oldest file when the limit is reached. With the container, its whole log disappears. That happens with every release, so the log of the old version is gone when you look for its errors.
+  answer: |
+    ```text
+    line 5000 of the application
+    line 1 is gone
+    more than half is lost
+    No such container
+    ```
+
+    Three defaults that you should know:
+
+    | Driver | Without settings | Gone with the container |
+    |---|---|---|
+    | `json-file`, the default | **no limit**, until the disk is full | yes |
+    | `local` | 5 files with 20 MB each, packed | yes |
+    | `journald` | the limits of the journal | **no** |
+
+    Docker recommends `local`, and keeps `json-file` as the default only so that old systems go on working.
+
+    How much is 100 MB? That depends on the noise. At ten lines a second with 200 bytes, it's 170 MB a day before packing. Measure it: how old is the oldest line?
+
+    ```bash
+    docker logs -t shop-api-1 2>&1 | head -n 1
+    ```
+
+    If the answer is "since this morning", you can't look up yesterday's error.
+
+    For a small server, this is a good solution: everything in the journal, with one limit for all, and it survives the release.
+
+    ```yaml
+    services:
+      api:
+        logging:
+          driver: journald
+    ```
+
+    ```bash
+    journalctl CONTAINER_NAME=shop-api-1 --since yesterday
+    ```
+
+    The setting counts only for containers that are created afterwards. And a changed `daemon.json` needs a restart of Docker.
+  followUps:
+    - How do you save the log of a container that's just about to be replaced?
+    - Which line would you remove first if the log only reaches back six hours?
+  mistakes:
+    - Believing that rotated means archived.
+    - Looking for an error of the old version in the log of the new container.
+  docs: https://docs.docker.com/engine/logging/configure/
+  tags: [docker, logs, rotation, journald]
+
+- id: ops-twenty-days-left
+  level: medium
+  type: output
+  question: A certificate is valid for 20 more days. A check asks for 14, 21 and 30 days. After that, the certificate is renewed, but the running server isn't told. What does the script print, and which of the last two checks should be in your monitoring?
+  code: |
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 20 \
+      -subj /CN=shop.example.com -keyout key.pem -out cert.pem 2> /dev/null            # valid for 20 more days
+
+    for days in 14 21 30; do
+      if openssl x509 -in cert.pem -noout -checkend $((days * 86400)) > /dev/null
+      then echo "$days days: fine"
+      else echo "$days days: runs out before"
+      fi
+    done
+
+    ( timeout 20 openssl s_server -accept 127.0.0.1:18443 -cert cert.pem -key key.pem -quiet > /dev/null 2>&1 & )
+    sleep 1
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 80 \
+      -subj /CN=shop.example.com -keyout key.pem -out cert.pem 2> /dev/null            # renewed, but nobody reloaded the server
+
+    served=$(openssl s_client -connect 127.0.0.1:18443 -servername shop.example.com < /dev/null 2> /dev/null)
+    in30() { openssl x509 -noout -checkend $((30 * 86400)) > /dev/null && echo fine || echo "runs out before"; }
+    echo "the file, 30 days:   $(in30 < cert.pem)"
+    echo "the server, 30 days: $(echo "$served" | in30)"
+  codeLang: bash
+  short: >-
+    14 days is fine, 21 and 30 aren't. After the renewal, the file is fine, but the server still sends the old certificate, because it read the file at its start. So monitoring must ask the server over the network, like a browser does, and not look at the file.
+  answer: |
+    ```text
+    14 days: fine
+    21 days: runs out before
+    30 days: runs out before
+    the file, 30 days:   fine
+    the server, 30 days: runs out before
+    ```
+
+    `-checkend` takes seconds and answers with its exit code: 0 means that the certificate is still valid then.
+
+    The two checks at the end differ because of memory. nginx, Java and nearly all servers read the certificate when they start and when they're told to reload. Renewing it is half of the work:
+
+    1. The ACME client gets a new certificate
+    2. a **hook** tells the server: `systemctl reload nginx`
+
+    If step 2 is missing, everything looks fine for weeks. Then the old one runs out, in the night.
+
+    As a check for your own page:
+
+    ```bash
+    openssl s_client -connect shop.example.com:443 -servername shop.example.com < /dev/null 2> /dev/null |
+      openssl x509 -noout -checkend $((14 * 86400)) || echo "less than 14 days, or no answer"
+    ```
+
+    `-servername` matters. Without it, a server with several names may send another certificate.
+
+    **How many days?** An ACME client renews a certificate with 90 days about 30 days before its end. So 14 days left means that it has failed for two weeks. The certificates get shorter, with 64 and later 45 days. Renewed after two thirds of its time, the last one has 15 days left. Then take 10 days for the alarm.
+
+    Run the check from another place too. Then it also notices a wrong DNS entry.
+  followUps:
+    - Which other files does a server read only at its start?
+    - Why isn't a daily "nginx reload" by cron a bad idea?
+  mistakes:
+    - Checking the file, because it's easier.
+    - Setting the alarm to 30 days, so that it rings at each normal renewal.
+  docs: https://docs.openssl.org/3.5/man1/openssl-x509/
+  tags: [certificates, monitoring, openssl, nginx]
+
+- id: ops-is-the-memory-full
+  level: medium
+  type: debug
+  question: "A colleague sees this on the server with 4 GB and wants to order a bigger one: only 142 MB free! Is the memory full? Which number counts, and what would a real problem look like?"
+  code: |
+    $ free -m
+                   total        used        free      shared  buff/cache   available
+    Mem:            3915        1876         142          61        2214        2038
+    Swap:           2047          12        2035
+    $ vmstat 1 3
+    procs -----------memory---------- ---swap-- -----io---- -system-- -------cpu-------
+     r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st gu
+     1  0  12288 145408  61440 2205696    0    0     4    22  310  540  6  2 92  0  0  0
+     0  0  12288 145100  61440 2205696    0    0     0     0  280  498  4  1 95  0  0  0
+     0  0  12288 145100  61440 2205700    0    0     0    36  295  515  5  1 94  0  0  0
+  codeLang: text
+  short: >-
+    No. About 2 GB are available. Linux uses free memory as a cache for files and gives it back when a program needs it. The column available counts. A real problem shows up as little available memory, swapping in si and so, or a line of the OOM killer in the kernel's log.
+  answer: |
+    | Column | Means |
+    |---|---|
+    | `free` | used by nobody, so it's wasted |
+    | `buff/cache` | contents of files that were read lately. Most of it can be dropped at once |
+    | **`available`** | what new programs could get, without swapping |
+    | `Swap used` | was moved out at some time. 12 MB mean nothing |
+
+    `si` and `so` in `vmstat` are what's moved in and out **right now**. Both are 0. So nobody suffers.
+
+    What a real problem looks like:
+
+    | You see | It means |
+    |---|---|
+    | `available` below 10 % | the next peak is one too many |
+    | `si` and `so` above 0 for minutes | swapping, everything gets very slow |
+    | `Out of memory: Killed process 812 (java)` in `journalctl -k` | the kernel had to choose |
+    | `some avg60` above 10 in `/proc/pressure/memory` | programs wait for memory for a tenth of the time |
+
+    Before buying, look at who uses the 1.9 GB:
+
+    ```bash
+    docker stats --no-stream
+    ps -eo rss,comm --sort=-rss | head -n 6
+    ```
+
+    Often it's a JVM without a limit, which takes a quarter of the machine as its heap. Or two versions of the same application are running.
+
+    The cache isn't useless for PostgreSQL. It reads its tables through it. So a server with 2 GB of cache is faster than one with 200 MB, and "free memory" isn't an aim.
+  followUps:
+    - What does a container see if it looks at the memory with free?
+    - Why can available be small although free is large, and the other way round?
+  mistakes:
+    - Setting an alert on free memory. It rings all the time.
+    - Emptying the cache by hand. After that, everything is slower for a while.
+  docs: https://man7.org/linux/man-pages/man1/free.1.html
+  tags: [memory, linux, monitoring, capacity]
+
+- id: ops-minor-or-major
+  level: medium
+  type: concept
+  question: "These updates are waiting: PostgreSQL 17.11 to 17.12, PostgreSQL 17 to 18, Java 21.0.13 to 21.0.14, Java 21 to 25, Node.js 24 to 26 and Ubuntu 24.04 to 26.04. Which ones do you install this week without fear, which ones do you plan, and what's the difference?"
+  short: >-
+    17.12 and 21.0.14 this week. They only repair errors, and the way back is the previous image. The others are new major versions, where something may behave differently. They need a test, and PostgreSQL also needs its data to be converted. For Ubuntu, a new server and a move is usually the better way.
+  answer: |
+    | Update | Kind | What to do | Way back |
+    |---|---|---|---|
+    | PostgreSQL 17.11 → 17.12 | minor | new image, restart, some seconds | previous image |
+    | Java 21.0.13 → 21.0.14 | minor | build the image again, release | previous image |
+    | Node.js 24 → 26 | major | test, then release | previous image |
+    | Java 21 → 25 | major | libraries first, test, release | previous image |
+    | PostgreSQL 17 → 18 | major, **with data** | rehearse, dump and restore | the old volume |
+    | Ubuntu 24.04 → 26.04 | major, everything | a new server beside it | the old server |
+
+    **Minor versions aren't dangerous, leaving them out is.** The PostgreSQL project says that it considers a minor upgrade less risky than continuing with an old version. Read the release notes all the same. Now and then, an index has to be built again.
+
+    What decides is the question "**does the update change data?**" A program can be exchanged in both directions. After a changed data folder, the old program can't read it any more.
+
+    When to plan the large ones:
+
+    - **Before the support ends.** PostgreSQL gives five years for each major version, and 17 ends in November 2029.
+    - **Not in the first weeks.** For Ubuntu, the offer to upgrade comes only with the first point release, in summer.
+    - **One at a time.** New Java and new PostgreSQL in one evening means two suspects for each error.
+
+    Let a tool open a pull request for each new version, and let your tests answer. Then the small ones are a click.
+  followUps:
+    - What does a tag such as postgres:17-alpine do for you, and what doesn't it do?
+    - Why is skipping major versions allowed with PostgreSQL, but not with Ubuntu LTS?
+  mistakes:
+    - Treating all updates alike, either all at once or none for two years.
+    - Using latest, and getting a major version as a surprise.
+  docs: https://www.postgresql.org/support/versioning/
+  tags: [upgrades, versions, postgresql, java, nodejs]
+
+- id: ops-wake-or-wait
+  level: medium
+  type: scenario
+  question: "You run the shop alone. Sort these events into: phone at night, mail for the next day, or only on a chart. Orders fail for five minutes. CPU at 95 %. The backup is 26 hours old. The disk will be full in six days. The disk will be full in two hours. One container was restarted. The certificate has 14 days left. 9,000 failed SSH logins."
+  short: >-
+    The phone rings for failing orders and for the disk that's full in two hours. Mail for the backup, the disk in six days and the certificate. CPU, one restart and the failed logins belong on a chart. The question is always whether a user suffers now, and whether it can wait until you're awake.
+  answer: |
+    | Event | Where | Why |
+    |---|---|---|
+    | Orders fail for five minutes | **phone** | customers suffer now, and only a person can help |
+    | Disk full in two hours | **phone** | then the database stops |
+    | Disk full in six days | mail | enough time, but it needs a person |
+    | Backup 26 hours old | mail | one failure is no catastrophe, a second one is a risk |
+    | Certificate, 14 days | mail | the renewal is broken, but there's time |
+    | CPU at 95 % | chart | perhaps it's just working well |
+    | One restart | chart | it has repaired itself. Ten in an hour is a mail |
+    | 9,000 failed logins | nothing | normal noise of the internet |
+
+    Two questions are enough:
+
+    1. Does somebody suffer **now**, or within hours?
+    2. Can I do something that the machine can't?
+
+    Two times yes: phone. Only the second: mail. Otherwise a chart.
+
+    **For one person, it matters more than for a team.** Nobody takes over the night. After the third false alarm, you switch the phone off, and then the real one comes.
+
+    So each alarm gets one line: what it means and what to do first. If you can't write that line, it isn't an alarm.
+
+    And wait a little. "Two checks in a row from two places" filters nearly all short hiccups out, and costs two minutes.
+
+    Be honest about your own limits. If you don't get up at night, tell the customers: "We answer on weekdays from 8 to 18." That's better than a promise that fails at the first flight.
+  followUps:
+    - What do you do with an alarm that was right, but where there was nothing to do?
+    - How would you organise it for two people, so that both can go on holiday?
+  mistakes:
+    - Starting with all alerts that the tool offers.
+    - Sending everything into one chat, where the important one disappears.
+  docs: https://sre.google/sre-book/monitoring-distributed-systems/
+  tags: [alerts, on-call, monitoring]
+
+- id: ops-still-the-old-image
+  level: medium
+  type: output
+  question: Version 1 of an image has been repaired, and the new build has the same tag. The script plays this through with two other images. Which one does the container use after the pull, after a restart, and after it's been created once more?
+  code: |
+    docker tag busybox:1.37 ops-web:1                    # version 1 as it was in the registry last month
+    docker run -d --name ops-web --memory 32m ops-web:1 sleep 60 > /dev/null
+
+    docker tag alpine:3.22 ops-web:1                     # "docker pull": the same tag, a new image
+
+    same() { [ "$(docker inspect -f '{{.Image}}' ops-web)" = "$(docker image inspect -f '{{.Id}}' ops-web:1)" ] && echo "current" || echo "old"; }
+    echo "after the pull:    $(same)"
+    docker restart -t 0 ops-web > /dev/null
+    echo "after a restart:   $(same)"
+    docker rm -f ops-web > /dev/null
+    docker run -d --name ops-web --memory 32m ops-web:1 sleep 60 > /dev/null
+    echo "created once more: $(same)"
+
+    docker rm -f ops-web > /dev/null; docker rmi ops-web:1 > /dev/null
+  codeLang: bash
+  short: >-
+    Old, old, current. A container is tied to the image it was created from, not to the name. Pulling only moves the name to a new image. A restart starts the same container again. Only a new container uses the new image, with docker compose up -d.
+  answer: |
+    ```text
+    after the pull:    old
+    after a restart:   old
+    created once more: current
+    ```
+
+    The tag is a label that somebody can stick on another image. The container remembers the **ID** of its image.
+
+    | Command | Downloads | Replaces the container |
+    |---|---|---|
+    | `docker compose pull` | yes | no |
+    | `docker compose restart` | no | **no** |
+    | `docker compose up -d` | only if it's missing | yes, if the image or the settings are different |
+    | both, `pull` and `up -d` | yes | yes |
+
+    For security updates, this is a trap. The registry has had a repaired `postgres:17-alpine` for weeks, `docker images` shows a new date, and the old server is still running. Ask the running one:
+
+    ```bash
+    docker compose exec db postgres --version
+    docker ps --format 'table {{.Names}}\t{{.Image}}\t{{.CreatedAt}}'
+    ```
+
+    If the tag was moved, `docker ps` shows an ID instead of the name in the column `IMAGE`. That's a hint that something newer is there.
+
+    **For your own application**, never use the same tag twice. With `shop-api:1.4.2` and `1.4.3`, you can see what's running, and going back is a change of one line. For images of others, `17-alpine` is a good middle way: you get repairs when you fetch them, and never a new major version.
+
+    After that, old images lie around. `docker image prune -a --filter until=720h` removes those older than 30 days that no container uses. Keep the last versions of your application, if you want to go back without the registry.
+  followUps:
+    - How would you find out automatically that a newer image is available for a running container?
+    - What does pull_policy in Compose change?
+  mistakes:
+    - Running pull every night and believing that the updates are installed.
+    - Letting a tool replace the database at any time it likes.
+  docs: https://docs.docker.com/reference/cli/docker/image/prune/
+  tags: [docker, images, updates, tags]
+
+- id: ops-silence-is-an-alarm
+  level: medium
+  type: output
+  question: A backup sends a mail if it fails. A second way works the other way round. The job reports each success to a service outside, and that service calls if nothing comes. What does the table look like for these seven nights?
+  code: |
+    import java.util.*;
+
+    public class A {
+        /** What happened in each night. The reports arrive only if the server can send them. */
+        enum Night { OK, FAILED, JOB_NOT_STARTED, SERVER_OFF }
+
+        public static void main(String[] args) {
+            var nights = List.of(Night.OK, Night.OK, Night.FAILED, Night.OK, Night.JOB_NOT_STARTED, Night.JOB_NOT_STARTED, Night.SERVER_OFF);
+            int lastSuccess = 0;                                            // the watcher outside remembers the last sign of life
+
+            for (int day = 1; day <= nights.size(); day++) {
+                Night night = nights.get(day - 1);
+                boolean mailOnError = night == Night.FAILED;                // the job itself reports its error
+                if (night == Night.OK) lastSuccess = day;
+                boolean deadMansSwitch = day - lastSuccess >= 1;            // no sign of life since yesterday
+                System.out.printf("%d %-16s mail on error: %-5s  dead man's switch: %s%n",
+                    day, night, mailOnError ? "ALARM" : "-", deadMansSwitch ? "ALARM" : "-");
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The mail comes only on day 3. On days 5 to 7, the job didn't start or the server was off, so nobody was there to send a mail. The dead man's switch rings on all four bad days, since it reacts to the missing sign of life and not to an error.
+  answer: |
+    ```text
+    1 OK               mail on error: -      dead man's switch: -
+    2 OK               mail on error: -      dead man's switch: -
+    3 FAILED           mail on error: ALARM  dead man's switch: ALARM
+    4 OK               mail on error: -      dead man's switch: -
+    5 JOB_NOT_STARTED  mail on error: -      dead man's switch: ALARM
+    6 JOB_NOT_STARTED  mail on error: -      dead man's switch: ALARM
+    7 SERVER_OFF       mail on error: -      dead man's switch: ALARM
+    ```
+
+    "No news is good news" is right only if somebody is able to send bad news. These failures are all silent:
+
+    - the timer was switched off for a repair, and nobody switched it on again
+    - the server was moved, and the job wasn't
+    - the mail program hasn't worked for months
+    - the script hangs and never ends
+
+    A **dead man's switch** comes from trains: if the driver lets go, the train stops. Here, the job sends one request at the **end**, and only after a complete success:
+
+    ```bash
+    set -euo pipefail
+    ./backup.sh
+    curl -fsS -m 10 --retry 5 -o /dev/null "$PING_URL"
+    ```
+
+    The service outside knows the plan, for example once a day with two hours of tolerance.
+
+    | Question | Answer |
+    |---|---|
+    | Where must it run? | not on the same server, and not at the same provider |
+    | What if this service fails? | you might get a false alarm. That's the better side |
+    | When does it ring? | expected time plus the longest duration plus a little |
+
+    The ping must mean "a good backup is **elsewhere**". If it's sent after the dump but before the copy, it says something that isn't true.
+
+    Besides [Healthchecks.io](https://healthchecks.io/docs/monitoring_cron_jobs/), which you can also run yourself, most services for checks from outside offer it under the name *heartbeat* or *cron monitoring*.
+  followUps:
+    - How would you notice that the backup works, but takes longer each week?
+    - Why should the restore test have its own switch?
+  mistakes:
+    - Sending the sign of life at the start of the job.
+    - Putting curl behind a semicolon instead of &&, so that it's sent after an error too.
+  docs: https://healthchecks.io/docs/monitoring_cron_jobs/
+  tags: [monitoring, backup, heartbeat]
+
+- id: ops-mail-address-in-the-log
+  level: medium
+  type: scenario
+  question: "A customer in Germany asks for the deletion of all data. You delete the account. A week later, somebody finds the mail address in the log of the API, in the log of nginx and in the backups. What was missing in the plan, and what do you change?"
+  short: >-
+    Nobody had decided what a log may contain and how long it's kept. Log an internal number instead of the address, let all logs run out after a fixed time, and write that time down. Backups aren't edited. They run out too, and after a restore, the deletions since then are repeated.
+  answer: |
+    Three different places, and three answers:
+
+    | Place | Solution |
+    |---|---|
+    | Log of the application | no names and addresses: `customer=4711`. After the account is gone, the number leads to nobody |
+    | Log of nginx | IP addresses and URLs. Nothing personal in URLs, so no `/reset?mail=…`. Kept for 14 days |
+    | Backups | left as they are. The oldest is deleted after six months, and that's written in the privacy notice |
+
+    The law of the EU wants data to be kept no longer than necessary for its purpose. It doesn't name a number of days. You choose one that you can justify, such as "two weeks, to find errors and attacks", and keep to it.
+
+    ```ini
+    # /etc/systemd/journald.conf.d/own.conf
+    [Journal]
+    SystemMaxUse=1G
+    MaxRetentionSec=14day
+    ```
+
+    A limit by size alone isn't enough here. On a quiet server, 1 GB can hold a year.
+
+    **After a restore**, deleted customers are back. So keep a short list with the numbers of deleted accounts outside the database, and go through it after each restore. It's part of the runbook.
+
+    Other places that are easily forgotten: an error tracker, copies for tests on laptops, mails with exports, and the log of the payment service.
+
+    This is a technical view. Ask somebody who knows the law for the exact periods. Invoices, for example, **must** be kept for years.
+  followUps:
+    - Why is a hash of the mail address no good replacement in the log?
+    - How would you find out which personal data your logs contain today?
+  mistakes:
+    - Editing old backups by hand. After that, nobody knows whether they still work.
+    - Keeping logs for ever, because space is cheap.
+  docs: https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html#data-to-exclude
+  tags: [logs, privacy, gdpr, retention]
+
+- id: ops-a-page-for-the-night
+  level: medium
+  type: scenario
+  question: "Your colleague has never logged in to the server, and you're on a plane. At 22:00, the disk is full. Write the page that they need. What belongs in it, and how do you know that it's good?"
+  short: >-
+    How to recognise it, where to log in, what to look at, what may be deleted and what never, how to check, whom to call, and when to stop. Commands to copy, no explanations. It's good when somebody else has used it once while you were only watching.
+  answer: |
+    ```text
+    RUNBOOK  Disk full
+    Notice:  mail "disk /: 9x % (pcent)", or the log says "No space left on device"
+    Log in:  ssh shop          (key: password manager, entry "shop server")
+    Look:    df -h /
+             docker system df
+             sudo du -xh --max-depth=2 /var | sort -h | tail -n 15
+    Free it, in this order, and run df -h / after each step:
+             1. sudo journalctl --vacuum-size=200M
+             2. docker image prune -a --filter until=720h
+             3. ls -lh /var/backups/shop    delete all but the newest two
+    NEVER:   docker volume prune, docker compose down -v,
+             anything below /var/lib/docker/volumes or in pg_wal. That's the database
+    Check:   https://shop.example.com/api/products shows products
+             docker compose ps: all "healthy". If not: docker compose up -d
+    Still full, or not sure: make the disk larger in the provider's console
+    Call:    provider, number and contract in the password manager
+    After:   write down what was full, and how large it was
+    Tried:   2026-12-04 by Ben, 12 minutes
+    ```
+
+    What makes it good:
+
+    - **It begins with what you see**, not with how the system is built.
+    - **Commands to copy**, in the right order. After each step, it's clear whether it helped.
+    - **A list of what's forbidden.** In a hurry, people search the internet and find `prune`.
+    - **A way out** for somebody who isn't sure.
+    - **A date.** A page from three years ago names a server that's gone.
+
+    Write one page for each of the five most likely cases: page down, disk full, database waits, go back to the last version, new server.
+
+    The test: give it to somebody, sit beside them and say **nothing**. Every question that they ask is a missing line. The pages must not lie on the server that they describe.
+  followUps:
+    - Which of these steps could a script do, so that the page gets shorter?
+    - Why is making the disk larger a good answer at 22:00, but a bad one the next day?
+  mistakes:
+    - Writing down the password instead of where it is.
+    - Explaining the architecture on two pages before the first command.
+  docs: https://sre.google/sre-book/being-on-call/
+  tags: [runbook, disk, documentation, incident]
+
+- id: ops-backup-in-four-lines
+  level: hard
+  type: code
+  question: This backup has been running every night for a year. Nobody has complained. Find at least five ways in which it can leave you without a backup, and write a better one that's still short.
+  code: |
+    #!/bin/bash
+    cd /var/backups/shop
+    pg_dump -U postgres shop | gzip > shop-$(date +%F).sql.gz
+    find . -mtime +14 -delete
+    echo "backup ok" | mail -s "backup" me@example.com
+  codeLang: bash
+  short: >-
+    An error of pg_dump is invisible, the mail says ok in any case, the cleaning deletes the last good files when the job is broken, the roles are missing, and everything lies on the same disk in plain text. Stop at the first error, read the dump to the end, rename it only then, delete by number, and report only success.
+  answer: |
+    | Line | What can go wrong |
+    |---|---|
+    | `cd` | if the folder is missing, the script goes on **somewhere else** and deletes old files there |
+    | `pg_dump … \| gzip` | the result is that of `gzip`. A failed dump becomes a small, valid file |
+    | the file | has its final name from the first second on, so half a dump looks like a whole one |
+    | `find -mtime +14 -delete` | if the job has been broken for two weeks, it removes the last good one. And it deletes **everything**, not only dumps |
+    | `mail` | always says "ok" |
+    | not there | roles, uploads, encryption, another place, somebody who notices that it isn't running |
+
+    Still short, and much better:
+
+    ```bash
+    #!/usr/bin/env bash
+    set -euo pipefail                                     # stop at the first error, also inside a pipe
+    umask 077                                             # nobody else may read it
+    cd /var/backups/shop
+    name=shop-$(date -u +%Y%m%dT%H%M%SZ).dump
+
+    pg_dump -U backup -Fc -f "$name.part" shop
+    pg_restore -f /dev/null "$name.part"                  # readable to the last byte?
+    mv "$name.part" "$name"                               # only now does it look like a backup
+    find . -name 'shop-*.dump' | sort | head -n -7 | xargs -r rm --      # keep the last seven
+    curl -fsS -m 10 --retry 5 -o /dev/null "$PING_URL"    # reached only after a success
+    ```
+
+    Run with a good database, it leaves one file and sends the ping. With a wrong name of the database, it ends with 1, there's no file that looks like a backup, and no ping.
+
+    What's still missing is the copy to another place, encrypted. The complete script with this, the roles and the uploads is in the lesson.
+
+    Why read it again with `pg_restore -f /dev/null`? It translates the whole dump into SQL and throws it away. That costs some seconds of CPU and finds a file that was cut off. It doesn't prove that the **content** is right. Only a restore does that.
+
+    And a small thing: `umask 077`. Without it, every user of the server can read the customers' data.
+  followUps:
+    - Why does set -e not help with the pipe?
+    - How would the cleaning have to look if there were also monthly copies?
+  mistakes:
+    - Repairing only the pipe and leaving the mail as it is.
+    - Testing the script only when everything works.
+  docs: https://www.postgresql.org/docs/17/backup-dump.html
+  tags: [backup, bash, pg_dump, script]
+
+- id: ops-half-a-dump
+  level: hard
+  type: output
+  question: The connection broke, and only the first 300,000 bytes of two dumps have arrived. One is in the custom format, the other one is plain SQL. Which checks notice it, and what's in the database after restoring half the SQL file?
+  code: |
+    psql -Xq shop <<'SQL'
+    create table customer as select i as id, 'customer ' || i as name from generate_series(1, 1000) i;
+    create table orders   as select i as id, md5(i::text) as note    from generate_series(1, 50000) i;
+    SQL
+    pg_dump -Fc -f shop.dump shop
+    pg_dump     -f shop.sql  shop
+
+    head -c 300000 shop.dump > half.dump           # the disk was full, or the connection broke
+    head -c 300000 shop.sql  > half.sql
+
+    pg_restore --list half.dump > /dev/null;      echo "list of contents: exit $?"
+    pg_restore -f /dev/null half.dump 2> /dev/null; echo "read to the end:  exit $?"
+
+    createdb other
+    psql -Xq -v ON_ERROR_STOP=1 -d other -f half.sql > /dev/null;  echo "restore half.sql: exit $?"
+    psql -XAt -d other -c "select (select count(*) from customer) || ' customers, ' || (select count(*) from orders) || ' orders'"
+    dropdb other
+
+    tail -n 20 shop.sql | grep -c 'dump complete'
+    tail -n 20 half.sql | grep -c 'dump complete'
+  codeLang: bash
+  short: >-
+    The list of contents is complete and says 0. Only reading to the end fails. The plain file is worse. psql restores it with exit code 0, even with ON_ERROR_STOP, and 7,450 of 50,000 orders are there. The only sign is the missing last line, "dump complete".
+  answer: |
+    ```text
+    list of contents: exit 0
+    read to the end:  exit 1
+    restore half.sql: exit 0
+    1000 customers, 7450 orders
+    1
+    0
+    ```
+
+    **The custom format** has its table of contents at the beginning. `pg_restore --list` reads only that. So this popular check says nothing about the data behind it. `pg_restore -f /dev/null` reads everything and finds the end that's missing.
+
+    **Plain SQL** is a long text. At the end of the file, `psql` simply has nothing more to do. Even the `COPY` in the middle counts as finished. No error, no warning, 15 % of the orders.
+
+    | Check | Half custom dump | Half SQL dump |
+    |---|---|---|
+    | The file is there, and it's large | passes | passes |
+    | `pg_restore --list` | **passes** | – |
+    | `pg_restore -f /dev/null` | fails | – |
+    | `psql`, exit code | – | **passes** |
+    | `tail` and look for `dump complete` | – | fails |
+    | Checksum made at the source | fails | fails |
+    | Restore, then count | fails | fails |
+
+    So:
+
+    1. Write the checksum **on the server**, before the file travels: `sha256sum shop.dump > shop.dump.sha256`
+    2. Check it at the other place
+    3. Write under a temporary name, and rename at the end. Then half a file never has the right name
+    4. Restore, and compare the number of rows with the last time
+
+    A file that's compressed or encrypted as a whole has an advantage here. `gzip -t` and `gpg` notice a missing end.
+
+    And `.part` in the name costs nothing. It has saved more backups than any tool.
+  followUps:
+    - Where does the error show up with a dump in the directory format, if one file is missing?
+    - Why is the number of rows a better check than the size of the file?
+  mistakes:
+    - Trusting pg_restore --list as a test.
+    - Looking only at the exit code of psql.
+  docs: https://www.postgresql.org/docs/17/app-pgrestore.html#APP-PGRESTORE-OPTIONS
+  tags: [pg_restore, backup, integrity, psql]
+
+- id: ops-restored-with-errors
+  level: hard
+  type: output
+  question: A dump is restored into a database that isn't empty. Somebody has already created a table customer there, with a further column. What do psql, pg_restore and its two strict options say, and what's in the database afterwards?
+  code: |
+    psql -Xq shop <<'SQL'
+    create extension pg_stat_statements;
+    create table customer (id int primary key, name text);
+    create table orders (id int primary key, customer_id int references customer);
+    insert into customer values (1, 'Ada'), (2, 'Ben');
+    insert into orders values (10, 1), (11, 2), (12, 2);
+    SQL
+    pg_dump -Fc -f shop.dump shop
+    pg_dump     -f shop.sql  shop
+
+    count() { psql -XAt -d other -c "select 'customers ' || (select count(*) from customer) || ', orders ' || (select count(*) from orders)"; }
+    new()   { dropdb --if-exists other 2> /dev/null; createdb other
+              psql -Xq -d other -c "create table customer (id int primary key, name text not null, email text not null)"; }   # somebody was here
+
+    new; psql -Xq -d other -f shop.sql > out.txt 2>&1;                       echo "psql:              exit $?"; count
+    new; pg_restore -d other shop.dump > out.txt 2>&1;                       echo "pg_restore:        exit $?"; tail -n 1 out.txt; count
+    new; pg_restore --exit-on-error -d other shop.dump > out.txt 2>&1;       echo "--exit-on-error:   exit $?"
+    new; pg_restore --single-transaction -d other shop.dump > out.txt 2>&1;  echo "one transaction:   exit $?"
+    psql -XAt -d other -c "select 'tables afterwards: ' || string_agg(relname, ', ') from pg_stat_user_tables"
+    dropdb other
+  codeLang: bash
+  short: >-
+    psql ends with 0 and leaves 3 orders without a single customer. pg_restore does the same, but ends with 1 and a warning. --exit-on-error stops at the first error. --single-transaction takes everything back, so only the old table is there.
+  answer: |
+    ```text
+    psql:              exit 0
+    customers 0, orders 3
+    pg_restore:        exit 1
+    pg_restore: warning: errors ignored on restore: 4
+    customers 0, orders 3
+    --exit-on-error:   exit 1
+    one transaction:   exit 1
+    tables afterwards: customer
+    ```
+
+    What happened, step by step:
+
+    1. `CREATE TABLE customer` fails, as it exists.
+    2. The rows don't fit, since `email` may not be empty. No customer gets in.
+    3. `orders` is new. It gets its three rows.
+    4. The foreign key from `orders` to `customer` can't be created, since the customers are missing.
+
+    So there's a database with orders, without customers, and **without the rule** that would forbid it. The application starts. The first error comes with the first click on an order.
+
+    | | Ends with | State afterwards |
+    |---|---|---|
+    | `psql` | 0 | half |
+    | `psql -v ON_ERROR_STOP=1` | 3 | up to the first error |
+    | `pg_restore` | 1 | half |
+    | `pg_restore --exit-on-error` | 1 | up to the first error |
+    | `pg_restore --single-transaction` | 1 | **as before** |
+
+    For a restore test and for an emergency, the rule is the same: into a **new, empty** database, and stop at the first error.
+
+    ```bash
+    createdb shop_new
+    pg_restore --exit-on-error -d shop_new shop.dump
+    psql -d postgres -c 'alter database shop rename to shop_old' -c 'alter database shop_new rename to shop'
+    ```
+
+    The renaming works only if nobody is connected. In return, the old state is still there, in case the backup was the wrong one.
+
+    `--single-transaction` and `-j` can't be combined. For large databases, take the new database and `-j`.
+  followUps:
+    - What does pg_restore --clean --if-exists do, and when is it dangerous?
+    - Why is a template with objects in it a frequent cause of such errors?
+  mistakes:
+    - Restoring over the damaged database, and destroying what could still have been saved.
+    - Reading "errors ignored on restore" and going on, because the page opens.
+  docs: https://www.postgresql.org/docs/17/app-pgrestore.html#APP-PGRESTORE-OPTIONS
+  tags: [pg_restore, psql, restore, errors]
+
+- id: ops-restore-test
+  level: hard
+  type: code
+  question: Write a restore test that runs each week by itself. It gets the encrypted file from the backup, with the dump, the roles and the uploads in it. What does it check, where does it run, and when does it fail?
+  short: >-
+    On another machine with the private key, in an empty container without a network. Decrypt, compare the checksums, restore the roles and the database, stop at the first error. Then look at the data. Enough orders, the newest one from today, no order without a customer. Report success to a dead man's switch.
+  answer: |
+    ```bash
+    #!/usr/bin/env bash
+    # restore-test.sh FILE: on another machine, where the private key is. Restores into an empty server and looks at the data
+    set -euo pipefail
+    file=$1 min_orders=${MIN_ORDERS:-1000} max_age=${MAX_AGE_HOURS:-26} image=${IMAGE:-postgres:17-alpine}
+    name=ops-restore-$$
+    work=$(mktemp -d)
+    trap 'docker rm -f -v "$name" > /dev/null 2>&1 || true; rm -rf "$work"' EXIT
+    SECONDS=0
+
+    gpg --batch --quiet --decrypt "$file" | tar -xf - -C "$work"
+    (cd "$work" && sha256sum --check --quiet SHA256SUMS)
+    mkdir "$work/files" && tar -xzf "$work/files.tar.gz" -C "$work/files"
+
+    docker run -d --name "$name" --network none --memory 512m -e POSTGRES_HOST_AUTH_METHOD=trust "$image" > /dev/null
+    ready() { docker exec "$name" pg_isready -q -U postgres -h 127.0.0.1; }          # by TCP: not before the first start is over
+    for _ in $(seq 60); do ready && break; sleep 1; done
+    ready || { echo "PostgreSQL doesn't start" >&2; exit 1; }
+
+    grep -v '^CREATE ROLE postgres;' "$work/globals.sql" | docker exec -i "$name" psql -Xq -U postgres -v ON_ERROR_STOP=1 > /dev/null
+    docker exec "$name" createdb -U postgres shop
+    docker exec -i "$name" pg_restore -U postgres -d shop --exit-on-error < "$work/shop.dump"
+    docker exec "$name" vacuumdb -U postgres --analyze-only --quiet shop
+
+    q() { docker exec "$name" psql -XAt -U postgres -d shop -v ON_ERROR_STOP=1 -c "$1"; }
+    orders=$(q "select count(*) from orders")
+    age=$(q "select coalesce(ceil(extract(epoch from now() - max(created_at)) / 3600), 999999) from orders")
+    strange=$(q "select count(*) from orders o where not exists (select from customer c where c.id = o.customer_id)")
+    files=$(find "$work/files" -type f | wc -l)
+
+    echo "orders $orders, newest at most $age hours old, without customer $strange, files $files, $SECONDS seconds"
+    [ "$orders" -ge "$min_orders" ] || { echo "too few orders" >&2; exit 1; }
+    [ "$age" -le "$max_age" ] || { echo "the data is too old" >&2; exit 1; }
+    [ "$strange" -eq 0 ] || { echo "orders without a customer" >&2; exit 1; }
+    echo "restore works"
+    ```
+
+    ```text
+    orders 5000, newest at most 1 hours old, without customer 0, files 2, 2 seconds
+    restore works
+    ```
+
+    It was tried with a good file, with one that had too few orders for the limit, and with one that was cut off. Only the first run ended with 0.
+
+    Why each part is there:
+
+    | Part | Finds |
+    |---|---|
+    | the file comes **from the other place** | a copy that never arrived |
+    | `gpg --decrypt` | the wrong key, a broken file |
+    | `SHA256SUMS` | a change on the way |
+    | an empty server | missing roles, which are there by chance on the old one |
+    | `--exit-on-error` | everything that would otherwise be "ignored" |
+    | newest order | a job that has copied the same old file for weeks |
+    | orders without a customer | data that doesn't fit together |
+    | the seconds | that the restore will take three hours next year |
+
+    Two details: PostgreSQL's image starts the server twice, first only for its own setup and without TCP. That's why the script asks `pg_isready` by `-h 127.0.0.1`. And `--network none` makes sure that nothing from the copy talks to the world. The `-v` in `docker rm -f -v` matters as well. Without it, each test leaves a volume with all the customers' data on the disk.
+
+    Where does it run? **Not on the server**, as the private key doesn't belong there. A small computer in the office is fine. At the end, `curl` tells the dead man's switch, as with the backup itself.
+
+    The limits come from outside: `MIN_ORDERS=4800 MAX_AGE_HOURS=26 ./restore-test.sh file`. Raise the first one now and then.
+
+    What it doesn't test: whether the **application** works with this data. Do that once a year, by hand.
+  followUps:
+    - How would you test the uploads better than by counting?
+    - What changes if the database has 300 GB?
+  mistakes:
+    - Testing with the file on the server, because it's quicker.
+    - Checking only that the restore ends without an error, and never looking at the data.
+  docs: https://www.postgresql.org/docs/17/backup-dump.html#BACKUP-DUMP-RESTORE
+  tags: [restore, backup, test, bash, docker]
+
+- id: ops-which-ones-stay
+  level: hard
+  type: output
+  question: One backup each day, all year. The rule keeps the newest of the last 7 days, 4 weeks and 6 months. How many stay on 31 December, and how far back do they reach? And what happens if the job has been broken since 10 November while the cleaning goes on?
+  code: |
+    import java.time.*;
+    import java.time.temporal.IsoFields;
+    import java.util.*;
+    import java.util.function.Function;
+
+    public class A {
+        /** keeps the newest backup of each of the last n days, weeks or months that have one */
+        static void keep(NavigableSet<LocalDate> all, int n, Function<LocalDate, Object> period, Set<LocalDate> kept) {
+            var seen = new HashSet<>();
+            for (LocalDate day : all.descendingSet())
+                if (seen.size() < n && seen.add(period.apply(day))) kept.add(day);
+        }
+
+        static Set<LocalDate> policy(NavigableSet<LocalDate> all) {
+            var kept = new TreeSet<LocalDate>();
+            keep(all, 7, d -> d, kept);
+            keep(all, 4, d -> d.get(IsoFields.WEEK_BASED_YEAR) + "/" + d.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR), kept);
+            keep(all, 6, YearMonth::from, kept);
+            return kept;
+        }
+
+        public static void main(String[] args) {
+            var all = new TreeSet<LocalDate>();
+            for (var d = LocalDate.of(2026, 1, 1); d.getYear() == 2026; d = d.plusDays(1)) all.add(d);
+
+            var kept = policy(all);
+            System.out.println(all.size() + " backups, kept " + kept.size());
+            kept.forEach(d -> System.out.println(d + " " + d.getDayOfWeek().toString().substring(0, 3)));
+
+            // the job has been broken since 10 November, and the cleaning goes on every night
+            all.tailSet(LocalDate.of(2026, 11, 10)).clear();
+            System.out.println("job broken since 10 November: kept " + policy(all).size() + ", newest " + policy(all).stream().max(Comparator.naturalOrder()).get());
+
+            long byAge = all.stream().filter(d -> d.isAfter(LocalDate.of(2026, 12, 31).minusDays(30))).count();
+            System.out.println("rule \"delete after 30 days\" instead: kept " + byAge);
+        }
+    }
+  codeLang: java
+  short: >-
+    14 files, back to the end of July. It isn't 17, since one file can count for a day, a week and a month. If the job is broken, the rule still keeps 14, since it counts backups and not days. The rule "delete after 30 days" would have left nothing.
+  answer: |
+    ```text
+    365 backups, kept 14
+    2026-07-31 FRI
+    2026-08-31 MON
+    2026-09-30 WED
+    2026-10-31 SAT
+    2026-11-30 MON
+    2026-12-13 SUN
+    2026-12-20 SUN
+    2026-12-25 FRI
+    2026-12-26 SAT
+    2026-12-27 SUN
+    2026-12-28 MON
+    2026-12-29 TUE
+    2026-12-30 WED
+    2026-12-31 THU
+    job broken since 10 November: kept 14, newest 2026-11-09
+    rule "delete after 30 days" instead: kept 0
+    ```
+
+    Each of the three rules goes through the files from new to old and takes the first one of each period. A file stays if **one** rule wants it.
+
+    | Rule | Keeps | New ones |
+    |---|---|---|
+    | 7 daily | 25 to 31 December | 7 |
+    | 4 weekly | 31, 27, 20 and 13 December | 2 |
+    | 6 monthly | 31 December, and the end of November to July | 5 |
+
+    That's 14. It costs 14 times the size of a dump, and it answers three different questions:
+
+    - **Days:** "I deleted it this morning."
+    - **Weeks:** "The import last week was wrong."
+    - **Months:** "Since when has this field been empty?"
+
+    **The last two lines are the more important part.** A rule by age doesn't look at whether there's something new. It goes on deleting, and after 30 days, the folder is empty. A rule by number never removes the last ones.
+
+    That's how restic's `--keep-daily`, `--keep-weekly` and `--keep-monthly` work. But in an archive where a stranger could add files, counting is the weak side: new, empty backups push the good ones out. For that case, its manual recommends `--keep-within 14d`.
+
+    So: by number where you trust the writer, and in addition by age where you don't. And an alarm on the age of the newest one in both cases.
+
+    Mind your privacy notice: "after six months, deleted data is gone from the backups too". The rule must really keep this promise.
+  followUps:
+    - Why are the monthly ones from the last day of a month and not from the first?
+    - What would a yearly copy be good for, and what speaks against it?
+  mistakes:
+    - Keeping thirty daily ones and nothing older.
+    - Using the same rule on the server and at the other place. On the server, a few are enough.
+  docs: https://restic.readthedocs.io/en/stable/060_forget.html#removing-snapshots-according-to-a-policy
+  tags: [backup, retention, restic, java]
+
+- id: ops-who-may-delete
+  level: hard
+  type: scenario
+  question: Somebody breaks into your server and becomes root. They encrypt the database, delete the local backups and read the access key for the object storage from the backup script. Which copies do you still have? Build it so that the answer is good.
+  short: >-
+    With a normal key, none, since whoever can write can usually delete too. The server may only add. Either the other side fetches the files, or the storage locks them for a time, or a server in front accepts only new ones. Cleaning up is done by another machine. Encryption with a public key keeps the old copies unreadable.
+  answer: |
+    Assume that the attacker has **everything** that the server has. So the question is what the server isn't able to do.
+
+    | Way | The server can | It can't |
+    |---|---|---|
+    | The other side fetches | offer files | reach the archive at all |
+    | `rest-server --append-only` in front of restic | add | delete, overwrite |
+    | Object Lock in object storage | add versions | delete a version before its time. In *compliance mode*, nobody can |
+    | Another account, a key that may only write | add | delete. But look closely: may it **overwrite**? |
+    | A disk in the drawer, once a month | nothing | – |
+
+    "Fetching" is the simplest for a small shop. A little computer in the office logs in to the server with its own key, which is limited to reading one folder. On the server, there's nothing about the office.
+
+    Four more points:
+
+    1. **Cleaning up from elsewhere.** `restic forget --prune` needs the right to delete. So it runs on the machine in the office and not on the server.
+    2. **Beware of the policy.** An attacker can add twenty empty backups. "Keep the last 7" then throws away the good ones. Use `--keep-within`, and an alarm on the size.
+    3. **Encrypt with a public key.** Then the stolen files are useless. With a password in the script, as with restic, the attacker can read the old backups too.
+    4. **Time.** Break-ins are often noticed after weeks. So copies must reach back for months.
+
+    And after it: no restore on the same server. A new one, all secrets new, and a backup from **before** the break-in. So you need to know when it was. Logs on another machine help with that.
+
+    The test is one line: log in to the server as root and try to delete last month's backup. If you can, they can.
+  followUps:
+    - How would you find out which backup is still clean?
+    - What does versioning in object storage do without a lock?
+  mistakes:
+    - Connecting the backup storage permanently as a folder. Then it's encrypted together with the rest.
+    - Using the main account of the cloud in the backup script.
+  docs: https://restic.readthedocs.io/en/stable/060_forget.html#security-considerations-in-append-only-mode
+  tags: [backup, ransomware, append-only, security]
+
+- id: ops-deleted-but-not-smaller
+  level: hard
+  type: output
+  question: The disk is getting full, and somebody deletes nine tenths of an old table. How large are the table and its index after the DELETE, after VACUUM, after 40,000 new rows, and after VACUUM FULL?
+  code: |
+    create function pages(what regclass) returns bigint language sql
+      as $$ select pg_relation_size(what) / 8192 $$;          -- one page has 8 kB
+
+    create table event (id int primary key, note text);
+    insert into event select i, repeat('x', 200) from generate_series(1, 50000) i;
+    select 'full' as state, pages('event') as tbl, pages('event_pkey') as idx;
+
+    delete from event where id % 10 <> 0;                     -- nine of ten rows go
+    select 'deleted' as state, pages('event') as tbl, pages('event_pkey') as idx;
+
+    vacuum event;
+    select 'vacuum' as state, pages('event') as tbl, pages('event_pkey') as idx;
+
+    insert into event select i, repeat('y', 200) from generate_series(100001, 140000) i;
+    select 'new rows' as state, pages('event') as tbl, pages('event_pkey') as idx;
+
+    delete from event where id > 100000;
+    vacuum full event;
+    select 'vacuum full' as state, pages('event') as tbl, pages('event_pkey') as idx;
+  codeLang: sql
+  short: >-
+    The table stays at 1,471 pages until VACUUM FULL, which makes 148 of them. VACUUM only marks the space as free for new rows, and the 40,000 new ones fit in. The index even grows, since the new ids are larger and go to its end. Deleting rows doesn't help a full disk.
+  answer: |
+    ```text
+     state | tbl  | idx
+    -------+------+-----
+     full  | 1471 | 139
+
+      state  | tbl  | idx
+    ---------+------+-----
+     deleted | 1471 | 139
+
+     state  | tbl  | idx
+    --------+------+-----
+     vacuum | 1471 | 139
+
+      state   | tbl  | idx
+    ----------+------+-----
+     new rows | 1471 | 248
+
+        state    | tbl | idx
+    -------------+-----+-----
+     vacuum full | 148 |  16
+    ```
+
+    | Step | The table | The disk |
+    |---|---|---|
+    | `DELETE` | marks rows as dead | needs even **more**: everything goes into the WAL |
+    | `VACUUM` | the places may be used again | nothing changes |
+    | New rows | take the free places | nothing changes |
+    | `VACUUM FULL` | is written anew, without gaps | gets it back |
+
+    `VACUUM` can cut a file off only if the pages at its **end** are empty. Here, each page still has a few rows.
+
+    The index has its own problem. Its entries are sorted. The free places are between the old ids, and the new ids are larger than all of them. So they go to the end.
+
+    **Why not always `VACUUM FULL`?** It locks the table completely, for reading too, and needs space for a second copy. On a full disk, exactly that isn't there.
+
+    So if the disk is full **now**:
+
+    1. make the disk larger, that's usually possible while it's running
+    2. remove what isn't the database: images, logs, old dumps
+    3. a whole table that nobody needs: `DROP` or `TRUNCATE` gives the space back at once
+
+    And for the future: delete regularly in small portions, then the table keeps its size. Or **partition** by month. Then "delete January" means to drop one table, without dead rows and without `VACUUM`.
+
+    In PostgreSQL 19, `REPACK (CONCURRENTLY)` does the work of `VACUUM FULL` without blocking readers and writers. It needs the space for the copy too.
+  followUps:
+    - How do you find out how much empty space is in a table?
+    - Why isn't a bit of bloat a problem?
+  mistakes:
+    - Running VACUUM FULL at noon.
+    - Deleting millions of rows in one transaction on a disk that's almost full.
+  docs: https://www.postgresql.org/docs/17/routine-vacuuming.html#VACUUM-FOR-SPACE-RECOVERY
+  tags: [postgresql, vacuum, bloat, disk]
+
+- id: ops-sequence-at-the-end
+  level: hard
+  type: output
+  question: Three tables get their ids by themselves. To look into the future, their sequences are set to high values. Which ones are in danger, what happens at the last number, and what's the repair?
+  code: |
+    create table event    (id serial primary key, note text);
+    create table purchase (id int generated always as identity primary key, note text);
+    create table visit    (id bigint generated always as identity primary key, note text);
+
+    select setval('event_id_seq', 1900000000), setval('purchase_id_seq', 2147483646), setval('visit_id_seq', 1900000000);
+
+    select sequencename, data_type, round(100.0 * last_value / max_value, 1) as percent
+    from pg_sequences order by percent desc;
+
+    insert into purchase (note) values ('a') returning id;
+    insert into purchase (note) values ('b') returning id;
+    select count(*) from purchase;
+  codeLang: sql
+  short: >-
+    purchase is at the end and event at 88 percent, since both use integer, with a maximum of about 2.1 billion. visit has bigint and is at 0.0 percent with the same number. After the last number, every INSERT fails. The column must become bigint, and that should be done long before.
+  answer: |
+    ```text
+       setval   |   setval   |   setval
+    ------------+------------+------------
+     1900000000 | 2147483646 | 1900000000
+
+      sequencename   | data_type | percent
+    -----------------+-----------+---------
+     purchase_id_seq | integer   |   100.0
+     event_id_seq    | integer   |    88.5
+     visit_id_seq    | bigint    |     0.0
+
+         id
+    ------------
+     2147483647
+
+    ERROR:  nextval: reached maximum value of sequence "purchase_id_seq" (2147483647)
+     count
+    -------
+         1
+    ```
+
+    From one second to the next, no order can be saved any more. Reading works, the server is healthy, and a restart changes nothing.
+
+    It comes earlier than people think. A sequence counts **attempts**, not rows. Each rolled-back transaction and each `INSERT … ON CONFLICT DO NOTHING` uses a number. A table with 5 million rows can be at 1.9 billion.
+
+    The quick repair writes the whole table anew and locks it:
+
+    ```sql
+    alter table purchase alter column id type bigint;
+    alter sequence purchase_id_seq as bigint;
+    ```
+
+    With an identity column, the first line changes the sequence too. With `serial`, you need both. And there's more that's too small: every **foreign key** to this column, and every `int` in the Java code.
+
+    For a large table without a pause:
+
+    1. add a column `new_id bigint`, and a trigger that fills it for new rows
+    2. fill the old rows in portions
+    3. build a unique index with `CONCURRENTLY`
+    4. in one short transaction, swap the columns
+
+    An emergency trick that gives some hours: the negative half is still unused, if nobody minds the sign.
+
+    ```sql
+    alter sequence event_id_seq minvalue -2147483648 restart with -2147483648;
+    ```
+
+    Put the query on `pg_sequences` into the health check, with an alarm at 70 %. For new tables, use `bigint generated always as identity`. It costs four bytes more for each row, often not even that.
+  followUps:
+    - Why can the column be too small although the sequence isn't near its end?
+    - What does a UUID as the key change, and what does it cost?
+  mistakes:
+    - Counting the rows instead of looking at the sequence.
+    - Changing the type on a table with 200 GB during the day.
+  docs: https://www.postgresql.org/docs/17/view-pg-sequences.html
+  tags: [postgresql, sequences, bigint, monitoring]
+
+- id: ops-top-of-the-list
+  level: hard
+  type: output
+  question: Three queries have run. A report once, a lookup by id 300 times, and a search by customer 40 times. pg_stat_statements shows how many pages each of them has read. Which one do you repair first, and how do you see what's wrong with it?
+  code: |
+    create extension pg_stat_statements;
+    create table orders (id int primary key, customer int, note text);
+    insert into orders select i, i % 500, repeat('x', 100) from generate_series(1, 20000) i;
+    vacuum analyze orders;
+    \o /dev/null
+    select pg_stat_statements_reset();
+
+    select count(*) from orders where note like '%y%';                                    -- the report, once
+    select format('select id from orders where id = %s', i)
+      from generate_series(1, 300) i \gexec
+    select format('select note from orders where customer = %s', i)
+      from generate_series(1, 40) i \gexec
+    \o
+
+    select calls, rows, shared_blks_hit + shared_blks_read as pages, query
+    from pg_stat_statements
+    where query like 'select%from orders%'
+    order by pages desc;
+  codeLang: sql
+  short: >-
+    The search by customer. Each of its 40 runs reads the whole table, 345 pages, to find 40 rows, because there's no index. Together, that's 13,800 pages. The report reads the table too, but only once. The lookup uses the primary key and needs 3 pages.
+  answer: |
+    ```text
+     calls | rows | pages |                     query
+    -------+------+-------+------------------------------------------------
+        40 | 1600 | 13800 | select note from orders where customer = $1
+       300 |  300 |   900 | select id from orders where id = $1
+         1 |    1 |   345 | select count(*) from orders where note like $1
+    ```
+
+    Divide by `calls`:
+
+    | Query | Pages for each call | Rows for each call | Looks like |
+    |---|---|---|---|
+    | by customer | 345 | 40 | the whole table, so an index is missing |
+    | by id | 3 | 1 | index, fine |
+    | report | 345 | 1 | the whole table, and it has to |
+
+    PostgreSQL puts `$1` in place of the values, so all calls of the same query are counted together.
+
+    The repair:
+
+    ```sql
+    create index concurrently orders_customer on orders (customer);
+    ```
+
+    In real life, you sort by time. Here it's pages, since they're the same in each run:
+
+    ```sql
+    select round(total_exec_time) as ms, calls, round(mean_exec_time::numeric, 2) as each, left(query, 60)
+    from pg_stat_statements order by total_exec_time desc limit 10;
+    ```
+
+    Sort by the **total**. People complain about the report with four seconds. But the server is busy with the query that takes 30 ms and runs a hundred times a minute, all day.
+
+    To switch it on, the module must be loaded at the start of the server, and then created in the database:
+
+    ```text
+    command: postgres -c shared_preload_libraries=pg_stat_statements
+    ```
+
+    Reset the numbers with `pg_stat_statements_reset()` after each release. A week later, you see what the new version does. The view keeps 5,000 different queries by default.
+
+    Two patterns to look for: very many calls with one row are an N+1 problem, and a low number of rows with many pages is a missing index.
+  followUps:
+    - Which queries are missing in this view although they're slow?
+    - When is reading the whole table faster than an index?
+  mistakes:
+    - Optimising the slowest single query first.
+    - Creating an index on every column that appears in a WHERE.
+  docs: https://www.postgresql.org/docs/17/pgstatstatements.html
+  tags: [postgresql, pg_stat_statements, performance, index]
+
+- id: ops-never-used-or-needed
+  level: hard
+  type: output
+  question: "Somebody wants to delete all indexes with idx_scan = 0, since they only cost time and space. Which ones are on the list here, and which of them may go? Why isn't customer_name used, although there's a search by name?"
+  code: |
+    create table customer (id int primary key, email text, city text, name text);
+    create unique index customer_email on customer (email);
+    create index customer_city on customer (city);
+    create index customer_name on customer (name);
+    insert into customer select i, i || '@example.com', 'city ' || i % 2000, 'name ' || i from generate_series(1, 20000) i;
+    vacuum analyze customer;
+
+    \o /dev/null
+    select * from customer where id = 7;
+    select * from customer where city = 'city 7';
+    select * from customer where lower(name) = 'name 7';      -- a function around the column
+    \o
+    insert into customer values (20001, '7@example.com', 'x', 'y');
+    select pg_stat_force_next_flush() is not null as flushed;
+
+    select indexrelname, idx_scan, indisunique as is_unique
+    from pg_stat_user_indexes join pg_index using (indexrelid)
+    order by indexrelname;
+  codeLang: sql
+  short: >-
+    customer_email and customer_name have 0. The first one must stay. It has just prevented a second customer with the same address, and that isn't counted as a scan. customer_name isn't used, because the query asks for lower(name). It needs an index on lower(name), or none.
+  answer: |
+    ```text
+    ERROR:  duplicate key value violates unique constraint "customer_email"
+    DETAIL:  Key (email)=(7@example.com) already exists.
+     flushed
+    ---------
+     t
+
+      indexrelname  | idx_scan | is_unique
+    ----------------+----------+-----------
+     customer_city  |        1 | f
+     customer_email |        0 | t
+     customer_name  |        0 | f
+     customer_pkey  |        1 | t
+    ```
+
+    `idx_scan` counts how often a **query** has searched through the index. Checking a rule doesn't count.
+
+    | Index | Scans | May it go? |
+    |---|---|---|
+    | `customer_pkey` | 1 | no, primary key |
+    | `customer_email` | 0 | **no**, unique |
+    | `customer_city` | 1 | it's used |
+    | `customer_name` | 0 | yes, or make it fit: `create index on customer (lower(name))` |
+
+    So the list must leave out the unique ones:
+
+    ```sql
+    select indexrelname, pg_size_pretty(pg_relation_size(indexrelid)) as size, idx_scan
+    from pg_stat_user_indexes join pg_index using (indexrelid)
+    where idx_scan = 0 and not indisunique
+    order by pg_relation_size(indexrelid) desc;
+    ```
+
+    Before you delete one, ask three more questions:
+
+    1. **Since when has it been counted?** After `pg_stat_reset()`, a crash or a major upgrade, everything begins at 0. The report for the end of the year runs once a year.
+    2. **Is there a replica?** Each server counts for itself. The index may be used only there.
+    3. **Is it for a foreign key?** Without it, deleting a customer searches the whole table `orders`.
+
+    Then carefully:
+
+    ```sql
+    drop index concurrently customer_name;
+    ```
+
+    Save the command that creates it first: `select pg_get_indexdef('customer_name'::regclass)`.
+
+    What you gain: each `INSERT` has to write into every index, the backup restores faster, and more of the useful data fits into memory.
+  followUps:
+    - How do you recognise two indexes that do the same work?
+    - Why does an UPDATE of a column without an index sometimes touch all indexes?
+  mistakes:
+    - Trusting the number one day after a restore.
+    - Deleting several indexes at once and then searching for the slow query.
+  docs: https://www.postgresql.org/docs/17/monitoring-stats.html#MONITORING-PG-STAT-ALL-INDEXES-VIEW
+  tags: [postgresql, index, statistics, maintenance]
+
+- id: ops-no-more-connections
+  level: hard
+  type: output
+  question: This small server allows 10 connections. The application's pool has 7 of them open. Who gets in now, the application's eighth or the admin? What does it mean for a server with 100 connections and two instances of Spring Boot?
+  code: |
+    initdb -A trust -D small > /dev/null 2>&1
+    pg_ctl -D small -w -l log -o "-c max_connections=10 -c listen_addresses='' -k $PWD" start > /dev/null
+    export PGHOST=$PWD PGDATABASE=postgres
+    psql -Xqc 'create role shop login'
+
+    for _ in 1 2 3 4 5 6 7; do psql -XqU shop -c 'select pg_sleep(4)' > /dev/null & done      # a pool with 7 connections
+    sleep 1
+
+    psql -XqU shop -c 'select 1' 2>&1 | sed 's/.*FATAL/FATAL/'
+    psql -XAtc "select 'the admin gets in: ' || count(*) || ' of ' || current_setting('max_connections')
+                from pg_stat_activity where backend_type = 'client backend'"
+    wait
+    pg_ctl -D small -w stop > /dev/null
+  codeLang: bash
+  short: >-
+    The eighth of the application is refused, and the admin gets in. Three places are reserved for superusers, so that somebody can still look. With 100, the applications have 97 together. Two instances with a pool of 40 fit, but a third one during a release doesn't.
+  answer: |
+    ```text
+    FATAL:  remaining connection slots are reserved for roles with the SUPERUSER attribute
+    the admin gets in: 8 of 10
+    ```
+
+    The eight are seven of the application and the admin.
+
+    | | Places |
+    |---|---|
+    | `max_connections` | 100 |
+    | minus `superuser_reserved_connections` | 3 |
+    | for everybody else | **97** |
+
+    Who takes part in it: each instance × its pool, during a release **twice**, the backup, the monitoring, and the colleague with three windows open in a database program.
+
+    ```text
+    2 instances × 40          =  80
+    during the release, 3 × 40 = 120   -> refused
+    ```
+
+    **First aid**, as the admin:
+
+    ```sql
+    select usename, application_name, state, count(*)
+    from pg_stat_activity where backend_type = 'client backend'
+    group by 1, 2, 3 order by 4 desc;
+    ```
+
+    Many `idle` means that the pool is too large. Many `idle in transaction` means that the application forgets to finish. Many `active` means that the database is slow, and everybody is waiting.
+
+    **Why not simply 1000?** Each connection is a process of its own with its own memory. And 200 active queries on 4 cores aren't faster than 8. They take the cores from each other. A pool of 10 for each instance is a good start. In Spring Boot, 10 is the default.
+
+    Don't let the application log in as a superuser. Then it takes the three reserved places too, and you're locked out exactly when it matters.
+
+    With many small programs, each with its own pool, PgBouncer in front of the database lets hundreds of clients share a few connections.
+  followUps:
+    - What does the application see when its own pool is empty, and not the database full?
+    - How do you choose the size of the pool by measuring?
+  mistakes:
+    - Raising max_connections at each error, until the memory is gone.
+    - Making the pool larger because requests wait for the database.
+  docs: https://www.postgresql.org/docs/17/runtime-config-connection.html#GUC-SUPERUSER-RESERVED-CONNECTIONS
+  tags: [postgresql, connections, pool, hikari]
+
+- id: ops-forgotten-transaction
+  level: hard
+  type: output
+  question: An application changes the stock in a transaction and then waits for an answer from another service. A second user wants to buy the same article. What does the second one get, what happens to the first transaction after two seconds, and what's the stock at the end?
+  code: |
+    psql -Xq shop -c 'create table stock (id int primary key, amount int)' -c 'insert into stock values (1, 5)'
+
+    # the application: opens a transaction, changes a row, then waits for another service
+    ( echo "begin;"; echo "update stock set amount = 4 where id = 1;"; sleep 4; echo "commit;" ) |
+      PGOPTIONS='-c idle_in_transaction_session_timeout=2s' psql -Xq shop > app.txt 2>&1 &
+    sleep 1
+
+    psql -XAtq shop <<'SQL'
+    select state, query from pg_stat_activity where datname = 'shop' and pid <> pg_backend_pid();
+    set lock_timeout = '300ms';
+    update stock set amount = 3 where id = 1;
+    SQL
+    wait
+    grep -o 'FATAL.*' app.txt
+    psql -XAt shop -c 'select amount from stock'
+  codeLang: bash
+  short: >-
+    The first session is idle in transaction and holds the lock on the row. The second one gives up after 300 ms because of lock_timeout. After two seconds of doing nothing, PostgreSQL ends the first session, and its change is undone. The stock is still 5.
+  answer: |
+    ```text
+    idle in transaction|update stock set amount = 4 where id = 1;
+    ERROR:  canceling statement due to lock timeout
+    CONTEXT:  while updating tuple (0,1) in relation "stock"
+    FATAL:  terminating connection due to idle-in-transaction timeout
+    5
+    ```
+
+    `idle in transaction` means: a transaction is open, and the database is waiting for the **application**. Not the other way round.
+
+    What an open transaction costs:
+
+    - Its locks stay. Everybody who wants the same row has to wait, and each of them holds a connection too.
+    - `VACUUM` can't remove rows that it might still see, in **any** table.
+    - Together, that's the classic evening: CPU at 5 %, and nothing works.
+
+    Here's the mistake in the Java code:
+
+    ```java
+    @Transactional
+    public void buy(long id) {
+        stock.decrease(id);
+        payment.charge(id);          // HTTP inside a transaction: 50 ms, or 60 seconds
+    }
+    ```
+
+    Do the call before or after the transaction, and give it a timeout.
+
+    The database can protect itself. These are the three limits:
+
+    | Setting | Ends | A good start |
+    |---|---|---|
+    | `idle_in_transaction_session_timeout` | the session that does nothing | 1 to 5 minutes, for all |
+    | `lock_timeout` | the statement that waits | 2 s for migrations |
+    | `statement_timeout` | the statement that runs too long | 30 s for the application's role |
+
+    ```sql
+    alter role shop_app set idle_in_transaction_session_timeout = '1min';
+    alter role shop_app set statement_timeout = '30s';
+    ```
+
+    Set them for the **role** of the application. In the settings of the whole server, `statement_timeout` would also hit the backup and the maintenance.
+
+    To find them now: `where state = 'idle in transaction' order by xact_start`, and then `pg_terminate_backend(pid)`. `pg_cancel_backend` does nothing here, as no statement is running.
+  followUps:
+    - Why does the application only see the error at its next statement?
+    - What does HikariCP's leak detection show that the database can't?
+  mistakes:
+    - Killing the waiting sessions instead of the one that blocks them.
+    - Making the timeout longer, because the payment service is slow.
+  docs: https://www.postgresql.org/docs/17/runtime-config-client.html#GUC-IDLE-IN-TRANSACTION-SESSION-TIMEOUT
+  tags: [postgresql, transactions, locks, timeouts]
+
+- id: ops-after-the-restore-slow
+  level: hard
+  type: output
+  question: After a move to a new server, all data is there, but some pages are much slower. The same table, the same index, the same query. What does the planner expect in the three cases, and what was forgotten?
+  code: |
+    psql -Xq shop <<'SQL'
+    create table orders (id int primary key, state text);
+    insert into orders select i, case when i % 1000 = 0 then 'open' else 'done' end from generate_series(1, 20000) i;
+    create index on orders (state);
+    analyze orders;
+    SQL
+    pg_dump -Fc -f shop.dump shop
+    createdb other
+    pg_restore -d other shop.dump
+
+    look() { psql -XAt "$1" -c "explain select * from orders where state = 'done'" | head -n 1 | sed 's/(.*rows=\([0-9]*\).*/expects \1 rows/'; }
+    echo "original:      $(look shop)"
+    echo "restored:      $(look other)"
+    vacuumdb --analyze-only --quiet other
+    echo "after analyze: $(look other)"
+    dropdb other
+  codeLang: bash
+  short: >-
+    The original expects 19,980 rows and reads the table from front to back. The restored copy expects 100 rows and takes the way through the index, which is wrong here. The statistics aren't in the dump. After vacuumdb --analyze-only, both are the same.
+  answer: |
+    ```text
+    original:      Seq Scan on orders  expects 19980 rows
+    restored:      Bitmap Heap Scan on orders  expects 100 rows
+    after analyze: Seq Scan on orders  expects 19980 rows
+    ```
+
+    The planner decides by **statistics**: how many different values, and which are frequent. They're collected by `ANALYZE` and aren't part of a dump. Without them, it guesses. Here, it assumes half a percent.
+
+    Nearly all rows are `done`. Going through the index for them means to look at index **and** table. With joins, a wrong guess is much worse: a loop that was good for 100 rows runs 20,000 times.
+
+    Autovacuum would do it by itself at some time. But it starts once a minute with one table after another. During the first hour, when everybody looks at the new server, the numbers are missing.
+
+    So it belongs to each restore, **before** the users come in:
+
+    ```bash
+    vacuumdb --analyze-in-stages --all        # rough numbers at once, then better ones
+    vacuumdb --analyze-only --jobs 4 shop     # or completely, one time
+    ```
+
+    | Case | Statistics afterwards |
+    |---|---|
+    | `pg_restore`, dump made by 17 | none |
+    | `pg_restore`, dump made by 18 or later | only with `pg_dump --statistics` |
+    | `pg_upgrade` to 17 or older | none |
+    | `pg_upgrade` to 18 or later | taken along, except the extended ones |
+    | A physical copy, or a replica | there |
+
+    Something else is cold after a move: the memory. The first hour is slower because nothing is cached yet. That passes by itself. Missing statistics have another look: **single** queries are slow by a factor of 100, and `EXPLAIN` shows an estimate that's far from the truth.
+  followUps:
+    - How do you see in EXPLAIN ANALYZE that the estimate is wrong?
+    - Why can an index be there and still be the wrong way?
+  mistakes:
+    - Ordering a larger server, because "the new one is slower".
+    - Letting the users in directly after pg_restore.
+  docs: https://www.postgresql.org/docs/17/app-vacuumdb.html
+  tags: [postgresql, statistics, analyze, restore, planner]
+
+- id: ops-first-five-minutes
+  level: hard
+  type: scenario
+  question: "The shop has been slow for ten minutes. You're logged in. Describe your first five minutes, in order. What do you look at, what does each result tell you, and why don't you restart first?"
+  short: >-
+    First ask what has changed and who's affected. Then from the outside to the inside. Load, memory, disk, network, errors in the log, and then the database, with the question of who waits for whom. Save the outputs. A restart may help for an hour, but it deletes the only evidence.
+  answer: |
+    **Minute 0.** Is everything slow, or only one page? Since when? What was changed today? A release, a setting, a mail to all customers? If there was a release, the way back is the first idea and not the last.
+
+    **Minute 1. The machine.**
+
+    ```bash
+    uptime; free -m; df -h; df -i; vmstat 1 5
+    ```
+
+    | Result | Next |
+    |---|---|
+    | disk or inodes at 100 % | make room, the rest follows from it |
+    | `available` near 0, `si`/`so` moving | `docker stats`: who has grown? |
+    | `wa` high | who reads? Backup? A query? |
+    | `us` high | `top`: which process? |
+    | `st` high | the provider's machine is too full |
+    | all quiet | somebody is **waiting** |
+
+    **Minute 2. The log.**
+
+    ```bash
+    journalctl -p err --since -1h | tail -n 50
+    docker compose logs --since 15m api | grep -iE 'error|timeout|refused' | tail -n 20
+    ```
+
+    **Minute 3. The database.** Active queries, sorted by age, with `pg_blocking_pids`. One session that blocks twenty others is found in one look.
+
+    **Minute 4. The way in.** nginx's log: which status codes, and how long did the application need? Is one address asking a thousand times a minute?
+
+    **Minute 5. Decide.** Roll back, end the blocking session, switch a report off, lock an address out. One thing, then look again.
+
+    Why not restart? It empties the connections, the locks and the memory. So it often helps, and that's the trap. The cause is still there, and the traces are gone. If you have to restart, save first:
+
+    ```bash
+    { date; uptime; free -m; df -h; docker stats --no-stream; } > ~/incident.txt
+    docker compose logs --since 1h > ~/incident.log
+    jcmd "$(pgrep -f shop.jar)" Thread.print > ~/threads.txt
+    ```
+
+    The last line needs a JDK. In a container with only a JRE, `kill -3` writes the same list into the log.
+
+    Write this list down once and put the commands into a script. At night, nobody remembers them.
+  followUps:
+    - Which of these outputs would you like to have from **before** the problem?
+    - How do you go on if the machine, the log and the database all look normal?
+  mistakes:
+    - Trying three things at the same time.
+    - Looking for an hour at the first strange thing, which has been there for months.
+  docs: https://www.brendangregg.com/USEmethod/use-linux.html
+  tags: [performance, troubleshooting, incident, linux]
+
+- id: ops-busy-but-idle
+  level: hard
+  type: debug
+  question: The load is 11 on a server with 2 processors, but they're idle three quarters of the time. Each night between 2:30 and 3:10, the shop hardly reacts. What's the load made of, what's the bottleneck, and what do you do about it?
+  code: |
+    $ uptime
+     02:47:10 up 41 days,  load average: 11.20, 9.85, 6.02
+    $ vmstat 1 3
+    procs -----------memory---------- ---swap-- -----io---- -system-- -------cpu-------
+     r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st gu
+     1 10      0 180224  20480 2105344    0    0  9800 41200 2900 5100  6  5  2 87  0  0
+     0 11      0 176128  20480 2109440    0    0  9200 43800 3010 5240  5  6  1 88  0  0
+     0 10      0 172032  20480 2113536    0    0 10100 40900 2950 5180  6  5  3 86  0  0
+    $ cat /proc/pressure/io
+    some avg10=91.40 avg60=88.12 avg300=61.07 total=2210448113
+    full avg10=84.02 avg60=80.55 avg300=55.90 total=1987331002
+    $ ps -eo state,comm | grep '^D' | sort | uniq -c
+          1 D gzip
+          1 D pg_dump
+          8 D postgres
+  codeLang: text
+  short: >-
+    The load consists of ten processes that wait for the disk, not for the processor. It's the backup. It reads the whole database and writes the packed file to the same disk, and the shop's queries have to queue behind it. Send the dump directly to another place, slow it down, and move it to a quieter time.
+  answer: |
+    On Linux, the load counts processes that are running or want to run (`R`) **and** those that wait for the disk (`D`). So it doesn't say which of the two it is.
+
+    | Place | Says |
+    |---|---|
+    | `vmstat`, column `r`: 0 to 1 | nobody waits for a processor |
+    | column `b`: 10 | ten wait for the disk |
+    | `wa`: 87 % | idle, **because** the disk is slow |
+    | `bo`: 41,000 | 40 MB are written each second |
+    | pressure, `full avg10=84` | for 84 % of the time, nothing at all went on |
+    | `ps` | who it is |
+
+    "Idle three quarters of the time" was `id` plus `wa`. These two belong apart.
+
+    What helps, the simplest first:
+
+    1. **Don't write to the same disk.** Let `pg_dump` write through a pipe to the other place, or use a second volume.
+    2. **Pack less:** `-Z1`, or `-Z zstd:3`. That costs less time, and the lock on the tables is shorter.
+    3. **Lower the priority:** `ionice -c 3` and `nice`, or `IOWeight=20` in the unit. It only works if the scheduler of the disk supports it, and for `pg_dump` alone, it isn't enough. The reading is done by `postgres`.
+    4. **Another time.** When are the fewest orders? Look at the log and don't guess.
+    5. **A faster disk.** At many providers, the number of operations depends on the size or the price.
+
+    If it's still not enough, back up from a replica, or use a tool that copies only the changes, such as pgBackRest.
+
+    The pressure files of the kernel are a better alarm than the load. `some avg60` above 50 for ten minutes means that something is really waiting, no matter how many processors there are.
+
+    One more suspect with the same picture is swapping. Here, `si` and `so` are 0, so it isn't that.
+  followUps:
+    - How would the picture look if the backup's compression were the bottleneck?
+    - Why does a second, larger processor not help here?
+  mistakes:
+    - Reading "load 11" as "five times too few processors".
+    - Ordering a larger server, although only the time of one job is wrong.
+  docs: https://docs.kernel.org/accounting/psi.html
+  tags: [performance, disk, load, linux, backup]
+
+- id: ops-small-health-script
+  level: hard
+  type: code
+  question: You don't want to run Prometheus for one server. Write a script that checks the most important things every 15 minutes. It's silent if all is well, and otherwise it says in one line each what's wrong. How do you notice that the script itself has died?
+  short: >-
+    Disk space, inodes, memory, age of the backup, the certificate as it's served, failed services, sick containers, and a few questions to PostgreSQL. All problems are collected, not only the first one. At the end, it reports good or bad to a service outside, which also rings if nothing comes.
+  answer: |
+    ```bash
+    #!/usr/bin/env bash
+    # health.sh: silent if all is well. Otherwise one line for each problem, and exit code 1
+    set -uo pipefail
+    # shellcheck source=/dev/null
+    . "${1:-/etc/shop/ops.conf}"
+    problems=()
+    bad() { problems+=("$*"); }
+
+    for what in pcent ipcent; do                                           # space, and number of files
+      while read -r used mount; do
+        used=${used%\%}
+        [[ $used =~ ^[0-9]+$ ]] && [ "$used" -ge 85 ] && bad "disk $mount: $used % ($what)"
+      done < <(df --output=$what,target -x tmpfs -x devtmpfs -x overlay -x squashfs -x iso9660 | tail -n +2)
+    done
+
+    free=$(awk '/^MemTotal/ {t = $2} /^MemAvailable/ {a = $2} END {print int(100 * a / t)}' /proc/meminfo)
+    [ "$free" -ge 10 ] || bad "memory: only $free % available"
+
+    if last=$(cat "$DIR/last-success" 2> /dev/null); then
+      hours=$((($(date +%s) - last) / 3600))
+      [ "$hours" -lt 26 ] || bad "backup: last success $hours hours ago"
+    else
+      bad "backup: no success yet"
+    fi
+
+    openssl s_client -connect "$SITE" -servername "${SITE%:*}" < /dev/null 2> /dev/null |
+      openssl x509 -noout -checkend $((14 * 86400)) > /dev/null 2>&1 ||
+      bad "certificate: $SITE has less than 14 days left, or doesn't answer"
+
+    for unit in $(systemctl list-units --failed --plain --no-legend | awk '{print $1}'); do bad "service: $unit has failed"; done
+    for c in $(docker ps --filter health=unhealthy --format '{{.Names}}'); do bad "container: $c is unhealthy"; done
+    [ -z "$(find /run/reboot-required -mtime +7 2> /dev/null)" ] || bad "system: waiting for a restart for a week"
+
+    sql="
+    select 'connections: ' || count(*) || ' of ' || current_setting('max_connections')
+      from pg_stat_activity having count(*) > 0.8 * current_setting('max_connections')::int
+    union all
+    select 'transaction: open for ' || round(extract(epoch from now() - min(xact_start)) / 60) || ' minutes'
+      from pg_stat_activity where backend_type = 'client backend' having min(xact_start) < now() - interval '30 minutes'
+    union all
+    select 'sequence: ' || sequencename || ' at ' || round(100.0 * last_value / max_value) || ' %'
+      from pg_sequences where last_value > 0.7 * max_value
+    union all
+    select 'wraparound: ' || datname || ' at age ' || age(datfrozenxid)
+      from pg_database where age(datfrozenxid) > 500000000"
+    if answer=$(docker exec "$DB" psql -XAt -U postgres -d shop -c "$sql" 2>&1)
+    then while read -r line; do [ -z "$line" ] || bad "$line"; done <<< "$answer"
+    else bad "database: doesn't answer"
+    fi
+
+    if [ ${#problems[@]} -eq 0 ]; then
+      curl -fsS -m 10 --retry 3 -o /dev/null "$PING_HEALTH"
+    else
+      printf '%s\n' "${problems[@]}"
+      printf '%s\n' "${problems[@]}" | curl -fsS -m 10 --retry 3 -o /dev/null --data-binary @- "$PING_HEALTH/fail"
+      exit 1
+    fi
+    ```
+
+    With an old backup, a certificate for 5 days and a sequence near its end, it printed this, and ended with 1:
+
+    ```text
+    backup: last success 50 hours ago
+    certificate: localhost:18443 has less than 14 days left, or doesn't answer
+    sequence: orders_id_seq at 88 %
+    ```
+
+    How it's built:
+
+    - **No `set -e`.** A failing check must not end the script. Each one adds a line.
+    - **`available` and not `free`**, and the certificate over the network and not from the file.
+    - **One query** for all questions to the database, to save time.
+    - **Read-only file systems** such as `squashfs` are always 100 % full, so they're left out. Without this, the first run on Ubuntu reports a problem.
+
+    **Who watches the script?** The ping at the end. The service outside expects it every 15 minutes. With `/fail`, it rings at once, and the text is in the message. Without any ping, it rings after 30 minutes. Then the timer, the network or the whole server is dead. So one script and one address cover both.
+
+    What's **not** in it: whether customers can use the shop. That's a question from outside, each minute, by another service.
+
+    Settings are in `ops.conf`, as in the lesson. Start it with a timer, `OnCalendar=*:0/15`, as root, since it asks Docker.
+
+    When does it stop being enough? When you want to know how it was **yesterday**. Then you need numbers over time, and Prometheus with Grafana is worth the work.
+  followUps:
+    - How do you avoid a message every 15 minutes for a problem that you already know?
+    - Which check would you add for your own application?
+  mistakes:
+    - Sending a mail from the same server whose disk is full.
+    - Adding forty checks, of which ten are always red.
+  docs: https://healthchecks.io/docs/signaling_failures/
+  tags: [monitoring, bash, health-check, heartbeat]
+
+- id: ops-order-of-the-window
+  level: hard
+  type: scenario
+  question: "Tonight is the monthly maintenance window, from 22:00 to 23:00. Waiting are an Ubuntu kernel, a new Docker version, PostgreSQL 17.11 to 17.12, a new Java base image, and your own release 1.8 with a migration. In which order do you do it, what do you leave out, and when do you turn back?"
+  short: >-
+    First check the backup and take a snapshot. Then from the bottom up. Ubuntu and Docker with one restart, then PostgreSQL, then the Java image with the old version of your code. The release with its migration doesn't belong in the same evening. After each step, look. At 22:45, decide whether you turn back.
+  answer: |
+    | Time | Step | Look at | Way back |
+    |---|---|---|---|
+    | before | rehearsed on a copy? Backup from tonight is there | size, restore test green | – |
+    | 22:00 | message on the page, snapshot of the server | – | – |
+    | 22:05 | `apt upgrade`, with Docker, then **one** restart | all containers up, place an order | snapshot |
+    | 22:20 | PostgreSQL 17.12: `pull db`, `up -d db` | version, log, place an order | previous image |
+    | 22:30 | same version 1.7, new Java image | log, memory, place an order | previous image |
+    | **22:45** | **last moment to turn back** | | |
+    | 22:55 | message: done | | |
+
+    **Why from the bottom up?** Each layer stands on the one below. And Ubuntu and Docker need the same restart, so it's only one.
+
+    **Why not the release?** It has a migration, so its way back is different. And if something is slow tomorrow, you'd have five suspects. It can go out on any normal day, as it doesn't need a window.
+
+    Details that save time:
+
+    - **Docker stops all containers** when it's updated. So never let it happen by itself in the night. `apt-mark hold docker-ce docker-ce-cli containerd.io` prevents that, and you lift it in the window. Then you must really do it each month.
+    - **Write the current versions down before:** `docker compose images`, `uname -r`, `docker version`. Without that, "previous image" is only a word.
+    - **A release note may ask for more.** Some PostgreSQL minor versions want certain indexes to be built again. Read it in the afternoon and not at 22:20.
+    - **The snapshot is for the system, not for the data.** Going back to it an hour later would throw away the orders of this hour.
+
+    **Turning back is a plan, not a defeat.** At 22:45, there's time for it. At 23:10, with the customers waiting, people try "one last thing".
+
+    Afterwards, three lines into the notes: what, how long, what was strange.
+  followUps:
+    - What changes if you have two servers behind a load balancer?
+    - Which of these steps could you do without a window?
+  mistakes:
+    - Doing everything at once, because the restart is there anyway.
+    - Checking only that the containers are running, without placing an order.
+  docs: https://docs.docker.com/engine/daemon/live-restore/
+  tags: [upgrades, maintenance-window, rollback, docker]
+
+- id: ops-read-only-not-for-all
+  level: hard
+  type: output
+  question: During a move, nobody may write into the old database. Somebody sets default_transaction_read_only for the database. Three connections try to write all the same. Which ones succeed, and how do you really stop all writing?
+  code: |
+    psql -Xq shop -c 'create table orders (id int)'
+
+    # a connection of the pool: has been open for a while
+    ( sleep 2; printf '%s\n' 'insert into orders values (1);' '\echo old connection: written' ) |
+      psql -Xq -v ON_ERROR_STOP=1 shop 2>&1 &
+    sleep 1
+
+    psql -Xq -d postgres -c 'alter database shop set default_transaction_read_only = on'
+    psql -Xq shop -c 'insert into orders values (2)'                                      # a new connection
+    psql -Xq shop -c 'set default_transaction_read_only = off' -c 'insert into orders values (3)' &&
+      echo "new connection that switches it off: written"
+    wait
+    psql -Xq -d postgres -c 'alter database shop reset default_transaction_read_only'
+    psql -XAt shop -c "select 'rows: ' || string_agg(id::text, ', ' order by id) from orders"
+  codeLang: bash
+  short: >-
+    Only the normal new connection is refused. The old one from the pool doesn't know the new default yet and writes. The third one simply switches it off. So it's a default and not a lock. Stop the application, end the old connections, and take away the right to connect.
+  answer: |
+    ```text
+    ERROR:  cannot execute INSERT in a read-only transaction
+    new connection that switches it off: written
+    old connection: written
+    rows: 1, 3
+    ```
+
+    `ALTER DATABASE … SET` is read **when a connection is opened**. Connections in a pool live for 30 minutes or longer. And a `default_…` is what it says: each session may choose something else.
+
+    After the final dump, the rows of the old connection would be missing on the new server, and nobody would get an error. That's the worst kind of loss: an order that the customer has seen as accepted.
+
+    What really works, in this order:
+
+    ```bash
+    docker compose stop api web                        # 1. nobody is left who wants to write
+    ```
+
+    ```sql
+    alter role shop_app nologin;                       -- 2. nobody can come back, also no forgotten job
+    select pg_terminate_backend(pid) from pg_stat_activity
+      where usename = 'shop_app';                      -- 3. whoever is still there has to go
+    select count(*) from pg_stat_activity where usename = 'shop_app';      -- 4. must be 0
+    ```
+
+    Then the dump. Going back is one line: `alter role shop_app login`.
+
+    The setting is still useful: as a second net, and for a shop that should go on **showing** products during the move. Then set it, end all connections, and let the application open new ones. Everything that writes gets a clean error. The application must be able to deal with that, with a sentence such as "Orders are possible again from 22:30 on".
+
+    As a last check, compare before and after: `select count(*), max(id) from orders`, on both servers.
+  followUps:
+    - Which other programs, apart from the application, write into your database?
+    - How would a new setting reach the connections of a pool without ending them?
+  mistakes:
+    - Trying it with a new psql session, seeing the error and being satisfied.
+    - Forgetting the worker and the nightly jobs.
+  docs: https://www.postgresql.org/docs/17/runtime-config-client.html#GUC-DEFAULT-TRANSACTION-READ-ONLY
+  tags: [postgresql, migration, read-only, connections]
+
+- id: ops-what-runs-out
+  level: hard
+  type: output
+  question: Some things run out on a certain day. This program sorts them by the day on which somebody must begin. Today is 4 January 2027. What's first, although it doesn't end first in the usual sense, and why is a credit card on the list?
+  code: |
+    import java.time.*;
+    import java.util.*;
+
+    public class A {
+        record Entry(String what, LocalDate ends, int daysNeeded, String renewedBy) {
+            LocalDate start() { return ends.minusDays(daysNeeded); }
+        }
+
+        public static void main(String[] args) {
+            var today = LocalDate.of(2027, 1, 4);
+            var entries = new ArrayList<>(List.of(
+                new Entry("certificate shop.example.com", LocalDate.of(2027, 2, 20), 20, "certbot"),
+                new Entry("domain example.com", LocalDate.of(2027, 3, 1), 30, "registrar, by credit card"),
+                new Entry("credit card at the registrar", LocalDate.of(2027, 1, 31), 30, "a person"),
+                new Entry("API key of the payment service", LocalDate.of(2027, 6, 30), 14, "a person"),
+                new Entry("PostgreSQL 17, end of support", LocalDate.of(2029, 11, 8), 365, "a person"),
+                new Entry("Ubuntu 24.04, standard support", LocalDate.of(2029, 5, 31), 365, "a person")));
+
+            entries.sort(Comparator.comparing(Entry::start));
+            for (var e : entries)
+                System.out.printf("%s  %-31s %s%n", e.start(), e.what(),
+                    e.start().isAfter(today) ? "" : e.renewedBy().equals("a person") ? "<- NOW, ends " + e.ends() : "<- check that it works");
+        }
+    }
+  codeLang: java
+  short: >-
+    The credit card at the registrar. Its preparation should have begun on 1 January. With an invalid card, the domain isn't renewed, although that runs "automatically". The certificate ends before the domain, but it needs less time. So sort by the start of the work and not by the end.
+  answer: |
+    ```text
+    2027-01-01  credit card at the registrar    <- NOW, ends 2027-01-31
+    2027-01-30  domain example.com
+    2027-01-31  certificate shop.example.com
+    2027-06-16  API key of the payment service
+    2028-05-31  Ubuntu 24.04, standard support
+    2028-11-08  PostgreSQL 17, end of support
+    ```
+
+    Two thoughts are in this program:
+
+    - **The start counts.** PostgreSQL 17 ends in 2029, but the work begins a year before.
+    - **Automatic things hang on other things.** The domain renews itself, with a card that somebody has to replace.
+
+    What belongs on such a list:
+
+    | What | If it's forgotten |
+    |---|---|
+    | Domain | everything is gone, mail too, and a stranger can buy it |
+    | Certificate | a red warning for all visitors |
+    | Payment: card, mail address for bills | the server is switched off by the provider |
+    | API keys, tokens of the pipeline | releases or payments fail, often on a Friday |
+    | Keys for signing, such as those of an app | no updates for anybody |
+    | End of support of versions | no more security fixes |
+    | Accounts of people who have left | open doors |
+
+    For secrets **without** an end, set one: when somebody leaves, after a suspicion, and otherwise once a year. And write down for each one:
+
+    1. where it's used
+    2. how to change it, step by step
+    3. whether two can be valid at the same time. Then it works without a gap: make a new one, use it, remove the old one
+
+    Where should the list be? In a shared calendar that two people see, with a reminder at the **start** date. A mail to one person isn't enough, since that's often the person who has left.
+
+    Let the machine check what it can: the certificate from outside, daily. For the domain, many services read its end from the public register.
+
+    The dates in the program are examples, except the end of support: PostgreSQL 17 on [8 November 2029](https://www.postgresql.org/support/versioning/).
+  followUps:
+    - How do you change the password of the database without a gap?
+    - Who gets the mails of the registrar in your project, and who reads them?
+  mistakes:
+    - Writing down only the day on which it ends.
+    - Trusting "renews automatically" without asking who pays.
+  docs: https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html
+  tags: [secrets, certificates, domain, calendar, java]
+
+- id: ops-index-not-valid
+  level: hard
+  type: output
+  question: Each customer may exist only once, so somebody creates a unique index while the shop is running. It fails. They simply start the command again, with IF NOT EXISTS, and it goes through without an error. Is the rule in force now? What do the two tables show?
+  code: |
+    create table customer (id int primary key, email text);
+    insert into customer select i, i || '@example.com' from generate_series(1, 5000) i;
+    insert into customer values (5001, '7@example.com');                     -- the same address twice
+
+    create unique index concurrently customer_email on customer (email);
+
+    create view index_state as
+    select indexrelid::regclass::text as name, indisvalid as valid, indisready as written,
+           pg_relation_size(indexrelid) > 8192 as takes_space
+    from pg_index where indrelid = 'customer'::regclass;
+    select * from index_state order by name;
+
+    create unique index concurrently if not exists customer_email on customer (email);      -- "once more"
+
+    delete from customer where id = 5001;
+    reindex index concurrently customer_email;
+    select * from index_state order by name;
+  codeLang: sql
+  short: >-
+    No. The failed attempt left an index that isn't valid. IF NOT EXISTS sees only the name and does nothing. So the double address stays possible. First the double row has to go, then REINDEX INDEX CONCURRENTLY builds the index anew. After that, it's valid.
+  answer: |
+    ```text
+    ERROR:  could not create unique index "customer_email"
+    DETAIL:  Key (email)=(7@example.com) is duplicated.
+          name      | valid | written | takes_space
+    ----------------+-------+---------+-------------
+     customer_email | f     | f       | f
+     customer_pkey  | t     | t       | t
+
+    NOTICE:  relation "customer_email" already exists, skipping
+          name      | valid | written | takes_space
+    ----------------+-------+---------+-------------
+     customer_email | t     | t       | t
+     customer_pkey  | t     | t       | t
+    ```
+
+    A normal `CREATE INDEX` is all or nothing, but it blocks all writing while it runs. `CONCURRENTLY` lets the shop go on. In return, it consists of several transactions, and a failure in the middle leaves something behind.
+
+    | Column | `f` means |
+    |---|---|
+    | `indisvalid` | no query uses it |
+    | `indisready` | it isn't updated by new rows either |
+
+    If it fails later, `written` can be `t`. Then the broken index costs time with each `INSERT` and helps nobody.
+
+    The usual causes: a double value, a `lock_timeout`, a lost connection, or a migration tool that was stopped.
+
+    Two ways to repair it:
+
+    ```sql
+    reindex index concurrently customer_email;      -- keeps the name
+    -- or
+    drop index concurrently customer_email;         -- and create it again
+    ```
+
+    A rule for each migration and for the weekly look at the database: this list must be empty.
+
+    ```sql
+    select indexrelid::regclass from pg_index where not indisvalid;
+    ```
+
+    `REINDEX CONCURRENTLY` has a second use. It makes an index small again that has grown through many changes, and it doesn't block anybody. It needs space for the second copy. If **it** fails, an index with the ending `_ccnew` stays behind, and may be dropped.
+
+    Neither of them works inside a transaction. In Flyway, such a migration needs the setting that it runs without one.
+  followUps:
+    - How do you find the double rows before you create the index?
+    - Why does CREATE INDEX CONCURRENTLY wait for old transactions that don't touch the table's rows?
+  mistakes:
+    - Using IF NOT EXISTS as a repair.
+    - Believing that an index that can be seen in the list is also used.
+  docs: https://www.postgresql.org/docs/17/sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY
+  tags: [postgresql, index, concurrently, migration]
+
+- id: ops-wal-piles-up
+  level: advanced
+  type: output
+  question: A database copies its WAL into an archive, for point-in-time recovery. Then the archive is full for a while. What happens to the folder pg_wal, does the database report errors to the application, and what happens when the archive works again?
+  code: |
+    initdb -A trust -D main --wal-segsize=1 > /dev/null 2>&1
+    mkdir archive
+    cat >> main/postgresql.conf <<END
+    listen_addresses = ''
+    unix_socket_directories = '$PWD'
+    max_wal_size = '4MB'
+    min_wal_size = '2MB'
+    archive_mode = on
+    archive_command = 'test ! -f $PWD/full && cp %p $PWD/archive/%f'
+    END
+    pg_ctl -D main -w -l log start > /dev/null
+    export PGHOST=$PWD PGDATABASE=postgres
+    psql -Xqc 'create table t (x text)'
+
+    work() { for _ in 1 2 3 4 5 6 7 8; do psql -Xqc "insert into t select repeat('x', 900) from generate_series(1, 1200)" -c checkpoint; done; sleep 2; }
+    show() {
+      files=$(find main/pg_wal -type f -name "0*" ! -name "*.*" | wc -l)
+      echo "$1: pg_wal $([ "$files" -gt 8 ] && echo grows || echo 'stays small'), $(psql -XAtc "select case when last_failed_time > coalesce(last_archived_time, '-infinity') then 'archiving fails' else 'archiving works' end from pg_stat_archiver")"
+    }
+    work;             show "archive in order"
+    touch full; work; show "archive full    "
+    rm full; psql -Xqc 'select pg_switch_wal()' > /dev/null; sleep 3; psql -Xqc checkpoint; work; show "repaired        "
+    pg_ctl -D main -w -m fast stop > /dev/null
+  codeLang: bash
+  short: >-
+    The application notices nothing. PostgreSQL keeps every file that it couldn't copy, so pg_wal grows, far above max_wal_size. As soon as the archive works, all of them are copied, and the folder is small again. If nobody looks, the disk fills up, and then the database stops.
+  answer: |
+    ```text
+    archive in order: pg_wal stays small, archiving works
+    archive full    : pg_wal grows, archiving fails
+    repaired        : pg_wal stays small, archiving works
+    ```
+
+    PostgreSQL makes a promise: a file is deleted only after `archive_command` has ended with 0. Without this, there would be a hole in the chain, and everything after the hole would be useless.
+
+    `max_wal_size` isn't a limit for that. It only says when a checkpoint is due.
+
+    | What keeps WAL | Limit |
+    |---|---|
+    | the archive command fails | **none** |
+    | a replication slot whose reader is gone | none by default. `max_slot_wal_keep_size` sets one |
+    | `wal_keep_size` | the number itself |
+
+    When the disk is full, PostgreSQL stops with a PANIC. No committed data is lost, but the shop is closed until there's space.
+
+    So two alarms belong to each archive:
+
+    ```sql
+    select last_failed_time > coalesce(last_archived_time, '-infinity') as broken,
+           now() - last_archived_time as age
+    from pg_stat_archiver;
+    ```
+
+    ```bash
+    du -sm "$PGDATA/pg_wal"        # more than max_wal_size plus 50 %: look at it
+    ```
+
+    On a quiet evening, the age alone says little, since a file is finished only when it's full. `archive_timeout = '5min'` closes it earlier.
+
+    **When it happens:** repair the archive, and everything else runs by itself. **Never delete files in `pg_wal` by hand**, as the database then may not start any more. If you need space at once, make the disk larger.
+
+    A trap in the other direction: a command that always ends with 0, such as `cp %p /archive/%f; true`. Then nothing piles up, the monitoring is green, and the archive has holes. The manual also wants the command to refuse to overwrite a file that's already there.
+  followUps:
+    - Why does a forgotten replication slot have the same effect?
+    - What would you do if the archive can't be repaired today and the disk is at 95 %?
+  mistakes:
+    - Cleaning up pg_wal, because the name sounds like logs.
+    - Adding "|| true" to the archive command, so that the errors stop.
+  docs: https://www.postgresql.org/docs/17/continuous-archiving.html#BACKUP-ARCHIVING-WAL
+  tags: [postgresql, wal, archiving, pitr, disk]
+
+- id: ops-backup-role-sees-less
+  level: advanced
+  type: output
+  question: The backup uses a role that may read everything, pg_read_all_data. Then the developers switch on row-level security for invoices, so that each tenant sees only its own. What does the next backup do? One of the three ways produces a file without an error and without a single invoice. Which one?
+  code: |
+    psql -Xq shop <<'SQL'
+    create role backup login in role pg_read_all_data;
+    create table orders (id int, tenant text);
+    create table invoice (id int, tenant text);
+    insert into orders  values (1, 'north'), (2, 'south');
+    insert into invoice values (1, 'north'), (2, 'south'), (3, 'south');
+    alter table invoice enable row level security;
+    create policy own on invoice using (tenant = current_setting('app.tenant', true));
+    SQL
+    psql -XAt -U backup shop -c "select 'the role sees: ' || (select count(*) from orders) || ' orders, ' || (select count(*) from invoice) || ' invoices'"
+
+    pg_dump -U backup -Fc -f a.dump shop 2>&1 | head -n 1;                         echo "exit ${PIPESTATUS[0]}"
+    pg_dump -U backup -Fp --enable-row-security -f b.sql shop;                     echo "exit $?, invoices: $(sed -n '/^COPY public.invoice/,/^\\\./p' b.sql | grep -c 'north\|south')"
+    psql -Xq shop -c 'alter role backup bypassrls'
+    pg_dump -U backup -Fp -f c.sql shop;                                           echo "exit $?, invoices: $(sed -n '/^COPY public.invoice/,/^\\\./p' c.sql | grep -c 'north\|south')"
+    psql -Xq shop -c 'drop role backup'
+  codeLang: bash
+  short: >-
+    pg_dump normally stops with an error, because the policy would hide rows. That's good. With --enable-row-security, it ends with 0 and writes no invoices at all. The right way is the attribute BYPASSRLS for the backup role. Then all three are in the file.
+  answer: |
+    ```text
+    the role sees: 2 orders, 0 invoices
+    pg_dump: error: query failed: ERROR:  query would be affected by row-level security policy for table "invoice"
+    exit 1
+    exit 0, invoices: 0
+    exit 0, invoices: 3
+    ```
+
+    `pg_read_all_data` gives the right to read each table. Policies are a **second** check, and they hold for this role too. Only superusers, the owner of the table and roles with `BYPASSRLS` are free of them.
+
+    | Way | Result |
+    |---|---|
+    | as it is | `pg_dump` sets `row_security = off`, which means "give me an error rather than half" |
+    | `--enable-row-security` | takes what the role can see: **nothing**, exit code 0 |
+    | `alter role backup bypassrls` | complete |
+
+    The dangerous moment is the error message itself. It sounds like a missing option, somebody finds `--enable-row-security` in the manual, and the backup is green again.
+
+    Other changes by which a backup gets smaller, without an error:
+
+    - a new **database** beside the old one, since `pg_dump` takes only one
+    - a new folder for uploads that isn't in the script
+    - `--schema=public`, and the developers have created a second schema
+    - `--exclude-table` for a table that used to be unimportant
+
+    So a check has to compare the **content** with the original:
+
+    ```sql
+    select count(*) from invoice;       -- on the server and in the restored copy
+    ```
+
+    And a rule for the team: who adds a table, a folder or a policy, looks at the restore test on the next day. A number that's written there for each table makes it visible at once.
+  followUps:
+    - Why does the query with the role show 0 invoices instead of an error?
+    - What does FORCE ROW LEVEL SECURITY change for the owner of the table?
+  mistakes:
+    - Using a superuser for the backup, because that always works.
+    - Adding an option, only because it makes the error disappear.
+  docs: https://www.postgresql.org/docs/17/ddl-rowsecurity.html
+  tags: [postgresql, row-level-security, pg_dump, backup, roles]
+
+- id: ops-when-autovacuum-comes
+  level: advanced
+  type: internals
+  question: Three tables have 1,000, 50 million and 50 million rows. After how many dead rows does autovacuum start with the default settings? Why has the third one a different number, and what does that mean for a large table that changes all the time?
+  code: |
+    create table small (id int);
+    create table big   (id int);
+    create table queue (id int) with (autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = 1000);
+    update pg_class set reltuples = 1000     where relname = 'small';        -- only for this experiment
+    update pg_class set reltuples = 50000000 where relname = 'big';
+    update pg_class set reltuples = 50000000 where relname = 'queue';
+
+    create view autovacuum_when as
+    select c.relname, c.reltuples::bigint as rows,
+           (coalesce(o.threshold, current_setting('autovacuum_vacuum_threshold'))::numeric
+            + coalesce(o.factor, current_setting('autovacuum_vacuum_scale_factor'))::numeric * c.reltuples::numeric)::bigint as dead_rows_needed
+    from pg_class c
+    cross join lateral (
+      select max(option_value) filter (where option_name = 'autovacuum_vacuum_threshold') as threshold,
+             max(option_value) filter (where option_name = 'autovacuum_vacuum_scale_factor') as factor
+      from pg_options_to_table(c.reloptions)) o
+    where c.relkind = 'r' and c.relnamespace = 'public'::regnamespace;
+
+    select * from autovacuum_when order by rows, dead_rows_needed desc;
+
+    select name, setting from pg_settings
+    where name in ('autovacuum_naptime', 'autovacuum_max_workers', 'autovacuum_freeze_max_age') order by name;
+  codeLang: sql
+  short: >-
+    The rule is 50 plus 20 percent of the rows. For 1,000 rows, that's 250, and for 50 million, it's 10,000,050. The third table has its own setting of exactly 1,000. On large tables, the default comes late and then has a lot to do. So set a smaller factor for the few large ones.
+  answer: |
+    ```text
+     relname |   rows   | dead_rows_needed
+    ---------+----------+------------------
+     small   |     1000 |              250
+     big     | 50000000 |         10000050
+     queue   | 50000000 |             1000
+
+               name            |  setting
+    ---------------------------+-----------
+     autovacuum_freeze_max_age | 200000000
+     autovacuum_max_workers    | 3
+     autovacuum_naptime        | 60
+    ```
+
+    Every minute (`autovacuum_naptime`), a process looks for tables that are due:
+
+    ```text
+    vacuum:   dead rows  >  50 + 0.2 × rows
+    analyze:  changed    >  50 + 0.1 × rows
+    ```
+
+    With 50 million rows, ten million dead ones collect first. Until then, the table grows by a fifth, queries read past the dead rows, and the cleaning takes an hour when it comes.
+
+    ```sql
+    alter table orders set (autovacuum_vacuum_scale_factor = 0.02, autovacuum_analyze_scale_factor = 0.02);
+    ```
+
+    For a queue, where rows live for only a few seconds, a fixed number is better. That's the third table.
+
+    **"It runs all the time, switch it off"** is the wrong answer. It runs because there's something to do. It pauses by itself so that it doesn't disturb. If it can't keep up, it must be **faster**: a larger `autovacuum_vacuum_cost_limit`.
+
+    And if it runs, but the dead rows stay? Then somebody holds them back:
+
+    | Who | Where you see it |
+    |---|---|
+    | a long transaction | `pg_stat_activity`, `xact_start` |
+    | a forgotten replication slot | `pg_replication_slots`, `xmin` |
+    | a prepared transaction | `pg_prepared_xacts` |
+
+    There's a second reason to clean up. Transaction numbers are used in a circle of about four billion, so old rows must be marked as "frozen" in time. For that, autovacuum starts at an age of 200 million, **even if it's switched off**. If that's prevented for too long, PostgreSQL accepts no more changes, shortly before two billion.
+
+    From version 18 on, `autovacuum_vacuum_max_threshold` is an upper limit, 100 million dead rows by default. For a table with 50 million, that changes nothing. There, the factor still counts.
+  followUps:
+    - Why does a table that only gets new rows need a vacuum too?
+    - How do you see whether autovacuum keeps up with a table?
+  mistakes:
+    - Switching autovacuum off for a table, for an import, and forgetting it.
+    - Lowering the factor for the whole server, so that hundreds of small tables are cleaned all the time.
+  docs: https://www.postgresql.org/docs/17/routine-vacuuming.html#AUTOVACUUM
+  tags: [postgresql, autovacuum, mvcc, tuning]
+
+- id: ops-upgrade-with-links
+  level: advanced
+  type: output
+  question: This rehearsal converts a data folder with pg_upgrade --link. Old and new are both version 17 here, as only the procedure matters. What does the planner know about the table afterwards, which file do the two servers use, and can you still go back to the old one?
+  code: |
+    bin=$(dirname "$(readlink -f "$(which postgres)")")
+    initdb -A trust -D old > /dev/null 2>&1; initdb -A trust -D new > /dev/null 2>&1
+    start() { pg_ctl -D "$1" -w -l "$1.log" -o "-c listen_addresses='' -k $PWD" start > /dev/null 2>&1 && echo "$1: starts" || echo "$1: doesn't start"; }
+    export PGHOST=$PWD PGDATABASE=postgres
+    start old
+    psql -Xqc 'create table orders as select generate_series(1, 1000) id'
+    file=$(psql -XAtc "select pg_relation_filepath('orders')")
+    pg_ctl -D old -w stop > /dev/null
+
+    up() { pg_upgrade --old-bindir "$bin" --new-bindir "$bin" --old-datadir old --new-datadir new --link "$@" > up.txt 2>&1; echo "pg_upgrade $*: exit $?"; }
+    up --check
+    grep -o 'Clusters are compatible' up.txt
+    up
+    start new
+    psql -XAtc "select count(*) || ' rows' from orders"
+    psql -XAtc "select 'rows, as the planner sees it: ' || reltuples from pg_class where relname = 'orders'"
+    pg_ctl -D new -w stop > /dev/null
+    new=$(ls new/base/*/"$(basename "$file")")
+    [ "old/$file" -ef "$new" ] && echo "both use the same file"
+    start old
+    find old/global -name "pg_control*"
+  codeLang: bash
+  short: >-
+    All 1,000 rows are there, but the planner knows nothing, so reltuples is -1. Both folders point to the same file on the disk. That makes it fast. The old server doesn't start any more, because pg_upgrade has renamed its pg_control. Once the new one has run, the only way back is the backup.
+  answer: |
+    ```text
+    old: starts
+    pg_upgrade --check: exit 0
+    Clusters are compatible
+    pg_upgrade : exit 0
+    new: starts
+    1000 rows
+    rows, as the planner sees it: -1
+    both use the same file
+    old: doesn't start
+    old/global/pg_control.old
+    ```
+
+    `pg_upgrade` doesn't convert the rows. Their format has stayed the same between versions. It builds the system tables anew and takes the data files over.
+
+    | Mode | Time | Space | Old folder afterwards |
+    |---|---|---|---|
+    | copy, the default | by size | twice | usable |
+    | `--clone` | seconds | nearly none | usable. Needs a file system such as XFS or Btrfs |
+    | `--link` | seconds | none | **unusable** as soon as the new one has started |
+    | `--swap`, new in 18 | seconds | none | unusable |
+
+    With `--link`, both names mean the same file. If the new server writes into it, it's changed in the old folder too. So `pg_upgrade` renames `pg_control`, to prevent a start by mistake. **Before** the first start of the new one, you may take the ending `.old` away again. After that, you may not.
+
+    The order on the evening:
+
+    1. days before: `pg_upgrade --check`, which may run while the old server is working, and a rehearsal on a copy
+    2. backup, then stop the application and the database
+    3. `pg_upgrade --link`
+    4. `vacuumdb --analyze-only`, since the statistics are missing
+    5. compare counts, try an order, then open
+
+    For a real step from 17 to 18, two more things come from the documentation. Version 18 takes most statistics along. And it creates new clusters **with** checksums. If the old one has none, both sides must match, for example with `initdb --no-data-checksums`.
+
+    In containers, the tool is awkward, as it needs the programs of **both** versions in one image. The official image has only one. So for databases up to some ten GB, dump and restore is usually less work.
+  followUps:
+    - Why does a replica have to be built anew or brought along in a special way?
+    - What does --check not find?
+  mistakes:
+    - Believing that the old folder is a backup after --link.
+    - Testing the new server quickly, before the backup is finished.
+  docs: https://www.postgresql.org/docs/18/pgupgrade.html#PGUPGRADE-STEP-REVERT
+  tags: [postgresql, pg_upgrade, upgrade, rollback]
+
+- id: ops-upgrade-or-dump
+  level: advanced
+  type: scenario
+  question: Three databases have to go from PostgreSQL 17 to 18. One has 3 GB in a container, and may be away for half an hour. One has 400 GB on a server with systemd, and may be away for ten minutes. One has 80 GB, and may be away for less than one minute. Which way do you choose for each, and how do you prepare it?
+  short: >-
+    Dump and restore for 3 GB, the simplest way with the best way back. pg_upgrade with --link or --clone for 400 GB, rehearsed on a copy. Logical replication for 80 GB with one minute, since both servers run side by side. All three begin with the release notes and a rehearsal with real data.
+  answer: |
+    | | 3 GB, container | 400 GB, systemd | 80 GB, one minute |
+    |---|---|---|---|
+    | Way | `pg_dump \| pg_restore` into a new container | `pg_upgrade --link` or `--clone` | logical replication |
+    | Gap | as long as the copy takes | stop, convert, start | waiting for the last rows, switching |
+    | Way back | old volume, untouched | with `--link`, only the backup | old server, still running |
+    | Hard part | nearly nothing | both versions installed, extensions | everything that isn't replicated |
+
+    **For all three:**
+
+    1. Read the release notes, section "Migration". For 18, that's for example checksums by default.
+    2. Are the extensions available for 18? And is your driver new enough?
+    3. Rehearse with last night's backup, with a clock. Let the tests of the application run against it.
+    4. Write down the point of no return: the first order in the new database.
+
+    **What logical replication doesn't take along** in version 17: table definitions, sequences and large objects. And each table needs a primary key, or another replica identity. So:
+
+    - no migrations during this time
+    - before switching, set all sequences to a value above the highest id
+    - compare the counts, when nobody writes any more
+
+    For 80 GB, ask once more what a minute costs. A night with an announced gap of 20 minutes needs a tenth of the work and has a tenth of the risks.
+
+    With a **managed database**, the provider does it. But then, ask the same questions: how long is the gap, how do I go back, and may I rehearse with a copy?
+
+    The worst choice is a fourth one: waiting until the support has ended, and then doing it in a hurry. For 17, that's November 2029.
+  followUps:
+    - How would you build a way back with logical replication, for after the switch?
+    - Why is a copy of the 400 GB for the rehearsal worth its price?
+  mistakes:
+    - Rehearsing with an empty database. All ways work there.
+    - Changing the version, the server and the operating system in one step.
+  docs: https://www.postgresql.org/docs/17/upgrading.html
+  tags: [postgresql, upgrade, pg_upgrade, logical-replication, planning]
+
+- id: ops-sorted-differently
+  level: advanced
+  type: debug
+  question: The data folder of a PostgreSQL was copied from a server with Ubuntu 22.04 to one with 24.04, same version 17. Everything starts. Then a customer can't log in, although the address is in the table. Later, the same address exists twice, in spite of the unique index. What's happened, and how do you repair it?
+  code: |
+    WARNING:  database "shop" has a collation version mismatch
+    DETAIL:  The database was created using collation version 2.35, but the operating system provides version 2.39.
+    HINT:  Rebuild all objects in this database that use the default collation and run
+           ALTER DATABASE shop REFRESH COLLATION VERSION, or build PostgreSQL with the right library version.
+
+    shop=> select id from customer where email = 'zoë-k@example.com';
+     id
+    ----
+    (0 rows)
+
+    shop=> set enable_indexscan = off; set enable_bitmapscan = off; set enable_indexonlyscan = off;
+    shop=> select id from customer where email = 'zoë-k@example.com';
+      id
+    ------
+     4711
+    (1 row)
+  codeLang: text
+  short: >-
+    The order of text comes from the operating system's library, and a new version may sort differently. The index was built in the old order. The search now turns the wrong way in it and finds nothing. Rebuild all indexes on text, remove double rows first, and only then refresh the version.
+  answer: |
+    An index on text is a sorted list. For a search, PostgreSQL asks at each step: "before or after?" The answer comes from the library (`glibc` or ICU) of the system. If it changes its mind about `ë` or `-`, the list is no longer sorted, in its view. The entry is there, but the search passes it by.
+
+    The proof is in the output: without the index, the row is found.
+
+    The unique index searches first as well. It finds nothing, and lets the second row in.
+
+    **The repair, in this order:**
+
+    1. Stop writing. Each new row may be wrong.
+    2. Take a backup of the current state.
+    3. Find double rows, without the index, and decide which one is right.
+    4. `reindex database shop;`. It fails if there are still double values, and that's good.
+    5. Only now: `alter database shop refresh collation version;`
+
+    The last command repairs **nothing**. It only notes the new version, and the warning is gone. Whoever runs it first has silenced the only witness.
+
+    Also affected: partitions by text, and `CHECK` rules that compare text.
+
+    | How you move | Danger |
+    |---|---|
+    | `pg_dump` and restore | none, the indexes are built anew |
+    | Copy of the folder, replica, `pg_upgrade` on a new system | **yes** |
+    | From `postgres:17` to `postgres:17-alpine` with the same volume | **yes**, another library, and perhaps without a warning |
+
+    To avoid it: keep to one family of images. Or use a sort order that PostgreSQL brings along itself, since version 17 `C.UTF-8` of the provider `builtin`. It doesn't depend on the system. For lists that people read, sort in the query with the language that they want.
+
+    The output above is a shortened example, and was not produced by a run.
+  followUps:
+    - How does the extension amcheck help to find damaged indexes?
+    - Why are indexes on numbers and dates not affected?
+  mistakes:
+    - Running REFRESH COLLATION VERSION because the hint mentions it, without rebuilding.
+    - Changing the base image of the database as if it were that of an application.
+  docs: https://www.postgresql.org/docs/17/sql-altercollation.html
+  tags: [postgresql, collation, index, upgrade, corruption]
+
+- id: ops-only-the-public-key
+  level: advanced
+  type: output
+  question: A server encrypts its backups with a public key. Can it read them itself? What happens when the laptop in the office is lost and somebody creates a new key with the same name? What follows from that for the day on which you need the backup?
+  code: |
+    mkdir -m 700 server office
+    make_key() { gpg --homedir office --batch --quiet --passphrase '' --quick-generate-key "shop backup" default default never 2> /dev/null; }
+    make_key
+    gpg --homedir office --armor --export "shop backup" > backup.pub          # only this file goes to the server
+
+    echo "order 4711" > shop.dump
+    gpg --homedir server --batch --quiet --recipient-file backup.pub --output shop.dump.gpg --encrypt shop.dump 2> /dev/null
+    echo "server encrypts: exit $?"
+    rm shop.dump
+
+    gpg --homedir server --batch --quiet --decrypt shop.dump.gpg 2> /dev/null;  echo "server reads it back: exit $?"
+    gpg --homedir office --batch --quiet --decrypt shop.dump.gpg 2> /dev/null;  echo "office: exit $?"
+
+    rm -rf office; mkdir -m 700 office; make_key                                # laptop lost, a new key with the same name
+    gpg --homedir office --batch --quiet --decrypt shop.dump.gpg 2> /dev/null;  echo "office with a new key: exit $?"
+    for h in server office; do gpgconf --homedir "$h" --kill all; done
+  codeLang: bash
+  short: >-
+    The server can encrypt but not decrypt, so a thief who takes the server and the backups gets nothing. The office can read the file. The new key can't, although it has the same name. Without the old private key, all old backups are lost. So keep it in two places, and test with it.
+  answer: |
+    ```text
+    server encrypts: exit 0
+    server reads it back: exit 2
+    order 4711
+    office: exit 0
+    office with a new key: exit 2
+    ```
+
+    Exit code 2 twice, for the same reason: the matching private key isn't there. The **name** of a key means nothing. The key itself counts.
+
+    | | One password for both | Public and private key |
+    |---|---|---|
+    | On the server | the password | only the public key |
+    | Somebody breaks in | reads **all** old backups | reads none |
+    | Automatic | yes | yes |
+    | Restore test on the server | possible | not possible, and that's right |
+
+    The same idea is in `age`, a smaller tool with one job. `gpg` is there on every Ubuntu, that's why it's used here. restic works with a password that the server has to know.
+
+    **The key is now the most valuable file you have.** So:
+
+    1. Two places that don't burn together: a password manager, and a printed copy or a USB stick in a safe.
+    2. A second person knows where it is and can open it.
+    3. Protect it with a passphrase. The example has none, so that it runs by itself.
+    4. The restore test uses the **copy from the safe** once a year. A copy that nobody has tried isn't one.
+
+    **Changing the key:** the server gets the new public key, and from tonight on, new backups use it. The old private key stays until the last old backup is deleted. Or encrypt for two keys at the same time, with `--recipient-file` twice. Then each of the two opens the file.
+
+    What encryption doesn't do: the attacker can still **delete** the files. And they can replace them, since the public key is on the server. Against the first helps a copy that can't be deleted, and against the second a look at the content in the restore test.
+  followUps:
+    - How would you notice that a file was encrypted by you and not by somebody else?
+    - Which secrets must be in place before you can open the first backup after a fire?
+  mistakes:
+    - Keeping the private key on the server "for emergencies".
+    - Making a new key and deleting the old one on the same day.
+  docs: https://www.gnupg.org/documentation/manuals/gnupg/Operational-GPG-Commands.html
+  tags: [encryption, gpg, keys, backup, security]
+
+- id: ops-numbers-from-yesterday
+  level: advanced
+  type: output
+  question: A database moves to a new server by logical replication, almost without a gap. All rows have arrived, also the one that came in the meantime. Then the application is switched over, and the first order fails. Why, and what was missing in the plan?
+  code: |
+    psql -Xq -o /dev/null shop <<'SQL'
+    create table orders (id int generated always as identity primary key, note text);
+    insert into orders (note) select 'old ' || i from generate_series(1, 3) i;
+    create publication move for table orders;
+    select pg_create_logical_replication_slot('move', 'pgoutput');
+    SQL
+    createdb shop2                                                     # the new server, here only a second database
+    pg_dump --schema-only --no-publications shop | psql -Xq shop2 > /dev/null
+    psql -Xq shop2 -c "create subscription move connection 'dbname=shop' publication move with (create_slot = false)"
+    sleep 2
+    psql -Xq shop -c "insert into orders (note) values ('while copying')"
+    sleep 2
+    psql -XAt shop2 -c "select 'on the new server: ' || count(*) || ' rows' from orders"
+
+    psql -Xq shop2 -c "insert into orders (note) values ('first own order')" 2>&1
+    psql -XAt shop2 -c "select setval('orders_id_seq', (select max(id) from orders))" -c "insert into orders (note) values ('first own order') returning id" | head -n 2
+    psql -Xq shop2 -c 'alter subscription move disable' -c 'alter subscription move set (slot_name = none)' -c 'drop subscription move'
+    psql -Xq shop -c "select pg_drop_replication_slot('move')" > /dev/null
+    dropdb shop2
+  codeLang: bash
+  short: >-
+    Four rows are there, but the sequence on the new server still stands at the beginning. So the first own order gets the id 1, which exists already. Logical replication takes rows, and not the state of sequences. Before switching, set each one to the highest id. Then the next order gets 5.
+  answer: |
+    ```text
+    on the new server: 4 rows
+    ERROR:  duplicate key value violates unique constraint "orders_pkey"
+    DETAIL:  Key (id)=(1) already exists.
+    4
+    5
+    ```
+
+    The ids come with the rows, so the new server never asked its own sequence. It still stands at 1.
+
+    This error is unpleasant because it isn't there during the test. Everything that only reads works. Only the first **write** fails, and that's after the switch. With a few rows, it would even repair itself after some attempts, since each attempt uses up a number.
+
+    For all tables at once, write the commands by a query, and run them on the new server:
+
+    ```sql
+    select format('select setval(%L, (select coalesce(max(%I), 1) from %I.%I));',
+                  pg_get_serial_sequence(format('%I.%I', table_schema, table_name), column_name),
+                  column_name, table_schema, table_name)
+    from information_schema.columns
+    where table_schema = 'public'
+      and pg_get_serial_sequence(format('%I.%I', table_schema, table_name), column_name) is not null;
+    ```
+
+    In `psql`, `\gexec` at the end instead of the semicolon runs them at once.
+
+    **What else isn't replicated** in version 17: changes of tables, views as such, large objects, roles and rights. Those come from `pg_dump --schema-only` and `pg_dumpall --globals-only`.
+
+    The order of the switch:
+
+    1. stop writing on the old server
+    2. wait until nothing is missing: compare `pg_current_wal_lsn()` with `confirmed_flush_lsn` of the slot
+    3. set the sequences
+    4. run `vacuumdb --analyze-only`
+    5. switch the application over, and place a test order
+    6. delete the subscription **and the slot**. A forgotten slot keeps the WAL of the old server for ever
+
+    PostgreSQL 19 can take the values of sequences along, if they're part of the publication.
+  followUps:
+    - Why isn't the problem there with pg_dump and pg_restore?
+    - How would the error look with UUIDs as keys?
+  mistakes:
+    - Testing only reading after the switch.
+    - Setting the sequences while the old server is still accepting orders.
+  docs: https://www.postgresql.org/docs/17/logical-replication-restrictions.html
+  tags: [postgresql, logical-replication, sequences, migration]
+
+- id: ops-every-night-at-half-past-two
+  level: advanced
+  type: output
+  question: The backup runs at half past two. It only reads. One night, a release with a small migration runs at the same time, and the whole shop stands still until the backup is finished. Who waits for whom? What does lock_timeout change in the second part?
+  code: |
+    psql -Xq shop -c 'create table orders as select 1 as id'
+
+    ( echo "begin; lock table orders in access share mode;"; sleep 4; echo "commit;" ) |       # like pg_dump: it only reads
+      PGAPPNAME=backup psql -Xq shop &
+    sleep 1
+    PGAPPNAME=migration psql -Xq shop -c 'alter table orders add column note text' &
+    sleep 1
+    PGAPPNAME=shop psql -Xq shop -c 'select count(*) from orders' > /dev/null &
+    sleep 1
+
+    psql -XAt -F ' | ' shop -c "
+      select application_name, state, coalesce(wait_event_type, '-'),
+             coalesce((select string_agg(b.application_name, ', ') from pg_stat_activity b
+                       where b.pid = any (pg_blocking_pids(a.pid))), '-')
+      from pg_stat_activity a
+      where application_name in ('backup', 'migration', 'shop') order by query_start"
+    wait
+
+    ( echo "begin; lock table orders in access share mode;"; sleep 2; echo "commit;" ) | psql -Xq shop &
+    sleep 1
+    psql -Xq shop -c "set lock_timeout = '300ms'" -c 'alter table orders add column city text' 2>&1
+    psql -XAt shop -c "select 'the shop can read: ' || count(*) from orders"
+    wait
+  codeLang: bash
+  short: >-
+    The migration waits for the backup, and the shop waits for the migration. Reading and ALTER TABLE don't go together, and whoever comes later queues behind the one that's waiting. With lock_timeout, the migration gives up after 300 ms, and the shop can read at once. Then it's tried again later.
+  answer: |
+    ```text
+    backup | idle in transaction | Client | -
+    migration | active | Lock | backup
+    shop | active | Lock | migration
+    ERROR:  canceling statement due to lock timeout
+    the shop can read: 1
+    ```
+
+    The backup isn't even working at the moment of the picture. It has only opened a transaction, and that's enough.
+
+    | Session | Lock on `orders` | Gets along with |
+    |---|---|---|
+    | backup, like each `SELECT` | `ACCESS SHARE` | everything except `ACCESS EXCLUSIVE` |
+    | migration | `ACCESS EXCLUSIVE` | nothing |
+    | shop | `ACCESS SHARE` | would fit the backup, **but it stands behind the migration** |
+
+    The `ALTER TABLE` itself takes a millisecond. **Waiting** for it costs an hour. A large report or a forgotten transaction has the same effect as the backup.
+
+    At night, you see only: CPU idle, all connections used, the page doesn't answer. `pg_blocking_pids` leads along the chain. End the migration and not the backup, and the shop is back at once.
+
+    **So that it can't happen:**
+
+    1. Each migration begins with `set lock_timeout = '2s'`, and the tool tries again some minutes later. Failing is harmless here.
+    2. No releases during the backup. The pipeline can look at the lock file or simply at the clock.
+    3. Keep the backup short: `-Fd -j 4`, less compression, or back up from a replica.
+    4. The same for the other side: `pg_dump --lock-wait-timeout=60s` gives up if a migration is running.
+
+    Why does PostgreSQL let the shop queue, although it would fit? Otherwise, with new readers coming all the time, the migration would never get its turn.
+
+    For nightly jobs in general: write them all down on one line of time. Backup, `VACUUM`, reports, image cleanup and security updates like to meet at 03:00, as everybody finds this a good hour.
+  followUps:
+    - Which ALTER TABLE commands also need a long time once they have the lock?
+    - What do statement_timeout and lock_timeout do differently for a migration?
+  mistakes:
+    - Ending the waiting SELECTs of the shop one by one.
+    - Concluding that the backup must run less often.
+  docs: https://www.postgresql.org/docs/17/explicit-locking.html#LOCKING-TABLES
+  tags: [postgresql, locks, migration, pg_dump, lock_timeout]
+
+- id: ops-all-from-nothing
+  level: advanced
+  type: scenario
+  question: "The provider writes at 09:10 that the data centre has burned, and your server is gone. You have a backup from 02:30 at another provider. Make the plan for the day. What do you do first, in which order do you rebuild, how long does each step take, and which steps fail if nobody has ever tried them?"
+  short: >-
+    First tell the customers, then order a server at another provider and set the DNS TTL low. Then the base system, Docker, secrets, database, uploads, certificate, DNS and a test order, about an hour and a half if it's rehearsed. The usual traps are the key of the backup, the login for DNS with a phone as second factor, and the registry.
+  answer: |
+    | Time | Step | Fails if |
+    |---|---|---|
+    | 09:10 | message on the status page, which runs elsewhere | the status page was on the same server |
+    | 09:15 | order a server, **another provider** | there's no account, and the check takes a day |
+    | 09:20 | set the TTL to 60 s | the login for DNS needs the phone of a colleague on holiday |
+    | 09:25 | cloud-init, Docker, firewall | the file is only on the burned server |
+    | 09:40 | get the images | the registry was there too |
+    | 09:45 | secrets from the password manager | the API key was only in `.env` |
+    | 09:50 | fetch the backup, decrypt it | the private key is missing: **the end** |
+    | 10:00 | roles, database, `vacuumdb --analyze-only` | `globals.sql` is missing |
+    | 10:15 | uploads | 80 GB over a slow line: it takes until the evening |
+    | 10:20 | start, look at it by a changed `hosts` file | – |
+    | 10:25 | change DNS, get a certificate | a CAA record allows only another authority |
+    | 10:35 | test order, then open | – |
+    | 10:45 | look for what's missing since 02:30 | – |
+
+    The times are an example for a small shop, rehearsed. Put in your own.
+
+    **The last line is half of the work.** All orders between 02:30 and 09:10 are missing. Where are they still? In the mails to customers, at the payment service, at the parcel service. Collect them, enter them by hand, and tell the customers honestly.
+
+    Set the sequence of the order number **higher** before you open, for example by 1,000. Otherwise, new orders get numbers that already stand in the customers' mails.
+
+    **Uploads** can come later. Open the shop without photos, if that's possible. Ask for each step: does the shop need it to sell?
+
+    Then make a backup on the new server on the same evening. This is the day on which it's forgotten.
+
+    How do you get good at it? Once a year, do exactly this, with a second server and without touching the old one. It costs some hours and a few euros. Write down the time of each step, and repair the slowest one.
+  followUps:
+    - Which steps could be done on any normal day, so that they don't cost time then?
+    - From when on is a second server that's always running cheaper than this plan?
+  mistakes:
+    - Beginning with the code, because one knows one's way around there.
+    - Opening without having looked at whether orders are missing.
+  docs: https://csrc.nist.gov/pubs/sp/800/34/r1/upd1/final
+  tags: [disaster-recovery, rebuild, restore, rto]
+
+- id: ops-friday-evening
+  level: advanced
+  type: scenario
+  question: "Friday, 18:20. A customer calls, since an order has been confirmed twice. In the log, you find 340 double orders since 16:00. The shop is running, and orders are coming in all the time. The release was at 15:40, with a migration. Lead the incident. What do you do in which order, what do you not do, and what's in the notes on Monday?"
+  short: >-
+    First stop the damage and not look for the cause. So switch off ordering, save the evidence, then roll the code back after checking that the old version fits the migrated database. Don't restore the backup, as it would delete good orders. Repair the double ones by a query that was looked at twice, and tell the customers.
+  answer: |
+    | Time | What | Why |
+    |---|---|---|
+    | 18:20 | Write down time and facts. One leads, one works. Alone, set an alarm every 15 minutes: stop, think, write a message | otherwise, you lose yourself in details |
+    | 18:23 | **Stop ordering**, and leave reading on. "Orders are possible again from 19:30 on" | each minute makes it worse |
+    | 18:26 | Save the evidence: log since 15:30, a dump of the table now | the repair changes the data |
+    | 18:32 | Roll back? Look at the migration: a new column without a duty does no harm to the old code | a dropped column does |
+    | 18:40 | The old version is running. Two clicks on "Buy" in a test: one order | a fix needs a proof |
+    | 18:45 | Ordering on again. Message | the damage has stopped |
+    | 19:00 | The double ones: a list first, then a second pair of eyes, then the change | |
+    | Monday | Notes, customers, money back | |
+
+    **What you don't do:** restore the backup of last night. It would remove 340 wrong orders and all the right ones of the day. Data that's **partly** wrong is repaired by a query.
+
+    ```sql
+    begin;
+    create table incident_20270108 as
+      select id from (
+        select id, row_number() over (partition by customer_id, cart_id order by id) as n
+        from orders where created_at >= '2027-01-08 15:40') x
+      where n > 1;
+    select count(*) from incident_20270108;         -- 340? If not, rollback and think
+    update orders set status = 'DUPLICATE' where id in (select id from incident_20270108);
+    commit;
+    ```
+
+    No `DELETE`. Somebody has already paid, and a parcel is perhaps on its way. The state can be taken back, and the table shows forever which ones it was.
+
+    **The notes on Monday, one page:**
+
+    - What customers noticed: 340 double orders, 16:00 to 18:23. 12 paid twice
+    - Cause: the new page sent the order again after 2 seconds without an answer, and the server accepted both
+    - Why nobody noticed: there was no alert on "orders per hour"
+    - What changes: a key for each order with a unique index, an alert on twice the usual number, no release after 15:00 on Fridays. Each with a name and a date
+
+    No names in the cause. "The server accepted the same order twice" can be repaired. "Ben wasn't careful" can't.
+  followUps:
+    - How would you proceed if the migration had dropped a column?
+    - What do you write to the customers who've paid twice?
+  mistakes:
+    - Looking for the error in the code for an hour while orders keep coming in.
+    - Changing the data directly, without a transaction and without a copy.
+  docs: https://sre.google/sre-book/managing-incidents/#best-practices-for-incident-management
+  tags: [incident, rollback, postmortem, data-repair]
+
+- id: ops-move-house
+  level: advanced
+  type: scenario
+  question: Your shop moves to another provider, with PostgreSQL of 12 GB, 60 GB of uploads and about 100 orders a day. The gap should be under 15 minutes. Write the plan, from two weeks before to two weeks after. How do you deal with DNS, with the uploads, and with the way back?
+  short: >-
+    Two weeks before, build and rehearse. One week before, lower the TTL and copy the uploads in advance. On the evening, stop writing, take the last dump, copy the new files, compare, and switch. The old nginx passes late visitors on. The way back is free until the first new order, and after that it has a price.
+  answer: |
+    | When | What |
+    |---|---|
+    | −14 days | build the new server from the recipe. Restore last night's backup. Test the shop by a changed `hosts` file |
+    | −10 days | **rehearsal with a clock**: dump, copy, restore, analyze. Here, for example, 9 minutes |
+    | −7 days | TTL from 86,400 to 60 s. Copy the uploads with `rsync`, then again each day |
+    | −2 days | tell the customers, release stop. The certificate is already on the new server |
+    | 22:00 | maintenance page. Stop the application and **all jobs**. `alter role shop_app nologin` |
+    | 22:01 | last dump, directly to the new server. At the same time `rsync` of the last files |
+    | 22:10 | `vacuumdb --analyze-only`, compare counts and the highest ids |
+    | 22:12 | test order on the new server by the `hosts` file, then delete it |
+    | 22:14 | change DNS. nginx on the **old** server passes everything on to the new one |
+    | 22:15 | open |
+    | +1 day | backup, monitoring, timers and restore test on the new server? |
+    | +14 days | nobody comes by the old address any more: last backup, then switch it off |
+
+    **DNS:** the lower TTL helps only after the old one has run out everywhere, so a day later. Some resolvers ignore it all the same. That's why the old nginx passes requests on. So nobody sees two different shops. It also means that the gap doesn't depend on DNS at all.
+
+    The certificate is the trap here. The check of Let's Encrypt over HTTP goes to the address in the DNS, so still to the old server. Copy the existing certificate, or use the check by DNS.
+
+    **Uploads:** the first `rsync` takes hours, the last one seconds.
+
+    **Way back:**
+
+    | Until | Going back means |
+    |---|---|
+    | 22:14 | start the old one again, nothing has happened |
+    | the first order | DNS back, nothing lost |
+    | after that | the new orders have to be taken along, by a dump in the other direction |
+
+    So decide on a fixed time: "If we don't trust it by 22:30, we go back."
+
+    Under one minute would also be possible, with logical replication. For 100 orders a day at 22:00, that's probably not a single customer. The simpler plan is the better one.
+  followUps:
+    - Which addresses of your old server are written down at other companies, for example in a firewall?
+    - How do you make sure that the old server sends no more mails and runs no jobs?
+  mistakes:
+    - Changing the version of PostgreSQL on the same evening.
+    - Switching the old server off on the next day, with the only complete backup on it.
+  docs: https://www.postgresql.org/docs/17/backup-dump.html#BACKUP-DUMP-RESTORE
+  tags: [migration, dns, rsync, maintenance-window, rollback]
+
+- id: ops-split-the-database
+  level: advanced
+  type: scenario
+  question: Everything runs on one server with 4 cores and 8 GB. The pages have become slow in the evening. A colleague wants to put the database on its own server, another one wants Kubernetes. What do you look at before you decide, and in which order do you go on?
+  short: >-
+    Measure first what's short in the evening, whether it's CPU, memory, disk, or only waiting. Then repair the most expensive queries. Then a larger server, which takes minutes. Then the database on its own, or managed, if the two disturb each other. Kubernetes solves none of these problems for one shop.
+  answer: |
+    **First the measurement**, in the evening and for a week: CPU by process, `available`, `iowait`, pressure, and `pg_stat_statements` by total time. Without it, all three proposals are guesses.
+
+    | You find | Do | Takes |
+    |---|---|---|
+    | one query makes 60 % of the database time | an index or another query | an hour |
+    | 300 queries for one page | repair the N+1 | a day |
+    | pool empty, CPU low | find the slow call inside the transaction | a day |
+    | Java and PostgreSQL both want memory | limits, then a larger server | minutes, with a restart |
+    | CPU at 90 %, and the queries are fine | a larger server | minutes |
+    | disk waits, and the tables don't fit into memory | more memory | minutes |
+
+    **The larger server** is the most underrated step. Twice the size costs some euros more each month. An evening of two people costs more. Nothing in the code changes, and the way back is easy.
+
+    **The database on its own** is right if:
+
+    - both are well built and still fight for memory or the disk
+    - the application should run on two servers. Then the database can't be on one of them alone
+    - somebody else should look after it: backups, upgrades, a replica
+
+    What you pay for it: each query crosses the network. Within one data centre, that's some tenths of a millisecond. With 10 queries, nobody notices, and with 300, it's a tenth of a second. There's also a second server to be updated, a connection that needs encryption, and a new way to fail.
+
+    **Kubernetes** distributes many containers over many servers. Here, there's one shop and one database. It would bring three servers, and a second profession, and the slow query would still be slow.
+
+    Write the limit down **before** you reach it: "If the evening hour is above 70 % for two weeks, we take the next size." Then it's a decision on a quiet morning.
+
+    And how far does one server go? Further than most people think. There are machines with dozens of cores and hundreds of gigabytes. The reason for a second one is usually not the speed, but that one may fail.
+  followUps:
+    - Which numbers would convince you that the database has to move now?
+    - What must change in the application before a second instance can run?
+  mistakes:
+    - Distributing a slow query over several servers.
+    - Choosing the solution of a company that has a thousand times as many users.
+  docs: https://www.postgresql.org/docs/17/monitoring-stats.html
+  tags: [capacity, scaling, database, kubernetes, costs]
+
+- id: ops-the-day-you-are-ill
+  level: advanced
+  type: scenario
+  question: You've looked after an application alone for three years. Tomorrow you'll be in hospital for two weeks. What should a colleague find who has never seen it? Say what's in the document, what's deliberately not in it, and how you'd keep it correct.
+  short: >-
+    One page to begin with. What it is, where it runs, how to see whether it works, how to restart, go back and restore, whom to call, and what runs out next. No passwords, only where they are and who can open it. It stays correct because somebody uses it, once a month, and never you.
+  answer: |
+    ```text
+    SHOP: if nobody else is there                          tried 2026-12-04 by Ben
+    What      shop.example.com. About 100 orders a day. An hour without it: about 400 euros
+    Where     server: provider A, project "shop". Domain and DNS: provider B
+              code and images: GitHub. Backups: provider C and the small computer in the office
+              pays: company card, runs out 03/2027
+    Passwords password manager, folder "shop". Ben and Ana can open it
+    Works?    status.example.net, and /api/products shows products
+    Restart   ssh shop; cd /opt/shop; docker compose restart api
+    Back      ./deploy.sh <version before>, list in releases.txt
+    Restore   runbook/restore.md, 70 minutes
+    Runs out  see calendar "shop"
+    By hand   first Monday: updates. 5th of each month: export for the tax office
+    Strange   the import at 04:00 reports an error on Sundays. That's all right
+    Call      provider A: number. Payment service: number, contract 12345
+    Leave it  if it's only slow. Call: server gone, orders fail, somebody has broken in
+    ```
+
+    Three lines are usually missing:
+
+    - **"By hand"**: the small things that only you do, and that nobody knows about.
+    - **"Strange"**: what looks like an error and isn't one.
+    - **"Leave it"**: permission to do nothing. Somebody who's unsure often makes it worse.
+
+    **Not in it:** passwords, how the code works, and anything that can be seen from the files in Git. What's written twice will be wrong in one place.
+
+    **Access is more important than text.** With the best page, nobody gets in if the second factor is on your phone. So for each account: a second person with their **own** login, or codes for an emergency in the safe. Check it now: can Ben log in to the DNS provider, today, without you?
+
+    **It stays correct by use.** Once a month, the other one does the updates, with the page, while you keep quiet. After each incident, the first question is: was it on the page?
+
+    The same page helps you too. In three years, you'll be the stranger.
+  followUps:
+    - How would you find out which tasks only you know about?
+    - What changes if the other one isn't a colleague but the customer?
+  mistakes:
+    - A wiki with forty pages, of which nobody knows which one is still right.
+    - Sharing one login for all, which then nobody can take away from a single person.
+  docs: https://sre.google/sre-book/being-on-call/
+  tags: [documentation, runbook, bus-factor, access]
+
+- id: ops-switch-it-off
+  level: advanced
+  type: scenario
+  question: After eight years, an old customer portal is switched off. "Just delete the server", says the boss. What has to happen before, on the day itself, and afterwards? What can go wrong a year later if you do only that?
+  short: >-
+    Find out who still uses it, and tell them with a date. Give them their data, keep what the law requires, and delete the rest. Make a last backup that has been restored and is readable without the application. Switch it off before you delete it. Revoke keys, end payments, remove DNS records, and keep the domain.
+  answer: |
+    **Before, some months:**
+
+    - Who uses it? The log of four weeks says it better than a survey. Look also for **programs** that call the interface.
+    - What must be kept, and for how long? Invoices for years, other data as short as possible. Somebody who knows the law decides that.
+    - Announce it with a date, offer an export, remind twice.
+
+    **The last backup** is different from the others. In five years, there's no Java 11 any more, and nobody knows the tables. So: plain SQL or CSV, invoices as PDF, a page that explains the tables, and the name of the person who may open it. Restore it once. With the date on which it will be **deleted**.
+
+    **The day, in two steps:**
+
+    1. Switch it **off**, but don't delete it. Stop the containers, and nginx answers with `410 Gone` and a sentence about where to go. Wait for four weeks. The monthly report that somebody needs comes only now.
+    2. Then delete the server, the disks, the snapshots and the copies at the other provider.
+
+    **Afterwards, the list that "just delete the server" forgets:**
+
+    | Left behind | A year later |
+    |---|---|
+    | DNS record that points to the old address | a stranger gets this address from the provider, and has a page under **your** name, even with a valid certificate |
+    | Domain not renewed | somebody buys it and gets the mails, also those for resetting passwords |
+    | API keys, logins of the payment service | still valid, and nobody is watching |
+    | Access of the server to other systems | an open door in the firewall |
+    | Backups with personal data | nobody knows about them, and the law asks for them |
+    | Timers, dead man's switch, monitoring | alarms that somebody gets used to |
+    | Payments for server, domain, services | money each month |
+
+    Remove the DNS records **before** you give the address back. Keep the domain itself for some years, without a server behind it. Mail for it should be refused or go to somebody who reads it.
+
+    At the end, one line in the list of all applications: switched off on, by whom, where the archive is, until when. Without such a list, in three years somebody will ask, "what was that?"
+  followUps:
+    - How would you find all DNS records of a company that point to addresses that don't belong to it any more?
+    - When is 410 better than a redirect to the new page?
+  mistakes:
+    - Deleting on the same day on which it's switched off.
+    - Keeping the archive for ever, "to be on the safe side".
+  docs: https://csrc.nist.gov/pubs/sp/800/88/r2/final
+  tags: [decommissioning, dns, privacy, archive]
