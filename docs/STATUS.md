@@ -17,7 +17,7 @@ Counted from `content/` on 2 Jan 2027 (library) and 14 Dec 2026 (portal). Rerun 
 
 | Area | Complete | Partly done | Not started |
 |---|---|---|---|
-| Library sections (14) | Java Core: 31 of 31 pages | Full-Stack Java: 4 of 18 planned topics, AI Engineering: 12 of 12, DevOps: 9 of 9, Docker: 3 of 4, Deployment: 3 of 5 | the other 8 sections |
+| Library sections (14) | Java Core: 31 of 31 pages | Full-Stack Java: 4 of 18 planned topics, AI Engineering: 12 of 12, DevOps: 9 of 9, Docker: 4 of 4, Deployment: 3 of 5 | the other 8 sections |
 | Portal tracks (16) | Cloud, Linux, English, Database (all 4 levels) | Aptitude, DSA, Backend | Foundations, OOP & LLD, Languages, Frontend, Tools & Ops, CS Fundamentals, System Design, Banking pack, Interview skills |
 | Mock tests | 2 mocks | — | — |
 | Library extras | — | 1 entry each in breakdowns, compare, errors, internals; 4 projects | — |
@@ -36,7 +36,7 @@ Counted from `content/` on 2 Jan 2027 (library) and 14 Dec 2026 (portal). Rerun 
 | JavaScript Core | not started | — |
 | React and Next.js | not started | — |
 | Linux | not started | — |
-| Docker | **3 of 4 done** | same format; commands run on Docker 29 |
+| Docker | **4 of 4 done** | same format; commands run on Docker 29; scanners, signatures, rootless mode and firewall rules from the docs only |
 | AWS | not started | — |
 | Deployment | **3 of 5 done** | same format; nginx and systemd were run in containers and a local VM; firewall, provider, Let's Encrypt and CDN steps come from the docs |
 | First Job Guide | not started | — |
@@ -53,8 +53,7 @@ Complete. Spring AI is written from its documentation only (2.1.1): the librarie
 DevOps topics done: 1 CI/CD and delivery · 2 GitHub Actions · 3 Kubernetes core · 4 Kubernetes in production · 5 Helm and GitOps · 6 Terraform · 7 Monitoring · 8 Logs and traces · 9 Reliability.
 Complete. Clouds, Argo CD, Flux, Alertmanager, Grafana and the OpenTelemetry programs are described from their documentation; the pages say so.
 
-Docker topics done: 1 Images and containers, 2 Dockerfiles, 3 Compose, networks and data.
-Next: 4 *Security and debugging*.
+Docker topics done: 1 Images and containers, 2 Dockerfiles, 3 Compose, networks and data, 4 Security and debugging.
 
 Deployment topics done: 1 A server from zero, 2 nginx, DNS and HTTPS, 3 Java and Node as systemd services.
 Next: 4 *Compose and GitHub Actions*, 5 *Running it*.
