@@ -1,0 +1,393 @@
+## TL;DR
+
+- With a VPS, the provider keeps the machine running. **Everything inside it is yours**: updates, logins, firewall, backups.
+- On the first login, compare the **host key** with the one in the provider's console. Later it's too late.
+- Log in with an ed25519 key and a passphrase, as your own user with `sudo`. Then switch off passwords and the login as root.
+- In `sshd_config`, the **first** value counts. So your file must come first: `00-own.conf`. Look at the result with `sshd -T`.
+- Before you change SSH or the firewall, keep a **second session** open, and know how to reach the rescue console.
+- Firewall: first allow SSH, then `ufw enable`. **Docker's published ports go around ufw.**
+- Security updates arrive by themselves. A restart for a new kernel doesn't, unless you switch it on.
+- A snapshot at the same provider isn't a backup.
+- After a break-in, you don't clean the server. You build a new one.
+
+## The idea
+
+```mermaid
+flowchart LR
+  A["Internet<br/>tries every address"] --> B["Provider's firewall<br/>outside the server"]
+  B --> C["Firewall inside<br/>ufw"]
+  C --> D["Programs that listen<br/>sshd, web server"]
+```
+
+A **VPS** (virtual private server) is a virtual machine with a public address. You rent it by the month or the hour. It's found within minutes: programs try all addresses on the internet, all day long. They look for open ports and weak passwords, not for you.
+
+| The provider's job | Your job |
+|---|---|
+| Hardware, power, network | Operating system and its updates |
+| The layer that runs the virtual machines | Users, keys, firewall |
+| A console and a rescue system | Your programs and their settings |
+| Snapshots, if you order them | Backups, and testing them |
+
+With a managed platform, more of the right side belongs to the provider. That costs more, and it's often the better deal if nobody in the team wants to look after servers.
+
+This page describes **Ubuntu 26.04 LTS**, which came out in April 2026 and gets five years of standard updates ([release notes](https://documentation.ubuntu.com/release-notes/26.04/)). The checks of `sshd`, `sudo`, `apt` and systemd were run on Ubuntu 24.04, the container examples on Alpine, and the client commands with OpenSSH 10.5. What needs a real server comes from the documentation, read in December 2026: ufw, fail2ban, the rescue console, automatic updates and everything about providers. The outputs in the debug questions are shortened examples. The addresses `203.0.113.x` and `198.51.100.x` are [reserved for examples](https://www.rfc-editor.org/rfc/rfc5737.html).
+
+This page needs the basics of the shell. They're in the [Linux track](/learn/linux).
+
+## Under the hood
+
+### 1. Choosing size, region and image
+
+- **Image:** the newest Ubuntu LTS, from the provider's own list. An image from a stranger may have a stranger's key in it.
+- **Region:** near your users, and where the law allows your data to be. Moving later means a new server and a new address.
+- **Memory** is what runs out first. Ubuntu Server alone wants 1.5 GB. Spring Boot and PostgreSQL together are comfortable with 4 GB.
+- **CPU:** shared cores are fine for the start. Making it bigger later takes minutes. Making the disk smaller usually isn't possible.
+- **Your public key:** give it to the provider when you order. Then no password for root ever exists.
+
+### 2. The first login
+
+```text
+The authenticity of host '203.0.113.10 (203.0.113.10)' can't be established.
+ED25519 key fingerprint is SHA256:kWN4sTuJpbDcaFiDcNziU5tu/U8iWGNZszp+I9aDAUU.
+Are you sure you want to continue connecting (yes/no/[fingerprint])?
+```
+
+SSH encrypts, but at this moment it doesn't know **with whom**. Open the provider's web console, which doesn't use SSH, and ask the server itself:
+
+```bash
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+You can paste the fingerprint instead of `yes`. Then `ssh` does the comparison. From now on, the key is in `known_hosts`, and a different one is an alarm.
+
+### 3. Keys, agent, jump host
+
+The Linux track shows how to [make and install a key](/learn/linux/advanced/ssh-keys-and-config). What matters for a server on the internet:
+
+- **One key for each person and device.** So you can remove one without the others.
+- **A passphrase** encrypts the file. Without it, whoever copies the file has your server.
+- **The agent** keeps the opened key in memory, so you type the passphrase once.
+- **Agent forwarding (`ssh -A`)** is risky. Root on the server in the middle can use your agent for as long as you're connected. The key can't be copied, but it can be used.
+- **`ProxyJump`** is the better way. The server in the middle only passes on encrypted data.
+
+```mermaid
+flowchart LR
+  A["Your laptop<br/>has the key"] -->|"ssh -J"| B["Jump host<br/>sees only encrypted data"]
+  B --> C["Server without<br/>a public address"]
+```
+
+```text
+# ~/.ssh/config: special entries first, Host * at the end
+Host jump
+    HostName 203.0.113.10
+
+Host db
+    HostName 10.0.0.5
+    ProxyJump jump
+    LocalForward 127.0.0.1:15432 127.0.0.1:5432
+
+Host *
+    User anna
+    IdentityFile ~/.ssh/id_ed25519
+    IdentitiesOnly yes
+```
+
+`ssh db` goes through the jump host. While it's open, `psql -h 127.0.0.1 -p 15432` on your laptop reaches the database, which listens on no public port. That's a **tunnel**.
+
+### 4. Your own user, and sudo
+
+```bash
+adduser anna
+adduser anna sudo                       # the group sudo may do everything
+install -d -m 700 -o anna -g anna /home/anna/.ssh
+install -m 600 -o anna -g anna /root/.ssh/authorized_keys /home/anna/.ssh/
+```
+
+Then log in as `anna` in a **second** window and try `sudo -v`, before you close root's.
+
+Special rules belong in a file of their own, and are written only with `visudo`, which checks them:
+
+```bash
+sudo visudo -f /etc/sudoers.d/90-deploy
+```
+
+```text
+deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart shop.service
+```
+
+The traps:
+
+- **The last rule that fits wins**, not the strictest.
+- **Files with a dot** in the name are skipped without a word. `deploy.conf` has no effect.
+- **A star** in the arguments also fits spaces: `cat /var/log/shop/*` allows `cat /var/log/shop/x /etc/shadow`.
+- **An editor or pager** as root is a shell as root: `!sh` in `less` is enough.
+- **The group `docker`** is as good as root.
+
+Since Ubuntu 25.10, `sudo` is [sudo-rs](https://documentation.ubuntu.com/server/how-to/security/user-management/#sudo-rs), written new in Rust. It reads the same files, but refuses stars inside arguments. Only a single `*` at the end is allowed, for "any arguments".
+
+### 5. Hardening sshd
+
+One file of your own:
+
+```text
+# /etc/ssh/sshd_config.d/00-own.conf
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AllowGroups sudo
+X11Forwarding no
+```
+
+**Which file wins?** For nearly all settings, `sshd` takes the **first** value that it finds. Ubuntu's `sshd_config` includes `sshd_config.d/*.conf` at the very top, in alphabetical order. The image often brings files such as `50-cloud-init.conf` or `60-cloudimg-settings.conf`. If one says `PasswordAuthentication yes`, your `99-own.conf` comes too late.
+
+**`Match` blocks** end only at the next `Match` or at the end of the file. A line that you append later may land inside one.
+
+So never trust the file. Ask for the result:
+
+```bash
+sudo sshd -t                            # are there mistakes? No output is good
+sudo sshd -T | grep -E '^(permitroot|passwordauth|allow)'
+sudo sshd -T -C user=anna,host=x,addr=198.51.100.7     # for one certain login
+sudo systemctl reload-or-restart ssh.service
+```
+
+`sshd -t` finds spelling mistakes in the settings. It doesn't find `AllowUsers ana`, which locks you out just the same.
+
+**Socket activation:** since Ubuntu 22.10, systemd listens on port 22 and starts `sshd` with the first connection. Since 24.04, the port is taken from `sshd_config`, but only when systemd reads its files again:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart ssh.socket       # only needed after a change of Port or ListenAddress
+```
+
+Another port keeps the log quiet. It isn't protection.
+
+### 6. Locked out
+
+It happens to everybody once. The way back goes past SSH:
+
+1. **Is another session still open?** Then repair it there. A restart of `sshd` doesn't end open sessions.
+2. **The provider's console.** It's like a screen and a keyboard on the server. It asks for a password, so an account with a password must exist.
+3. **The rescue system.** The server starts another small Linux over the network. You mount your disk, correct the file and restart.
+
+Try number 2 once **before** you need it.
+
+### 7. Firewall
+
+```bash
+sudo ufw allow 22/tcp                   # first this
+sudo ufw allow 80,443/tcp
+sudo ufw enable                         # then this
+sudo ufw status verbose
+```
+
+By default, ufw blocks everything that comes in and lets everything out. The **first** rule that fits wins.
+
+- **Beneath it** is netfilter in the kernel. `ufw` writes rules for `iptables`, which on a current Ubuntu are translated for **nftables**. See all of them with `sudo nft list ruleset`. Don't mix ufw with your own nftables rules: an `accept` in one place doesn't cancel a `drop` in another.
+- **IPv6:** your server probably has an IPv6 address too. `IPV6=yes` must be in `/etc/default/ufw`, and the provider's firewall needs rules for both.
+- **The provider's firewall** stands outside. It works even if the server is broken into, and even for Docker. Use both.
+
+**Docker goes around ufw.** For a published port, Docker changes the destination of the packet before ufw sees it. The packet is then passed on to the container and isn't "incoming" any more. `ufw deny 5432` does nothing. [Docker's documentation](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw) says so openly.
+
+```bash
+docker run -p 127.0.0.1:5432:5432 …     # only for this machine
+```
+
+Better still: publish no port for the database at all. More about it is in [Images and Containers](/docker/images-and-containers).
+
+### 8. fail2ban, and what it's worth
+
+fail2ban reads the log and blocks addresses with many failed logins, by default for ten minutes after five failures. Without passwords, there's nothing left to guess. Then it saves some log lines and a little CPU, and it can lock out your whole office, which shares one address.
+
+Newer versions of OpenSSH have something like it built in. `PerSourcePenalties` is [on by default](https://man.openbsd.org/sshd_config.5#PerSourcePenalties), and Ubuntu 26.04 has it. fail2ban remains useful for other logins, for example of a mail server.
+
+### 9. Updates and restarts
+
+`unattended-upgrades` is installed and installs **security** updates every day. What it doesn't do:
+
+| | What to do |
+|---|---|
+| Other updates of Ubuntu | `sudo apt upgrade` once a week or month |
+| Packages from other sources, such as Docker's | add their origin, or update by hand |
+| Your images, your JAR, your npm packages | your pipeline |
+| A restart for a new kernel | `Automatic-Reboot`, off by default |
+
+A running program keeps the **old** library until it's restarted. `needrestart` does that for services, by itself since Ubuntu 24.04. So a service can restart in the night. Put a service that must not into the exceptions in `/etc/needrestart/conf.d/`.
+
+If `/var/run/reboot-required` exists, the server waits for a restart:
+
+```text
+// /etc/apt/apt.conf.d/52-own: here the last file wins
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-Time "04:00";
+```
+
+**Livepatch** closes serious holes in the running kernel without a restart. It belongs to Ubuntu Pro, which is [free for up to five machines](https://documentation.ubuntu.com/server/explanation/security/security_suggestions/). It moves the restart to a better time and doesn't replace it.
+
+### 10. Time, name, language, memory
+
+```bash
+sudo timedatectl set-timezone Etc/UTC
+timedatectl                             # "System clock synchronized: yes"
+sudo hostnamectl set-hostname shop-1
+```
+
+- **Time zone:** UTC. In zones with summer time, 02:30 exists twice in one night of the year and not at all in another. The time comes from `chrony`, since Ubuntu 25.10.
+- **Locale:** `C.UTF-8` is enough. A program that writes `?` for `ä` usually runs without UTF-8.
+- **Swap:** many images have none. Then the kernel kills a process as soon as the memory is full. One or two gigabytes help over a short peak. They don't replace memory.
+- **`/tmp`** is in memory since Ubuntu 24.10. Big files belong in `/var/tmp`.
+
+```bash
+sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile
+sudo mkswap /swapfile && sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+```
+
+### 11. Disks that fill up
+
+A full disk stops everything: the database can't write, and you may not even get a shell. How to search is in the Linux track under [When the disk is full](/learn/linux/interview/disk-full). What usually fills a small server:
+
+| What | Limit it with |
+|---|---|
+| The journal: up to 10 % of the disk, at most 4 GB | `SystemMaxUse=500M` in `/etc/systemd/journald.conf.d/own.conf` |
+| Logs of containers: **no limit** by default | `max-size` and `max-file` in `/etc/docker/daemon.json` |
+| Old images and build cache | `docker system prune`, by a timer |
+| Your own log files | `logrotate` |
+| Backups on the same disk | a different place |
+
+On a full disk, `> file` empties the old content first and then fails. A configuration can be cut in half that way. Write a new file beside it and rename it.
+
+### 12. A user for each service
+
+A service runs as a user of its own, who can't log in and owns as little as possible.
+
+```bash
+sudo adduser --system --group --no-create-home shop
+sudo install -d -m 750 -o shop -g shop /var/lib/shop            # its data
+sudo mkdir -p /etc/shop
+sudo install -m 640 -o root -g shop shop.env /etc/shop/shop.env # may read, not change
+```
+
+The program itself belongs to root. Then a hole in the application can't replace the application.
+
+### 13. Who listens, and who was here?
+
+```bash
+sudo ss -tulpn                          # every open port, with its program
+systemctl list-units --type=service --state=running
+sudo journalctl -u ssh --since today | grep Accepted
+last -n 20                              # logins, from where and for how long
+```
+
+`127.0.0.1:5432` is reachable only from this machine. `0.0.0.0:5432` and `[::]:5432` are reachable from everywhere, if no firewall is in the way. Ask from outside too, since only that shows what the world sees: `nc -vz 203.0.113.10 5432`.
+
+In Ubuntu 26.04, `last` belongs to `wtmpdb` and reads a small database. `/var/log/wtmp` is only for older systems.
+
+**If something looks wrong:** first cut the network at the provider's firewall, then make a snapshot as evidence, then look. Don't restart it, since what's in memory would be gone. Change all secrets that were on the server. Whoever was root can have changed `ps` and `ss` too, so the way back is a **new** server and a clean backup.
+
+### 14. Snapshot or backup?
+
+| | Snapshot | Backup |
+|---|---|---|
+| Copies | the whole disk | your data |
+| Good for | going back before a risky change | getting data back, also elsewhere |
+| Database | a state like after a power cut | consistent, with `pg_dump` |
+| If the account is lost or locked | gone too | still there |
+| One deleted row | restore a whole server beside it | look it up |
+
+Take both. The first is comfort, the second is insurance.
+
+### 15. Writing it down
+
+If only your memory knows how the server was made, you can't make a second one.
+
+- **etckeeper** puts `/etc` into Git, and commits before and after each installation. It answers "what has changed?". The repository contains secrets, so it doesn't belong on GitHub.
+- **cloud-init** sets up a **new** server at its first start, from one file. Nearly all providers accept it.
+- **Ansible** brings one or many **existing** servers into the described state over SSH, again and again.
+- **[Terraform](/devops/terraform)** creates the server itself, its network and the provider's firewall.
+
+For one server, cloud-init and a page of notes are a good start.
+
+## Code
+
+The whole start as a cloud-init file. The provider's form has a field "user data" for it:
+
+```yaml
+#cloud-config
+hostname: shop-1
+timezone: Etc/UTC
+
+users:
+  - name: anna
+    groups: [sudo]
+    shell: /bin/bash
+    sudo: "ALL=(ALL:ALL) NOPASSWD:ALL"
+    ssh_authorized_keys:
+      - ssh-ed25519 AAAA...the-public-key... anna laptop
+
+disable_root: true
+ssh_pwauth: false
+
+package_update: true
+package_upgrade: true
+packages: [ufw, etckeeper]
+
+write_files:
+  - path: /etc/ssh/sshd_config.d/00-own.conf
+    permissions: "0644"
+    content: |
+      PasswordAuthentication no
+      PermitRootLogin no
+      AllowGroups sudo
+
+runcmd:
+  - [ufw, allow, 22/tcp]
+  - [ufw, --force, enable]
+  - [systemctl, restart, ssh.service]
+```
+
+The account has no password, so `sudo` must not ask for one. If you prefer a password, set it with `passwd` after the first login and take the `sudo:` line away. For the rescue console, you need one in any case.
+
+```bash
+cloud-init schema -c user-data          # before: is the file valid?
+cloud-init status --long                # on the server: has it finished, were there errors?
+```
+
+The first line `#cloud-config` must be exactly like that. Without it, the file is refused.
+
+### Checklist
+
+```text
+[ ] host key compared, key with passphrase, own user with sudo
+[ ] sshd -T: no root, no passwords, only the right group
+[ ] ufw active, the provider's firewall too, both also for IPv6
+[ ] ss -tulpn: nothing listens on 0.0.0.0 that shouldn't
+[ ] tried from outside: only 22, 80 and 443 answer
+[ ] security updates run, restarts are planned
+[ ] UTC, clock synchronized, swap, limits for journal and container logs
+[ ] console tried once, password for it in the password manager
+[ ] backup in another place, restore tried
+[ ] written down: cloud-init file, notes, who has access
+```
+
+## Gotchas
+
+- **"First" or "last"?** `sshd_config`, `ssh_config` and `ufw`: the first wins. `sudoers`, `apt.conf.d` and systemd's drop-ins: the last.
+- **`AllowUsers` twice** isn't overwritten. The lists are added up.
+- **`passwd -l anna`** doesn't stop anna's key. Remove the `authorized_keys` file and end open sessions.
+- **`authorized_keys` that others can write to** is ignored. The client only sees `Permission denied (publickey)`.
+- **"Too many authentication failures"** comes from an agent with many keys. `IdentitiesOnly yes` helps.
+- **`REMOTE HOST IDENTIFICATION HAS CHANGED`** after a rebuild is normal, but only after a rebuild. Remove the one entry with `ssh-keygen -R`.
+- **`ufw status`** shows nothing of Docker's ports.
+- **A service that was only started** is gone after the next restart. `systemctl enable --now` does both.
+- **Scripts that wait for sudo's question** may break: sudo-rs asks with another text.
+
+## What changed
+
+- **Ubuntu 26.04** has OpenSSH 10.2, `sudo-rs`, `chrony` and systemd 259. It's the last one that still starts old SysV scripts.
+- **Most coreutils** such as `ls` and `sort` are written in Rust there. The GNU versions are still installed, with `gnu` in front of the name.
+- **OpenSSH 9.8** brought `PerSourcePenalties`. Version 10 uses a key exchange that's meant to resist quantum computers by default. The `ssh` client warns if a server can't do that.
+- **DSA keys** are gone. Ed25519 has been the default of `ssh-keygen` since 9.5.
+- **`apt history-list`** shows past installations, and `apt history-undo` takes one back.
+
+Watching the server once it runs is part of [Monitoring](/devops/monitoring).
