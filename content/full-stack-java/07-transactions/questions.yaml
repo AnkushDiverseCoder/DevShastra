@@ -1,0 +1,3495 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Every output below was run on JDK 21 with Spring Framework 7.1.0, HikariCP 7.1.0, pgJDBC 42.7.14 and PostgreSQL 17.12,
+# with logging switched off. Db and Session are the helpers from the lesson.
+
+- id: tx-half-a-transfer
+  level: medium
+  type: concept
+  question: The server loses power between the two updates. What is in the database afterwards, and which promises does a transaction add? What does each of them cost?
+  code: |
+    void transfer(int from, int to, int amount) {
+        jdbc.sql("update account set balance = balance - ? where id = ?").params(amount, from).update();
+        // the power fails here
+        jdbc.sql("update account set balance = balance + ? where id = ?").params(amount, to).update();
+    }
+  codeLang: java
+  short: >-
+    The money has left the first account and never arrived. Without a transaction, each statement is committed on its own. A transaction promises atomicity, consistency, isolation and durability. The price is old row versions, checks on each write, locks and retries, and a wait for the disk at each commit.
+  answer: |
+    Without a transaction, the connection is in **auto-commit** mode. The first update is a small transaction of its own, and it's finished when the power fails.
+
+    | Letter | Promise | How PostgreSQL does it | Price |
+    |---|---|---|---|
+    | **Atomicity** | all or nothing | new row versions count only after the commit | old versions have to be cleaned up |
+    | **Consistency** | constraints hold at the end | `CHECK`, `UNIQUE`, foreign keys | each write checks them |
+    | **Isolation** | others don't see half-done work | snapshots and row locks | waiting, or an error and a retry |
+    | **Durability** | committed means it survives a crash | the log (WAL) is on disk before the commit returns | one wait for the disk per commit |
+
+    Two letters are often misunderstood:
+
+    - **Consistency** covers only the rules the database knows. "A transfer keeps the sum" is a rule of your code, unless you write it down as a constraint.
+    - **Isolation** has levels. The default, READ COMMITTED, doesn't protect you from everything. Two transactions that read, calculate and write can still overwrite each other.
+
+    With Spring, one annotation makes one transaction of both updates:
+
+    ```java
+    @Transactional
+    public void transfer(int from, int to, int amount) { … }
+    ```
+
+    Now a crash between the two lines leaves nothing behind. When PostgreSQL starts again, the unfinished transaction has no commit in the log, so its rows don't count.
+
+    The durability price explains a well-known effect: 1,000 inserts in one transaction are much faster than 1,000 transactions with one insert each. There's one wait instead of 1,000.
+  followUps:
+    - What does synchronous_commit = off change, and when is that acceptable?
+    - Which constraint would stop an account from going below zero?
+  mistakes:
+    - Saying that the C in ACID means that all copies of the data agree. That's another topic, replication.
+    - Believing that a transaction alone prevents lost updates.
+  docs: https://www.postgresql.org/docs/17/tutorial-transactions.html
+  tags: [acid, basics, auto-commit, durability]
+
+- id: tx-which-exceptions
+  level: medium
+  type: output
+  question: Five methods save a note and then fail. Which notes are in the table at the end?
+  code: |
+    // Db.start: Spring with a pool, a JdbcTransactionManager and the tables account (1 Ada 100, 2 Ben 100) and note.
+    import java.io.IOException;
+    import java.util.List;
+    import org.springframework.jdbc.core.simple.JdbcClient;
+    import org.springframework.transaction.annotation.Transactional;
+
+    public class RollbackOrNot {
+        static class Notes {
+            final JdbcClient jdbc;
+            Notes(JdbcClient jdbc) { this.jdbc = jdbc; }
+
+            void save(String text) { jdbc.sql("insert into note(text) values (?)").param(text).update(); }
+
+            @Transactional public void runtime() { save("runtime"); throw new IllegalStateException(); }
+            @Transactional public void error() { save("error"); throw new AssertionError(); }
+            @Transactional public void checked() throws IOException { save("checked"); throw new IOException(); }
+            @Transactional(rollbackFor = IOException.class)
+            public void listed() throws IOException { save("listed"); throw new IOException(); }
+            public void without() { save("without"); throw new IllegalStateException(); }
+        }
+        interface Call { void run() throws Exception; }
+
+        public static void main(String[] args) {
+            try (var ctx = Db.start(Notes.class)) {
+                Notes notes = ctx.getBean(Notes.class);
+                for (Call call : List.<Call>of(notes::runtime, notes::error, notes::checked, notes::listed, notes::without))
+                    try { call.run(); } catch (Throwable expected) { }
+                System.out.println(Db.notes(ctx.getBean(JdbcClient.class)));
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The notes checked and without stay. A RuntimeException and an Error roll back. A checked exception such as IOException commits by default, unless rollbackFor names it. The last method has no transaction at all, so its insert was committed at once.
+  answer: |
+    ```text
+    [checked, without]
+    ```
+
+    | Method | Ends with | Result |
+    |---|---|---|
+    | `runtime` | `RuntimeException` | rollback |
+    | `error` | `Error` | rollback |
+    | `checked` | checked exception | **commit** |
+    | `listed` | checked, named in `rollbackFor` | rollback |
+    | `without` | `RuntimeException`, no annotation | the insert was already saved |
+
+    Why does a checked exception commit? The rule comes from Enterprise JavaBeans. There, a checked exception was an answer of the business, such as "not enough stock", and the caller should decide. Today hardly anybody expects that.
+
+    Three ways to deal with it:
+
+    1. Throw unchecked exceptions in services. Spring does the same: all its database exceptions are unchecked.
+    2. Write `rollbackFor = Exception.class` where a checked exception can get out.
+    3. Change the default for the whole application. That works since Spring 6.2:
+
+    ```java
+    @Configuration
+    @EnableTransactionManagement(rollbackOn = RollbackOn.ALL_EXCEPTIONS)
+    class TransactionConfig { }
+    ```
+
+    The Spring documentation recommends the third way, unless you rely on commits with business exceptions. In Kotlin, it matters even more, since nobody is forced to declare checked exceptions there.
+
+    Look at the last row again. Without a transaction, a failure **after** the insert changes nothing about the insert. That's the same picture as with the checked exception, but the reason is a different one.
+  followUps:
+    - What happens if the method catches the exception itself?
+    - Which rule wins if rollbackFor and noRollbackFor both match?
+  mistakes:
+    - Saying that every exception causes a rollback.
+    - Declaring throws Exception in a service and never testing the failure.
+  docs: https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/rolling-back.html
+  tags: [rollback, exceptions, rollbackfor]
+
+- id: tx-behind-the-annotation
+  level: medium
+  type: internals
+  question: A controller calls orders.place(cart), and place has @Transactional. List what happens between this line and the first line of place, and what happens after the last one.
+  code: |
+    @RestController
+    class OrderController {
+        private final OrderService orders;          // what is this object really?
+        OrderController(OrderService orders) { this.orders = orders; }
+
+        @PostMapping("/orders")
+        Receipt place(@RequestBody Cart cart) { return orders.place(cart); }
+    }
+  codeLang: java
+  short: >-
+    The field holds a proxy. Its interceptor reads the settings of the method and asks the transaction manager for a transaction. That one takes a connection from the pool, switches auto-commit off and binds the connection to the thread. After the method, it commits or rolls back, switches auto-commit on again and gives the connection back.
+  answer: |
+    **Before:**
+
+    1. The proxy hands the call to the `TransactionInterceptor`.
+    2. The interceptor finds the settings: propagation, isolation, timeout, read-only, rollback rules. They were read from the annotation once and are kept.
+    3. It asks the `PlatformTransactionManager` for a transaction. With JDBC, that's the `JdbcTransactionManager`. With JPA, it's the `JpaTransactionManager`.
+    4. Is there already one on this thread? Then `REQUIRED` joins it, and the next step is skipped.
+    5. Otherwise, the manager **takes a connection from the pool**, sets isolation and read-only if you asked for them, and calls `setAutoCommit(false)`.
+    6. It binds the connection to the current thread, in a `ThreadLocal`.
+
+    **During the method:** each `JdbcClient`, `JdbcTemplate` or repository asks for "the connection of this thread" and gets the same one.
+
+    **After:**
+
+    7. A normal return: call the callbacks before the commit, `commit()`, then the callbacks after it.
+    8. An exception that matches the rollback rules: `rollback()`. The exception flies on to the caller.
+    9. Clean up: unbind, restore the settings, give the connection back.
+
+    Three consequences are worth remembering:
+
+    - The connection is busy for the **whole** method, also while it calculates or waits for another service.
+    - With default settings, PostgreSQL itself doesn't know anything until the first statement. The driver sends `BEGIN` together with it.
+    - Code that calls `dataSource.getConnection()` itself gets **another** connection, outside of the transaction. `DataSourceUtils.getConnection(dataSource)` returns the right one.
+
+    How the proxy gets there at all is in [Spring AOP](/full-stack-java/spring-aop).
+  followUps:
+    - Where does the exception of a failed commit appear?
+    - What changes if the method is called within another transaction?
+  mistakes:
+    - Thinking that the annotation itself does something. Without a proxy, it's only a label.
+    - Believing that the connection is taken with the first query. By default, it's taken before the method starts.
+  docs: https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/tx-decl-explained.html
+  tags: [proxy, interceptor, connection, threadlocal]
+
+- id: tx-swallowed-in-the-method
+  level: medium
+  type: debug
+  question: The stock sometimes runs out in the middle of an order. Then the order is in the database without its lines, although the method is transactional. Why?
+  code: |
+    @Transactional
+    public void place(Order order) {
+        try {
+            long id = orders.insert(order);
+            for (Line line : order.lines()) {
+                stock.take(line);                   // may throw OutOfStock, a RuntimeException
+                orders.insertLine(id, line);
+            }
+        } catch (OutOfStock e) {
+            log.warn("order failed", e);
+        }
+    }
+  codeLang: java
+  short: >-
+    The method catches the exception itself. The proxy sees a normal return and commits what has been done so far. Let the exception leave the method, or mark the transaction with setRollbackOnly. Catch it in the caller, outside of the transaction.
+  answer: |
+    The interceptor decides by what **comes out** of the method. Here, nothing comes out. So it commits the order and the lines before the failure.
+
+    It looks as if `@Transactional` didn't work. In fact, it did exactly what it was told.
+
+    **Best repair:** don't catch it here.
+
+    ```java
+    @Transactional
+    public void place(Order order) {
+        long id = orders.insert(order);
+        for (Line line : order.lines()) {
+            stock.take(line);
+            orders.insertLine(id, line);
+        }
+    }
+    ```
+
+    The caller, or a `@RestControllerAdvice`, turns `OutOfStock` into an answer with status 409. By then, the rollback is done.
+
+    **If the method has to return a value instead of an exception**, say it aloud:
+
+    ```java
+    TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
+    return Result.outOfStock();
+    ```
+
+    With a `TransactionTemplate`, it's nicer, since the callback gets the status as a parameter: `status.setRollbackOnly()`.
+
+    **What if `stock.take` is transactional itself**, in another bean? Then the exception passes its proxy first. The inner proxy marks the common transaction as rollback-only, and `place` ends with an `UnexpectedRollbackException`. So the same `catch` has two different results, depending on an annotation in another class.
+
+    When you look for this kind of mistake, search for `catch` in transactional methods. Nearly each one deserves a second look.
+  followUps:
+    - Is a catch for a DuplicateKeyException in the method a good idea with PostgreSQL?
+    - How would a test have found it?
+  mistakes:
+    - Adding rollbackFor. The exception never reaches the proxy, so the rule is never asked.
+    - Logging the exception and rethrowing a checked one.
+  docs: https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/rolling-back.html
+  tags: [rollback, catch, debugging]
+
+- id: tx-who-starts-one
+  level: medium
+  type: output
+  question: Each method prints the transaction it runs in. ClassProxies asks for class proxies, as Spring Boot does by default. What does this print?
+  code: |
+    // Db.start: Spring with a pool, a JdbcTransactionManager and the tables account (1 Ada 100, 2 Ben 100) and note.
+    import org.springframework.transaction.annotation.*;
+    import static org.springframework.transaction.support.TransactionSynchronizationManager.*;
+
+    public class WhoStartsOne {
+        static void show(String method) {
+            String state = !isActualTransactionActive() ? "none" : isCurrentTransactionReadOnly() ? "read-only" : "read-write";
+            System.out.println(method + ": " + state);
+        }
+
+        interface Reports { @Transactional void fromInterface(); }
+
+        @Transactional(readOnly = true)
+        static class Shop implements Reports {
+            public void find() { show("find"); }
+            @Transactional public void buy() { show("buy"); find(); }
+            @Transactional void inPackage() { show("inPackage"); }
+            @Transactional public final void last() { show("last"); }
+            public void fromInterface() { show("fromInterface"); }
+        }
+        static class Plain {
+            public void outside() { show("outside"); inside(); }
+            @Transactional public void inside() { show("inside"); }
+        }
+
+        @EnableTransactionManagement(proxyTargetClass = true)
+        static class ClassProxies { }
+
+        public static void main(String[] args) {
+            try (var ctx = Db.start(ClassProxies.class, Shop.class, Plain.class)) {
+                Shop shop = ctx.getBean(Shop.class);
+                shop.find();
+                shop.buy();
+                shop.inPackage();
+                shop.last();
+                shop.fromInterface();
+                ctx.getBean(Plain.class).outside();
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    find is read-only from the class. buy has its own annotation and is read-write, and the find it calls on this runs in the same transaction. inPackage works with class proxies. last is final, so none. The annotation on the interface method counts. outside has none, and so inside has none either.
+  answer: |
+    ```text
+    find: read-only
+    buy: read-write
+    find: read-write
+    inPackage: read-write
+    last: none
+    fromInterface: read-write
+    outside: none
+    inside: none
+    ```
+
+    Line by line:
+
+    - **`find`** has no annotation of its own, so the one on the class counts.
+    - **`buy`**: the annotation on the method replaces the one on the class **completely**. They aren't merged. So it's read-write.
+    - The second **`find`** is called on `this`. Nobody looks at its annotation. It runs in the transaction of `buy`.
+    - **`inPackage`** works since Spring 6.0, but only with class proxies. With JDK proxies, methods have to be public and in the interface.
+    - **`last`** is `final`. The subclass can't override it, so there's no advice, no warning, and no transaction.
+    - **`fromInterface`**: the annotation in the interface is found, and here it won against the one on the class.
+    - **`outside`** calls `inside` on `this`. So `inside` has no transaction, although its annotation is right there.
+
+    Don't build on the interface. AspectJ weaving, for example, doesn't see annotations there. The documentation recommends putting them on the concrete class.
+
+    `private` methods behave like `final` ones. `isActualTransactionActive()` is a good tool when you aren't sure:
+
+    ```java
+    log.debug("transaction: {}", TransactionSynchronizationManager.isActualTransactionActive());
+    ```
+
+    **The ways out** of a call on `this` are the same as for all proxies: another bean, a `TransactionTemplate`, or AspectJ weaving.
+  followUps:
+    - What would change with JDK proxies?
+    - Why is @Transactional on a whole class with readOnly = true a common pattern?
+  mistakes:
+    - Thinking that the settings of class and method are merged.
+    - Putting the annotation on a private method and expecting an error at the start.
+  docs: https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/annotations.html
+  tags: [self-invocation, final, interface, readonly]
+
+- id: tx-dirty-read
+  level: medium
+  type: output
+  question: A changes a balance and doesn't commit. B asks for the weakest isolation level there is. What does this print?
+  code: |
+    // Session = one connection: run prints results, waits = blocked by a lock, goesOn = its result.
+    // account: 1 Ada 100, 2 Ben 100
+    public class DirtyRead {
+        public static void main(String[] args) throws Exception {
+            try (var ctx = Db.start(); var a = new Session("A"); var b = new Session("B")) {
+                a.run("begin", "update account set balance = 0 where id = 1", "select balance from account where id = 1");
+                b.run("begin isolation level read uncommitted",
+                      "select current_setting('transaction_isolation')",
+                      "select balance from account where id = 1",
+                      "update account set owner = 'Eve' where id = 2");
+                a.run("rollback", "select balance from account where id = 1");
+                b.run("commit");
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    A sees its own change, 0. B sees 100, even though the level is read uncommitted, because PostgreSQL never shows uncommitted data. B can also change another row without waiting. After the rollback, A sees 100 again.
+  answer: |
+    ```text
+    A: 1 changed
+    A: 0
+    B: read uncommitted
+    B: 100
+    B: 1 changed
+    A: 100
+    ```
+
+    A **dirty read** means that you see data that isn't committed yet. Here, B would have read a balance of 0 that never existed officially, since A rolled back.
+
+    The SQL standard allows dirty reads at READ UNCOMMITTED, but it doesn't demand them. PostgreSQL accepts the name of the level and treats it like READ COMMITTED.
+
+    **How can B read without waiting?** An update doesn't overwrite the row. It writes a second version:
+
+    | Version | Balance | Valid for |
+    |---|---|---|
+    | old | 100 | everybody, until A commits |
+    | new | 0 | only A, until A commits |
+
+    B's snapshot says which transactions were finished when it started. A isn't one of them, so B takes the old version. That's **MVCC**, multiversion concurrency control. Readers don't wait for writers, and writers don't wait for readers.
+
+    The last update of B changes another row. Only two writers of the **same** row wait for each other.
+
+    In MySQL's InnoDB, READ UNCOMMITTED really shows uncommitted data. The manual calls such reads inconsistent. So a program that relies on "read uncommitted is harmless" isn't portable.
+
+    Does anybody need dirty reads? Sometimes to watch the progress of a long import. In PostgreSQL, you need another way for that, such as commits in smaller steps or a log message.
+
+    More about row versions is in [MVCC and VACUUM](/learn/database/advanced/mvcc-and-vacuum).
+  followUps:
+    - What happens if B wants to change the row of account 1?
+    - Who cleans up the new version after the rollback?
+  mistakes:
+    - Setting READ UNCOMMITTED in PostgreSQL to make reads faster. It changes nothing.
+    - Thinking that a reader has to wait for an open update.
+  docs: https://www.postgresql.org/docs/17/transaction-iso.html
+  tags: [isolation, dirty-read, mvcc, postgresql]
+
+- id: tx-two-clicks
+  level: medium
+  type: output
+  question: Two buyers pay from the same account with 100, one 30 and one 50, at the same time. In the first round, both read, calculate in Java, and write. In the second, B lets the database calculate. What does this print?
+  code: |
+    // Session = one connection: run prints results, waits = blocked by a lock, goesOn = its result.
+    // account: 1 Ada 100, 2 Ben 100
+    public class TwoClicks {
+        static void sell(String readOfB, String writeOfB) throws Exception {
+            try (var ctx = Db.start(); var a = new Session("A"); var b = new Session("B")) {
+                a.run("begin", "select balance from account where id = 1");
+                b.run("begin", readOfB);
+                a.run("update account set balance = 70 where id = 1");         // 100 - 30
+                b.waits(writeOfB);
+                a.run("commit");
+                b.goesOn().run("commit", "select balance from account where id = 1");
+            }
+        }
+
+        public static void main(String[] args) throws Exception {
+            sell("select balance from account where id = 1",
+                 "update account set balance = 50 where id = 1");              // 100 - 50
+            System.out.println("--");
+            sell("select 'nothing read'",
+                 "update account set balance = balance - 50 where id = 1");
+        }
+    }
+  codeLang: java
+  short: >-
+    The first round ends with 50. B calculated with the old 100 and overwrote the 70 of A. That's a lost update. In the second round, B's update waits too, then reads the row again and calculates with 70. The result is 20, which is right.
+  answer: |
+    ```text
+    A: 100
+    B: 100
+    A: 1 changed
+    B: waits
+    B: 1 changed
+    B: 50
+    --
+    A: 100
+    B: nothing read
+    A: 1 changed
+    B: waits
+    B: 1 changed
+    B: 20
+    ```
+
+    In both rounds, B waits for the row lock of A. The lock isn't the problem. The problem is **where the number comes from**:
+
+    | | B writes | Result |
+    |---|---|---|
+    | Round 1 | `balance = 50`, calculated from an old read | A's payment is lost |
+    | Round 2 | `balance = balance - 50` | calculated with the new row |
+
+    When B's update gets the lock, PostgreSQL reads the newest committed version of the row. An expression like `balance - 50` uses it. A fixed number like `50` doesn't care.
+
+    And both transactions had `BEGIN` and `COMMIT`. At READ COMMITTED, a transaction alone doesn't prevent a lost update.
+
+    **Four repairs:**
+
+    1. **Calculate in the statement.** The best one, whenever the change is a formula.
+    2. **Lock while reading:** `select … for update`. B waits already at the read.
+    3. **Check a version** when writing. B changes 0 rows and learns that it's too late.
+    4. **REPEATABLE READ** and a retry. B gets error 40001.
+
+    With JPA, round 1 is the normal case. You load an entity, call a setter, and Hibernate writes the value at the end:
+
+    ```java
+    account.setBalance(account.getBalance() - 50);      // read, calculate, write
+    ```
+
+    That's why entities that several people can change need a `@Version` field. See [Spring Data JPA](/full-stack-java/spring-data-jpa).
+  followUps:
+    - Which repair would you take for a form that somebody edits for five minutes?
+    - What does the second variant do if the balance becomes negative?
+  mistakes:
+    - Adding @Transactional and believing that the problem is solved.
+    - Using synchronized in Java. It doesn't help with a second server.
+  docs: https://www.postgresql.org/docs/17/transaction-iso.html#XACT-READ-COMMITTED
+  tags: [lost-update, isolation, concurrency]
+
+- id: tx-never-below-zero
+  level: medium
+  type: code
+  question: Write transfer so that no account goes below zero, even with many calls at the same time. It should need neither a lock in Java nor a select before the update.
+  short: >-
+    Put the condition into the where clause of the update and look at the number of changed rows. Zero rows means not enough money, and an exception rolls everything back. The database checks the condition on the newest version of the row while it holds the lock.
+  answer: |
+    ```java
+    @Service
+    class Accounts {
+        private final JdbcClient jdbc;
+        Accounts(JdbcClient jdbc) { this.jdbc = jdbc; }
+
+        @Transactional
+        public void transfer(int from, int to, int amount) {
+            if (amount <= 0) throw new IllegalArgumentException("amount");
+            int changed = jdbc.sql("""
+                    update account set balance = balance - :amount
+                    where id = :id and balance >= :amount""")
+                .param("amount", amount).param("id", from).update();
+            if (changed == 0) throw new NotEnoughMoney(from);
+            jdbc.sql("update account set balance = balance + ? where id = ?").params(amount, to).update();
+        }
+    }
+
+    class NotEnoughMoney extends RuntimeException {
+        NotEnoughMoney(int account) { super("account " + account); }
+    }
+    ```
+
+    The number of changed rows **is** the answer. 1 means done, 0 means that there wasn't enough money or that the account doesn't exist.
+
+    Why is this safe? Two transfers from the same account wait for each other at the first update. The second one then checks `balance >= :amount` again, on the **new** row. There's no gap between checking and changing.
+
+    This version has such a gap:
+
+    ```java
+    if (balanceOf(from) < amount) throw new NotEnoughMoney(from);   // both see 100
+    withdraw(from, amount);                                         // both withdraw
+    ```
+
+    **A second safety net** belongs into the table, for all the code that doesn't know this method:
+
+    ```sql
+    alter table account add constraint balance_not_negative check (balance >= 0);
+    ```
+
+    Then every other path ends with a `DataIntegrityViolationException`. Keep both: the `where` gives you a clear error, the constraint is the guarantee.
+
+    **What's still missing?**
+
+    - The second update should be checked too. If `to` doesn't exist, 0 rows change, and the money is gone. With a foreign key from a table of bookings, the database would notice it.
+    - Two transfers in opposite directions can block each other, A to B and B to A. Always change the account with the lower id first.
+    - A real bank stores each booking as a row and never only a balance. Then you can explain how the balance came about.
+  followUps:
+    - How do you tell "no money" from "no such account"?
+    - How does the method look if the accounts are locked in a fixed order?
+  mistakes:
+    - Ignoring the result of update().
+    - Reading the balance first, just to be friendly, and then trusting it.
+  docs: https://www.postgresql.org/docs/17/transaction-iso.html#XACT-READ-COMMITTED
+  tags: [conditional-update, row-count, constraints]
+
+- id: tx-mail-too-early
+  level: medium
+  type: debug
+  question: Some customers get a mail about an order that doesn't exist. Others wait long for the page when the mail server is slow. What are the two mistakes, and how do you repair them with an event?
+  code: |
+    @Transactional
+    public long place(Order order) {
+        long id = orders.insert(order);
+        mailer.confirm(order.email(), id);          // takes 50 ms, sometimes 20 s
+        stock.take(order.lines());                  // may throw an exception
+        return id;
+    }
+  codeLang: java
+  short: >-
+    The mail goes out before the commit, and a later exception rolls back only the database. And while the mail server answers, the transaction holds a connection and locks. Publish an event in the method, and send the mail in a @TransactionalEventListener, which runs after the commit.
+  answer: |
+    A rollback can't call back a mail, a payment or a message. It only undoes what the database did. So everything that leaves the database comes **after** the commit.
+
+    ```java
+    record OrderPlaced(long id, String email) { }
+
+    @Service
+    class Orders {
+        private final OrderTable table;
+        private final Stock stock;
+        private final ApplicationEventPublisher events;
+        Orders(OrderTable table, Stock stock, ApplicationEventPublisher events) {
+            this.table = table; this.stock = stock; this.events = events;
+        }
+
+        @Transactional
+        public long place(Order order) {
+            long id = table.insert(order);
+            stock.take(order);
+            events.publishEvent(new OrderPlaced(id, order.email()));
+            return id;
+        }
+    }
+
+    @Component
+    class Confirmation {
+        private final Mailer mailer;
+        Confirmation(Mailer mailer) { this.mailer = mailer; }
+
+        @Async
+        @TransactionalEventListener
+        public void send(OrderPlaced e) { mailer.confirm(e.email(), e.id()); }
+    }
+    ```
+
+    `@TransactionalEventListener` waits until the transaction of the publisher has been committed. After a rollback, it isn't called.
+
+    `@Async` solves the second part. Without it, the listener runs on the **same thread**, right after the commit. The customer would still wait, and the connection isn't back in the pool yet. `@Async` needs `@EnableAsync`.
+
+    Three things to know:
+
+    - **No transaction, no call.** If `place` is called without a transaction, the event is dropped silently. `fallbackExecution = true` changes that.
+    - The event holds the **id** and a few values, not a JPA entity. The listener runs when the work with the entity is over.
+    - If the program stops right after the commit, the mail is **lost**. For a confirmation, that may be acceptable. For a payment, it isn't.
+
+    If nothing may get lost, write the task into a table, in the same transaction as the order. A separate job sends it and tries again after a failure. That's the **outbox**, and it has a question of its own on this page.
+  followUps:
+    - What does the customer see if the mail fails after the commit?
+    - Why doesn't it help to move the line with the mail to the end of the method?
+  mistakes:
+    - Using @EventListener. It runs at once, within the transaction.
+    - Believing that a rollback also undoes calls to other systems.
+  docs: https://docs.spring.io/spring-framework/reference/data-access/transaction/event.html
+  tags: [events, mail, after-commit, async]
+
+- id: tx-where-to-put-it
+  level: medium
+  type: scenario
+  question: In one project, @Transactional stands on the controllers, in another one on the repositories, in a third one on everything. Where does it belong, and what goes wrong in the other places?
+  short: >-
+    On the public methods of the service, one per use case. On the repository, each statement is its own transaction, so two calls can be half done. On the controller, the transaction also covers reading input, calls to others and building the answer. On everything, nobody knows any more where a transaction starts.
+  answer: |
+    A transaction should be as large as **one business step**: "place an order", "cancel a booking". In most applications, that's one public method of a service.
+
+    | Place | What goes wrong |
+    |---|---|
+    | **Repository only** | two calls in the service are two transactions. A failure in between leaves half of the work |
+    | **Controller** | the connection is busy during all the rest. An exception handler may run after a rollback that nobody expected |
+    | **Everything** | it "works", since inner calls join. But reading the code no longer tells you where the border is |
+    | **Service** | right, if a method is one use case |
+
+    Repositories of Spring Data JPA are transactional by themselves, `readOnly` for reading. That's a safety net for single calls. As soon as a service with a transaction calls them, they join it.
+
+    **A pattern that has proved itself:**
+
+    ```java
+    @Service
+    @Transactional(readOnly = true)
+    class BookingService {
+        List<Booking> ofCustomer(long id) { … }
+
+        @Transactional
+        public void cancel(long id) { … }
+    }
+    ```
+
+    Reading is the default, and each writing method says so.
+
+    **Who calls other systems?** Not the transactional method. Put a thin class in front that first calls the partner and then the service. Or use a `TransactionTemplate` for the two short parts.
+
+    One more trap: Spring Boot has `spring.jpa.open-in-view=true` by default. It keeps the **EntityManager** open until the answer is written, and it may fetch data while the JSON is being built. The transaction has long ended by then. Many teams switch it off, so that a service has to load all that's needed.
+  followUps:
+    - Does a method with a single select need a transaction?
+    - How do you find methods that call several repositories without a transaction?
+  mistakes:
+    - Thinking that more annotations mean more safety.
+    - Making one long transaction out of several independent steps.
+  docs: https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/annotations.html
+  tags: [design, service-layer, open-in-view]
+
+- id: tx-without-any
+  level: medium
+  type: concept
+  question: This import has no @Transactional. How many transactions does it make, how many connections does it take from the pool, and what stays after an error in line 501?
+  code: |
+    void importAll(List<String> names) {            // 1,000 names
+        for (String name : names) {
+            jdbc.sql("insert into customer(name) values (?)").param(name).update();
+        }
+    }
+  codeLang: java
+  short: >-
+    Every insert is its own transaction, because of auto-commit, so there are up to 1,000. For each one, a connection is taken from the pool and given back. After an error in line 501, the first 500 rows stay. With one transaction, it would be one connection, one commit, and all or nothing.
+  answer: |
+    "No transaction" doesn't exist in PostgreSQL. Without `BEGIN`, each statement gets its own one, and it's committed when the statement succeeds. JDBC calls that **auto-commit**, and it's the default of every new connection.
+
+    | | Without `@Transactional` | With it |
+    |---|---|---|
+    | Transactions | 1,000 | 1 |
+    | Waits for the disk | 1,000 | 1 |
+    | Trips to the pool | 1,000 | 1 |
+    | After an error in line 501 | 500 rows stay | 0 rows |
+    | Others see | the rows one by one | all at the end |
+
+    Which one is right? That's a question for the business:
+
+    - **All or nothing:** one transaction. The user corrects the file and starts again.
+    - **As much as possible:** one transaction per row or per block, plus a list of the failures.
+    - **A million rows:** blocks of, say, 1,000, and remember how far you got. A single huge transaction would hold its locks for a long time, and a failure at the end would cost everything.
+
+    And it's not only about the transaction. A **batch** sends many rows in one trip over the network. `JdbcClient` can do that since Spring 7.1:
+
+    ```java
+    var batch = jdbc.sql("insert into customer(name) values (?)").batch();
+    names.forEach(name -> batch.entry(List.of(name)));
+    batch.update();
+    ```
+
+    For reading, auto-commit is fine as long as it's one statement. Two selects that have to fit together belong in one transaction, and with READ COMMITTED even that isn't enough.
+
+    More about connections and batches is in [JDBC and Connection Pools](/java-core/jdbc-and-connection-pools).
+  followUps:
+    - What changes if the pool has auto-commit switched off?
+    - How would you go on after a crash in the middle of a million rows?
+  mistakes:
+    - Saying that without an annotation there's no transaction at all.
+    - Making one transaction per row and being surprised by the run time.
+  docs: https://www.postgresql.org/docs/17/tutorial-transactions.html
+  tags: [auto-commit, import, batch]
+
+- id: tx-only-two-parts
+  level: medium
+  type: code
+  question: A purchase has to be stored, then charged by an external service that takes a second, then marked as paid. Write it so that no connection is busy during that second.
+  short: >-
+    Use a TransactionTemplate for two short transactions, one before the call and one after it. The first one stores the order with the status NEW and commits. Then comes the call without a transaction. The second one stores the result. A job looks after orders that stay NEW.
+  answer: |
+    ```java
+    @Service
+    class Checkout {
+        private final JdbcClient jdbc;
+        private final Payments payments;
+        private final TransactionTemplate tx;
+        Checkout(JdbcClient jdbc, Payments payments, TransactionTemplate tx) {
+            this.jdbc = jdbc; this.payments = payments; this.tx = tx;
+        }
+
+        public String buy(String item, int amount) {
+            long id = tx.execute(s -> jdbc.sql("insert into orders(item, status) values (?, 'NEW') returning id")
+                .param(item).query(Long.class).single());               // committed here
+
+            String receipt = payments.charge(id, amount);               // no transaction, no connection
+
+            tx.executeWithoutResult(s -> jdbc.sql("update orders set status = 'PAID', receipt = ? where id = ?")
+                .params(receipt, id).update());
+            return receipt;
+        }
+    }
+    ```
+
+    `execute` starts a transaction, runs the callback, and commits when it returns. For an exception, it rolls back.
+
+    Why not `@Transactional` on three methods? They would have to be in another bean, because calls on `this` go past the proxy. With the template, the order of the steps stays visible in one place.
+
+    **The price** is that there are new states between the steps:
+
+    | Crash | In the database | What to do |
+    |---|---|---|
+    | before the charge | `NEW` | nothing was paid |
+    | after the charge, before the second transaction | `NEW` | **was paid** |
+
+    From the outside, both look the same. So a job looks for orders that have been `NEW` for some minutes and asks the payment service: "Do you know order 17?" That's why the order is stored **before** the call, and why its id goes along.
+
+    The same id serves as an idempotency key. If the call is repeated, the service should recognise it and not charge twice.
+
+    Further settings belong to the template object. So make one per setting instead of changing a shared one:
+
+    ```java
+    var report = new TransactionTemplate(manager);
+    report.setReadOnly(true);
+    report.setTimeout(30);                          // seconds
+    ```
+
+    The Spring documentation says that programmatic transactions are a good idea if you have only a few of them. Use the annotation for the normal case, and the template where you need borders inside a method.
+  followUps:
+    - What if the customer closes the browser during the call?
+    - Why does the second update have to run again safely?
+  mistakes:
+    - Calling buy from a method that is transactional itself. Then everything is one transaction again.
+    - Storing the order only after the payment. After a crash, nobody knows what was paid for.
+  docs: https://docs.spring.io/spring-framework/reference/data-access/transaction/programmatic.html#tx-prog-template
+  tags: [transactiontemplate, external-call, states]
+
+- id: tx-somebody-was-faster
+  level: medium
+  type: code
+  question: Two people open the same product in a form. The second one to save must not overwrite the first one without noticing. Write it with a version column. What should the second person see?
+  short: >-
+    Store a version in the row, send it to the form and back, and update only where the version is still the same. Zero changed rows mean that somebody was faster. Then show a message and both versions, and don't throw the input away.
+  answer: |
+    ```java
+    record Product(int id, String name, int price, int version) { }
+
+    @Repository
+    class Products {
+        private final JdbcClient jdbc;
+        Products(JdbcClient jdbc) { this.jdbc = jdbc; }
+
+        Product find(int id) {
+            return jdbc.sql("select id, name, price, version from product where id = ?").param(id).query(Product.class).single();
+        }
+
+        Product save(Product p) {
+            return jdbc.sql("""
+                    update product set name = :name, price = :price, version = version + 1
+                    where id = :id and version = :version
+                    returning id, name, price, version""")
+                .paramSource(p).query(Product.class).optional()
+                .orElseThrow(() -> new OptimisticLockingFailureException("product " + p.id() + " was changed or deleted"));
+        }
+    }
+    ```
+
+    The form carries the version, in a hidden field or in the JSON. It comes back with the change. In a run with two saves that both started from version 0, the first one gets version 1 and the second one the exception.
+
+    This is **optimistic locking**. Nothing is locked while somebody thinks. The check happens only when saving. It's right when conflicts are rare.
+
+    With JPA, an annotation does the same:
+
+    ```java
+    @Version
+    private int version;
+    ```
+
+    Hibernate then adds `and version = ?` to each update. Spring reports a conflict as an `ObjectOptimisticLockingFailureException`. It comes at the flush, so usually at the **end of the transaction** and not in the line with the setter. A `try` around the setter never sees it.
+
+    One trap with JPA: the version from the form has to be **compared**. If you load the entity anew, copy the fields and save, the version is always current, and the check never fails.
+
+    **What should the user see?** Not "Internal error", and not silence:
+
+    1. "Somebody has changed this product in the meantime."
+    2. The current values beside the own input.
+    3. A choice: take over the new values, or save anyway with the new version.
+
+    A retry by the program is right only for changes that don't depend on what the person saw, such as "add 5 to the stock". For a form, an automatic retry would be the very overwriting that you wanted to prevent.
+  followUps:
+    - Why is a timestamp worse than a number?
+    - Which status code would a REST API return?
+  mistakes:
+    - Reading the version in the saving request instead of taking it from the form.
+    - Keeping a database lock while somebody fills in a form.
+  docs: https://docs.hibernate.org/orm/7.4/userguide/html_single/#locking-optimistic
+  tags: [optimistic-locking, version, lost-update, ux]
+
+- id: tx-same-question-twice
+  level: medium
+  type: output
+  question: A asks for a balance and for a number of accounts, and then asks the same again. In between, B commits two changes. What does this print for the two levels?
+  code: |
+    // Session = one connection: run prints results, waits = blocked by a lock, goesOn = its result.
+    // account: 1 Ada 100, 2 Ben 100
+    public class SameQuestionTwice {
+        public static void main(String[] args) throws Exception {
+            for (String level : new String[] { "read committed", "repeatable read" }) {
+                System.out.println(level);
+                try (var ctx = Db.start(); var a = new Session("A"); var b = new Session("B")) {
+                    String one = "select balance from account where id = 1";
+                    String many = "select count(*) from account where balance >= 100";
+                    a.run("begin isolation level " + level, one, many);
+                    b.run("update account set balance = 500 where id = 1",
+                          "insert into account values (3, 'Cleo', 300)");
+                    a.run(one, many, "commit", one);
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    At read committed, A sees 100 and 2, then 500 and 3. Each statement gets a new snapshot. At repeatable read, both questions give 100 and 2 twice, as the snapshot belongs to the transaction. After the commit, A sees 500 in both cases.
+  answer: |
+    ```text
+    read committed
+    A: 100
+    A: 2
+    B: 1 changed
+    B: 1 changed
+    A: 500
+    A: 3
+    A: 500
+    repeatable read
+    A: 100
+    A: 2
+    B: 1 changed
+    B: 1 changed
+    A: 100
+    A: 2
+    A: 500
+    ```
+
+    Two anomalies in one program:
+
+    - **Non-repeatable read:** the same row has another value, 100 and then 500.
+    - **Phantom read:** the same condition finds other rows, 2 and then 3.
+
+    | Level | Snapshot | Good for |
+    |---|---|---|
+    | READ COMMITTED, the default | new for each **statement** | most short writing transactions |
+    | REPEATABLE READ | one for the **transaction** | reports with several queries that must fit together |
+
+    The SQL standard would allow phantoms at REPEATABLE READ. PostgreSQL doesn't show them, since its snapshot covers the whole database and not only the rows that were read.
+
+    When does it matter in practice? Take a monthly report. The first query adds up all sales, the second one splits them by country. At READ COMMITTED, a sale in between makes the parts larger than the total. Somebody will ask you about it.
+
+    ```java
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public Report month(YearMonth month) { … }
+    ```
+
+    A transaction that only reads can't get a serialization error at this level. So for reports, there's hardly a disadvantage. Only a **long** one is a problem, because the database has to keep all old versions of rows for it.
+
+    A single query with both numbers would work too. One statement always sees one snapshot.
+
+    All levels with examples in `psql` are in [Isolation levels and their anomalies](/learn/database/advanced/isolation-levels).
+  followUps:
+    - What happens if A wants to change account 1 at repeatable read?
+    - When exactly is the snapshot taken?
+  mistakes:
+    - Believing that a transaction always shows a frozen picture of the data.
+    - Setting REPEATABLE READ everywhere without a retry for writing transactions.
+  docs: https://www.postgresql.org/docs/17/transaction-iso.html#XACT-REPEATABLE-READ
+  tags: [isolation, phantom, non-repeatable-read, snapshot]
+
+- id: tx-what-read-only-does
+  level: medium
+  type: concept
+  question: What does readOnly = true change, on each level from Spring down to PostgreSQL? Is it only a hint?
+  code: |
+    @Transactional(readOnly = true)
+    public List<Product> search(String text) { … }
+  codeLang: java
+  short: >-
+    Spring passes the wish on. Hibernate stops looking for changes and doesn't flush. The driver starts a read-only transaction, and PostgreSQL then rejects every insert, update and delete. A routing data source can use it to go to a replica. It doesn't lock anything and gives no better isolation.
+  answer: |
+    | Level | What happens |
+    |---|---|
+    | **Spring** | calls `setReadOnly(true)` on the connection and remembers the flag for the thread |
+    | **Hibernate** | flush mode `MANUAL`, entities are loaded as read-only. Changes to them are silently ignored |
+    | **PostgreSQL driver** | begins the transaction as `READ ONLY` |
+    | **PostgreSQL** | refuses `INSERT`, `UPDATE`, `DELETE` and DDL with error 25006 |
+
+    This was checked with Hibernate 7.4 and PostgreSQL 17. In a test, an entity was changed in a read-only method. Afterwards, the old value was still in the database, and there was **no exception**. The same method without `readOnly` saved it.
+
+    So with plain JDBC, a forgotten write is a clear error. With JPA, it's a silent loss. Keep that in mind when somebody says "my setter doesn't save".
+
+    **What does it bring?**
+
+    - Less work for Hibernate. It doesn't keep a copy of each entity to find changes.
+    - Protection against accidental writes.
+    - A marker for a routing data source that sends reading to a replica.
+
+    **What doesn't it do?**
+
+    - It isn't a faster mode for a single select.
+    - It doesn't give a common snapshot for several queries. You need REPEATABLE READ for that.
+    - It needs a connection, like any other transaction.
+
+    If a read-only method is called within a read-write transaction, it joins it, and the flag is ignored. The other way round, a writing method within a read-only transaction fails.
+
+    The Javadoc calls the flag a hint, because a transaction manager that can't use it doesn't have to throw an exception. With PostgreSQL, it's more than a hint.
+  followUps:
+    - What happens to a write in a REQUIRES_NEW method called from here?
+    - What is the danger of reading from a replica right after a write?
+  mistakes:
+    - Thinking that readOnly avoids a transaction.
+    - Using it as a replacement for permissions in the database.
+  docs: https://docs.spring.io/spring-framework/docs/7.1.0/javadoc-api/org/springframework/transaction/annotation/Transactional.html#readOnly()
+  tags: [readonly, hibernate, replica]
+
+- id: tx-silent-part
+  level: hard
+  type: output
+  question: The bonus points aren't important, so the order catches their exception. The two variants differ in one annotation. What does this print?
+  code: |
+    // Db.start: Spring with a pool, a JdbcTransactionManager and the tables account (1 Ada 100, 2 Ben 100) and note.
+    import org.springframework.jdbc.core.simple.JdbcClient;
+    import org.springframework.transaction.annotation.Transactional;
+    import org.springframework.transaction.support.TransactionTemplate;
+
+    public class SilentPart {
+        static class Points {
+            final JdbcClient jdbc;
+            Points(JdbcClient jdbc) { this.jdbc = jdbc; }
+            @Transactional public void add() { throw new IllegalStateException("no points today"); }
+            public void addWithout() { throw new IllegalStateException("no points today"); }
+        }
+        static class Orders {
+            final JdbcClient jdbc; final Points points;
+            Orders(JdbcClient jdbc, Points points) { this.jdbc = jdbc; this.points = points; }
+
+            @Transactional public String place(String text, Runnable bonus) {
+                jdbc.sql("insert into note(text) values (?)").param(text).update();
+                try { bonus.run(); } catch (IllegalStateException e) { System.out.println("ignored: " + e.getMessage()); }
+                return text + " is placed";
+            }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = Db.start(Points.class, Orders.class)) {
+                Orders orders = ctx.getBean(Orders.class);
+                Points points = ctx.getBean(Points.class);
+                try {
+                    System.out.println(orders.place("order 1", points::add));
+                } catch (RuntimeException e) { System.out.println(e.getClass().getSimpleName()); }
+                System.out.println(orders.place("order 2", points::addWithout));
+                System.out.println(Db.notes(ctx.getBean(JdbcClient.class)));
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Order 1 fails with an UnexpectedRollbackException, although the exception was caught. The transactional add joined the transaction and marked it as rollback-only when the exception passed its proxy. addWithout has no proxy advice, so order 2 is placed and saved. Only order 2 is in the table.
+  answer: |
+    ```text
+    ignored: no points today
+    UnexpectedRollbackException
+    ignored: no points today
+    order 2 is placed
+    [order 2]
+    ```
+
+    Both methods belong to **one** database transaction, but each has its own view of it. Spring speaks of one *physical* and two *logical* transactions.
+
+    1. `place` starts the transaction. `add` joins it.
+    2. The exception leaves `add` and passes its proxy. The rule says rollback. But the transaction isn't its own, so the proxy can only leave a **mark**: rollback-only.
+    3. `place` catches the exception and returns normally. Its proxy wants to commit.
+    4. The transaction manager sees the mark, rolls back, and throws the `UnexpectedRollbackException`. Otherwise, the caller would believe that the order was saved.
+
+    The line `order 1 is placed` never appears, because the exception comes from the proxy **after** the method has returned. So you won't find it with a breakpoint in `place`.
+
+    **What to do?** It depends on what you want:
+
+    | Wish | Solution |
+    |---|---|
+    | points may fail, the order stays | points after the commit, with an event |
+    | points in the same transaction, undone alone | `NESTED`, a savepoint |
+    | points saved independently | `REQUIRES_NEW`, with a second connection |
+    | `add` only calculates | no `@Transactional` there |
+
+    `noRollbackFor` on `add` also removes the mark. But then everything that `add` has already written stays, and with PostgreSQL, a failed SQL statement has broken the whole transaction anyway.
+
+    In the log, the message is "Transaction rolled back because it has been marked as rollback-only". It doesn't name the cause. The real exception is the one that somebody caught, maybe without a log line.
+  followUps:
+    - What changes if add is called on this?
+    - How would you find the swallowed exception in a big application?
+  mistakes:
+    - Catching the UnexpectedRollbackException and going on.
+    - Putting REQUIRES_NEW everywhere to get rid of the message.
+  docs: https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/tx-propagation.html#tx-propagation-required
+  tags: [rollback-only, unexpectedrollback, propagation]
+
+- id: tx-seven-kinds
+  level: hard
+  type: output
+  question: For each propagation, the program compares the id of the transaction in the database, once without an outer transaction and once within one. What does this print?
+  code: |
+    // Db.start: Spring with a pool, a JdbcTransactionManager and the tables account (1 Ada 100, 2 Ben 100) and note.
+    import org.springframework.jdbc.core.simple.JdbcClient;
+    import org.springframework.transaction.*;
+    import org.springframework.transaction.annotation.Propagation;
+    import org.springframework.transaction.support.*;
+
+    public class SevenKinds {
+        static JdbcClient jdbc;
+
+        static String id() {
+            if (!TransactionSynchronizationManager.isActualTransactionActive()) return "none";
+            return jdbc.sql("select pg_current_xact_id()::text").query(String.class).single();
+        }
+
+        static String inner(PlatformTransactionManager manager, Propagation kind, String outer) {
+            try {
+                return new TransactionTemplate(manager, new DefaultTransactionDefinition(kind.value())).execute(status -> {
+                    String id = id();
+                    return id.equals("none") ? "none" : id.equals(outer) ? "same" + (status.hasSavepoint() ? ", savepoint" : "") : "new";
+                });
+            } catch (IllegalTransactionStateException e) { return "exception"; }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = Db.start()) {
+                jdbc = ctx.getBean(JdbcClient.class);
+                var manager = ctx.getBean(PlatformTransactionManager.class);
+                for (Propagation kind : Propagation.values()) {
+                    String without = inner(manager, kind, "no outer");
+                    String within = new TransactionTemplate(manager).execute(s -> inner(manager, kind, id()));
+                    System.out.println(kind + ": " + without + " | " + within);
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    REQUIRED is new, then same. SUPPORTS is none, then same. MANDATORY throws without an outer one. REQUIRES_NEW is always new. NOT_SUPPORTED is always none. NEVER throws within one. NESTED is new without an outer one, and within one it's the same transaction with a savepoint.
+  answer: |
+    ```text
+    REQUIRED: new | same
+    SUPPORTS: none | same
+    MANDATORY: exception | same
+    REQUIRES_NEW: new | new
+    NOT_SUPPORTED: none | none
+    NEVER: none | exception
+    NESTED: new | same, savepoint
+    ```
+
+    | Propagation | In words | Typical use |
+    |---|---|---|
+    | `REQUIRED` | join, or start one | the default, nearly always right |
+    | `REQUIRES_NEW` | always an own one, the outer one waits | a log entry that has to survive |
+    | `NESTED` | a savepoint in the outer one | one step may fail |
+    | `MANDATORY` | only join, otherwise an error | a method that makes no sense alone |
+    | `SUPPORTS` | join, or do without | reading methods, rarely needed |
+    | `NOT_SUPPORTED` | pause the outer one, run without | a long calculation or a call |
+    | `NEVER` | an error if there's one | a slow call that must not be in a transaction |
+
+    **"Paused"** is misleading. With `REQUIRES_NEW` and `NOT_SUPPORTED`, the outer transaction stays open in the database, keeps its locks, and keeps its connection. Spring only takes it off the thread for a while.
+
+    For `NEVER` and `MANDATORY`, it's an `IllegalTransactionStateException`. They are good guards: with `NEVER` on the client of a slow service, a test finds the first place that calls it within a transaction.
+
+    "None" in the table doesn't mean that the database runs without a transaction. Each statement is then committed on its own.
+
+    `NESTED` needs savepoints. It works with the `JdbcTransactionManager`. The `JpaTransactionManager` doesn't offer it for entities by default, because Hibernate's memory of loaded entities can't go back to a savepoint.
+
+    And remember that all of this depends on the proxy. Called on `this`, every one of the seven does nothing.
+  followUps:
+    - What does SUPPORTS do with two selects, and why can that surprise you?
+    - How many connections does a thread need for REQUIRES_NEW?
+  mistakes:
+    - Mixing up NESTED and REQUIRES_NEW.
+    - Thinking that NOT_SUPPORTED gives back the connection of the outer transaction.
+  docs: https://docs.spring.io/spring-framework/docs/7.1.0/javadoc-api/org/springframework/transaction/annotation/Propagation.html
+  tags: [propagation, requires-new, nested, mandatory]
+
+- id: tx-nested-or-new
+  level: hard
+  type: output
+  question: In run A, both inner steps fail and the import goes on. In run B, the inner steps succeed and the import fails at the end. Which notes are in the table?
+  code: |
+    // Db.start: Spring with a pool, a JdbcTransactionManager and the tables account (1 Ada 100, 2 Ben 100) and note.
+    import org.springframework.jdbc.core.simple.JdbcClient;
+    import org.springframework.transaction.annotation.*;
+
+    public class NestedOrNew {
+        static class Steps {
+            final JdbcClient jdbc;
+            Steps(JdbcClient jdbc) { this.jdbc = jdbc; }
+            void save(String text, boolean fail) {
+                jdbc.sql("insert into note(text) values (?)").param(text).update();
+                if (fail) throw new IllegalStateException();
+            }
+            @Transactional(propagation = Propagation.NESTED) public void nested(String t, boolean fail) { save(t, fail); }
+            @Transactional(propagation = Propagation.REQUIRES_NEW) public void fresh(String t, boolean fail) { save(t, fail); }
+        }
+        static class Import {
+            final Steps steps;
+            Import(Steps steps) { this.steps = steps; }
+
+            @Transactional public void run(String name, boolean innerFails, boolean outerFails) {
+                steps.save(name + " start", false);
+                try { steps.nested(name + " nested", innerFails); } catch (IllegalStateException e) { }
+                try { steps.fresh(name + " fresh", innerFails); } catch (IllegalStateException e) { }
+                if (outerFails) throw new IllegalStateException();
+            }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = Db.start(Steps.class, Import.class)) {
+                Import job = ctx.getBean(Import.class);
+                job.run("A", true, false);
+                try { job.run("B", false, true); } catch (IllegalStateException e) { }
+                System.out.println(Db.notes(ctx.getBean(JdbcClient.class)));
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Only A start and B fresh. In A, the nested step went back to its savepoint, the fresh one rolled back its own transaction, and the rest was committed. In B, the outer rollback also removed the nested step. Only the fresh one had already been committed.
+  answer: |
+    ```text
+    [A start, B fresh]
+    ```
+
+    | | `NESTED` | `REQUIRES_NEW` |
+    |---|---|---|
+    | In the database | a savepoint in the same transaction | a second transaction |
+    | Connections | 1 | **2** |
+    | Inner step fails | only its part is undone | only its part is undone |
+    | Outer fails later | inner part is undone **too** | inner part **stays** |
+    | Inner sees uncommitted rows of the outer | yes | **no** |
+    | Can wait for a lock of the outer | no | **yes, forever** |
+
+    The last line is a nasty one. The outer transaction changes a row, and the `REQUIRES_NEW` method wants to change the same row. It waits for the outer one, and the outer one waits for the method to return. PostgreSQL sees only one transaction that waits for another one, which is idle. That's no deadlock for it, so nobody is stopped. Only a `lock_timeout` ends it.
+
+    **When to take which?**
+
+    - `REQUIRES_NEW`: the entry has to survive a rollback. Examples are a log of failed payments or a counter of wrong passwords.
+    - `NESTED`: one of many steps may fail, and the rest should go on. All of it still belongs together.
+
+    Why does the outer transaction work again after an error in the nested step? After a failed statement, PostgreSQL refuses everything until the rollback. A rollback **to the savepoint** is enough. Without the savepoint, the outer part couldn't go on.
+
+    Savepoints aren't free. One per row in a huge import is slow. Then check the rows before inserting, or use `on conflict do nothing`.
+  followUps:
+    - How would you write a log entry that survives, without a second connection?
+    - What would JpaTransactionManager say to NESTED?
+  mistakes:
+    - Expecting that a nested step survives the rollback of the outer one.
+    - Calling the two methods on this.
+  docs: https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/tx-propagation.html#tx-propagation-nested
+  tags: [nested, savepoint, requires-new, locks]
+
+- id: tx-pool-of-two
+  level: hard
+  type: output
+  question: The pool has two connections and waits 500 ms for a free one. Each request opens an outer transaction and then a REQUIRES_NEW one. What does this print for one and for two requests at the same time?
+  code: |
+    // Db.start: Spring with a pool, a JdbcTransactionManager and the tables account (1 Ada 100, 2 Ben 100) and note.
+    import com.zaxxer.hikari.HikariDataSource;
+    import java.util.*;
+    import java.util.concurrent.*;
+    import org.springframework.jdbc.core.simple.JdbcClient;
+    import org.springframework.transaction.*;
+    import org.springframework.transaction.support.TransactionTemplate;
+
+    public class PoolOfTwo {
+        static void meet(CyclicBarrier all) {
+            try { all.await(); } catch (Exception e) { throw new IllegalStateException(e); }
+        }
+
+        public static void main(String[] args) throws Exception {
+            try (var ctx = Db.start(); var threads = Executors.newFixedThreadPool(2)) {
+                ctx.getBean(HikariDataSource.class).setMaximumPoolSize(2);
+                var manager = ctx.getBean(PlatformTransactionManager.class);
+                var jdbc = ctx.getBean(JdbcClient.class);
+                var outer = new TransactionTemplate(manager);
+                var fresh = new TransactionTemplate(manager);
+                fresh.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+
+                for (int users = 1; users <= 2; users++) {
+                    var all = new CyclicBarrier(users);
+                    Callable<String> request = () -> outer.execute(o -> {
+                        meet(all);                                  // everybody has an outer transaction
+                        String answer;
+                        try {
+                            answer = fresh.execute(i -> jdbc.sql("select 'ok'").query(String.class).single());
+                        } catch (CannotCreateTransactionException e) { answer = "no connection"; }
+                        meet(all);                                  // nobody has given one back yet
+                        return answer;
+                    });
+                    var answers = new ArrayList<String>();
+                    for (var done : threads.invokeAll(Collections.nCopies(users, request))) answers.add(done.get());
+                    System.out.println(users + " at the same time: " + answers);
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    One request works, as it finds its second connection. With two, each holds one connection for the outer transaction and waits for another one. The pool is empty, and both get no connection after 500 ms. It's a deadlock in the pool that PostgreSQL can't see.
+  answer: |
+    ```text
+    1 at the same time: [ok]
+    2 at the same time: [no connection, no connection]
+    ```
+
+    The barriers only make sure that both requests are really in their outer transaction. Under load, that happens by itself.
+
+    Each request needs **two** connections at once. It gives the first one back only when it has got the second one. If all connections are first ones, nobody moves.
+
+    With the default settings of HikariCP, 10 connections and 30 seconds, it looks like this: the application works all day, then ten requests come at the same moment, and everything stands still for 30 seconds. Then there are ten `CannotCreateTransactionException`, and it works again. The database is idle during that time.
+
+    **How large would the pool have to be?** With `n` threads, each needing `k` connections at once, at least `n × (k − 1) + 1`. Then one thread always gets all it needs. For two connections each, that's one more than the number of threads. The Spring documentation says the same.
+
+    With Tomcat's 200 threads, that would be 201 connections, which is too many. So:
+
+    1. Do without `REQUIRES_NEW` where you can. Write the log entry **after** the transaction, in the caller.
+    2. Limit the number of requests in this method, for example with `@ConcurrencyLimit` from Spring 7.
+    3. Give the entries that have to survive a small pool of their own.
+
+    The same trap without `REQUIRES_NEW`: a method in a transaction calls `dataSource.getConnection()` itself, or starts other threads that need connections, and waits for them.
+
+    You recognise it in a thread dump. Many threads stand in `HikariPool.getConnection`, and further down in the same stack, there's a second `TransactionInterceptor`.
+  followUps:
+    - Do virtual threads make it better or worse?
+    - Why doesn't a longer timeout help?
+  mistakes:
+    - Doubling the pool and hoping. The next peak is larger.
+    - Looking for the deadlock in the log of PostgreSQL.
+  docs: https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/tx-propagation.html#tx-propagation-requires_new
+  tags: [pool, deadlock, requires-new, hikaricp]
+
+- id: tx-write-when-read-only
+  level: hard
+  type: output
+  question: A read-only report wants to note that it was printed, once in a transaction of its own and once in the common one. What does this print?
+  code: |
+    // Db.start: Spring with a pool, a JdbcTransactionManager and the tables account (1 Ada 100, 2 Ben 100) and note.
+    import org.springframework.dao.DataAccessException;
+    import org.springframework.jdbc.core.simple.JdbcClient;
+    import org.springframework.transaction.annotation.*;
+
+    public class WriteWhenReadOnly {
+        static class Log {
+            final JdbcClient jdbc;
+            Log(JdbcClient jdbc) { this.jdbc = jdbc; }
+            @Transactional public void joined() { write("joined"); }
+            @Transactional(propagation = Propagation.REQUIRES_NEW) public void fresh() { write("fresh"); }
+            void write(String text) { jdbc.sql("insert into note(text) values (?)").param(text).update(); }
+        }
+        static class Report {
+            final Log log; final JdbcClient jdbc;
+            Report(Log log, JdbcClient jdbc) { this.log = log; this.jdbc = jdbc; }
+
+            @Transactional(readOnly = true) public void print(Runnable remember) {
+                System.out.println("read_only " + jdbc.sql("show transaction_read_only").query(String.class).single());
+                remember.run();
+            }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = Db.start(Log.class, Report.class)) {
+                Report report = ctx.getBean(Report.class);
+                Log log = ctx.getBean(Log.class);
+                report.print(log::fresh);
+                try { report.print(log::joined); } catch (DataAccessException e) {
+                    System.out.println(((java.sql.SQLException) e.getRootCause()).getSQLState() + " " + e.getRootCause().getMessage());
+                }
+                System.out.println(Db.notes(ctx.getBean(JdbcClient.class)));
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The report runs with read_only on. The fresh note has a transaction of its own, which may write, so it's saved. The joined note runs in the read-only transaction. Its own annotation is ignored, and PostgreSQL refuses the insert with 25006. Only fresh is in the table.
+  answer: |
+    ```text
+    read_only on
+    read_only on
+    25006 ERROR: cannot execute INSERT in a read-only transaction
+    [fresh]
+    ```
+
+    `joined` has a plain `@Transactional`, so "read-write". But `REQUIRED` joins what's there, **with its settings**. The flag of the inner method isn't even looked at.
+
+    The error comes from PostgreSQL. It means that `readOnly = true` really arrived there. With H2 or another database in a test, the same insert may pass. That's a good reason to test with the real database.
+
+    With JPA, it can be worse. In a read-only transaction, Hibernate doesn't flush by itself. A changed entity is then simply not written, without any exception.
+
+    **How do you find such places early?** By default, Spring is lenient. This setting makes it strict:
+
+    ```java
+    manager.setValidateExistingTransaction(true);
+    ```
+
+    Now a writing method that is called within a read-only transaction fails at once with an `IllegalTransactionStateException`. The message names the reason, even if the method wouldn't have written anything this time. The same check covers different isolation levels.
+
+    **What's the right design here?** A report that writes isn't a read-only operation. Options:
+
+    - Publish an event, and write after the report is finished.
+    - `REQUIRES_NEW`, as here. It costs a second connection.
+    - Be honest and make the whole method read-write.
+
+    The fresh note stays even if the report fails later. For "was printed", that would be wrong. For "was requested", it's right.
+  followUps:
+    - What would happen with SUPPORTS on the inner method?
+    - How does a replica react to the insert?
+  mistakes:
+    - Reading the annotation of the inner method and believing it.
+    - Testing with an in-memory database only.
+  docs: https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/tx-propagation.html#tx-propagation-required
+  tags: [readonly, propagation, postgresql]
+
+- id: tx-time-is-up
+  level: hard
+  type: output
+  question: Three methods have a timeout of one second and take longer, each in another way. What does this print?
+  code: |
+    // Db.start: Spring with a pool, a JdbcTransactionManager and the tables account (1 Ada 100, 2 Ben 100) and note.
+    import org.springframework.jdbc.core.simple.JdbcClient;
+    import org.springframework.transaction.annotation.Transactional;
+
+    public class TimeIsUp {
+        static class Work {
+            final JdbcClient jdbc;
+            Work(JdbcClient jdbc) { this.jdbc = jdbc; }
+
+            void query(double seconds) { jdbc.sql("select pg_sleep(?)::text").param(seconds).query(String.class).single(); }
+            void think(long millis) { try { Thread.sleep(millis); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } }
+
+            @Transactional(timeout = 1) public void slowQuery() { query(5); }
+            @Transactional(timeout = 1) public void slowJavaThenQuery() { think(1300); query(0); }
+            @Transactional(timeout = 1) public void queryThenSlowJava() { query(0); think(1300); }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = Db.start(Work.class)) {
+                Work work = ctx.getBean(Work.class);
+                for (Runnable task : new Runnable[] { work::slowQuery, work::slowJavaThenQuery, work::queryThenSlowJava })
+                    try { task.run(); System.out.println("committed"); }
+                    catch (RuntimeException e) { System.out.println(e.getClass().getSimpleName()); }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The slow query is stopped after a second with a QueryTimeoutException. The second method is slow in Java, and its next query fails with a TransactionTimedOutException. The third one is slow after its last query. Nobody checks the clock there, and it's committed.
+  answer: |
+    ```text
+    QueryTimeoutException
+    TransactionTimedOutException
+    committed
+    ```
+
+    The timeout of Spring isn't an alarm clock. It's a **deadline that is looked at when a statement starts**:
+
+    | Moment | What happens |
+    |---|---|
+    | Transaction begins | deadline = now + 1 s |
+    | Each statement through `JdbcTemplate`, `JdbcClient` or JPA | the remaining time is set as the query timeout of the statement |
+    | The remaining time is used up | `TransactionTimedOutException`, before the statement is sent |
+    | Statement takes too long | the driver cancels it, `QueryTimeoutException` |
+    | Commit | no check |
+
+    So the value protects against slow **queries**, and not against slow Java code. A call to a partner that takes a minute within the transaction isn't interrupted. That call needs its own timeout.
+
+    The remaining time is rounded up to whole seconds. A statement can therefore run a little beyond the deadline.
+
+    Code that uses a `Connection` directly doesn't know the deadline. It has to call `DataSourceUtils.applyTransactionTimeout(statement, dataSource)`.
+
+    Also, the timeout of a method that **joins** a transaction is ignored. Only the one that starts it counts.
+
+    For a real upper limit, PostgreSQL has its own settings:
+
+    ```sql
+    set local lock_timeout = '2s';                         -- waiting for a lock
+    set local statement_timeout = '10s';                   -- one statement
+    set local idle_in_transaction_session_timeout = '30s'; -- doing nothing in between
+    set local transaction_timeout = '60s';                 -- all of it, since version 17
+    ```
+
+    The last two end the **connection**. The pool has to replace it, and the program gets an error at the next statement.
+  followUps:
+    - Where do you set a default for all transactions in Spring Boot?
+    - Which of the four settings would have stopped the third method?
+  mistakes:
+    - Believing that the method is interrupted when the time is up.
+    - Setting a timeout on an inner method that joins.
+  docs: https://docs.spring.io/spring-framework/docs/7.1.0/javadoc-api/org/springframework/jdbc/datasource/DataSourceTransactionManager.html
+  tags: [timeout, query-timeout, postgresql]
+
+- id: tx-catch-the-duplicate
+  level: hard
+  type: output
+  question: Tags that already exist should simply be skipped. The first method catches the exception, the second one asks the database not to throw any. What does this print?
+  code: |
+    // Db.start: Spring with a pool, a JdbcTransactionManager and the tables account (1 Ada 100, 2 Ben 100) and note.
+    import org.springframework.dao.*;
+    import org.springframework.jdbc.core.simple.JdbcClient;
+    import org.springframework.transaction.annotation.Transactional;
+
+    public class CatchTheDuplicate {
+        static class Tags {
+            final JdbcClient jdbc;
+            Tags(JdbcClient jdbc) { this.jdbc = jdbc; }
+            int insert(String tag, String end) { return jdbc.sql("insert into note(text) values (?)" + end).param(tag).update(); }
+
+            @Transactional public void withCatch(String... tags) {
+                for (String tag : tags)
+                    try { insert(tag, ""); } catch (DuplicateKeyException e) { System.out.println("known: " + tag); }
+            }
+            @Transactional public void withConflict(String... tags) {
+                for (String tag : tags)
+                    if (insert(tag, " on conflict do nothing") == 0) System.out.println("known: " + tag);
+            }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = Db.start(Tags.class)) {
+                Tags tags = ctx.getBean(Tags.class);
+                JdbcClient jdbc = ctx.getBean(JdbcClient.class);
+                try { tags.withCatch("java", "java", "sql"); }
+                catch (DataAccessException e) { System.out.println(((java.sql.SQLException) e.getCause()).getSQLState()); }
+                System.out.println(Db.notes(jdbc));
+                tags.withConflict("java", "java", "sql");
+                System.out.println(Db.notes(jdbc));
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The first method catches the duplicate, but the next insert fails with 25P02. After an error, PostgreSQL refuses everything until the rollback, so the table stays empty. With on conflict do nothing, there is no error, only zero changed rows. Then java and sql are saved.
+  answer: |
+    ```text
+    known: java
+    25P02
+    []
+    known: java
+    [java, sql]
+    ```
+
+    In Java, a caught exception is done. In PostgreSQL, a failed statement leaves the whole transaction **aborted**. The next statement gets:
+
+    ```text
+    ERROR: current transaction is aborted, commands ignored until end of transaction block
+    ```
+
+    That's the SQLSTATE `25P02`. Whoever reads only this line in the log looks in the wrong place. The cause is the error **before** it. The PostgreSQL driver helps and hangs the first error into the chain of causes.
+
+    Other databases behave differently. In MySQL, only the failed statement is undone after a duplicate key. So code like the first method may have worked for years before a migration.
+
+    **Three repairs:**
+
+    1. **No error at all:** `on conflict do nothing`, and look at the number of rows. Best for this case. It's also safe when two sessions insert the same tag.
+    2. **A savepoint**, so `NESTED` on a method in another bean. Right if the step is more than one insert.
+    3. **Each tag in a transaction of its own.** Right if they don't belong together.
+
+    Checking first with a select is no repair. Between the select and the insert, another session can be faster.
+
+    With JPA, there's one more surprise. `persist` or `save` often sends the insert only at the flush. Then the exception appears at the end of the transaction, far away from the `try`.
+
+    And what if the duplicate had been the **last** tag? Then no further statement fails. Spring sends a commit, PostgreSQL answers with a rollback, and the method returns normally. In a run with pgJDBC 42.7.14, there was no exception, and the table was empty. That's the worst variant, since nobody notices the loss.
+  followUps:
+    - What does on conflict do update offer in addition?
+    - How do you get the id of a tag that already exists?
+  mistakes:
+    - Believing that catch makes the transaction healthy again.
+    - Searching for the cause at the statement that reports 25P02.
+  docs: https://www.postgresql.org/docs/17/sql-insert.html#SQL-ON-CONFLICT
+  tags: [postgresql, aborted, duplicate-key, on-conflict]
+
+- id: tx-phases-of-an-event
+  level: hard
+  type: output
+  question: Five listeners wait for the same event, each in another phase. The order is once successful, once not, and once without a transaction. What does this print?
+  code: |
+    // Db.start: Spring with a pool, a JdbcTransactionManager and the tables account (1 Ada 100, 2 Ben 100) and note.
+    import org.springframework.context.ApplicationEventPublisher;
+    import org.springframework.context.event.EventListener;
+    import org.springframework.core.annotation.Order;
+    import org.springframework.transaction.annotation.Transactional;
+    import org.springframework.transaction.event.*;
+
+    public class PhasesOfAnEvent {
+        record Placed(String order) { }
+
+        static class Listeners {
+            @Order(2) @TransactionalEventListener(phase = TransactionPhase.AFTER_COMPLETION) void end(Placed e) { say("completion", e); }
+            @Order(1) @TransactionalEventListener(phase = TransactionPhase.AFTER_ROLLBACK) void undone(Placed e) { say("rollback", e); }
+            @Order(1) @TransactionalEventListener void done(Placed e) { say("commit", e); }
+            @TransactionalEventListener(phase = TransactionPhase.BEFORE_COMMIT) void before(Placed e) { say("before commit", e); }
+            @EventListener void now(Placed e) { say("now", e); }
+            void say(String phase, Placed e) { System.out.println("  " + phase + " " + e.order()); }
+        }
+        static class Orders {
+            final ApplicationEventPublisher events;
+            Orders(ApplicationEventPublisher events) { this.events = events; }
+            @Transactional public void place(String order, boolean fail) { publish(order); if (fail) throw new IllegalStateException(); }
+            public void publish(String order) { events.publishEvent(new Placed(order)); System.out.println("  end of method"); }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = Db.start(Listeners.class, Orders.class)) {
+                Orders orders = ctx.getBean(Orders.class);
+                System.out.println("success");
+                orders.place("1", false);
+                System.out.println("failure");
+                try { orders.place("2", true); } catch (IllegalStateException e) { }
+                System.out.println("no transaction");
+                orders.publish("3");
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The plain listener always runs at once. After success come before commit, commit and completion. After a failure come rollback and completion, without before commit. Without a transaction, only the plain listener runs, and the other four drop the event silently.
+  answer: |
+    ```text
+    success
+      now 1
+      end of method
+      before commit 1
+      commit 1
+      completion 1
+    failure
+      now 2
+      end of method
+      rollback 2
+      completion 2
+    no transaction
+      now 3
+      end of method
+    ```
+
+    | Phase | Runs | An exception there |
+    |---|---|---|
+    | plain `@EventListener` | at once, in the transaction | rolls back |
+    | `BEFORE_COMMIT` | after the method, still in the transaction | **rolls back** |
+    | `AFTER_COMMIT`, the default | after the commit | changes nothing any more |
+    | `AFTER_ROLLBACK` | after a rollback | changes nothing |
+    | `AFTER_COMPLETION` | in both cases | changes nothing |
+
+    The `@Order` in the program isn't decoration. `AFTER_COMMIT` and `AFTER_COMPLETION` are called at the same point. Without a number, nobody promises which one comes first.
+
+    **What's each one good for?**
+
+    - Plain: the work belongs to the transaction, such as an entry in an outbox.
+    - `BEFORE_COMMIT`: a last check, or work that should be done once for many events.
+    - `AFTER_COMMIT`: a mail, a message, clearing a cache.
+    - `AFTER_ROLLBACK`: deleting a file that was uploaded before.
+
+    The third case is the trap in practice. A nightly job calls `publish` without `@Transactional`, and no mail goes out. No error, no warning. Either the job gets a transaction, or the listener gets `fallbackExecution = true`.
+
+    An exception in an after-commit listener is only logged, and the caller doesn't see it. So think about who finds out that the mail wasn't sent.
+
+    And all of this runs on the thread of the caller. For slow work, add `@Async`.
+  followUps:
+    - What may a listener do with the database after the commit?
+    - In which phase would you clear a cache, and why?
+  mistakes:
+    - Writing a listener for AFTER_COMMIT and forgetting the callers without a transaction.
+    - Relying on the order of listeners without a number.
+  docs: https://docs.spring.io/spring-framework/docs/7.1.0/javadoc-api/org/springframework/transaction/event/TransactionalEventListener.html
+  tags: [events, phases, transactionaleventlistener]
+
+- id: tx-another-thread
+  level: hard
+  type: output
+  question: place saves an order, lets another thread look and write, and then fails. What does this print?
+  code: |
+    // Db.start: Spring with a pool, a JdbcTransactionManager and the tables account (1 Ada 100, 2 Ben 100) and note.
+    import java.util.concurrent.*;
+    import org.springframework.jdbc.core.simple.JdbcClient;
+    import org.springframework.transaction.annotation.Transactional;
+    import org.springframework.transaction.support.TransactionSynchronizationManager;
+
+    public class AnotherThread {
+        static class Orders {
+            final JdbcClient jdbc;
+            Orders(JdbcClient jdbc) { this.jdbc = jdbc; }
+
+            String look() {
+                return TransactionSynchronizationManager.isActualTransactionActive() + " "
+                    + jdbc.sql("select count(*) from note").query(Integer.class).single();
+            }
+            void save(String text) { jdbc.sql("insert into note(text) values (?)").param(text).update(); }
+
+            @Transactional public void place(ExecutorService other) throws Exception {
+                save("order");
+                System.out.println("caller: " + look());
+                System.out.println("helper: " + other.submit(this::look).get());
+                other.submit(() -> save("stock")).get();
+                throw new IllegalStateException("payment failed");
+            }
+        }
+
+        public static void main(String[] args) throws Exception {
+            try (var ctx = Db.start(Orders.class); var other = Executors.newVirtualThreadPerTaskExecutor()) {
+                try { ctx.getBean(Orders.class).place(other); } catch (IllegalStateException e) { System.out.println(e.getMessage()); }
+                System.out.println(Db.notes(ctx.getBean(JdbcClient.class)));
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The caller sees its transaction and one note. The helper thread has no transaction and sees no note, since the order isn't committed. What the helper saves is committed at once on its own connection. So after the rollback, stock stays and order is gone.
+  answer: |
+    ```text
+    caller: true 1
+    helper: false 0
+    payment failed
+    [stock]
+    ```
+
+    Spring keeps the transaction in a `ThreadLocal`. Another thread has another `ThreadLocal`, so it has no transaction, gets another connection, and is a stranger for the database.
+
+    It doesn't matter how the thread is started. All of these leave the transaction behind:
+
+    - `@Async` methods
+    - `CompletableFuture.supplyAsync`
+    - a parallel stream
+    - an executor with virtual threads, as here
+
+    Virtual threads change nothing about the rule. A request that runs completely on **one** virtual thread has its transaction as usual.
+
+    Three mistakes follow from it:
+
+    1. **The helper doesn't see the order.** "Order 17 not found" in an `@Async` method is the classic. It starts before the commit.
+    2. **The helper's work survives a rollback**, as `stock` shows.
+    3. **The caller waits for the helper**, and the helper waits for a row that the caller has locked. PostgreSQL doesn't see a circle. Only a timeout ends it.
+
+    **How do you do it right?**
+
+    - Background work starts **after the commit**: `@TransactionalEventListener` together with `@Async`.
+    - The `@Async` method gets its own `@Transactional` and only the **id**. It loads the data itself.
+    - Parallel reading, such as from three services, happens **before** the transaction. Then one thread writes.
+
+    On the same method, `@Async` and `@Transactional` work together: first the thread changes, then a new transaction begins there. It's never the one of the caller.
+
+    Could you hand the connection over to another thread? Technically yes, but a JDBC connection runs one statement at a time. You would win nothing.
+  followUps:
+    - What does a parallel stream with a repository call do in a transaction?
+    - Who learns about an exception in the helper?
+  mistakes:
+    - Passing a JPA entity to an @Async method.
+    - Hoping that virtual threads inherit the transaction.
+  docs: https://docs.spring.io/spring-framework/docs/7.1.0/javadoc-api/org/springframework/transaction/support/TransactionSynchronizationManager.html
+  tags: [threads, async, virtual-threads, threadlocal]
+
+- id: tx-checked-again
+  level: hard
+  type: output
+  question: B's update has to wait for A twice. In the first round, A commits, in the second one, A rolls back. Which rows does B change?
+  code: |
+    // Session = one connection: run prints results, waits = blocked by a lock, goesOn = its result.
+    // account: 1 Ada 100, 2 Ben 100
+    public class CheckedAgain {
+        public static void main(String[] args) throws Exception {
+            try (var ctx = Db.start(); var a = new Session("A"); var b = new Session("B")) {
+                a.run("begin", "update account set balance = balance + 50 where owner = 'Ada'");      // 100 → 150
+                b.waits("update account set owner = owner || '*' where balance = 100");
+                a.run("commit");
+                b.goesOn();
+                a.run("select string_agg(owner || ' ' || balance, ', ' order by id) from account");
+
+                a.run("begin", "update account set balance = 100 where id = 1");                      // 150 → 100
+                b.waits("update account set owner = owner || '+' where id = 1 and balance = 150");
+                a.run("rollback");
+                b.goesOn();
+                a.run("select string_agg(owner || ' ' || balance, ', ' order by id) from account");
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    In round one, B found Ada and Ben with 100. After A's commit, Ada has 150, so B checks the condition again and leaves her out. Only Ben gets a star. In round two, A rolls back, Ada still has 150, and she gets the plus.
+  answer: |
+    ```text
+    A: 1 changed
+    B: waits
+    B: 1 changed
+    A: Ada 150, Ben* 100
+    A: 1 changed
+    B: waits
+    B: 1 changed
+    A: Ada+ 150, Ben* 100
+    ```
+
+    That's how an update works at READ COMMITTED:
+
+    1. The statement takes its snapshot and finds the rows, here Ada and Ben with 100.
+    2. Ada's row is locked by A, so B waits.
+    3. A commits. B takes the **newest** version of the row and checks the `where` **again**. 150 isn't 100 any more, so the row is left out.
+    4. If A had rolled back, the old version would still be valid, and B would go on with it.
+
+    The re-check is the reason why `where balance >= :amount` in an update is safe.
+
+    But it has a limit: only rows that were **found in step 1** are looked at again. A row that fits only after A's commit isn't found any more. Suppose A moves Cleo from 50 to 100 while B waits for Ada. B doesn't change Cleo, although at the end she has 100.
+
+    So at READ COMMITTED, a statement can see a mixture: the newest version of some rows and the snapshot for all others. For single rows, chosen by id, that's fine. For complicated conditions over many rows, it can surprise you.
+
+    | Level | After the wait |
+    |---|---|
+    | READ COMMITTED | check again, go on |
+    | REPEATABLE READ, SERIALIZABLE | error 40001, if the other one has committed a change |
+
+    `select … for update` behaves the same way. It returns the newest version of the row, and not the one from the snapshot.
+
+    A word on `where owner = 'Ada'` without an index: PostgreSQL reads the whole table, but it locks only the rows that fit. In MySQL's InnoDB at REPEATABLE READ, all rows that were read would be locked.
+  followUps:
+    - What does B report as the number of changed rows if nothing fits any more?
+    - How would the program end at repeatable read?
+  mistakes:
+    - Believing that an update works only with its snapshot.
+    - Expecting that new matching rows are found after the wait.
+  docs: https://www.postgresql.org/docs/17/transaction-iso.html#XACT-READ-COMMITTED
+  tags: [read-committed, re-check, locks]
+
+- id: tx-too-late-to-write
+  level: hard
+  type: output
+  question: A reads at repeatable read, and meanwhile B changes account 1. Then A wants to change both accounts. What does this print?
+  code: |
+    // Session = one connection: run prints results, waits = blocked by a lock, goesOn = its result.
+    // account: 1 Ada 100, 2 Ben 100
+    public class TooLateToWrite {
+        public static void main(String[] args) throws Exception {
+            try (var ctx = Db.start(); var a = new Session("A"); var b = new Session("B")) {
+                a.run("begin isolation level repeatable read", "select balance from account where id = 1");
+                b.run("update account set balance = 60 where id = 1");
+                a.run("select balance from account where id = 1",
+                      "update account set balance = balance - 30 where id = 2",
+                      "update account set balance = balance - 30 where id = 1",
+                      "select 'still there?'",
+                      "commit",
+                      "select string_agg(balance::text, ' ' order by id) from account");
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    A still sees 100, and changing account 2 works. But changing account 1 fails with 40001, because somebody else has changed it since the snapshot. The next query gives 25P02, as the transaction is aborted. The commit becomes a rollback, and at the end there are 60 and 100.
+  answer: |
+    ```text
+    A: 100
+    B: 1 changed
+    A: 100
+    A: 1 changed
+    A: error 40001
+    A: error 25P02
+    A: 60 100
+    ```
+
+    A's snapshot says 100, but the newest version says 60. What should `balance - 30` be? With 100, B's change would be lost. With 60, A would see a number that doesn't exist in its snapshot. So PostgreSQL refuses:
+
+    ```text
+    ERROR: could not serialize access due to concurrent update
+    ```
+
+    **First to change wins.** Here, B had already committed, so the error comes at once. If B were still open, A would wait first and get the error only after B's commit.
+
+    The level thereby protects you from lost updates, without `for update` and without a version column. The price is that **your program has to repeat** the transaction.
+
+    Look at the last line. Account 2 is at 100 again, although its update had succeeded. The transaction is all or nothing, and `COMMIT` in an aborted transaction means `ROLLBACK`.
+
+    **How does it look in Spring?** The error arrives as a `CannotAcquireLockException`, which is a `ConcurrencyFailureException`. A retry has to
+
+    - start a **new** transaction, since the old one is dead,
+    - read everything again, as the old numbers were the problem,
+    - stand outside of the method with `@Transactional`.
+
+    And it has to come from a place where a repetition is harmless. Nothing may have left the database in the first try, such as a mail.
+
+    When is the level worth it? For a transaction that reads a lot, calculates in Java and then writes a few rows. For "minus 30", a single update at READ COMMITTED is easier.
+  followUps:
+    - Why does the update of account 2 work?
+    - What happens if B changes only the owner of account 1?
+  mistakes:
+    - Catching the error and repeating only the last statement.
+    - Believing that repeatable read blocks other writers.
+  docs: https://www.postgresql.org/docs/17/transaction-iso.html#XACT-REPEATABLE-READ
+  tags: [repeatable-read, serialization-failure, retry]
+
+- id: tx-two-savings-accounts
+  level: hard
+  type: output
+  question: A couple may overdraw one account as long as the sum of both stays at zero or above. Both check the sum and withdraw 150 at the same time, each from another account. What does this print?
+  code: |
+    // Session = one connection: run prints results, waits = blocked by a lock, goesOn = its result.
+    // account: 1 Ada 100, 2 Ben 100
+    public class TwoSavings {
+        public static void main(String[] args) throws Exception {
+            for (String level : new String[] { "repeatable read", "serializable" }) {
+                System.out.println(level);
+                try (var ctx = Db.start(); var a = new Session("A"); var b = new Session("B")) {
+                    for (Session s : new Session[] { a, b })
+                        s.run("begin isolation level " + level, "select sum(balance) from account");
+                    a.run("update account set balance = balance - 150 where id = 1");       // 200 - 150 is fine
+                    b.run("update account set balance = balance - 150 where id = 2");       // 200 - 150 is fine
+                    a.run("commit");
+                    b.run("commit", "select sum(balance) from account");
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    At repeatable read, both see 200, both withdraw, and the sum is minus 100. Each changed another row, so nothing collided. At serializable, B's commit fails with 40001, and the sum is 50. After a retry, B would see 50 and refuse.
+  answer: |
+    ```text
+    repeatable read
+    A: 200
+    B: 200
+    A: 1 changed
+    B: 1 changed
+    B: -100
+    serializable
+    A: 200
+    B: 200
+    A: 1 changed
+    B: 1 changed
+    B: error 40001
+    B: 50
+    ```
+
+    That's **write skew**. Each transaction alone respects the rule. Together, they break it, because each one relied on something that the other one was changing.
+
+    | Anomaly | Same row? | REPEATABLE READ helps |
+    |---|---|---|
+    | Lost update | both write the **same** row | yes, 40001 |
+    | Write skew | both read a **common** set, but write **different** rows | **no** |
+
+    How does SERIALIZABLE notice it? PostgreSQL also remembers what each transaction has **read**. Here, A has read a row that B changed, and the other way round. Such a pattern can't come from any order "one after the other". So one of them has to go. That's SSI, *serializable snapshot isolation*. It doesn't make anybody wait. The marks (`SIReadLock` in `pg_locks`) don't block.
+
+    Where does write skew appear in daily work?
+
+    - two bookings of one room for overlapping times,
+    - "at most five active projects per customer",
+    - the last administrator removes another one, who does the same.
+
+    **Solutions without SERIALIZABLE:**
+
+    1. **Lock something common.** Both first take `select … for update` on the row of the couple. Then the second one waits.
+    2. **Let a constraint do it.** An exclusion constraint for bookings, a unique index for names.
+    3. **Store the sum** in a row of its own. Then it's a conflict on one row.
+
+    If you choose SERIALIZABLE, **all** transactions that touch this data need it. One that runs at READ COMMITTED isn't watched. And each of them needs a retry.
+  followUps:
+    - Would select for update on both accounts have helped?
+    - Why can a transaction that only reads be part of the problem?
+  mistakes:
+    - Thinking that repeatable read is enough for every check-then-write.
+    - Using serializable for the new method only.
+  docs: https://www.postgresql.org/docs/17/transaction-iso.html#XACT-SERIALIZABLE
+  tags: [write-skew, serializable, ssi, isolation]
+
+- id: tx-any-free-seat
+  level: hard
+  type: code
+  question: Thousands of people want seats for the same show. Some take any free seat, others click on a certain one. Write both so that nobody waits for somebody else's transaction and no seat is sold twice.
+  short: >-
+    For any seat, select a free row with for update skip locked and limit 1. Seats that somebody is just taking are skipped. For a certain seat, use for update nowait, which fails at once if it's locked, and then check whether it's still free. Both locks end with the transaction.
+  answer: |
+    ```java
+    @Service
+    class Seats {
+        private final JdbcClient jdbc;
+        Seats(JdbcClient jdbc) { this.jdbc = jdbc; }
+
+        @Transactional
+        public Optional<Integer> anyFree(int show, String customer) {
+            return jdbc.sql("""
+                    update seat set customer = :customer
+                    where show = :show and number = (
+                        select number from seat where show = :show and customer is null
+                        order by number limit 1 for update skip locked)
+                    returning number""")
+                .param("show", show).param("customer", customer).query(Integer.class).optional();
+        }
+
+        @Transactional
+        public void exactly(int show, int number, String customer) {
+            String owner = jdbc.sql("""
+                    select coalesce(customer, '') from seat where show = ? and number = ? for update nowait""")
+                .params(show, number).query(String.class).single();
+            if (!owner.isEmpty()) throw new IllegalStateException("seat " + number + " is taken");
+            jdbc.sql("update seat set customer = ? where show = ? and number = ?").params(customer, show, number).update();
+        }
+    }
+    ```
+
+    In a test, one transaction took seat 1 and stayed open. Meanwhile, another one asked for any seat and got seat 2 at once. Its attempt to get exactly seat 1 failed immediately with `55P03`, "could not obtain lock".
+
+    | Addition | If the row is locked |
+    |---|---|
+    | none | wait |
+    | `NOWAIT` | error `55P03` at once |
+    | `SKIP LOCKED` | act as if the row didn't exist |
+    | `lock_timeout` | wait for a limited time, then `55P03` |
+
+    `SKIP LOCKED` is only right when **any** row will do. In a report, it would silently leave out rows.
+
+    "No free seat" from the first method can also mean "the last ones are just being sold". If that sale fails, a seat becomes free again. So say "please try again" rather than "sold out".
+
+    **Two traps with Spring:**
+
+    - `55P03` isn't translated into a lock exception here. It arrives as an `UncategorizedSQLException`. Ask for the SQLSTATE of its cause if you want to give a friendly answer.
+    - Without a transaction, the lock of a `for update` is gone when the statement ends. In the second method, `@Transactional` is what makes it work.
+
+    **And the payment?** Nobody may hold the lock while a customer looks for a credit card. Store a reservation with an end, such as `reserved_until`, and commit. A seat is free if it has no customer and its reservation is over.
+
+    The same pattern with `SKIP LOCKED` makes a job queue out of a table. That's in [JDBC and Connection Pools](/java-core/jdbc-and-connection-pools).
+  followUps:
+    - How would you find two seats next to each other?
+    - What does order by do to the probability of collisions?
+  mistakes:
+    - Selecting a free seat without a lock and updating it in a second step.
+    - Holding the lock until the payment has arrived.
+  docs: https://www.postgresql.org/docs/17/sql-select.html#SQL-FOR-UPDATE-SHARE
+  tags: [skip-locked, nowait, for-update, booking]
+
+- id: tx-read-the-deadlock
+  level: hard
+  type: debug
+  question: This is in the log of PostgreSQL several times a day. What happened, step by step, and how do you get rid of it?
+  code: |
+    ERROR:  deadlock detected
+    DETAIL:  Process 63737 waits for ShareLock on transaction 876; blocked by process 63738.
+            Process 63738 waits for ShareLock on transaction 877; blocked by process 63737.
+            Process 63737: update account set balance = 2 where id = 2
+            Process 63738: update account set balance = 3 where id = 1
+    HINT:  See server log for query details.
+    CONTEXT:  while updating tuple (0,2) in relation "account"
+    STATEMENT:  update account set balance = 2 where id = 2
+  codeLang: text
+  short: >-
+    Process 63737 had locked account 1 and wanted 2. Process 63738 had locked 2 and wanted 1. Each waited for the end of the other transaction. PostgreSQL found the circle and ended one of them with 40P01. Change rows in a fixed order, for example by id, and repeat the victim.
+  answer: |
+    Read it from the bottom up:
+
+    1. The two `Process …` lines with SQL show what each one **wanted last**: 63737 wanted row 2, and 63738 wanted row 1.
+    2. So each must already have **held** the row that the other one wanted. That statement isn't in the log. Look for it in the code.
+    3. "ShareLock on transaction 876" means: waits until transaction 876 is over. Row locks are stored in the row itself, and others wait for the end of its owner.
+    4. `tuple (0,2) in relation "account"` names the table and the place of the row.
+
+    PostgreSQL looks for such circles only after a wait of `deadlock_timeout`, one second by default. The victim gets `40P01`. In Spring, that's a `PessimisticLockingFailureException`. The other transaction goes on as if nothing had happened.
+
+    **Repair 1, a fixed order.** If everybody locks the lower id first, there's no circle:
+
+    ```java
+    jdbc.sql("select id from account where id in (:ids) order by id for update")
+        .param("ids", List.of(from, to)).query(Integer.class).list();
+    ```
+
+    Put this line in front of both updates.
+
+    **Repair 2, retry.** A deadlock has no lasting reason, so a second attempt nearly always works. It has to be the whole transaction. You need this also with a fixed order, since there are further sources:
+
+    - an update without an order that hits many rows, in two sessions,
+    - foreign keys, which lock the parent row,
+    - batches from two imports with different sorting. Hibernate has `hibernate.order_updates` for that.
+
+    **Repair 3, shorter transactions.** Less time with locks, fewer meetings.
+
+    A few deadlocks a day with a retry are harmless. Many per minute are a sign of a missing order.
+  followUps:
+    - Why does a larger deadlock_timeout not solve anything?
+    - Can a single update statement be part of a deadlock?
+  mistakes:
+    - Blaming the statement in the log alone. It always takes two.
+    - Locking the whole table to be safe.
+  docs: https://www.postgresql.org/docs/17/explicit-locking.html#LOCKING-DEADLOCKS
+  tags: [deadlock, log, lock-order, retry]
+
+- id: tx-retry-in-the-wrong-place
+  level: hard
+  type: debug
+  question: After a deadlock, the transaction should be repeated. But the second attempt always fails as well, and each try sends a mail. Find the three mistakes.
+  code: |
+    @Transactional
+    public void book(Booking b) {
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            try {
+                seats.take(b);                      // may end in a deadlock
+                mailer.confirm(b);
+                points.add(b);                      // may end in a deadlock
+                return;
+            } catch (Exception e) {
+                log.warn("attempt {}", attempt, e);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    The loop is inside the transaction, but after an error PostgreSQL accepts only a rollback. So no attempt can succeed. It catches every exception, also those that a repetition never cures, and after the third one it returns as if all were well. And the mail isn't part of the rollback. Put the retry outside, limit it to lock failures, and send after the commit.
+  answer: |
+    **Mistake 1, the place.** One attempt must be one whole transaction. After the deadlock, this one is dead, and attempts 2 and 3 get `25P02`.
+
+    **Mistake 2, the exceptions.** A violated constraint or a `NullPointerException` fails the same way each time. And after three failures, the method ends **normally**. The caller believes that the booking exists.
+
+    **Mistake 3, the mail.** It went out in the first attempt already, and the rollback doesn't call it back.
+
+    ```java
+    @Service
+    class BookingService {
+        private final Seats seats;
+        private final Points points;
+        private final ApplicationEventPublisher events;
+        BookingService(Seats seats, Points points, ApplicationEventPublisher events) {
+            this.seats = seats; this.points = points; this.events = events;
+        }
+
+        @Retryable(includes = ConcurrencyFailureException.class, maxRetries = 3, delay = 50, jitter = 30, multiplier = 2)
+        @Transactional
+        public void book(Booking b) {
+            seats.take(b);
+            points.add(b);
+            events.publishEvent(new Booked(b.id()));       // a listener sends the mail after the commit
+        }
+    }
+
+    @Configuration
+    @EnableResilientMethods
+    class Resilience { }
+    ```
+
+    For both annotations on one method, Spring puts the retry outside and the transaction inside. In a test with this pair, a method failed twice and succeeded in the third call. Each call had a transaction of its own in the database.
+
+    `ConcurrencyFailureException` covers deadlocks (`40P01`), serialization errors (`40001`) and conflicts of `@Version`. For `@Version`, think first: a repetition is only right if no person decided on the basis of the old data.
+
+    **A trap remains.** If `book` is called from another transactional method, it joins that transaction. Then the retry is inside again. In the same test, this ended with an `UnexpectedRollbackException`. The retry belongs to the method that **starts** the transaction.
+
+    **How often?** Three to five times, with a short, random pause that grows. Without randomness, the two rivals meet again. And count the retries. Many of them mean that the order of the locks is wrong.
+
+    **Everything that leaves the database** comes after the commit, or carries a key by which the receiver recognises a repetition.
+  followUps:
+    - What is special about an exception during the commit?
+    - Where do you put the retry if a message listener calls the method?
+  mistakes:
+    - Retrying at three layers. Three times three times three is 27.
+    - Repeating without a pause.
+  docs: https://docs.spring.io/spring-framework/reference/core/resilience.html#resilience-annotations-retryable-combining-transactional
+  tags: [retry, deadlock, retryable, side-effects]
+
+- id: tx-partner-is-slow
+  level: hard
+  type: scenario
+  question: A payment partner normally answers in 200 ms. Today it takes 10 seconds, and suddenly the whole shop is down, even pages that have nothing to do with payments. The pool has 10 connections. Explain it with numbers, and change the design.
+  code: |
+    @Transactional
+    public Receipt pay(long orderId) {
+        Order order = orders.lock(orderId);               // select … for update, 2 ms
+        Receipt receipt = partner.charge(order);          // 200 ms, today 10 s
+        orders.markPaid(orderId, receipt);                // 2 ms
+        return receipt;
+    }
+  codeLang: java
+  short: >-
+    Each payment holds a connection during the call. With 200 ms, ten connections do about 50 payments a second. With 10 seconds, it's one. After ten payments, the pool is empty, and every page that needs the database waits. Call the partner outside of a transaction, with a timeout, and store the state before and after.
+  answer: |
+    **The numbers.** Connections in use = payments per second × seconds that each holds one.
+
+    | | Held | 10 connections allow |
+    |---|---|---|
+    | Normal day | 0.204 s | 49 payments a second |
+    | Today | 10.004 s | **1 payment a second** |
+    | Without the call | 0.004 s | 2,500 a second |
+
+    With only two payments a second, 20 connections would be needed today. The pool has 10. So they're all taken after five seconds. Then the search page waits for a connection too, 30 seconds with HikariCP's default, and fails.
+
+    The database has nothing to do all this time. Its sessions are `idle in transaction`. A larger pool only moves the moment of the breakdown.
+
+    There are more damages: the row of the order is locked for 10 seconds, and VACUUM can't clean up behind old transactions.
+
+    **The new design:**
+
+    1. Short transaction: check the order, set it to `PAYING`, commit.
+    2. Call the partner **without** a transaction, with a connect and a read timeout, and with the order id as an idempotency key.
+    3. Short transaction: `PAID` or `FAILED`.
+    4. A job looks after everything that has been `PAYING` for more than a few minutes and asks the partner.
+
+    The state `PAYING` replaces the lock. A second click sees it and doesn't pay again:
+
+    ```sql
+    update orders set status = 'PAYING' where id = ? and status = 'NEW'
+    ```
+
+    One changed row: you may go on. Zero rows: somebody else is at it.
+
+    Limit the number of simultaneous calls as well, for example to 20. Then a slow partner slows down payments only. With virtual threads, this limit is even more important, because the number of threads no longer protects you.
+  followUps:
+    - Which metric would have warned you?
+    - What does the customer see while the state is PAYING?
+  mistakes:
+    - Making the pool larger.
+    - Setting a transaction timeout and expecting that it interrupts the HTTP call.
+  docs: https://github.com/brettwooldridge/HikariCP
+  tags: [external-call, pool, littles-law, states]
+
+- id: tx-if-match
+  level: hard
+  type: code
+  question: A REST API has products with a version column. Write the GET and the PUT so that nobody overwrites the change of somebody else unnoticed. Which headers and status codes belong to it?
+  short: >-
+    GET sends the version as an ETag. The client sends it back in If-Match with its PUT. The server updates only where the version still fits. Otherwise it answers 412, and nothing was changed. If the header is missing, 428 tells the client that it's required.
+  answer: |
+    ```java
+    @RestController
+    class ProductController {
+        private final Products products;
+        ProductController(Products products) { this.products = products; }
+
+        record Change(String name, int price) { }
+
+        @GetMapping("/products/{id}")
+        ResponseEntity<Product> read(@PathVariable int id) { return answer(products.find(id)); }
+
+        @PutMapping("/products/{id}")
+        ResponseEntity<Product> change(@PathVariable int id, @RequestBody Change change,
+                                       @RequestHeader(value = "If-Match", required = false) String ifMatch) {
+            if (ifMatch == null) throw new ResponseStatusException(HttpStatus.PRECONDITION_REQUIRED, "If-Match is missing");
+            if (!ifMatch.matches("\"\\d{1,9}\"")) throw new ResponseStatusException(HttpStatus.PRECONDITION_FAILED);
+            int version = Integer.parseInt(ifMatch.substring(1, ifMatch.length() - 1));
+            return answer(products.save(new Product(id, change.name(), change.price(), version)));
+        }
+
+        @ExceptionHandler
+        ProblemDetail stale(OptimisticLockingFailureException e) {
+            return ProblemDetail.forStatusAndDetail(HttpStatus.PRECONDITION_FAILED, "Somebody else has changed it. Load it again.");
+        }
+
+        private static ResponseEntity<Product> answer(Product p) {
+            return ResponseEntity.ok().eTag("\"" + p.version() + "\"").body(p);
+        }
+    }
+    ```
+
+    `products.save` is the method with `where id = :id and version = :version`. A run with MockMvc, product 7 being at version 1:
+
+    | If-Match | Answer |
+    |---|---|
+    | none | 428 Precondition Required |
+    | `"0"` | 412 Precondition Failed |
+    | `"1"` | 200, `ETag: "2"` |
+    | `W/"2"` | 412, a weak tag isn't allowed here |
+    | `"1"` again | 412 |
+
+    The quotation marks belong to the ETag. `If-Match` needs a **strong** comparison, so a tag with `W/` never matches.
+
+    **Where must the comparison happen?** In the `where` of the update. This would be wrong:
+
+    ```java
+    if (products.find(id).version() != version) throw new StaleProduct();   // both pass
+    products.saveWithoutCheck(change);                                      // both write
+    ```
+
+    **412 or 409?** 412 is right when the client sent a condition and it failed. 409 is common when the version is a field in the JSON. Choose one and stay with it.
+
+    What does the client do with 412? It loads the product again, shows both states, and lets the person decide. An automatic "load again and send" would be the lost update with a detour.
+
+    The ETag helps with reading as well. With `If-None-Match`, the server can answer 304 without a body. But a filter that calculates the ETag from the bytes of the answer doesn't help with `If-Match`, as the database doesn't know that value.
+
+    More about headers and methods is in [REST APIs with Spring](/full-stack-java/rest-apis).
+  followUps:
+    - What does If-Match with a star mean?
+    - How do you create a product safely if the client chooses the id?
+  mistakes:
+    - Sending the new version back without the client's old one ever being compared.
+    - Answering 200 although no row was changed.
+  docs: https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.1
+  tags: [etag, if-match, optimistic-locking, rest]
+
+- id: tx-green-test
+  level: hard
+  type: debug
+  question: The test is green, but in production no mail goes out, and saving sometimes fails with a violated constraint. Why doesn't this test notice either of them?
+  code: |
+    @SpringBootTest
+    @Transactional
+    class OrderServiceTest {
+        @Autowired OrderService service;
+        @Autowired OrderRepository orders;          // JPA
+
+        @Test
+        void placesAnOrder() {
+            long id = service.place(new Order("pen", 3));
+            assertThat(orders.findById(id)).isPresent();
+        }
+    }
+  codeLang: java
+  short: >-
+    The transaction of the test surrounds everything and is rolled back at the end. place only joins it, so there is never a commit. After-commit listeners don't run, deferred constraints aren't checked, and JPA may not even have sent the insert, since findById answers from memory. Write such tests without @Transactional and clean up yourself.
+  answer: |
+    `@Transactional` on a test means something else than on a service. Spring starts a transaction **before** the test and **rolls it back** afterwards, even if the test succeeds. That's handy, because the database stays clean. But it hides everything that happens at the border of a transaction:
+
+    | Hidden | Why |
+    |---|---|
+    | after-commit listeners | there's no commit |
+    | a forgotten `@Transactional` in the service | the one of the test covers it |
+    | `UnexpectedRollbackException` | only the outermost one throws it |
+    | errors at the flush | JPA hasn't written anything yet |
+    | lazy loading after the end | the session is still open |
+    | locks and waiting | only one connection |
+
+    `REQUIRES_NEW` has the opposite effect: its rows are **really** committed and stay behind after the test. In a run, a note from such a method was still in the table afterwards.
+
+    **Repairs:**
+
+    1. For the service as a whole: a test **without** `@Transactional`. Clean up before each test, for example with `truncate`. Use a real PostgreSQL, such as with Testcontainers.
+    2. For a repository: keep `@Transactional`, but flush and clear the session before you check, or read with a `JdbcClient`.
+    3. If you need a commit in the middle of a transactional test:
+
+    ```java
+    TestTransaction.flagForCommit();
+    TestTransaction.end();                          // commits, the listeners run
+    ```
+
+    Then you have to clean up yourself.
+
+    One more trap: `assertTimeoutPreemptively` runs the code in **another thread**. It doesn't see the transaction of the test, and its changes stay in the database.
+
+    For races, neither kind is enough. There, you need two threads and a latch that brings them into the right order.
+  followUps:
+    - How would you prove that place is transactional?
+    - What does @DataJpaTest do by default?
+  mistakes:
+    - Adding @Transactional to every test class out of habit.
+    - Testing with H2 and running with PostgreSQL.
+  docs: https://docs.spring.io/spring-framework/reference/testing/testcontext-framework/tx.html#testcontext-tx-enabling-transactions
+  tags: [testing, rollback, flush, testtransaction]
+
+- id: tx-five-clocks
+  level: hard
+  type: concept
+  question: A request must not hang forever. Which timeouts exist between the HTTP client and the row lock, what does each of them stop, and in which order of size do you set them?
+  short: >-
+    There are limits for waiting for a connection, for the transaction in Spring, for one statement, for a lock, and for doing nothing within a transaction. From the inside to the outside they get longer, so the lock timeout is the shortest. Then the innermost one fires first and tells you the real reason.
+  answer: |
+    | Clock | Stops | Default |
+    |---|---|---|
+    | `connectionTimeout` of HikariCP | waiting for a free connection | 30 s |
+    | `@Transactional(timeout = …)` | the next or the current statement after the deadline | none |
+    | `statement_timeout` | one statement, including its waiting | none |
+    | `lock_timeout` | waiting for one lock | none |
+    | `idle_in_transaction_session_timeout` | a transaction that does nothing | none |
+    | `transaction_timeout`, since PostgreSQL 17 | the whole transaction | none |
+    | `socketTimeout` of the driver | waiting for an answer from a dead network | none |
+    | HTTP timeouts of your clients | a slow partner | often none |
+
+    "None" means: **forever**. A forgotten lock in a `psql` window can stop an application until somebody closes the window.
+
+    **From the inside to the outside, longer and longer:**
+
+    ```text
+    lock 2 s  <  statement 10 s  <  transaction 20 s  <  client of the API 30 s
+    ```
+
+    If the lock timeout is longer than the statement timeout, it never fires. Then you only learn "statement took too long" and not "was waiting for a lock".
+
+    **Where do you set them?** Not in `postgresql.conf`, because that would also hit backups and migrations. Give the user of the application its own values:
+
+    ```sql
+    alter role shop set lock_timeout = '2s';
+    alter role shop set statement_timeout = '10s';
+    alter role shop set idle_in_transaction_session_timeout = '30s';
+    ```
+
+    Migrations run with another user, with a **short** lock timeout and a long statement timeout.
+
+    **What does the program get?** With Spring and PostgreSQL 17: a statement timeout gives a `QueryTimeoutException` (`57014`). A lock timeout gives an `UncategorizedSQLException` (`55P03`). When the session was ended by one of the last two clocks of PostgreSQL, the connection is broken and the pool replaces it.
+
+    `spring.transaction.default-timeout` sets a default for all transactions in Spring Boot.
+  followUps:
+    - Which of them helps against a partner that answers slowly?
+    - Why is a 30-second wait for a connection too long for most websites?
+  mistakes:
+    - Setting only one of them.
+    - Choosing the same value everywhere. Then it's chance which one fires.
+  docs: https://www.postgresql.org/docs/17/runtime-config-client.html#GUC-STATEMENT-TIMEOUT
+  tags: [timeouts, lock-timeout, hikaricp, postgresql]
+
+- id: tx-joined-settings
+  level: hard
+  type: output
+  question: check wants serializable and a timeout of one second. It's called alone, from another transaction, and then with a stricter transaction manager. What does this print?
+  code: |
+    // Db.start: Spring with a pool, a JdbcTransactionManager and the tables account (1 Ada 100, 2 Ben 100) and note.
+    import org.springframework.jdbc.core.simple.JdbcClient;
+    import org.springframework.jdbc.support.JdbcTransactionManager;
+    import org.springframework.transaction.IllegalTransactionStateException;
+    import org.springframework.transaction.annotation.*;
+
+    public class JoinedSettings {
+        static class Stock {
+            final JdbcClient jdbc;
+            Stock(JdbcClient jdbc) { this.jdbc = jdbc; }
+            @Transactional(isolation = Isolation.SERIALIZABLE, timeout = 1) public String check() {
+                return jdbc.sql("show transaction_isolation").query(String.class).single();
+            }
+        }
+        static class Orders {
+            final Stock stock;
+            Orders(Stock stock) { this.stock = stock; }
+            @Transactional public String place() { return stock.check(); }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = Db.start(Stock.class, Orders.class)) {
+                System.out.println("alone: " + ctx.getBean(Stock.class).check());
+                Orders orders = ctx.getBean(Orders.class);
+                System.out.println("joined: " + orders.place());
+                ctx.getBean(JdbcTransactionManager.class).setValidateExistingTransaction(true);
+                try { orders.place(); }
+                catch (IllegalTransactionStateException e) { System.out.println("strict: " + e.getClass().getSimpleName()); }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Alone, it runs with serializable. Called from place, it joins the transaction that's there, which has read committed, and its own wishes are silently ignored. With validateExistingTransaction, Spring throws an IllegalTransactionStateException instead.
+  answer: |
+    ```text
+    alone: serializable
+    joined: read committed
+    strict: IllegalTransactionStateException
+    ```
+
+    The level belongs to the **transaction**, and it's fixed when the transaction starts. PostgreSQL refuses a change after the first query. So a method that joins has to take what it gets.
+
+    The same goes for:
+
+    | Setting | When joining |
+    |---|---|
+    | `isolation` | ignored |
+    | `timeout` | ignored, the outer deadline counts |
+    | `readOnly` | ignored |
+    | `rollbackFor`, `noRollbackFor` | **counts** for exceptions that leave this method |
+    | `propagation` | counts, that's what decides about joining |
+
+    That's dangerous, because the method looks safe. Somebody has thought about write skew and written `SERIALIZABLE`. A year later, somebody else calls it from a larger transaction, and the protection is gone. No test fails.
+
+    **Ways to make it visible:**
+
+    1. `setValidateExistingTransaction(true)` on the transaction manager. Different isolation levels and "read-write within read-only" become exceptions. Switch it on in tests first.
+    2. Put the setting on the method that **starts** the transaction, so on the outermost service.
+    3. `REQUIRES_NEW`, if the check is really independent. Then it doesn't see the uncommitted changes of the outer one, and it needs a second connection.
+    4. Use a tool that doesn't depend on the level: a constraint, or `for update`.
+
+    The fourth way is the most robust one. A lock works the same, whoever calls the method.
+
+    Without the annotation's `isolation`, the default of the database counts. In PostgreSQL, you can change that for a user with `alter role … set default_transaction_isolation`.
+  followUps:
+    - Why isn't the strict mode the default?
+    - What happens to rollbackFor on the inner method?
+  mistakes:
+    - Reading an annotation without looking at the callers.
+    - Testing the method only alone.
+  docs: https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/tx-propagation.html#tx-propagation-required
+  tags: [isolation, propagation, validation]
+
+- id: tx-own-transactional
+  level: advanced
+  type: output
+  question: This is @Transactional in 40 lines, without Spring. First, 30 go from account 1 to 2, then 500 should follow. What does this print, and what is the ThreadLocal for?
+  code: |
+    // Db.start: Spring with a pool, a JdbcTransactionManager and the tables account (1 Ada 100, 2 Ben 100) and note.
+    import java.lang.annotation.*;
+    import java.lang.reflect.*;
+    import java.sql.*;
+    import javax.sql.DataSource;
+    import org.postgresql.ds.PGSimpleDataSource;
+
+    public class OwnTransactional {
+        @Retention(RetentionPolicy.RUNTIME) @interface InTransaction { }
+
+        static class Transactions {
+            private final ThreadLocal<Connection> current = new ThreadLocal<>();
+            private final DataSource source;
+            Transactions(DataSource source) { this.source = source; }
+
+            Connection connection() {
+                if (current.get() == null) throw new IllegalStateException("no transaction");
+                return current.get();
+            }
+
+            Object call(Method method, Object target, Object[] args) throws Throwable {
+                if (!method.isAnnotationPresent(InTransaction.class) || current.get() != null) return invoke(method, target, args);
+                try (Connection c = source.getConnection()) {
+                    c.setAutoCommit(false);
+                    current.set(c);
+                    try {
+                        Object result = invoke(method, target, args);
+                        c.commit();
+                        System.out.println("commit " + method.getName());
+                        return result;
+                    } catch (RuntimeException | Error e) {
+                        c.rollback();
+                        System.out.println("rollback " + method.getName());
+                        throw e;
+                    } catch (Throwable checked) { c.commit(); throw checked; }
+                    finally { current.remove(); }
+                }
+            }
+            private static Object invoke(Method m, Object target, Object[] args) throws Throwable {
+                try { return m.invoke(target, args); } catch (InvocationTargetException e) { throw e.getCause(); }
+            }
+            @SuppressWarnings("unchecked") <T> T proxy(Class<T> type, T target) {
+                return (T) Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] { type }, (p, m, a) -> call(m, target, a));
+            }
+        }
+
+        interface Bank {
+            @InTransaction void transfer(int from, int to, int amount);
+            @InTransaction int balance(int id);
+        }
+        record JdbcBank(Transactions tx) implements Bank {
+            public void transfer(int from, int to, int amount) { add(to, amount); add(from, -amount); }
+            public int balance(int id) { return sql("select balance from account where id = ?", id); }
+            private void add(int id, int amount) {
+                if (sql("update account set balance = balance + ? where id = ? returning balance", amount, id) < 0)
+                    throw new IllegalArgumentException("not enough on " + id);
+            }
+            private int sql(String sql, Object... values) {
+                try (var s = tx.connection().prepareStatement(sql)) {
+                    for (int i = 0; i < values.length; i++) s.setObject(i + 1, values[i]);
+                    try (var r = s.executeQuery()) { r.next(); return r.getInt(1); }
+                } catch (SQLException e) { throw new IllegalStateException(e); }
+            }
+        }
+
+        public static void main(String[] args) {
+            Db.start().close();                                     // fills the tables
+            var source = new PGSimpleDataSource();
+            source.setUrl(Db.URL);
+            var tx = new Transactions(source);
+            Bank bank = tx.proxy(Bank.class, new JdbcBank(tx));
+            bank.transfer(1, 2, 30);
+            try { bank.transfer(1, 2, 500); } catch (IllegalArgumentException e) { System.out.println(e.getMessage()); }
+            System.out.println(bank.balance(1) + " " + bank.balance(2));
+        }
+    }
+  codeLang: java
+  short: >-
+    The first transfer is committed. In the second, 500 are added to account 2 first, then account 1 would fall below zero, and the exception causes a rollback. So the balances are 70 and 130. The ThreadLocal lets the bank find the connection of the transaction without passing it around as a parameter.
+  answer: |
+    ```text
+    commit transfer
+    rollback transfer
+    not enough on 1
+    commit balance
+    commit balance
+    70 130
+    ```
+
+    All the important parts of the real one are here:
+
+    | Here | In Spring |
+    |---|---|
+    | `proxy(…)` | the proxy of the bean |
+    | `call(…)` | `TransactionInterceptor` |
+    | `source.getConnection()`, `commit()`, `rollback()` | `JdbcTransactionManager` |
+    | `current` | `TransactionSynchronizationManager` |
+    | `tx.connection()` | `DataSourceUtils.getConnection(…)` |
+    | `current.get() != null` | joining with `REQUIRED` |
+
+    **What you can learn from it:**
+
+    - The second transfer had already added 500 to account 2. The database knew it, and the rollback took it back. Your code doesn't have to undo anything.
+    - `invoke` unpacks the `InvocationTargetException`. Otherwise, the rule for `RuntimeException` would never match.
+    - The `catch` for checked exceptions **commits**. That's the much discussed default of Spring, written down in one line.
+    - `current.remove()` in `finally` is vital. Without it, the next request on this thread would find a closed connection.
+    - A call inside of `JdbcBank` on `this` never comes to `call(…)`. So self-invocation can't work, neither here nor there.
+
+    **What's missing?** Propagation with a stack of paused transactions, savepoints, the rollback-only mark for an inner failure, isolation and timeout, callbacks after the commit, and class proxies.
+
+    The missing mark has a consequence. If an inner method fails here and the outer one catches the exception, the outer one commits, together with the half-done work of the inner one. Spring prevents exactly that with the `UnexpectedRollbackException`.
+  followUps:
+    - How would you add REQUIRES_NEW?
+    - What happens if the commit itself throws an exception?
+  mistakes:
+    - Giving the connection back before the thread has forgotten it.
+    - Calling dataSource.getConnection() in the repository.
+  docs: https://docs.spring.io/spring-framework/reference/data-access/transaction/tx-resource-synchronization.html
+  tags: [internals, proxy, threadlocal, jdbc]
+
+- id: tx-when-is-it-taken
+  level: advanced
+  type: output
+  question: The program prints the number of busy connections before the transaction, at its start, after the first and second query, and at the end. Once directly, once with a LazyConnectionDataSourceProxy. What does this print?
+  code: |
+    // Db.start: Spring with a pool, a JdbcTransactionManager and the tables account (1 Ada 100, 2 Ben 100) and note.
+    import com.zaxxer.hikari.HikariDataSource;
+    import javax.sql.DataSource;
+    import org.springframework.jdbc.core.simple.JdbcClient;
+    import org.springframework.jdbc.datasource.LazyConnectionDataSourceProxy;
+    import org.springframework.jdbc.support.JdbcTransactionManager;
+    import org.springframework.transaction.support.TransactionTemplate;
+
+    public class WhenIsItTaken {
+        static void run(String name, HikariDataSource pool, DataSource source) {
+            var tx = new TransactionTemplate(new JdbcTransactionManager(source));
+            var jdbc = JdbcClient.create(source);
+            Runnable active = () -> System.out.print(" " + pool.getHikariPoolMXBean().getActiveConnections());
+            System.out.print(name);
+            active.run();
+            tx.executeWithoutResult(s -> {
+                active.run();
+                jdbc.sql("select 1").query(Integer.class).single();
+                active.run();
+                jdbc.sql("select 2").query(Integer.class).single();
+                active.run();
+            });
+            active.run();
+            System.out.println();
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = Db.start()) {
+                var pool = ctx.getBean(HikariDataSource.class);
+                run("direct:", pool, pool);
+                run("lazy:", pool, new LazyConnectionDataSourceProxy(pool));
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    Directly, the connection is busy from the start of the transaction, before any query, so 0 1 1 1 0. With the lazy proxy, it's fetched only for the first statement, so 0 0 1 1 0. In both cases, it's kept until the end.
+  answer: |
+    ```text
+    direct: 0 1 1 1 0
+    lazy: 0 0 1 1 0
+    ```
+
+    To start a transaction, the manager calls `setAutoCommit(false)`, and for that it needs a connection. So a method that first validates, reads a file or answers from a cache occupies one for nothing.
+
+    The lazy proxy hands out a stand-in. It remembers `setAutoCommit`, isolation and read-only, and gets a real connection with the first statement. If no statement comes, the pool is never touched.
+
+    In Spring Boot, it's one line:
+
+    ```properties
+    spring.datasource.connection-fetch=lazy
+    ```
+
+    **Who profits?**
+
+    - Transactional methods that often answer without the database.
+    - JPA with a second-level cache.
+    - A **routing data source** that chooses between primary and replica by `readOnly`. When the connection is fetched early, Spring hasn't published that flag yet. With the lazy proxy, it has. The proxy can even take a second pool for read-only transactions itself, with `setReadOnlyDataSource`.
+
+    **Who doesn't?** A method that queries first and then works for a long time. The third number stays 1. Nothing gives the connection back in the middle of a transaction, and nothing can, because the transaction lives in that one session.
+
+    A side effect: an unreachable database is noticed later, at the first statement and not at the start of the method. So the exception has another type and another place.
+
+    With `REQUIRES_NEW`, the proxy helps only if one of the two transactions doesn't send anything.
+  followUps:
+    - What does Hibernate do about this question on its own?
+    - Why can't a connection be shared by two open transactions?
+  mistakes:
+    - Thinking that the connection is given back after each statement.
+    - Using the lazy proxy to hide slow calls within a transaction.
+  docs: https://docs.spring.io/spring-boot/reference/data/sql.html#data.sql.datasource.lazy-connection
+  tags: [connection, pool, lazy, routing]
+
+- id: tx-order-of-callbacks
+  level: advanced
+  type: output
+  question: A synchronization is registered in three transactions. The second one fails in afterCommit, the third one is marked for a rollback. What does this print, and is the note of the second one saved?
+  code: |
+    // Db.start: Spring with a pool, a JdbcTransactionManager and the tables account (1 Ada 100, 2 Ben 100) and note.
+    import org.springframework.transaction.support.*;
+
+    public class OrderOfCallbacks {
+        record Say(String name) implements TransactionSynchronization {
+            void say(String what) {
+                System.out.println("  " + name + " " + what + ", active " + TransactionSynchronizationManager.isActualTransactionActive());
+            }
+            public void beforeCommit(boolean readOnly) { say("beforeCommit"); }
+            public void beforeCompletion() { say("beforeCompletion"); }
+            public void afterCommit() {
+                say("afterCommit");
+                if (name.equals("bad")) throw new IllegalStateException("mail server is down");
+            }
+            public void afterCompletion(int status) { say("afterCompletion " + (status == STATUS_COMMITTED ? "committed" : "rolled back")); }
+        }
+
+        public static void main(String[] args) {
+            try (var ctx = Db.start()) {
+                var tx = ctx.getBean(TransactionTemplate.class);
+                var jdbc = ctx.getBean(org.springframework.jdbc.core.simple.JdbcClient.class);
+                for (String name : new String[] { "good", "bad", "undone" }) {
+                    System.out.println(name);
+                    try {
+                        tx.executeWithoutResult(status -> {
+                            TransactionSynchronizationManager.registerSynchronization(new Say(name));
+                            jdbc.sql("insert into note(text) values (?)").param(name).update();
+                            if (name.equals("undone")) status.setRollbackOnly();
+                        });
+                    } catch (IllegalStateException e) { System.out.println("  caller gets: " + e.getMessage()); }
+                }
+                System.out.println(Db.notes(jdbc));
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    On success, the order is beforeCommit, beforeCompletion, afterCommit, afterCompletion. An exception in afterCommit reaches the caller, but the data is already saved. On a rollback, only the two completion callbacks run. So good and bad are in the table. isActualTransactionActive still says true after the commit.
+  answer: |
+    ```text
+    good
+      good beforeCommit, active true
+      good beforeCompletion, active true
+      good afterCommit, active true
+      good afterCompletion committed, active true
+    bad
+      bad beforeCommit, active true
+      bad beforeCompletion, active true
+      bad afterCommit, active true
+      bad afterCompletion committed, active true
+      caller gets: mail server is down
+    undone
+      undone beforeCompletion, active true
+      undone afterCompletion rolled back, active true
+    [good, bad]
+    ```
+
+    | Callback | When | An exception |
+    |---|---|---|
+    | `beforeCommit` | only if a commit is planned | rolls back, goes to the caller |
+    | `beforeCompletion` | before commit **or** rollback | is only logged |
+    | `afterCommit` | after a successful commit | goes to the caller, **the data stays** |
+    | `afterCompletion` | always at the end, with the result | is only logged |
+
+    The second case is the dangerous one. The caller gets an exception and thinks that nothing was saved. Maybe it repeats the call, and everything is there twice. So catch exceptions in `afterCommit` yourself, or use `afterCompletion`.
+
+    `@TransactionalEventListener` is built on these callbacks. Its phase `AFTER_COMMIT` runs in `afterCompletion` and checks the result. So its exceptions are only logged, unlike here.
+
+    **"active true" after the commit** is no mistake in the program. Spring cleans up after the last callback. Until then, the connection is still bound to the thread. Whoever writes to the database now uses a transaction that is already over.
+
+    Who else uses these callbacks?
+
+    - Hibernate writes its changes before the commit.
+    - Spring returns connections that were fetched outside of the transaction manager.
+    - JMS can commit its local session together with the database, one right after the other.
+
+    You rarely need them directly. Before you register one, check with `isSynchronizationActive()` whether there's a transaction. Otherwise, you get an `IllegalStateException`.
+  followUps:
+    - In which callback would you release a lock in Redis?
+    - How do two synchronizations get a fixed order?
+  mistakes:
+    - Calling another service in afterCommit without a try.
+    - Asking isActualTransactionActive to find out whether the commit is done.
+  docs: https://docs.spring.io/spring-framework/docs/7.1.0/javadoc-api/org/springframework/transaction/support/TransactionSynchronization.html
+  tags: [synchronization, callbacks, after-commit, internals]
+
+- id: tx-closest-rule-wins
+  level: advanced
+  type: output
+  question: The table shows for five methods and five exceptions whether Spring rolls back (R) or commits (c). NumberFormatException is an IllegalArgumentException. Fill it in.
+  code: |
+    import java.io.*;
+    import java.util.*;
+    import org.springframework.transaction.annotation.*;
+    import org.springframework.transaction.interceptor.TransactionAttribute;
+
+    public class ClosestRuleWins {
+        static class Jobs {
+            @Transactional void plain() { }
+            @Transactional(rollbackFor = Exception.class) void all() { }
+            @Transactional(rollbackFor = Exception.class, noRollbackFor = IOException.class) void butIo() { }
+            @Transactional(noRollbackFor = RuntimeException.class, rollbackFor = IllegalArgumentException.class) void mixed() { }
+            @Transactional(rollbackFor = IOException.class) void onlyIo() { }
+        }
+
+        public static void main(String[] args) throws Exception {
+            var source = new AnnotationTransactionAttributeSource(false);
+            var failures = List.of(new IOException(), new FileNotFoundException(), new NumberFormatException(),
+                new IllegalStateException(), new AssertionError());
+            System.out.println("       IO NotFound Number State Error");
+            for (String name : List.of("plain", "all", "butIo", "mixed", "onlyIo")) {
+                TransactionAttribute rule = source.getTransactionAttribute(Jobs.class.getDeclaredMethod(name), Jobs.class);
+                var line = new StringBuilder(String.format("%-6s", name));
+                for (Throwable t : failures) line.append(rule.rollbackOn(t) ? " R" : " c");
+                System.out.println(line);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    plain commits both IO exceptions and rolls back the rest. all always rolls back. butIo commits both IO exceptions, because that rule is closer than Exception. mixed commits IllegalStateException but rolls back NumberFormatException. onlyIo always rolls back here, as the default still counts for everything it doesn't name.
+  answer: |
+    ```text
+           IO NotFound Number State Error
+    plain  c c R R R
+    all    R R R R R
+    butIo  c c R R R
+    mixed  c c R c R
+    onlyIo R R R R R
+    ```
+
+    Spring collects all rules and looks at each one: how many steps up the class hierarchy is the named class? The **smallest distance** wins. If no rule fits, the default decides: roll back for `RuntimeException` and `Error`.
+
+    | Method | Exception | Distances | Winner |
+    |---|---|---|---|
+    | `butIo` | `FileNotFoundException` | `IOException` 1, `Exception` 2 | commit |
+    | `mixed` | `NumberFormatException` | `IllegalArgumentException` 1, `RuntimeException` 2 | roll back |
+    | `mixed` | `IllegalStateException` | `RuntimeException` 1 | commit |
+    | `mixed` | `IOException` | none fits | default, commit |
+    | `onlyIo` | `IllegalStateException` | none fits | default, roll back |
+
+    The last row is often misunderstood. `rollbackFor = IOException.class` **adds** something. It doesn't mean "only for IOException".
+
+    The `AssertionError` shows the same in `mixed`. An `Error` isn't an `Exception`, so no rule fits.
+
+    **Rules with names** are risky. `rollbackForClassName = "Order"` looks for the text **within** the class name. It also fits `OrderHistoryException` and `NoOrderNumberException`. Use classes.
+
+    Rules decide only about exceptions that leave the method. And for a method that joins, "roll back" means: mark the outer transaction.
+
+    `noRollbackFor` needs a second thought as well. What has the method done before the exception? That's exactly what will be saved. With PostgreSQL, it never helps against a failed SQL statement, because the transaction is already broken.
+
+    `jakarta.transaction.Transactional` works in Spring too. Its attributes are called `rollbackOn` and `dontRollbackOn`.
+  followUps:
+    - What does the setting ALL_EXCEPTIONS change in this table?
+    - How would you write a test for the rules without a database?
+  mistakes:
+    - Reading rollbackFor as a complete list.
+    - Assuming that the order of the attributes matters.
+  docs: https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/rolling-back.html#transaction-declarative-rollback-rules
+  tags: [rollbackfor, rules, exceptions]
+
+- id: tx-write-after-commit
+  level: advanced
+  type: output
+  question: Two listeners write a note after the commit, one without an annotation, one with REQUIRES_NEW. The second run uses a pool with auto-commit switched off. Which notes are saved?
+  code: |
+    // Db.start: Spring with a pool, a JdbcTransactionManager and the tables account (1 Ada 100, 2 Ben 100) and note.
+    import com.zaxxer.hikari.HikariDataSource;
+    import org.springframework.context.ApplicationEventPublisher;
+    import org.springframework.context.annotation.*;
+    import org.springframework.jdbc.core.simple.JdbcClient;
+    import org.springframework.transaction.annotation.*;
+    import org.springframework.transaction.event.TransactionalEventListener;
+
+    public class WriteAfterCommit {
+        record Joined(String how) { }
+        record Fresh(String how) { }
+
+        static class Audit {
+            final JdbcClient jdbc;
+            Audit(JdbcClient jdbc) { this.jdbc = jdbc; }
+            @TransactionalEventListener public void joined(Joined e) { write(e.how()); }
+            @TransactionalEventListener @Transactional(propagation = Propagation.REQUIRES_NEW)
+            public void fresh(Fresh e) { write(e.how()); }
+            void write(String how) {
+                int rows = jdbc.sql("insert into note(text) values (?)").param(how).update();
+                System.out.println(how + ": " + rows + " row written");
+            }
+        }
+        static class Orders {
+            final ApplicationEventPublisher events;
+            Orders(ApplicationEventPublisher events) { this.events = events; }
+            @Transactional public void place(Object event) { events.publishEvent(event); }
+        }
+
+        static class NoAutoCommit {
+            @Bean @Primary HikariDataSource quiet() {
+                var pool = new HikariDataSource();
+                pool.setJdbcUrl(Db.URL);
+                pool.setAutoCommit(false);
+                return pool;
+            }
+        }
+
+        static void run(Class<?>... beans) {
+            try (var ctx = Db.start(beans)) {
+                Orders orders = ctx.getBean(Orders.class);
+                orders.place(new Joined("joined"));
+                orders.place(new Fresh("fresh"));
+                System.out.println(Db.notes(ctx.getBean(JdbcClient.class)));
+            }
+        }
+
+        public static void main(String[] args) {
+            run(Audit.class, Orders.class);
+            run(Audit.class, Orders.class, NoAutoCommit.class);
+        }
+    }
+  codeLang: java
+  short: >-
+    With the default pool, both notes are saved, but the joined one only by accident, when Spring switches auto-commit on again. With auto-commit off in the pool, nobody commits it, and only fresh stays. Both times, the insert reports one row. Use REQUIRES_NEW for writing after the commit.
+  answer: |
+    ```text
+    joined: 1 row written
+    fresh: 1 row written
+    [joined, fresh]
+    joined: 1 row written
+    fresh: 1 row written
+    [fresh]
+    ```
+
+    After the commit, the old connection is still bound to the thread, with auto-commit off. So the insert of `joined` begins a **new** transaction on it, without anybody noticing. Nobody feels responsible for its end.
+
+    What happens then depends on the cleaning up:
+
+    | Pool | Spring does | The note |
+    |---|---|---|
+    | auto-commit on, the default | `setAutoCommit(true)` | JDBC commits an open transaction there, **by accident** |
+    | auto-commit off | nothing | HikariCP rolls back when the connection returns |
+
+    The Javadoc only says that such changes won't be committed. So don't rely on the first row. `setAutoCommit` in the middle of a transaction commits it, that's a rule of JDBC. And the accident gives you neither a rollback after an error nor a sensible time for the commit.
+
+    With JPA, it's the same picture. A `save` in such a listener often does nothing, without an error.
+
+    **Right is:**
+
+    ```java
+    @TransactionalEventListener
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void remember(OrderPlaced e) { … }
+    ```
+
+    Spring helps with a check at the start. A listener with a plain `@Transactional` is refused, since joining a finished transaction makes no sense. Allowed are `REQUIRES_NEW` and `NOT_SUPPORTED`.
+
+    **Mind the pool:** the first connection isn't back yet. So this listener needs a second one. With `@Async` in addition, the work moves to another thread, and the first connection is free soon.
+
+    If the note has to be saved together with the order, it doesn't belong after the commit at all. Then a plain `@EventListener` is right.
+  followUps:
+    - Why do some teams switch off auto-commit in the pool?
+    - What does a select in such a listener see?
+  mistakes:
+    - Testing the listener with the default pool and believing that it's right.
+    - Trusting the number of changed rows.
+  docs: https://docs.spring.io/spring-framework/docs/7.1.0/javadoc-api/org/springframework/transaction/event/TransactionalEventListener.html
+  tags: [after-commit, requires-new, auto-commit, events]
+
+- id: tx-try-it-again
+  level: advanced
+  type: code
+  question: With serializable, a transaction may fail although nothing is wrong. Write a helper that repeats it, and show with two threads that the second attempt makes the right decision. What must be inside the repeated part?
+  short: >-
+    The helper gets the whole transaction as a function, catches ConcurrencyFailureException, waits a short random time and calls it again, a limited number of times. Inside are all reads, all decisions and all writes. In the test, both read 200, one pays, the other one fails, reads 50 in its second attempt and refuses.
+  answer: |
+    ```java
+    // Db.start: Spring with a pool, a JdbcTransactionManager and the tables account (1 Ada 100, 2 Ben 100) and note.
+    import java.util.*;
+    import java.util.concurrent.*;
+    import java.util.concurrent.atomic.AtomicInteger;
+    import java.util.function.Supplier;
+    import org.springframework.dao.ConcurrencyFailureException;
+    import org.springframework.jdbc.core.simple.JdbcClient;
+    import org.springframework.transaction.*;
+    import org.springframework.transaction.support.TransactionTemplate;
+
+    public class TryItAgain {
+        static <T> T retry(int attempts, Supplier<T> wholeTransaction) {
+            for (int attempt = 1; ; attempt++) {
+                try { return wholeTransaction.get(); }
+                catch (ConcurrencyFailureException e) {
+                    if (attempt == attempts) throw e;
+                    try { Thread.sleep(ThreadLocalRandom.current().nextLong(20L << attempt)); }
+                    catch (InterruptedException stop) { Thread.currentThread().interrupt(); throw e; }
+                }
+            }
+        }
+
+        public static void main(String[] args) throws Exception {
+            try (var ctx = Db.start(); var people = Executors.newFixedThreadPool(2)) {
+                var jdbc = ctx.getBean(JdbcClient.class);
+                var tx = new TransactionTemplate(ctx.getBean(PlatformTransactionManager.class));
+                tx.setIsolationLevel(TransactionDefinition.ISOLATION_SERIALIZABLE);
+                var bothHaveRead = new CyclicBarrier(2);
+                var runs = new AtomicInteger();
+
+                Callable<Object> withdraw = () -> retry(5, () -> tx.execute(s -> {
+                    int run = runs.incrementAndGet();
+                    int all = jdbc.sql("select sum(balance) from account").query(Integer.class).single();
+                    if (run <= 2) try { bothHaveRead.await(); } catch (Exception e) { throw new IllegalStateException(e); }
+                    if (all < 150) return "refused, only " + all;
+                    int id = run % 2 + 1;
+                    jdbc.sql("update account set balance = balance - 150 where id = ?").param(id).update();
+                    return "paid";
+                }));
+                var answers = new TreeSet<Object>();
+                for (var f : people.invokeAll(List.of(withdraw, withdraw))) answers.add(f.get());
+                System.out.println(answers + ", " + runs + " runs, "
+                    + jdbc.sql("select sum(balance) from account").query(Integer.class).single() + " left");
+            }
+        }
+    }
+    ```
+
+    ```text
+    [paid, refused, only 50], 3 runs, 50 left
+    ```
+
+    The barrier forces both first attempts to read before anybody writes. So one of them has to fail. The third run reads again, sees 50, and comes to **another decision**. If only the update had been repeated, the sum would be at minus 100.
+
+    **Why `ConcurrencyFailureException`?** It's the common parent for `40001`, `40P01` and conflicts of versions. The error may also come from the **commit**. The `JdbcTransactionManager` translates it there as well. The older `DataSourceTransactionManager` would throw a `TransactionSystemException`, and this helper wouldn't catch it. Spring Boot takes the newer one by itself.
+
+    **What must not be inside?** Everything that stays after a rollback: mails, messages, calls to others, a counter in a field of the object.
+
+    **The pause** is random, so that two rivals don't meet again in step. It grows with each attempt. And it lies outside of the transaction, so no connection is busy meanwhile.
+
+    **When it gives up**, the exception flies on. An API then answers with 503 or 409, and the client may try again later.
+
+    Is SERIALIZABLE worth it? It takes the burden of thinking about each pair of transactions. In return, you need this helper everywhere, and under heavy load on the same rows, many attempts fail. PostgreSQL gives three pieces of advice: declare reading transactions as read-only, keep transactions short, and leave no session idle in one.
+
+    In a Spring application, `@Retryable` on the outermost transactional method does the same with less code.
+  followUps:
+    - What happens if the helper is called within a transaction?
+    - How do you measure whether there are too many retries?
+  mistakes:
+    - Keeping values from the first attempt in variables outside.
+    - Repeating without a limit.
+  docs: https://www.postgresql.org/docs/17/mvcc-serialization-failure-handling.html
+  tags: [serializable, retry, backoff, concurrency]
+
+- id: tx-paid-only-once
+  level: advanced
+  type: code
+  question: The app sends a payment, the connection breaks, and the app sends it again, maybe while the first one is still running. Write the service so that each payment is made once and both requests get the same answer.
+  short: >-
+    The client sends a key with each payment. In the same transaction as the payment, insert the key into a table with a unique index and on conflict do nothing. One row means go on, zero rows mean that it's known, so return the stored answer. A request that comes during the first one waits at the insert.
+  answer: |
+    ```java
+    record Payment(int from, int to, int amount) { }
+
+    @Service
+    class PaymentsOnce {
+        private final JdbcClient jdbc;
+        private final Accounts accounts;
+        PaymentsOnce(JdbcClient jdbc, Accounts accounts) { this.jdbc = jdbc; this.accounts = accounts; }
+
+        @Transactional
+        public String pay(String key, Payment p) {
+            String request = p.toString();
+            int isNew = jdbc.sql("insert into payment_key(key, request) values (?, ?) on conflict do nothing")
+                .params(key, request).update();                          // waits if the same key is being processed
+            if (isNew == 0) {
+                var first = jdbc.sql("select request, answer from payment_key where key = ?").param(key).query().singleRow();
+                if (!first.get("request").equals(request)) throw new IllegalArgumentException("same key, other payment");
+                return (String) first.get("answer");
+            }
+            accounts.transfer(p.from(), p.to(), p.amount());
+            String answer = "paid " + p.amount();
+            jdbc.sql("update payment_key set answer = ? where key = ?").params(answer, key).update();
+            return answer;
+        }
+    }
+    ```
+
+    In a test, three threads sent the same key at the same time. All three got `paid 10`, and the money moved once.
+
+    **Why does it work?** A unique index lets only one in. If another transaction has inserted the same key and isn't finished, the insert **waits**:
+
+    | The first one | The waiting one |
+    |---|---|
+    | commits | gets 0 rows and reads the answer |
+    | rolls back | gets 1 row and does the work itself |
+
+    That's why the key and the payment must be in **one** transaction. If the key were committed first, a crash afterwards would leave a key without a payment, and each repetition would be refused.
+
+    The `select` after the conflict sees the first one's answer because READ COMMITTED takes a new snapshot for each statement. At REPEATABLE READ, the insert would fail with `40001` instead, and you would need a retry.
+
+    **Details that are easily forgotten:**
+
+    - Store the **request** too, or its hash. The same key with another amount is a mistake of the client.
+    - The key belongs to a customer. Make the index over customer and key, so that nobody sees answers of others.
+    - Delete old keys after some days, and tell the clients how long they're kept.
+    - Waiting needs a limit. With a `lock_timeout`, the second request gets an error and can come back.
+
+    The header `Idempotency-Key` is being standardised by the IETF. In December 2026, it was still a draft.
+
+    If the payment goes to an **external** service, the transaction can't cover it. Then the key needs a state such as `RUNNING`, and the same key goes along to the service.
+  followUps:
+    - Should a failed payment store its key as well?
+    - Why isn't a select before the insert enough?
+  mistakes:
+    - Letting the server make the key. Then a repetition has another one.
+    - Keeping the keys in the memory of one server.
+  docs: https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/
+  tags: [idempotency, unique-index, on-conflict, payments]
+
+- id: tx-outbox-and-inbox
+  level: advanced
+  type: code
+  question: Each order puts a message into the table outbox, in its own transaction. Write the part that sends the messages, for several servers at once, and the part that receives them. When does a message arrive twice, and who takes care of it?
+  short: >-
+    The relay takes some unsent rows with for update skip locked, sends them, and marks them in the same transaction. If it crashes after sending, the mark is missing, and the message goes out again. So the receiver stores each id in an inbox table, in the same transaction as its work, and ignores known ones.
+  answer: |
+    Writing into `outbox` is an ordinary insert in the transaction of the order. Either both exist or neither does. Then:
+
+    ```java
+    @Component
+    class Relay {
+        private final JdbcClient jdbc;
+        private final Broker broker;
+        Relay(JdbcClient jdbc, Broker broker) { this.jdbc = jdbc; this.broker = broker; }
+
+        record Message(UUID id, String body) { }
+
+        /** Called by a scheduler again and again, on every server. */
+        @Transactional
+        public int sendSome() {
+            var batch = jdbc.sql("""
+                    select id, body from outbox where sent_at is null
+                    order by position limit 50 for update skip locked""").query(Message.class).list();
+            for (Message m : batch) {
+                broker.send(m.id(), m.body());                           // with a short timeout
+                jdbc.sql("update outbox set sent_at = now() where id = ?").param(m.id()).update();
+            }
+            return batch.size();
+        }
+    }
+    @Component
+    class Receiver {
+        private final JdbcClient jdbc;
+        Receiver(JdbcClient jdbc) { this.jdbc = jdbc; }
+
+        @Transactional
+        public void receive(UUID id, String body) {
+            int isNew = jdbc.sql("insert into inbox(id) values (?) on conflict do nothing").param(id).update();
+            if (isNew == 0) return;                                      // seen before
+            jdbc.sql("insert into note(text) values (?)").param(body).update();    // the real work
+        }
+    }
+    ```
+
+    In a test, a broker delivered each message twice, and each took effect once.
+
+    | Crash | Consequence |
+    |---|---|
+    | before sending | the rows are free again, somebody else takes them |
+    | after sending, before the commit | they're sent **again** |
+    | receiver after its commit, before the confirmation | delivered again, the inbox stops it |
+
+    That's **at least once** plus a receiver that recognises repetitions. The result looks like "exactly once". It can't be had cheaper between two systems.
+
+    **Here, a call to the outside stands within a transaction.** Isn't that forbidden? It's a conscious exception: only this job waits, it holds locks only on rows of the outbox, and nobody waits for them thanks to `SKIP LOCKED`. But keep the block small and the timeout short. For a slow broker, take the rows with a state `SENDING` and a time, commit, and send without a transaction.
+
+    **Order of messages:** with several servers, two blocks can overtake each other. And `position` is given at the insert, not at the commit, so a smaller number can become visible later. If the order matters, send one after the other per customer, or give each message a version that the receiver checks.
+
+    Don't forget to delete sent rows, and to watch the age of the oldest unsent one.
+
+    Before you build it yourself, look at ready-made ones. Spring Modulith stores events for listeners until they're done. Debezium reads the log of the database instead of asking the table.
+  followUps:
+    - How would you tell a broken message from a broken broker?
+    - Why does the id come from the sender and not from the broker?
+  mistakes:
+    - Sending first and storing afterwards.
+    - Believing that a broker with exactly-once delivery also covers your database.
+  docs: https://microservices.io/patterns/data/transactional-outbox.html
+  tags: [outbox, inbox, skip-locked, messaging]
+
+- id: tx-two-databases
+  level: advanced
+  type: scenario
+  question: Orders and stock are in two databases, and payments go through a broker. A colleague suggests one annotation for everything. What does it really do, why is two-phase commit so rare, and how would you build it?
+  code: |
+    @Transactional                                   // which of the two databases?
+    public void place(Order order) {
+        ordersJdbc.sql("insert into orders …").update();
+        stockJdbc.sql("update stock …").update();
+        broker.send(new PaymentRequested(order.id()));
+    }
+  codeLang: java
+  short: >-
+    The annotation uses one transaction manager, so one database. The others commit on their own. Two-phase commit could join them, but every part must support it, all locks wait for the slowest one, and a dead coordinator leaves them open. Usually, each service does a local transaction, an outbox connects them, and a failure is repaired by a counter-booking. That's a saga.
+  answer: |
+    **What the code does:** with two transaction managers, one is the default (`@Primary`), or the annotation names one: `@Transactional("stock")`. The other database is in auto-commit mode. After a failure in the last line, the order is undone, and the stock stays reduced.
+
+    **Two-phase commit (2PC, XA):** a coordinator asks everybody "can you commit?". Each one stores its work safely and promises it. Then comes the order to commit. PostgreSQL has `PREPARE TRANSACTION` for it. Why is it rare?
+
+    - All parts hold their locks until the slowest one has answered.
+    - If the coordinator dies between the two phases, the locks stay, even after a restart of the database. VACUUM is held up too.
+    - Many brokers and nearly all HTTP services don't take part.
+    - In PostgreSQL, `max_prepared_transactions` is 0 by default, so it's off. The manual says that applications shouldn't use the command themselves.
+
+    **Saga:** a chain of local transactions. Each step has a counter-step.
+
+    ```mermaid
+    flowchart LR
+      A["Order<br/>PENDING"] --> B["Stock<br/>reserve"]
+      B --> C["Payment<br/>charge"]
+      C --> D["Order<br/>CONFIRMED"]
+    ```
+
+    | Fails | Counter-steps |
+    |---|---|
+    | reserve | cancel the order |
+    | charge | release the stock, cancel the order |
+
+    What you give up is the **I** of ACID. Others see the order as `PENDING`. So the state has to be part of the business: "We're checking your order."
+
+    - Messages between the steps go through an **outbox**, so none is lost.
+    - Each step has to bear a repetition.
+    - Counter-steps mustn't fail for good. They're repeated until they succeed, or a person takes over.
+    - Steps that can't be undone, such as sending the parcel, come last.
+
+    **The best solution is often a simpler one:** do orders and stock really need two databases? Two schemas in one PostgreSQL give you one ordinary transaction.
+  followUps:
+    - Who decides about the next step, a coordinator or each service for itself?
+    - How do you find sagas that got stuck?
+  mistakes:
+    - Chaining two transaction managers and calling it atomic. The second commit can still fail.
+    - Splitting the database first and thinking about the transactions later.
+  docs: https://microservices.io/patterns/data/saga.html
+  tags: [saga, 2pc, outbox, distributed]
+
+- id: tx-only-one-server
+  level: advanced
+  type: output
+  question: Two servers want to run the nightly report, but only one may. They use advisory locks, first with the xact form, then with the session form. What does this print?
+  code: |
+    // Session = one connection: run prints results, waits = blocked by a lock, goesOn = its result.
+    // account: 1 Ada 100, 2 Ben 100
+    public class OnlyOneServer {
+        public static void main(String[] args) throws Exception {
+            String lock = "select pg_try_advisory_xact_lock(hashtext('nightly-report'))";
+            try (var ctx = Db.start(); var a = new Session("A"); var b = new Session("B")) {
+                a.run("begin", lock);
+                b.run("begin", lock, "commit");
+                a.run("commit");
+                b.run("begin", lock, lock, "rollback");
+
+                a.run("begin", "select 'session ' || pg_try_advisory_lock(7)", "rollback");
+                b.run("select pg_try_advisory_lock(7)");
+                a.run("select pg_advisory_unlock(7)");
+                b.run("select pg_try_advisory_lock(7)");
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    A gets the lock, t, and B gets f at once. After A's commit, B gets it, twice in a row, since the same session may take it again. The session lock of A survives the rollback, so B gets f. Only after the unlock, which returns t, B gets t.
+  answer: |
+    ```text
+    A: t
+    B: f
+    B: t
+    B: t
+    A: session true
+    B: f
+    A: t
+    B: t
+    ```
+
+    An **advisory lock** is a lock on a number. PostgreSQL doesn't know what it means. It only makes sure that one holds it. `hashtext` turns a name into a number. It isn't described in the manual, so a fixed number of your own is just as good.
+
+    | | `pg_try_advisory_xact_lock` | `pg_try_advisory_lock` |
+    |---|---|---|
+    | Ends with | commit or rollback | `unlock`, or the end of the connection |
+    | After a rollback | free | **still held** |
+    | With a connection pool | safe | dangerous |
+    | With PgBouncer in transaction mode | works | doesn't work |
+
+    Without `try`, both forms wait instead of answering `f`.
+
+    Why is the session form dangerous with a pool? `close()` only gives the connection back. The lock stays with it. Tomorrow, another thread gets this connection, and the report never runs again, or runs twice. HikariCP doesn't release such locks.
+
+    **In Spring**, that's enough:
+
+    ```java
+    @Scheduled(cron = "0 0 2 * * *")
+    @Transactional
+    public void nightly() {
+        if (!jdbc.sql("select pg_try_advisory_xact_lock(hashtext('nightly-report'))").query(Boolean.class).single()) return;
+        report.write();
+    }
+    ```
+
+    **Two limits:**
+
+    - The transaction stays open as long as the report runs. For minutes, that's fine. For hours, it's in the way of VACUUM. Then better a table with a row per job and a time until which it's reserved.
+    - If server B starts a little later, when A has already finished, B gets the lock and runs the report **again**. The lock prevents "at the same time" and not "twice". For that, store the day of the last run, with a unique index.
+
+    Other uses: a migration at the start of several servers, or "one import per customer" with two numbers, `(kind, customer)`.
+  followUps:
+    - What happens to the lock if server A loses its network?
+    - How do you see who holds the lock?
+  mistakes:
+    - Taking a session lock through a pool.
+    - Believing that the lock protects a table from others who don't ask for it.
+  docs: https://www.postgresql.org/docs/17/explicit-locking.html#ADVISORY-LOCKS
+  tags: [advisory-lock, scheduler, postgresql, pool]
+
+- id: tx-old-transaction
+  level: advanced
+  type: debug
+  question: A table with 1,000 rows gets slower every day and grows, although the number of rows stays the same. VACUUM runs, but reports this. What's the cause, how do you find it, and how do you prevent it?
+  code: |
+    vacuum (verbose) ticket;
+
+    tuples: 0 removed, 1400 remain, 400 are dead but not yet removable
+    removable cutoff: 883, which was 1 XIDs old when operation ended
+  codeLang: text
+  short: >-
+    Some transaction is still open that might need the old versions, so VACUUM may not remove them. Usually, it's a session that is idle in transaction, such as a forgotten psql window or a method that waits for another service. Find it in pg_stat_activity by the age of xact_start, end it, and set idle_in_transaction_session_timeout.
+  answer: |
+    Each update leaves an old version of the row behind. VACUUM removes those that **nobody can need any more**. One open transaction with an old snapshot is enough to stop that, in **all** tables of the database, even in those it has never touched.
+
+    In this example, a second session had begun at `repeatable read`, read the table once, and was then idle. 400 updates later, VACUUM couldn't remove any old version. After the commit of that session, the same command reported `400 removed, 1000 remain`.
+
+    **Find it:**
+
+    ```sql
+    select pid, usename, application_name, state,
+           now() - xact_start as open_for, wait_event, left(query, 60) as last_query
+    from pg_stat_activity
+    where xact_start is not null
+    order by xact_start
+    limit 5;
+    ```
+
+    `idle in transaction` with the wait event `ClientRead` means: the database waits for the **program**. `last_query` is the last one that ran. So look for what the code does **after** it.
+
+    **Typical causes:**
+
+    - an HTTP call or a large calculation within `@Transactional`
+    - a connection that wasn't closed after an exception
+    - a report over hours at repeatable read
+    - a `psql` window or a database tool with auto-commit off
+    - a prepared transaction that nobody has finished. It's in `pg_prepared_xacts`
+    - an old replication slot
+
+    **Acute:** `select pg_terminate_backend(pid)`. The program gets an error, and its transaction is rolled back.
+
+    **Permanent:** `idle_in_transaction_session_timeout`, for example 30 seconds, for the user of the application. In addition, `leakDetectionThreshold` in HikariCP. It logs the stack trace of the place that took the connection and hasn't returned it in time. And an alarm on the age of the oldest transaction.
+
+    After that, VACUUM makes the space free for **new rows in the same table**. The file itself stays large. More in [MVCC and VACUUM](/learn/database/advanced/mvcc-and-vacuum).
+  followUps:
+    - Does an idle session without a transaction do harm?
+    - Why does a long reading transaction also slow down others?
+  mistakes:
+    - Running VACUUM FULL. It locks the table completely and can't remove these versions either.
+    - Making autovacuum more aggressive without looking for the old transaction.
+  docs: https://www.postgresql.org/docs/17/routine-vacuuming.html#VACUUM-FOR-SPACE-RECOVERY
+  tags: [vacuum, idle-in-transaction, bloat, monitoring]
+
+- id: tx-who-blocks-the-child
+  level: advanced
+  type: output
+  question: A table booking refers to account. A locks the account in three different ways, and each time, B inserts a booking for it with a lock timeout of 100 ms. What does this print?
+  code: |
+    // Session = one connection: run prints results, waits = blocked by a lock, goesOn = its result.
+    // account: 1 Ada 100, 2 Ben 100
+    public class WhoBlocksTheChild {
+        public static void main(String[] args) throws Exception {
+            try (var ctx = Db.start(); var a = new Session("A"); var b = new Session("B")) {
+                a.run("create table booking(id int primary key, account_id int references account(id))");
+                String child = "insert into booking values (1, 1)";
+                for (String lock : new String[] { "for no key update", "for update" }) {
+                    System.out.println(lock);
+                    a.run("begin", "select id from account where id = 1 " + lock);
+                    b.run("begin", "set local lock_timeout = '100ms'", child, "rollback");
+                    a.run("commit");
+                }
+                System.out.println("update");
+                a.run("begin", "update account set balance = 0 where id = 1");
+                b.run("begin", "set local lock_timeout = '100ms'", child, "rollback");
+                a.run("commit", "drop table booking");
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    With for no key update, B's insert works. With for update, it fails with 55P03, since the foreign key needs a weak lock on the parent, and for update blocks even that. A normal update of the balance takes only the no key lock, so the insert works again.
+  answer: |
+    ```text
+    for no key update
+    A: 1
+    B: 1 changed
+    for update
+    A: 1
+    B: error 55P03
+    update
+    A: 1 changed
+    B: 1 changed
+    ```
+
+    When you insert a booking, PostgreSQL has to make sure that account 1 doesn't disappear. So it locks the parent row with `FOR KEY SHARE`. The log of the server shows this hidden query when it's stopped.
+
+    | Held / wanted | KEY SHARE | SHARE | NO KEY UPDATE | UPDATE |
+    |---|---|---|---|---|
+    | `FOR KEY SHARE` | ok | ok | ok | waits |
+    | `FOR SHARE` | ok | ok | waits | waits |
+    | `FOR NO KEY UPDATE` | ok | waits | waits | waits |
+    | `FOR UPDATE` | **waits** | waits | waits | waits |
+
+    An `UPDATE` takes the weaker `NO KEY UPDATE` lock by itself as long as it doesn't change a column with a unique index that a foreign key could use. A `DELETE` takes the strong one.
+
+    **The consequence:** whoever locks the parent with `for update` stops all inserts of children. In a shop, that means: while somebody works on the customer row, no order of this customer can be stored. Mostly, you want this instead:
+
+    ```sql
+    select * from account where id = ? for no key update
+    ```
+
+    It protects against all changes, but lets children through. `for update` is only needed if you want to delete the row or change its key.
+
+    With JPA, `PESSIMISTIC_WRITE` decides what is sent. Look into the SQL log to see which form your version of Hibernate uses for PostgreSQL.
+
+    **Another trap** lies in `for share`. Two transactions can both take it, and then both want to update. Each waits for the share of the other one, and that's a deadlock. If you're going to write, take the writing lock at once.
+  followUps:
+    - Why is an index on booking.account_id important when an account is deleted?
+    - Which lock does an update of a booking take on the account?
+  mistakes:
+    - Writing for update out of habit.
+    - Looking for the cause of a waiting insert only in the child table.
+  docs: https://www.postgresql.org/docs/17/explicit-locking.html#LOCKING-ROWS
+  tags: [for-update, no-key-update, foreign-key, locks]
+
+- id: tx-snapshot-comes-late
+  level: advanced
+  type: output
+  question: A begins at repeatable read, but B changes the balance before A's first query. Which balances does A see, and does now() show the time of the snapshot?
+  code: |
+    // Session = one connection: run prints results, waits = blocked by a lock, goesOn = its result.
+    // account: 1 Ada 100, 2 Ben 100
+    public class SnapshotComesLate {
+        public static void main(String[] args) throws Exception {
+            try (var ctx = Db.start(); var a = new Session("A"); var b = new Session("B")) {
+                String read = "select balance from account where id = 1";
+                a.run("begin isolation level repeatable read");
+                b.run("update account set balance = 200 where id = 1");
+                a.run(read);
+                b.run("update account set balance = 300 where id = 1");
+                a.run(read);
+                a.run("select case when now() = statement_timestamp() then 'same time' else 'now() is older' end");
+                a.run("commit", read);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    A sees 200 twice and 300 only after the commit. The snapshot isn't taken at begin but with the first query, so B's first change is included and the second one isn't. now() is the time at which the transaction began, and that's earlier than the snapshot.
+  answer: |
+    ```text
+    B: 1 changed
+    A: 200
+    B: 1 changed
+    A: 200
+    A: now() is older
+    A: 300
+    ```
+
+    `BEGIN` only says "from here on, it's one transaction". The picture of the data is taken when the first query needs it:
+
+    | Step | Snapshot of A | A sees |
+    |---|---|---|
+    | A: `begin` | none yet, but `now()` is fixed | |
+    | B writes 200 | none yet | |
+    | A: first query | **taken here** | 200 |
+    | B writes 300 | the same | |
+    | A: second query | the same | 200 |
+
+    **When does it matter?**
+
+    1. **Two reports that must fit together.** Starting two transactions "at the same time" doesn't help. PostgreSQL can hand a snapshot over: `pg_export_snapshot()` in one session, `SET TRANSACTION SNAPSHOT` in the other. `pg_dump` reads many tables in parallel that way.
+    2. **Timestamps as a marker.** "Give me all rows changed since my last run" with `updated_at > last now()` loses rows. A transaction that started earlier and commits later writes an older time. Your marker has already passed it.
+    3. **Locks first.** At repeatable read, `lock table … in share mode` **before** the first query makes sure that the snapshot contains everything up to the lock.
+
+    How does a snapshot work? It's a small list and not a copy of the data: which transactions are finished, and which ones were still running. Each row version carries the numbers of the transactions that created and deleted it, `xmin` and `xmax`. From both, PostgreSQL decides whether this version is visible.
+
+    So taking a snapshot is cheap. Keeping it is expensive, since no old version may be removed meanwhile.
+
+    In Spring, this has a pleasant effect: the time between the start of the method and the first query doesn't belong to the picture of the data.
+
+    `now()` stays the same during the whole transaction. `clock_timestamp()` gives the real time, and `statement_timestamp()` the start of the statement.
+  followUps:
+    - How would you write the export of changed rows so that none is lost?
+    - When is the snapshot taken at read committed?
+  mistakes:
+    - Using created_at with now() as an order of commits.
+    - Thinking that a snapshot copies the tables.
+  docs: https://www.postgresql.org/docs/17/transaction-iso.html#XACT-REPEATABLE-READ
+  tags: [snapshot, mvcc, now, repeatable-read]
+
+- id: tx-same-name-other-level
+  level: advanced
+  type: concept
+  question: An application runs with the default isolation level, first on MySQL and soon on PostgreSQL. What changes, and how do both relate to the SQL standard?
+  short: >-
+    The defaults differ. InnoDB uses repeatable read, PostgreSQL read committed. And the same name means different things. InnoDB's repeatable read lets an update work on newer rows than the select showed, while PostgreSQL stops with 40001. For serializable, InnoDB locks what is read, and PostgreSQL watches and aborts.
+  answer: |
+    The standard only says which phenomena **must not** appear at a level. A database may be stricter, and it may choose its own way.
+
+    | Level | Standard allows | PostgreSQL 17 | InnoDB, MySQL 8.4 |
+    |---|---|---|---|
+    | READ UNCOMMITTED | dirty reads | like READ COMMITTED | dirty reads |
+    | READ COMMITTED | non-repeatable, phantoms | **default**, snapshot per statement | snapshot per statement |
+    | REPEATABLE READ | phantoms | snapshot, `40001` on a conflict | **default**, snapshot for plain `SELECT` |
+    | SERIALIZABLE | nothing | watches what was read, `40001` | plain `SELECT` becomes `FOR SHARE` |
+
+    The PostgreSQL column was run on this page. The MySQL column comes from its manual.
+
+    **What to look for when moving:**
+
+    1. **Reports** with several queries had one snapshot in MySQL without anybody asking for it. In PostgreSQL, you have to say `REPEATABLE_READ`.
+    2. **Read, calculate, write** loses updates in both with plain selects. At REPEATABLE READ, InnoDB's snapshot is for `SELECT`. An `UPDATE` sees rows that others have committed since. PostgreSQL reports an error there.
+    3. **Gap locks.** At REPEATABLE READ, InnoDB also locks the gaps between index entries, so nobody can insert there. PostgreSQL doesn't have them. Code that relied on them needs a constraint or an advisory lock.
+    4. **Errors within a transaction.** After one, PostgreSQL accepts only a rollback, or a rollback to a savepoint.
+
+    So don't simply set the level of PostgreSQL to REPEATABLE READ so that it's "as before". Then errors with `40001` appear that the code has never seen.
+
+    **For the interview**, one sentence is worth a lot: "The name of the level isn't enough. I'd look at what this database does there, and test the critical case with two sessions."
+  followUps:
+    - Which anomaly is missing in the list of the standard?
+    - How would you test the critical cases automatically?
+  mistakes:
+    - Learning the table of the standard by heart and taking it for the behaviour of a database.
+    - Thinking that serializable means that transactions really run one after the other.
+  docs: https://dev.mysql.com/doc/refman/8.4/en/innodb-transaction-isolation-levels.html
+  tags: [isolation, mysql, postgresql, standard, migration]
+
+- id: tx-find-the-problem
+  level: advanced
+  type: scenario
+  question: Now and then, a customer has paid, but the order is missing. Nobody can reproduce it. How do you find out in a structured way whether it's a transaction problem, and which one?
+  short: >-
+    First sort the symptom into half saved, overwritten, blocked or too early. Then check the border: does a transaction start, where does it end, and who swallows exceptions? Switch on the transaction log, compare transaction ids, look at pg_stat_activity, and finally force the suspected order of events in a test with two sessions.
+  answer: |
+    **1. Sort the symptom.**
+
+    | You see | Suspect first |
+    |---|---|
+    | half of the data is there | no transaction, self-invocation, a caught or checked exception |
+    | a change is gone | lost update, a write after the commit, `readOnly` with JPA |
+    | "not found" right after saving | another thread, an event before the commit, a replica |
+    | a rule is broken, such as sold twice | write skew, checking before writing |
+    | everything stands still | pool empty, `REQUIRES_NEW`, a call to others, a lock |
+    | `25P02`, `UnexpectedRollbackException` | an **earlier** error that somebody caught |
+
+    Here, two systems are involved. Paid without an order means: the payment was made, then came a rollback, or a crash.
+
+    **2. Draw the border.** Where does the transaction begin and end, and what happens in between that a rollback can't undo? Here, that's the payment.
+
+    **3. Make it visible.** In a test environment:
+
+    ```properties
+    logging.level.org.springframework.transaction.interceptor=TRACE
+    logging.level.org.springframework.jdbc.support.JdbcTransactionManager=DEBUG
+    ```
+
+    Then the log shows each start, join, commit and rollback, with the name of the method. With JPA, it's `org.springframework.orm.jpa.JpaTransactionManager`.
+
+    **4. Ask the database.** `pg_stat_activity` for open transactions, `pg_blocking_pids(pid)` for who waits for whom, `log_lock_waits = on` for the past. `pg_current_xact_id()` tells whether two lines of code are in the same transaction.
+
+    **5. Look into the code**, for five things: `catch` in transactional methods, calls on `this`, calls to other systems, `REQUIRES_NEW`, and threads.
+
+    **6. Prove it.** Write a test that forces the failure: an exception right after the payment, or two sessions with a latch. If the test fails in the expected way, you've found the cause. Without this step, it's a guess.
+
+    **7. Repair the cause, and add a safety net:** a constraint, a job that compares payments with orders each night, and an alarm on the difference.
+  followUps:
+    - Which single log line would have helped most in this case?
+    - How do you repair the orders that are already missing?
+  mistakes:
+    - Raising the isolation level as the first measure.
+    - Adding a retry before the cause is known.
+  docs: https://www.postgresql.org/docs/17/monitoring-stats.html#MONITORING-PG-STAT-ACTIVITY-VIEW
+  tags: [debugging, method, logging, monitoring]

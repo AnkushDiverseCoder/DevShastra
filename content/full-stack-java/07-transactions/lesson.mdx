@@ -1,0 +1,380 @@
+## TL;DR
+
+- A transaction makes several statements **all or nothing**, and hides half-done work from others.
+- `@Transactional` works through a **proxy**. A call on `this` goes past it.
+- It rolls back for a `RuntimeException` and an `Error`. A **checked** exception commits, unless you say otherwise.
+- An exception that you catch inside the method doesn't exist for Spring.
+- The transaction belongs to **one thread** and keeps **one connection** until the end.
+- No mail, no HTTP call inside. They can't be rolled back, and they block the pool.
+- A transaction alone doesn't stop two people from overwriting each other. Use a condition in the `update`, a version, or a lock.
+- After a deadlock or error `40001`, repeat the **whole** transaction, from outside.
+
+## The idea
+
+A transfer is two updates. If the program stops in between, money is gone.
+
+```mermaid
+flowchart LR
+  A["begin"] --> B["account 1<br/>- 30"]
+  B --> C["account 2<br/>+ 30"]
+  C --> D["commit<br/>or rollback"]
+```
+
+| Letter | Promise | Price |
+|---|---|---|
+| **A**tomicity | all or nothing | old row versions, cleaned up later |
+| **C**onsistency | the constraints hold | a check on each write |
+| **I**solation | others don't see half-done work | waiting, or an error and a retry |
+| **D**urability | committed survives a crash | one wait for the disk per commit |
+
+Without `BEGIN`, each statement is a transaction of its own. That's **auto-commit**, the default in JDBC.
+
+The basics in plain SQL are in [Transactions and ACID](/learn/database/advanced/transactions-and-acid). This page is about what happens between your Java method and the database. Everything here was run with Spring 7.1, HikariCP 7.1 and PostgreSQL 17, except where it says something else. The settings of Spring Boot and the part about several systems come from the documentation.
+
+## Under the hood
+
+### 1. What @Transactional does
+
+```mermaid
+flowchart LR
+  C["Caller"] --> P["Proxy with<br/>interceptor"]
+  P --> M["Transaction<br/>manager"]
+  P --> T["Your<br/>method"]
+```
+
+1. The interceptor reads the settings of the method.
+2. The transaction manager takes a connection **from the pool** and calls `setAutoCommit(false)`.
+3. It binds the connection to the **thread**. Each `JdbcClient` and each repository finds it there.
+4. Your method runs.
+5. Commit or rollback, then the callbacks, then the connection goes back.
+
+The connection is busy from step 2 to step 5, even before the first query. With `spring.datasource.connection-fetch=lazy`, Spring Boot takes it only for the first statement.
+
+**No transaction** starts for:
+
+- a call on `this`
+- `private` and `final` methods
+- objects made with `new`, and `@PostConstruct`
+
+There's no warning. `TransactionSynchronizationManager.isActualTransactionActive()` tells you the truth. An annotation on a method replaces the one on the class completely. Annotations on interfaces work with proxies, but the documentation recommends the class. The reasons and the ways out are in [Spring AOP](/full-stack-java/spring-aop).
+
+### 2. Commit or rollback?
+
+| The method ends with | Result |
+|---|---|
+| a return | commit |
+| `RuntimeException`, `Error` | rollback |
+| checked exception | **commit** |
+| checked exception, named in `rollbackFor` | rollback |
+| an exception that you caught yourself | **commit** |
+
+One line changes the default for the whole application:
+
+```java
+@EnableTransactionManagement(rollbackOn = RollbackOn.ALL_EXCEPTIONS)
+```
+
+**The famous surprise:** an inner transactional method throws, and the outer one catches it. Both share one transaction, and the inner proxy has already marked it as *rollback-only*. At the end, the outer method wants to commit and gets an `UnexpectedRollbackException`.
+
+**And PostgreSQL has its own rule:** after a failed statement, it refuses everything until the rollback (`25P02`). Catching a `DuplicateKeyException` and going on doesn't work. Write `on conflict do nothing`.
+
+### 3. Propagation
+
+What happens if there's already a transaction?
+
+| | Without one | Within one |
+|---|---|---|
+| `REQUIRED`, the default | new | join |
+| `REQUIRES_NEW` | new | new, **second connection** |
+| `NESTED` | new | savepoint |
+| `SUPPORTS` | none | join |
+| `NOT_SUPPORTED` | none | none, the outer one is paused |
+| `MANDATORY` | exception | join |
+| `NEVER` | none | exception |
+
+- **`NESTED`:** the inner part can fail alone. If the outer one fails, all is gone.
+- **`REQUIRES_NEW`:** the inner part is committed independently. If ten requests hold all ten connections and each wants a second one, everything stands still.
+- **Who joins, takes what's there.** Isolation, timeout and `readOnly` of the inner method are silently ignored. `setValidateExistingTransaction(true)` turns mismatches of isolation and read-only into exceptions.
+
+### 4. readOnly and timeout
+
+`readOnly = true` goes all the way down: Hibernate doesn't flush, and PostgreSQL refuses to write (`25006`). With JPA, a change is lost **without an exception**.
+
+`timeout = 5` is a deadline that is looked at when a statement starts. Slow Java code isn't interrupted. So use the clocks of the database as well, from short to long:
+
+```text
+lock_timeout  <  statement_timeout  <  transaction  <  client of the API
+```
+
+### 5. Before and after the commit
+
+```java
+@TransactionalEventListener                       // after the commit
+public void send(OrderPlaced e) { mailer.confirm(e.email(), e.id()); }
+```
+
+| Phase | Good for |
+|---|---|
+| plain `@EventListener` | work that belongs to the transaction |
+| `BEFORE_COMMIT` | a last check |
+| `AFTER_COMMIT`, the default | mail, messages, caches |
+| `AFTER_ROLLBACK`, `AFTER_COMPLETION` | cleaning up |
+
+- Without a transaction, the event is dropped silently.
+- Writing to the database **after** the commit needs `REQUIRES_NEW`.
+- If the program stops right after the commit, the mail is lost.
+
+**Outbox:** if nothing may get lost, write the message into a table, in the same transaction. A job sends it later, perhaps twice. So the receiver remembers the ids it has seen.
+
+### 6. Threads
+
+The transaction is in a `ThreadLocal`. `@Async`, parallel streams and your own threads, virtual ones too, **don't have it**. They don't see the uncommitted rows, and their own changes survive your rollback. Start them after the commit, and hand over an id.
+
+With virtual threads, thousands of requests can run at once, but the pool still has 10 connections. Short transactions are all the more important.
+
+### 7. What can go wrong between two sessions
+
+| Anomaly | What you see |
+|---|---|
+| **Dirty read** | data that is never committed |
+| **Non-repeatable read** | the same row, another value |
+| **Phantom** | the same condition, other rows |
+| **Lost update** | both read 100, both write, one change is gone |
+| **Write skew** | both check a rule, each changes another row, the rule is broken |
+
+| PostgreSQL 17 | Picture of the data | Still possible |
+|---|---|---|
+| READ UNCOMMITTED | like READ COMMITTED | |
+| READ COMMITTED, the default | new for each **statement** | all except dirty reads |
+| REPEATABLE READ | one, from the **first query** on | write skew |
+| SERIALIZABLE | the same, and it watches what you read | none |
+
+- At **READ COMMITTED**, a waiting `update` checks its `where` again on the newest version of the row. So `set balance = balance - 30 where balance >= 30` is safe.
+- At the two higher levels, PostgreSQL stops one of them with `40001`. So whoever writes there needs a retry.
+- **MySQL** uses REPEATABLE READ by default, and there an `update` works on newer rows than the `select` has shown. The same name isn't the same behaviour. This comes from its manual and wasn't run here.
+
+**How do readers see old values?** An update writes a new version of the row and leaves the old one. Each snapshot knows which transactions were finished. That's **MVCC**. Readers never wait for writers. More in [Isolation levels](/learn/database/advanced/isolation-levels) and [MVCC and VACUUM](/learn/database/advanced/mvcc-and-vacuum).
+
+### 8. Four ways against the lost update
+
+| Way | When |
+|---|---|
+| Calculate in the `update`, check the number of rows | the change is a formula. The best one |
+| **Version column**, `@Version` | a person edits for minutes, conflicts are rare |
+| `select … for update` | read, calculate in Java, write, all in a short time |
+| REPEATABLE READ and a retry | many rows are involved |
+
+Optimistic means: nobody waits, the second one learns it when saving. Show that person both versions. In a REST API, the version travels as an `ETag`, comes back in `If-Match`, and a conflict is a **412**.
+
+### 9. Locks
+
+| Clause | Use |
+|---|---|
+| `for update` | to delete the row or change its key. Also stops inserts of children |
+| `for no key update` | to change the row. What an `update` takes by itself |
+| `for share`, `for key share` | the row must not change, or not disappear |
+| `nowait` | an error at once (`55P03`) |
+| `skip locked` | leave out locked rows, for queues |
+| `pg_try_advisory_xact_lock(7)` | a lock on a number, for "only one server" |
+
+**Deadlock:** A has row 1 and wants 2, B has row 2 and wants 1. After a second, PostgreSQL stops one of them (`40P01`). Lock in a **fixed order**, for example by id, and repeat the victim. See [Locks and deadlocks](/learn/database/advanced/locks-and-deadlocks).
+
+### 10. Repeat it, but properly
+
+- **Outside** of the transaction. `@Retryable` and `@Transactional` on one method do that by themselves.
+- Only for a `ConcurrencyFailureException`, three to five times, with a random pause.
+- The whole transaction, with all reads and decisions.
+- If the **client** repeats, a key helps: store it with a unique index in the same transaction as the work.
+
+### 11. Long transactions
+
+Busy connections = requests per second × seconds per transaction. With a partner that takes 10 seconds, 10 connections are enough for **one** request per second. In addition, locks stay, and VACUUM can't remove old rows, in the whole database.
+
+So: a short transaction, then the call, then another short one. Store the state in between, such as `PAYING`.
+
+### 12. Two systems
+
+One annotation covers **one** database. Two-phase commit could join several, but it holds all locks until the slowest one has answered, and many systems don't support it. The usual way is a **saga**: local transactions, connected by an outbox, and a counter-step for each one that may have to be undone. Simpler still: leave together in one database what has to change together.
+
+## Code
+
+Two short transactions and a slow call in between:
+
+```java
+@Service
+class Checkout {
+    private final JdbcClient jdbc;
+    private final Payments payments;
+    private final TransactionTemplate tx;
+    Checkout(JdbcClient jdbc, Payments payments, TransactionTemplate tx) {
+        this.jdbc = jdbc; this.payments = payments; this.tx = tx;
+    }
+
+    public String buy(String item, int amount) {
+        long id = tx.execute(s -> jdbc.sql("insert into orders(item, status) values (?, 'NEW') returning id")
+            .param(item).query(Long.class).single());               // committed here
+
+        String receipt = payments.charge(id, amount);               // no transaction, no connection
+
+        tx.executeWithoutResult(s -> jdbc.sql("update orders set status = 'PAID', receipt = ? where id = ?")
+            .params(receipt, id).update());
+        return receipt;
+    }
+}
+```
+
+The programs in the questions use two helpers. `Db` starts Spring with a small pool and two tables. It needs `spring-jdbc`, HikariCP, the PostgreSQL driver, and a server for tests. It **drops and creates** the tables `account` and `note`.
+
+```java
+import com.zaxxer.hikari.HikariDataSource;
+import javax.sql.DataSource;
+import org.springframework.context.annotation.*;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.jdbc.support.JdbcTransactionManager;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.EnableTransactionManagement;
+import org.springframework.transaction.support.TransactionTemplate;
+
+final class Db {
+    static final String URL = "jdbc:postgresql://127.0.0.1:54373/postgres?user=lab";
+
+    @Configuration @EnableTransactionManagement
+    static class Config {
+        @Bean HikariDataSource pool() {
+            var pool = new HikariDataSource();
+            pool.setJdbcUrl(URL);
+            pool.setMaximumPoolSize(4);
+            pool.setMinimumIdle(0);
+            pool.setConnectionTimeout(500);
+            return pool;
+        }
+        @Bean JdbcClient jdbc(DataSource pool) { return JdbcClient.create(pool); }
+        @Bean JdbcTransactionManager manager(DataSource pool) { return new JdbcTransactionManager(pool); }
+        @Bean TransactionTemplate tx(PlatformTransactionManager manager) { return new TransactionTemplate(manager); }
+    }
+
+    static AnnotationConfigApplicationContext start(Class<?>... beans) {
+        var context = new AnnotationConfigApplicationContext();
+        context.register(Config.class);
+        if (beans.length > 0) context.register(beans);
+        context.refresh();
+        var jdbc = context.getBean(JdbcClient.class);
+        context.getBean(TransactionTemplate.class).executeWithoutResult(s -> reset(jdbc));
+        return context;
+    }
+
+    static void reset(JdbcClient jdbc) {
+        jdbc.sql("""
+            drop table if exists note, account;
+            create table account(id int primary key, owner text, balance int not null, version int not null default 0);
+            create table note(id int generated always as identity primary key, text text unique);
+            insert into account(id, owner, balance) values (1, 'Ada', 100), (2, 'Ben', 100)""").update();
+    }
+
+    static String notes(JdbcClient jdbc) {
+        return jdbc.sql("select text from note order by id").query(String.class).list().toString();
+    }
+}
+```
+
+`Session` is like a `psql` window: one connection, one thread. `waits` starts a statement and returns when it's blocked by another session. So the order is the same in each run, without any `sleep`.
+
+```java
+import java.sql.*;
+import java.util.*;
+import java.util.concurrent.*;
+
+/** One connection with its own thread, like a psql window. */
+final class Session implements AutoCloseable {
+    private final ExecutorService thread = Executors.newSingleThreadExecutor();
+    private final Connection connection;
+    private final String name;
+    private final int pid;
+    private Future<String> pending;
+
+    Session(String name) throws Exception {
+        this.name = name;
+        connection = DriverManager.getConnection(Db.URL);
+        pid = Integer.parseInt(execute("select pg_backend_pid()"));
+    }
+
+    /** Runs the statements and prints what they return. */
+    Session run(String... statements) throws Exception {
+        for (String sql : statements) print(thread.submit(() -> execute(sql)).get());
+        return this;
+    }
+
+    /** Starts a statement and returns as soon as it waits for a lock of another session. */
+    Session waits(String sql) throws Exception {
+        pending = thread.submit(() -> execute(sql));
+        try (var c = DriverManager.getConnection(Db.URL);
+             var q = c.prepareStatement("select cardinality(pg_blocking_pids(?)) > 0")) {
+            q.setInt(1, pid);
+            while (true) {
+                try (var r = q.executeQuery()) { r.next(); if (r.getBoolean(1)) break; }
+                if (pending.isDone()) throw new IllegalStateException(name + " doesn't wait: " + pending.get());
+            }
+        }
+        print("waits");
+        return this;
+    }
+
+    /** Waits for the end of that statement. */
+    Session goesOn() throws Exception { print(pending.get()); return this; }
+
+    private void print(String result) { if (!result.isEmpty()) System.out.println(name + ": " + result); }
+
+    private String execute(String sql) {
+        try (Statement s = connection.createStatement()) {
+            if (!s.execute(sql)) return sql.matches("(?s)(insert|update|delete).*") ? s.getUpdateCount() + " changed" : "";
+            var rows = new ArrayList<String>();
+            try (ResultSet r = s.getResultSet()) { while (r.next()) rows.add(r.getString(1)); }
+            return String.join(", ", rows);
+        } catch (SQLException e) {
+            return "error " + e.getSQLState();
+        }
+    }
+
+    public void close() throws Exception { thread.shutdown(); connection.close(); }
+}
+```
+
+### How to find a transaction problem
+
+1. **Sort the symptom:** half saved, overwritten, blocked, or too early?
+2. **Draw the border:** where does it begin, where does it end, what in between can't be undone?
+3. **Log it:** `org.springframework.transaction.interceptor` at `TRACE`.
+4. **Ask the database:**
+
+```sql
+select pid, state, now() - xact_start as open_for, pg_blocking_pids(pid) as waits_for, left(query, 60)
+from pg_stat_activity
+where xact_start is not null
+order by xact_start;
+```
+
+5. **Look for five things in the code:** `catch`, calls on `this`, calls to others, `REQUIRES_NEW`, threads.
+6. **Prove it** with a test that forces the order of events.
+
+## Gotchas
+
+- **`@Transactional` on a test** rolls back at the end. After-commit listeners never run there, and JPA may never have sent the insert.
+- **`idle in transaction`** in `pg_stat_activity` means that the database waits for your program.
+- **A swallowed error as the last statement:** Spring commits, PostgreSQL rolls back, and nobody gets an exception.
+- **An exception in `afterCommit`** reaches the caller, although all is saved.
+- **`rollbackFor = IOException.class`** adds a rule. Runtime exceptions still roll back.
+- **A lock timeout** arrives as an `UncategorizedSQLException`, not as a lock exception.
+- **Session advisory locks** survive a rollback, and `close()` with a pool.
+- **Sequences** don't roll back. Gaps in ids are normal.
+- **`synchronized`** helps against nothing as soon as there's a second server.
+
+## What changed
+
+- **Spring Framework 5.3:** `JdbcTransactionManager` also translates errors of the commit.
+- **6.0:** `protected` and package-private methods can be transactional with class proxies.
+- **6.1:** an after-commit listener may only have `REQUIRES_NEW` or `NOT_SUPPORTED`.
+- **6.2:** `rollbackOn = ALL_EXCEPTIONS`.
+- **7.0:** `@Retryable` and `@ConcurrencyLimit` are part of the framework.
+- **PostgreSQL 17:** `transaction_timeout`.
+
+Queries and indexes are in [SQL and PostgreSQL](/full-stack-java/sql-and-postgresql), entities and `@Version` in [Spring Data JPA](/full-stack-java/spring-data-jpa).
