@@ -1,0 +1,3007 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Commands were run with Docker Engine 29 and BuildKit 0.30 in a Linux VM on arm64, from bash 3.2 on a Mac.
+# Not run: Maven and npm steps, GitHub Actions, pushes to a registry, buildpacks, scanners, Java 25 and native images.
+# Facts come from docs.docker.com, docs.spring.io and nextjs.org, read in December 2026.
+
+- id: dkf-run-or-cmd
+  level: medium
+  type: output
+  question: This Dockerfile has one RUN and two CMD lines. What do the three containers print, and when does each instruction do its work?
+  code: |
+    cat > Dockerfile <<'EOF'
+    FROM alpine:3.22
+    WORKDIR /src
+    RUN echo "built by $(whoami)" > note.txt
+    CMD ["echo", "first"]
+    CMD ["cat", "note.txt"]
+    EOF
+    docker build -q -t shop-note:1 . > /dev/null
+
+    docker run --rm shop-note:1
+    docker run --rm shop-note:1 ls
+    docker run --rm shop-note:1 whoami
+  codeLang: bash
+  short: >-
+    built by root, note.txt, root. RUN works once, while the image is built, and its result is stored in a layer. CMD only notes the start command. The last CMD wins, and whatever follows the image name replaces it.
+  answer: |
+    ```text
+    built by root
+    note.txt
+    root
+    ```
+
+    | | `RUN` | `CMD` |
+    |---|---|---|
+    | When | while building | at each start of a container |
+    | How often in one file | as often as you like | only the last one counts |
+    | Result | a new layer | an entry in the config of the image |
+
+    `echo first` never runs. No error, only a warning from `docker build --check`.
+
+    In the second and third container, `ls` and `whoami` take the place of `CMD`. The file from `RUN` is still there, because it's part of the image.
+
+    A typical mix-up: starting the database or the server with `RUN`. The step ends, the process is gone, and the image holds only the files that it wrote. Or the step never ends, and the build hangs.
+  followUps:
+    - What changes if the first CMD is written as ENTRYPOINT?
+    - Why does the build run as root although the program shouldn't?
+  mistakes:
+    - Starting a service with RUN.
+    - Expecting that several CMD lines run one after the other.
+  docs: https://docs.docker.com/reference/dockerfile/#cmd
+  tags: [dockerfile, run, cmd]
+
+- id: dkf-copy-or-add
+  level: medium
+  type: output
+  question: The same archive is brought into the image with COPY and with ADD, and the folder data twice with COPY. Which files are where?
+  code: |
+    export COPYFILE_DISABLE=1      # only for tar on a Mac
+    mkdir data && echo "42 orders" > data/orders.txt
+    tar -czf data.tar.gz data
+
+    cat > Dockerfile <<'EOF'
+    FROM alpine:3.22
+    COPY data.tar.gz /copy/
+    ADD  data.tar.gz /add/
+    COPY data        /folder/
+    COPY data        /named/data
+    EOF
+    docker build -q -t shop-data:1 . > /dev/null
+    docker run --rm shop-data:1 find /copy /add /folder /named -type f | sort
+  codeLang: bash
+  short: >-
+    COPY takes the archive as it is, ADD unpacks it. And COPY data /folder/ copies what's in the folder, not the folder itself. If you want the name to stay, you have to write it in the target.
+  answer: |
+    ```text
+    /add/data/orders.txt
+    /copy/data.tar.gz
+    /folder/orders.txt
+    /named/data/orders.txt
+    ```
+
+    | | `COPY` | `ADD` |
+    |---|---|---|
+    | From the context or a stage | yes | context only |
+    | Local tar file | stays packed | is unpacked |
+    | URL | no | is downloaded, a tar file stays packed |
+    | Git repository | no | is cloned |
+    | Check a hash | no | `--checksum=sha256:…` |
+
+    Use `COPY` as a rule. It does what it says. `ADD` is right for a download with a fixed hash:
+
+    ```dockerfile
+    ADD --checksum=sha256:… https://example.org/tool.tar.gz /tmp/
+    ```
+
+    That's better than `RUN curl`, since BuildKit notices a changed file, and the image needs no `curl`.
+
+    `ADD` decides by the **content** of the file whether it's an archive, not by its name. With `--unpack=false`, it leaves it alone.
+
+    The rule for folders is the same for both: the content is copied. It surprises everybody who knows `cp -r`.
+  followUps:
+    - How do you copy two folders in one line and keep their names?
+    - Why isn't an archive from a URL unpacked?
+  mistakes:
+    - Using ADD everywhere because it can do more.
+    - Expecting COPY src /app to give /app/src.
+  docs: https://docs.docker.com/build/building/best-practices/#add-or-copy
+  tags: [dockerfile, copy, add]
+
+- id: dkf-cd-is-forgotten
+  level: medium
+  type: output
+  question: The first step changes the folder and sets a variable. What do the second one and the later ones see?
+  code: |
+    cat > Dockerfile <<'EOF'
+    FROM alpine:3.22
+    RUN cd /tmp && export MODE=fast
+    RUN echo "$(pwd) mode=$MODE" > /one.txt
+    WORKDIR /app
+    WORKDIR logs
+    ENV MODE=slow
+    RUN echo "$(pwd) mode=$MODE" > /two.txt
+    CMD ["cat", "/one.txt", "/two.txt"]
+    EOF
+    docker build -q -t shop-dirs:1 . > /dev/null
+    docker run --rm shop-dirs:1
+    docker run --rm shop-dirs:1 pwd
+  codeLang: bash
+  short: >-
+    The second step is back in / and MODE is empty. Each RUN is a new process in a new container. Only files survive. WORKDIR and ENV are written into the config of the image, so they hold for all later steps and for the running container.
+  answer: |
+    ```text
+    / mode=
+    /app/logs mode=slow
+    /app/logs
+    ```
+
+    `cd` and `export` change the shell. When the shell ends, that's gone. What stays from a `RUN` is only what it wrote to the **disk**.
+
+    | You want | Within one step | For all later steps |
+    |---|---|---|
+    | another folder | `cd /tmp && …` | `WORKDIR /tmp` |
+    | a variable | `MODE=fast ./build.sh` | `ENV MODE=fast` or `ARG` |
+
+    - `WORKDIR` creates the folder if it's missing.
+    - A relative `WORKDIR` is added to the one before: `/app` and `logs` give `/app/logs`. Without an absolute one before it, it depends on the base image. `docker build --check` warns about that.
+    - The last `WORKDIR` is also the folder in which the container starts.
+
+    For the same reason, `RUN service postgresql start` in one step doesn't help the next one. The process is gone.
+  followUps:
+    - Which user owns a folder that WORKDIR creates?
+    - What does WORKDIR do if USER was set before?
+  mistakes:
+    - Writing RUN cd /app and wondering why COPY puts the files somewhere else.
+    - Setting a variable with ENV that only one command needs.
+  docs: https://docs.docker.com/reference/dockerfile/#workdir
+  tags: [dockerfile, workdir, env]
+
+- id: dkf-what-gets-into-the-context
+  level: medium
+  type: output
+  question: The .dockerignore looks like a .gitignore. Which files still get into the image?
+  code: |
+    mkdir -p src/target docs
+    touch app.log src/app.log src/Main.java src/target/Main.class docs/a.md README.md .env src/.env
+    cat > .dockerignore <<'EOF'
+    *.log
+    **/target
+    *.md
+    !README.md
+    .env
+    EOF
+    printf 'FROM alpine:3.22\nCOPY . /ctx\n' > Dockerfile
+    docker build -q -t shop-context:1 . > /dev/null
+    docker run --rm shop-context:1 sh -c 'cd /ctx; find . -type f | sort'
+  codeLang: bash
+  short: >-
+    src/app.log, docs/a.md and src/.env get in, because a pattern without **/ counts only in the root of the context. **/target works at every depth, and README.md is let back in by the exclamation mark. The Dockerfile and the .dockerignore are copied, too.
+  answer: |
+    ```text
+    ./.dockerignore
+    ./Dockerfile
+    ./README.md
+    ./docs/a.md
+    ./src/.env
+    ./src/Main.java
+    ./src/app.log
+    ```
+
+    This is the difference from `.gitignore`: there, `*.log` holds in every folder. Here, it's only the first level.
+
+    | Pattern | Leaves out |
+    |---|---|
+    | `*.log` | log files in the root |
+    | `**/*.log` | log files everywhere |
+    | `target` | only the folder in the root |
+    | `**/target` | each folder with this name |
+    | `!README.md` | an exception. The **last** matching line decides |
+
+    `src/.env` is the dangerous one here. With passwords in it, everybody who has the image has them.
+
+    So for a project with Java and Next.js:
+
+    ```text
+    .git
+    **/node_modules
+    **/target
+    **/.next
+    **/.env*
+    **/*.log
+    ```
+
+    Test it as above: copy everything into a small image and look at the list. It's quicker than thinking about the patterns.
+
+    The other way round is even safer: leave out everything with `*`, then allow single folders with `!`.
+  followUps:
+    - Why does a missing .dockerignore also make the cache worse?
+    - Where do you put a .dockerignore if the Dockerfile isn't in the root of the context?
+  mistakes:
+    - Copying the .gitignore and trusting it.
+    - Leaving out .env, but only in the root.
+  docs: https://docs.docker.com/build/concepts/context/#dockerignore-files
+  tags: [dockerignore, build-context, secrets]
+
+- id: dkf-outside-the-context
+  level: medium
+  type: debug
+  question: The file exists, and ls ../shared/schema.json in the folder api shows it. Why can't the build find it, and which two ways help?
+  code: |
+    $ ls
+    api  shared
+    $ cat api/Dockerfile
+    FROM alpine:3.22
+    COPY app.jar /app/
+    COPY ../shared/schema.json /app/
+    $ docker build -t shop-api:1 api
+    ERROR: failed to build: failed to solve: failed to compute cache key: …
+    "/shared/schema.json": not found
+  codeLang: bash
+  short: >-
+    COPY sees only the build context, here the folder api. A path with .. is cut off at its root. Either use the parent folder as the context and name the Dockerfile with -f, or hand over a second context with --build-context.
+  answer: |
+    The last argument of `docker build` isn't the place of the Dockerfile. It's the **context**: the folder from which files may be copied. `../shared` becomes `/shared` within `api`, and there's no such folder.
+
+    **1. A larger context.** All paths now start one level higher:
+
+    ```dockerfile
+    FROM alpine:3.22
+    COPY api/app.jar /app/
+    COPY shared/schema.json /app/
+    ```
+
+    ```bash
+    docker build -t shop-api:1 -f api/Dockerfile .
+    ```
+
+    **2. A second context with a name.** It's used like a stage:
+
+    ```dockerfile
+    FROM alpine:3.22
+    COPY app.jar /app/
+    COPY --from=shared schema.json /app/
+    ```
+
+    ```bash
+    docker build -t shop-api:1 --build-context shared=shared api
+    ```
+
+    Both were tried and work. For a repository with several projects, the first one is usual, together with a good `.dockerignore` in the root.
+
+    The same message has a second cause: the file is in the context, but the `.dockerignore` leaves it out. Then look there first. `docker build --check` reports it as `CopyIgnoredFile`.
+
+    A link to a file outside of the context doesn't help. The link is copied, and in the image it points to nothing.
+  followUps:
+    - Why does Docker have this rule at all?
+    - What happens if the context is your home folder?
+  mistakes:
+    - Copying the file into the folder by a script before each build.
+    - Mixing up -f and the context.
+  docs: https://docs.docker.com/build/concepts/context/#named-contexts
+  tags: [build-context, copy, debugging]
+
+- id: dkf-arg-or-env
+  level: medium
+  type: output
+  question: VERSION and COLOR are given at the build. What does the build see, and what does the container see?
+  code: |
+    cat > Dockerfile <<'EOF'
+    FROM alpine:3.22
+    ARG VERSION=dev
+    ARG COLOR=blue
+    ENV COLOR=green
+    ENV APP_VERSION=$VERSION
+    RUN echo "build: version=$VERSION color=$COLOR" > /build.txt
+    CMD ["sh", "-c", "cat /build.txt; echo \"start: version=$VERSION app=$APP_VERSION color=$COLOR\""]
+    EOF
+    docker build -q -t shop-args:1 --build-arg VERSION=1.4 --build-arg COLOR=red . > /dev/null
+
+    docker run --rm shop-args:1
+    docker run --rm -e APP_VERSION=2.0 -e VERSION=9 shop-args:1 | tail -1
+  codeLang: bash
+  short: >-
+    The build sees version 1.4 and green, because ENV beats an ARG with the same name. In the container, VERSION is empty, since ARG ends with the build. APP_VERSION is 1.4, as ENV stored it. At the start, -e replaces it.
+  answer: |
+    ```text
+    build: version=1.4 color=green
+    start: version= app=1.4 color=green
+    start: version=9 app=2.0 color=green
+    ```
+
+    | | `ARG` | `ENV` |
+    |---|---|---|
+    | Known in the build | yes, from its line on | yes, from its line on |
+    | Known in the container | no | yes |
+    | Set from outside | `--build-arg` at the build | `-e` at the start |
+    | Safe for secrets | **no** | **no** |
+
+    `ENV APP_VERSION=$VERSION` is the bridge: a build argument that the running program can read.
+
+    Which one for what?
+
+    - **`ARG`:** the version of the base image, the commit, a switch for the build.
+    - **`ENV`:** defaults for the program, such as `NODE_ENV=production`.
+    - **Neither:** what differs between test and production. That's given at the start, so that the same image runs everywhere.
+
+    `COLOR` shows a trap: `--build-arg COLOR=red` seems to be ignored. `ENV` in the file, or even in the base image, always wins.
+  followUps:
+    - How do you set a variable for a single RUN only?
+    - Where can you still see the value of an ARG afterwards?
+  mistakes:
+    - Reading a build argument in the running program.
+    - Building one image per environment.
+  docs: https://docs.docker.com/reference/dockerfile/#using-arg-variables
+  tags: [arg, env, dockerfile]
+
+- id: dkf-two-stages
+  level: medium
+  type: output
+  question: What is a multi-stage build? What of the first stage is in the last image here?
+  code: |
+    cat > Dockerfile <<'EOF'
+    FROM alpine:3.22 AS build
+    ENV TOOL=compiler
+    RUN head -c 30000000 /dev/urandom > /compiler
+    RUN echo "the program" > /app.txt
+
+    FROM alpine:3.22
+    COPY --from=build /app.txt /app.txt
+    EOF
+    docker build -q -t shop-full:1 --target build . > /dev/null
+    docker build -q -t shop-small:1 . > /dev/null
+
+    size() { docker save $1 | wc -c | awk '{ print int($1 / 1000000) " MB" }'; }
+    echo "build stage: $(size shop-full:1)"
+    echo "last stage: $(size shop-small:1)"
+    docker run --rm shop-small:1 sh -c 'cat /app.txt; ls /compiler 2>&1; echo "TOOL=$TOOL"'
+  codeLang: bash
+  short: >-
+    Only app.txt. Each FROM starts from the beginning, with its own files and variables. The image is the last stage plus what you copy into it with COPY --from. The large compiler and the variable TOOL stay behind.
+  answer: |
+    ```text
+    build stage: 34 MB
+    last stage: 4 MB
+    the program
+    ls: /compiler: No such file or directory
+    TOOL=
+    ```
+
+    To build a program you need more than to run it: a compiler, Maven or npm, all sources, all downloads. With two stages, you get both from one file:
+
+    ```mermaid
+    flowchart LR
+      A["Stage build<br/>JDK, Maven, sources"] -->|COPY --from| B["Last stage<br/>JRE and the jar"]
+      B --> C["Image"]
+    ```
+
+    What you gain:
+
+    - **Size.** `maven:3-eclipse-temurin-21` has 258 MB to transfer, `eclipse-temurin:21-jre` 114 (arm64, December 2026).
+    - **Safety.** What isn't there can't be attacked, and a scanner has less to report.
+    - **The same build for everybody.** Nobody needs Maven on the laptop.
+
+    Deleting the tools with `RUN rm` in the same stage doesn't do it. The layer below keeps them.
+
+    `COPY --from` also takes an image: `COPY --from=nginx:alpine /etc/nginx/nginx.conf /tmp/`.
+  followUps:
+    - What happens to files that belong to another user when they're copied?
+    - Is a password in the first stage a problem?
+  mistakes:
+    - Copying the complete folder of the first stage, with sources and downloads.
+    - Expecting that ENV of the first stage is still set.
+  docs: https://docs.docker.com/build/building/multi-stage/#use-multi-stage-builds
+  tags: [multi-stage, image-size, dockerfile]
+
+- id: dkf-where-does-copy-put-it
+  level: medium
+  type: output
+  question: Two projects, five COPY lines. Which files are in the image, and which one was lost without an error?
+  code: |
+    mkdir -p web/src/lib api/src
+    touch web/package.json web/src/page.js web/src/lib/a.js api/package.json api/src/b.js
+    cat > Dockerfile <<'EOF'
+    FROM alpine:3.22
+    COPY web /one
+    COPY web/package.json api/package.json /two/
+    COPY --parents web/package.json api/package.json /three/
+    COPY web/package.json /four
+    COPY --exclude=src web /five
+    EOF
+    docker build -q -t shop-copy:1 . > /dev/null
+    docker run --rm shop-copy:1 find /one /two /three /four /five -type f | sort
+  codeLang: bash
+  short: >-
+    /two has only one package.json. Both files have the same name, and the second one replaced the first without a word. --parents keeps the folders. /four is a file, because the target has no slash at the end. --exclude leaves out a part.
+  answer: |
+    ```text
+    /five/package.json
+    /four
+    /one/package.json
+    /one/src/lib/a.js
+    /one/src/page.js
+    /three/api/package.json
+    /three/web/package.json
+    /two/package.json
+    ```
+
+    | Line | Rule |
+    |---|---|
+    | `/one` | the content of the folder is copied, with its subfolders |
+    | `/two/` | several files land **side by side**, their folders are lost |
+    | `/three/` | `--parents` keeps the path |
+    | `/four` | no slash at the end: this is the new **file** name |
+    | `/five` | `--exclude` leaves out what matches |
+
+    The fourth one is a classic: `COPY app.jar /app` makes a file `/app` if there's no folder with this name. With `/app/`, it's clear.
+
+    `--parents` is useful in a repository with many modules. You need all `pom.xml` or `package.json` files first, so that the downloads stay in the cache:
+
+    ```dockerfile
+    COPY --parents pom.xml */pom.xml ./
+    RUN mvn -B dependency:go-offline
+    COPY . .
+    ```
+
+    Without it, you'd write one `COPY` for each module. `--parents` needs version 1.20 of the Dockerfile language, `--exclude` 1.19. The line `# syntax=docker/dockerfile:1` gets you the newest one.
+  followUps:
+    - What does COPY . . do with files that are already in the target?
+    - Does an empty folder get copied?
+  mistakes:
+    - Copying several files with the same name into one folder.
+    - Forgetting the slash at the end of the target.
+  docs: https://docs.docker.com/reference/dockerfile/#copy---parents
+  tags: [copy, dockerfile, monorepo]
+
+- id: dkf-who-owns-the-files
+  level: medium
+  type: output
+  question: The image switches to the user app. Who owns the folder and the two files, and can the program write a new file?
+  code: |
+    cat > Dockerfile <<'EOF'
+    FROM alpine:3.22
+    WORKDIR /app
+    RUN adduser -D -u 10001 app
+    USER app
+    COPY Dockerfile a.txt
+    COPY --chown=app Dockerfile b.txt
+    RUN mkdir /tmp/work
+    CMD ["sh", "-c", "id -u; stat -c '%U %n' /app a.txt b.txt /tmp/work; touch new.txt"]
+    EOF
+    docker build -q -t shop-user:1 . > /dev/null
+    docker run --rm shop-user:1 2>&1
+    docker run --rm --user 0 shop-user:1 id -u
+  codeLang: bash
+  short: >-
+    /app and a.txt belong to root, b.txt and /tmp/work to app. USER counts for RUN and for the container, but COPY always writes as root unless you say --chown. So the program can't create a file in /app.
+  answer: |
+    ```text
+    10001
+    root /app
+    root a.txt
+    app b.txt
+    app /tmp/work
+    touch: new.txt: Permission denied
+    0
+    ```
+
+    | Instruction | Writes as |
+    |---|---|
+    | `RUN` | the user of the last `USER` line |
+    | `COPY`, `ADD` | root, unless `--chown` |
+    | `WORKDIR` | root here, as `USER` came later |
+
+    That the program **can't** change its own files is good. If somebody breaks in, they can't replace the code. So give rights only where the program really writes:
+
+    ```dockerfile
+    RUN mkdir /app/uploads && chown 10001 /app/uploads
+    USER 10001
+    ```
+
+    - The user needs no name. A number is enough, and there needn't be an entry in `/etc/passwd`. In Kubernetes, a number is even better: `runAsNonRoot` can't check a name.
+    - Install packages first, then `USER`. Afterwards, `apt-get` isn't allowed any more.
+    - The last line of the output shows that `USER` is only a default. Whoever starts the container can choose another user.
+
+    Why at all, if a container is separated anyway? Root in the container is root on the host, too, if there's a hole. And a mounted folder of the host can be changed with full rights.
+  followUps:
+    - What happens if a volume is mounted on /app/uploads?
+    - Can a program without root rights listen on port 80?
+  mistakes:
+    - Making everything writable with chmod 777.
+    - Setting USER at the end and forgetting that logs or a cache have to be written.
+  docs: https://docs.docker.com/reference/dockerfile/#user
+  tags: [user, permissions, security]
+
+- id: dkf-choose-the-base
+  level: medium
+  type: concept
+  question: Which base image do you choose for a Java service, and which for a Next.js site? Compare the full image, slim, Alpine and distroless.
+  short: >-
+    For building the full image with JDK or npm, for running a small one. eclipse-temurin 21-jre and node 24-slim are solid defaults with glibc. Alpine is smaller but has musl, which can break native libraries. Distroless has no shell, so it's safest and hardest to debug. The size differs less than people think, since the base is shared.
+  answer: |
+    To transfer, for arm64, read from the registry on 30 December 2026:
+
+    | | Java 21 | Node 24 | C library | Shell |
+    |---|---|---|---|---|
+    | full | JDK: 222 MB | 401 MB | glibc | yes |
+    | default / slim | JRE: 114 MB | 81 MB | glibc | yes |
+    | Alpine | 76 MB | 62 MB | **musl** | `sh` only |
+    | distroless | 63 MB | 56 MB | glibc | no |
+
+    How to decide:
+
+    1. **Build stage:** the full image. Its size doesn't matter, it isn't delivered.
+    2. **Last stage, no special wishes:** `eclipse-temurin:21-jre` and `node:24-slim`. Everything works, and you can look inside with a shell.
+    3. **Alpine:** if all native parts exist for musl. Test it, don't guess.
+    4. **Distroless:** if security has priority and logs and metrics are good enough that nobody needs a shell. There's a `:debug` tag with one.
+
+    Before you spend a day on 40 MB:
+
+    - The base layer is stored and sent only **once** for all your services. What's sent in each deployment is your own layer.
+    - A small image has fewer packages, so fewer findings of the scanner. That's often the better reason.
+
+    Whatever you choose: a fixed version, from a trusted publisher, and still maintained. The image `openjdk` on Docker Hub, which many old articles use, is deprecated.
+  followUps:
+    - Why is the image larger on the disk than in this table?
+    - How do you run a health check in a distroless image?
+  mistakes:
+    - Choosing Alpine only because of the number.
+    - Using the image with JDK and Maven in production.
+  docs: https://docs.docker.com/dhi/core-concepts/glibc-musl/#what-to-choose-glibc-or-musl
+  tags: [base-image, alpine, distroless, image-size]
+
+- id: dkf-first-nextjs-image
+  level: medium
+  type: code
+  question: Write a Dockerfile for a Next.js site. The image should be small, the program shouldn't run as root, and images and styles have to work. Explain the lines that are often forgotten.
+  short: >-
+    Set output to standalone. The first stage runs npm ci and the build, the second one takes .next/standalone, .next/static and public. The server doesn't get the last two by itself. Set HOSTNAME to 0.0.0.0, switch the user and start node server.js directly.
+  answer: |
+    ```ts
+    // next.config.ts
+    import type { NextConfig } from "next";
+    const config: NextConfig = { output: "standalone" };
+    export default config;
+    ```
+
+    ```dockerfile
+    # syntax=docker/dockerfile:1
+    FROM node:24-slim AS build
+    WORKDIR /app
+    COPY package.json package-lock.json ./
+    RUN npm ci
+    COPY . .
+    RUN npm run build
+
+    FROM node:24-slim
+    WORKDIR /app
+    ENV NODE_ENV=production HOSTNAME=0.0.0.0 PORT=3000
+    COPY --from=build --chown=1000:1000 /app/.next/standalone ./
+    COPY --from=build --chown=1000:1000 /app/.next/static ./.next/static
+    COPY --from=build /app/public ./public
+    USER 1000
+    EXPOSE 3000
+    CMD ["node", "server.js"]
+    ```
+
+    | Line | Without it |
+    |---|---|
+    | `output: "standalone"` | you need the whole `node_modules`. For this website, that's 835 MB instead of 57 |
+    | `COPY … .next/static` | the page has no styles and no JavaScript. All of these files answer 404 |
+    | `COPY … public` | your own images are missing |
+    | `HOSTNAME=0.0.0.0` | the server listens only on the name of the container |
+    | `--chown` | the server can't write its cache |
+    | lock file first, then `COPY . .` | `npm ci` runs for each change |
+
+    And in the `.dockerignore`: `node_modules`, `.next`, `.git` and `.env*`.
+
+    `npm ci` instead of `npm install`: it takes exactly the versions of the lock file and stops if it doesn't fit `package.json`.
+
+    The npm steps weren't run for this page. The last stage is built like the one of this website.
+  followUps:
+    - What do you change if a CDN delivers the static files?
+    - Where does NEXT_PUBLIC_API_URL go?
+  mistakes:
+    - Starting with npm start, or even npm run dev.
+    - Copying the node_modules of the build stage in addition to standalone.
+  docs: https://nextjs.org/docs/app/api-reference/config/next-config-js/output#automatically-copying-traced-files
+  tags: [nextjs, multi-stage, node]
+
+- id: dkf-public-variable
+  level: medium
+  type: output
+  question: This small build does the same as next build with a public variable. The container is started with prod. What does the browser get, and what does the server see?
+  code: |
+    cat > page.js <<'EOF'
+    const shop = "NEXT_PUBLIC_SHOP";
+    EOF
+    cat > Dockerfile <<'EOF'
+    FROM alpine:3.22 AS build
+    WORKDIR /src
+    COPY page.js .
+    ARG NEXT_PUBLIC_SHOP=test
+    # next build does this with every process.env.NEXT_PUBLIC_...
+    RUN sed "s/NEXT_PUBLIC_SHOP/$NEXT_PUBLIC_SHOP/" page.js > bundle.js
+
+    FROM alpine:3.22
+    COPY --from=build /src/bundle.js /
+    CMD ["sh", "-c", "cat /bundle.js; echo \"server sees: [$NEXT_PUBLIC_SHOP]\""]
+    EOF
+    docker build -q -t shop-web:1 . > /dev/null
+    docker run --rm shop-web:1
+    docker run --rm -e NEXT_PUBLIC_SHOP=prod shop-web:1
+
+    docker build -q -t shop-web:2 --build-arg NEXT_PUBLIC_SHOP=prod . > /dev/null
+    docker run --rm shop-web:2
+  codeLang: bash
+  short: >-
+    With -e, the bundle still says test. Only the server sees prod. The value was written into the JavaScript while the image was built, and a variable at the start can't change that. It has to be a build argument, or the browser has to ask the server.
+  answer: |
+    ```text
+    const shop = "test";
+    server sees: []
+    const shop = "test";
+    server sees: [prod]
+    const shop = "prod";
+    server sees: []
+    ```
+
+    Next.js replaces `process.env.NEXT_PUBLIC_…` with the text of the value. In the browser, there's no `process.env`. So the value is **frozen** in the image.
+
+    | Kind of variable | Read when | Where it's set |
+    |---|---|---|
+    | `NEXT_PUBLIC_SHOP` in the browser | at the build | `ARG` and `--build-arg` |
+    | `DB_URL` on the server | at runtime, in a dynamic page | `-e` at the start |
+    | `DB_URL` in a page that's rendered at the build | at the build | then the old value is in the HTML |
+
+    That breaks the rule "one image for all environments". Three ways out:
+
+    1. Use as few public variables as possible. For the API, a relative path such as `/api` needs none.
+    2. Let the browser ask the server for the settings, for example at `/api/config`.
+    3. Build one image per environment. It works, but you no longer deliver what you tested.
+
+    And whatever has `NEXT_PUBLIC_` in front can be read by every visitor. Never put a key there.
+  followUps:
+    - Why is process.env[name] with a variable name not replaced?
+    - How do you find out which value is in an image?
+  mistakes:
+    - Setting NEXT_PUBLIC variables in the settings of the server and wondering why nothing changes.
+    - Making a secret public to make an error go away.
+  docs: https://nextjs.org/docs/app/guides/environment-variables#bundling-environment-variables-for-the-browser
+  tags: [nextjs, environment-variables, build-args]
+
+- id: dkf-healthy-or-not
+  level: medium
+  type: output
+  question: The health check looks for a file. What are the states of the container at the start, with the file and after it was deleted? What does Docker do in the end?
+  code: |
+    cat > Dockerfile <<'EOF'
+    FROM alpine:3.22
+    HEALTHCHECK --interval=1s --timeout=1s --retries=2 CMD [ -e /tmp/ready ] || exit 1
+    CMD ["sleep", "600"]
+    EOF
+    docker build -q -t shop-health:1 . > /dev/null
+    docker run -d --name shop-api --init --restart always shop-health:1 > /dev/null
+
+    state() { docker inspect -f '{{.State.Status}}, {{.State.Health.Status}}' shop-api; }
+    state
+    docker exec shop-api touch /tmp/ready; sleep 3; state
+    docker exec shop-api rm /tmp/ready;    sleep 5; state
+    echo "restarts: $(docker inspect -f '{{.RestartCount}}' shop-api)"
+  codeLang: bash
+  short: >-
+    starting, healthy, unhealthy, and always running. Docker itself does nothing about an unhealthy container, not even with a restart rule. The state is information for others, such as Compose, a proxy or your script.
+  answer: |
+    ```text
+    running, starting
+    running, healthy
+    running, unhealthy
+    restarts: 0
+    ```
+
+    | Option | Default | Meaning |
+    |---|---|---|
+    | `--interval` | 30 s | pause between two checks |
+    | `--timeout` | 30 s | a longer check has failed |
+    | `--retries` | 3 | this many failures in a row make it `unhealthy` |
+    | `--start-period` | 0 s | failures in this time don't count |
+    | `--start-interval` | 5 s | the pause during the start period |
+
+    For a Spring Boot service:
+
+    ```dockerfile
+    HEALTHCHECK --interval=15s --timeout=3s --start-period=60s --start-interval=1s \
+      CMD curl -fsS -o /dev/null http://127.0.0.1:8080/actuator/health/readiness || exit 1
+    ```
+
+    - Exit code 0 is healthy, 1 is not. `curl -f` makes an error out of status 503.
+    - The command runs **in** the container, so `curl` must be there. It's in `eclipse-temurin:21-jre`, but not in every small image.
+    - Without a start period, a slow start is reported as `unhealthy`.
+
+    Kubernetes doesn't look at `HEALTHCHECK`. There, you describe probes in the Deployment. See [Kubernetes core](/devops/kubernetes-core).
+  followUps:
+    - Should a health check also test the database?
+    - Where do you see the output of the last checks?
+  mistakes:
+    - Expecting a restart because of unhealthy.
+    - Checking through the public address, so that a problem of the proxy looks like one of the program.
+  docs: https://docs.docker.com/reference/dockerfile/#healthcheck
+  tags: [healthcheck, spring-boot, operations]
+
+- id: dkf-tags-for-a-release
+  level: medium
+  type: concept
+  question: Your pipeline builds an image for each commit on main. Which tags do you give it, and with which name do you deploy? Why isn't latest enough?
+  short: >-
+    One tag that never moves, the commit, and for releases the version. latest may move along for convenience. Deploy with the tag of the commit or better with the digest. With latest, nobody knows what is running, and there's nothing to go back to.
+  answer: |
+    ```bash
+    docker build \
+      -t ghcr.io/acme/shop-api:3f2c1ab \
+      -t ghcr.io/acme/shop-api:1.4.2 \
+      -t ghcr.io/acme/shop-api:1.4 \
+      --label org.opencontainers.image.revision=3f2c1ab .
+    ```
+
+    One image, several names. Pushing the extra tags costs nothing, since the layers are the same.
+
+    | Tag | Moves? | For |
+    |---|---|---|
+    | `3f2c1ab` (commit) | no | deployment, finding the source |
+    | `1.4.2` | shouldn't | people, release notes |
+    | `1.4` | yes, to the newest patch | others who use your image |
+    | `latest` | yes | trying things out |
+    | `@sha256:…` | can't | the safest name for a deployment |
+
+    What goes wrong with `latest`:
+
+    - Two servers were started on different days. They run different versions, and both say `latest`.
+    - You want to go back. To what?
+    - Kubernetes or Docker may use the local image and not look for a new one.
+
+    A tag is only a rule that people keep. Many registries can forbid overwriting. The digest needs no rule: it's the hash of the content.
+
+    The label is the way back from a running container to the code: `docker image inspect` shows the commit even if somebody has lost the tag.
+  followUps:
+    - How do you get the digest after the push?
+    - Which tags do you delete, and when?
+  mistakes:
+    - Building again for production instead of giving the tested image another tag.
+    - Using the date or the build number alone, without a link to the commit.
+  docs: https://docs.docker.com/build/building/best-practices/#pin-base-image-versions
+  tags: [tags, digest, release, labels]
+
+- id: dkf-check-the-file
+  level: medium
+  type: output
+  question: Docker can check a Dockerfile without building it. What does it find in this one, and what would each point do to you later?
+  code: |
+    cat > Dockerfile <<'EOF'
+    from alpine:3.22 as build
+    ARG DB_PASSWORD
+    ENV API_TOKEN=abc
+    WORKDIR app
+    COPY $src .
+    CMD echo hello
+    CMD ["echo", "hello"]
+    EOF
+    docker build --check . 2>&1 | grep '^WARNING' | sed 's/ - .*//' | sort | uniq -c | awk '{ print $1, $3 }'
+  codeLang: bash
+  short: >-
+    Six kinds of warnings, one of them twice. The two secrets are the serious ones, as ARG and ENV can be read in the image. The relative WORKDIR and the unknown variable are likely bugs. CMD as text and the second CMD cause trouble when the container stops or starts.
+  answer: |
+    ```text
+    1 ConsistentInstructionCasing
+    1 JSONArgsRecommended
+    1 MultipleInstructionsDisallowed
+    2 SecretsUsedInArgOrEnv
+    1 UndefinedVar
+    1 WorkdirRelativePath
+    ```
+
+    | Check | What happens later |
+    |---|---|
+    | `SecretsUsedInArgOrEnv` | password and token are in the image |
+    | `UndefinedVar` | `$src` is empty. A typing error stays unnoticed |
+    | `WorkdirRelativePath` | the folder depends on the base image |
+    | `JSONArgsRecommended` | a shell may swallow the stop signal |
+    | `MultipleInstructionsDisallowed` | the first `CMD` has no effect |
+    | `ConsistentInstructionCasing` | only style |
+
+    Two ways to use it:
+
+    ```bash
+    docker build --check .
+    ```
+
+    This ends with an error code if there are warnings, so it fits into a pipeline. In a normal build, the warnings are only shown. To stop there as well:
+
+    ```dockerfile
+    # check=error=true
+    FROM alpine:3.22
+    ```
+
+    The line must be at the very top, before any other comment. Otherwise, it's an ordinary comment and does nothing.
+
+    `hadolint` is a separate tool with more rules. It also looks into the shell commands, for example `apt-get install` without a version.
+  followUps:
+    - How do you turn off a single check?
+    - Why should the version of the Dockerfile syntax be fixed if warnings are errors?
+  mistakes:
+    - Reading the warnings only when something is broken.
+    - Turning off the check for secrets because the name is "only for testing".
+  docs: https://docs.docker.com/build/checks/#check-a-build-without-building
+  tags: [build-checks, dockerfile, ci]
+
+- id: dkf-arg-before-from
+  level: hard
+  type: output
+  question: BASE and TEAM are declared above the first FROM. What do the three stages know about them, and what changes with a build argument?
+  code: |
+    cat > Dockerfile <<'EOF'
+    ARG BASE=3.22
+    ARG TEAM=shop
+    FROM alpine:${BASE} AS one
+    RUN echo "one: base=[$BASE] team=[$TEAM]" > /out.txt
+
+    FROM alpine:${BASE} AS two
+    ARG BASE
+    ARG TEAM=none
+    RUN echo "two: base=[$BASE] team=[$TEAM]" > /out.txt
+
+    FROM two AS three
+    RUN echo "three: base=[$BASE] team=[$TEAM]" > /out.txt
+    EOF
+    for t in one two three; do
+      docker build -q -t shop-$t:1 --target $t . > /dev/null
+      docker run --rm shop-$t:1 cat /out.txt
+    done
+    docker build -q -t shop-two:1 --target two --build-arg TEAM=pay . > /dev/null
+    docker run --rm shop-two:1 cat /out.txt
+  codeLang: bash
+  short: >-
+    Stage one sees nothing, although FROM used the value. An ARG above the first FROM is only for FROM lines. Stage two repeats the names. BASE without a value takes the one from above, TEAM gets a new default. Stage three starts from two and inherits both. A build argument beats every default.
+  answer: |
+    ```text
+    one: base=[] team=[]
+    two: base=[3.22] team=[none]
+    three: base=[3.22] team=[none]
+    two: base=[3.22] team=[pay]
+    ```
+
+    | Written in the stage | Value |
+    |---|---|
+    | nothing | empty |
+    | `ARG BASE` | the default from above, or `--build-arg` |
+    | `ARG TEAM=none` | `none`, or `--build-arg` |
+    | nothing, but `FROM` a stage that has it | inherited |
+
+    The usual symptom is a download address with a hole in it:
+
+    ```dockerfile
+    ARG VERSION=1.2.0
+    FROM alpine:3.22
+    RUN wget https://example.org/tool-$VERSION.tar.gz
+    ```
+
+    The address becomes `tool-.tar.gz`. The shell doesn't complain about an empty variable, and `docker build --check` doesn't look into `RUN` commands. With `set -u` at the start of the command, the build stops at the right place.
+
+    The variables for several platforms behave in the same way. `TARGETARCH` is set by BuildKit, but a stage sees it only after `ARG TARGETARCH`.
+  followUps:
+    - How do you share a version between two stages without writing it twice?
+    - Which variables are known without any ARG?
+  mistakes:
+    - Declaring all arguments at the top of the file and nowhere else.
+    - Repeating the default in each stage, so that they differ one day.
+  docs: https://docs.docker.com/reference/dockerfile/#understand-how-arg-and-from-interact
+  tags: [arg, multi-stage, build-args]
+
+- id: dkf-where-the-revision-goes
+  level: hard
+  type: output
+  question: Both files store the commit in a label. Between two builds, only the commit changes. Which steps run again in each of them?
+  code: |
+    cat > early.Dockerfile <<'EOF'
+    FROM alpine:3.22
+    WORKDIR /src
+    ARG REVISION
+    RUN echo "download libraries"
+    RUN echo "compile"
+    LABEL revision=$REVISION
+    EOF
+    cat > late.Dockerfile <<'EOF'
+    FROM alpine:3.22
+    WORKDIR /src
+    RUN echo "download libraries"
+    RUN echo "compile"
+    ARG REVISION
+    LABEL revision=$REVISION
+    EOF
+    build() { docker build --progress=plain -t shop-$1:1 -f $1.Dockerfile --build-arg REVISION=$2 . 2>&1 |
+      sed -nE 's/^#[0-9]+ [0-9.]+ (download.*|compile)/  \1/p'; }
+
+    for f in early late; do
+      build $f aaa > /dev/null
+      echo "$f, new revision:"; build $f bbb
+    done
+  codeLang: bash
+  short: >-
+    With the early ARG, everything runs again, although no RUN uses the variable. An ARG is part of the environment of every RUN after it, and BuildKit can't know that the command ignores it. With ARG at the end, nothing runs, only the label is new.
+  answer: |
+    ```text
+    early, new revision:
+      download libraries
+      compile
+    late, new revision:
+    ```
+
+    For the cache, `RUN echo compile` after `ARG REVISION` is the same as:
+
+    ```bash
+    REVISION=bbb echo compile
+    ```
+
+    Another value, another key, no hit. That's correct: `mvn package` could write the commit into the jar.
+
+    In CI, the commit changes with **every** build. So one line in the wrong place turns off the cache completely, and it shows up only as "the build is slow".
+
+    | Value | Where it belongs |
+    |---|---|
+    | version of the base image | above the first `FROM` |
+    | version of a tool | directly before the step that installs it |
+    | commit, build number, date | at the very end, or not in the file at all |
+
+    The last option is the best one for labels:
+
+    ```bash
+    docker build --label org.opencontainers.image.revision=$GIT_SHA .
+    ```
+
+    The same trap exists with `ENV`, and with a file `version.txt` that a script writes before each build and that `COPY . .` takes along.
+  followUps:
+    - The program should show its version. How do you do that without losing the cache?
+    - Does an ARG that is declared but never given cause the same problem?
+  mistakes:
+    - Collecting all ARG lines at the top because it looks tidy.
+    - Passing the current time as a build argument.
+  docs: https://docs.docker.com/reference/dockerfile/#impact-on-build-caching
+  tags: [build-cache, arg, ci]
+
+- id: dkf-exec-form-and-variables
+  level: hard
+  type: output
+  question: Three ENV lines and a CMD as a list. What do the three containers print? Watch LOGS and the last command.
+  code: |
+    cat > Dockerfile <<'EOF'
+    FROM alpine:3.22
+    ENV DIR=/old
+    ENV DIR=/new LOGS=$DIR/logs
+    ENV TMP=$DIR/tmp
+    CMD ["echo", "$DIR", "$LOGS", "$TMP"]
+    EOF
+    docker build -q -t shop-env:1 . > /dev/null
+
+    docker run --rm shop-env:1
+    docker run --rm shop-env:1 sh -c 'echo $DIR $LOGS $TMP'
+    docker run --rm -e DIR=/run shop-env:1 sh -c 'echo $DIR $LOGS $TMP'
+  codeLang: bash
+  short: >-
+    The list form prints the names, since there's no shell that replaces them. LOGS is /old/logs, because within one ENV line the old values count. And with -e DIR=/run, LOGS and TMP don't follow. They were worked out while building and are plain text now.
+  answer: |
+    ```text
+    $DIR $LOGS $TMP
+    /new /old/logs /new/tmp
+    /run /old/logs /new/tmp
+    ```
+
+    Three different moments, three different rules:
+
+    1. **Building.** `ENV` puts in the value that a variable had **before** the line. So `LOGS` gets the old `DIR`.
+    2. **Storing.** The image holds finished texts: `LOGS=/old/logs`. Nobody remembers that `DIR` was in it.
+    3. **Starting.** Only a shell replaces `$DIR`. The list form starts `echo` directly.
+
+    What this means for a Java service:
+
+    ```dockerfile
+    ENV HEAP=512m
+    ENTRYPOINT ["java", "-Xmx$HEAP", "-jar", "app.jar"]
+    ```
+
+    Java gets the literal text `-Xmx$HEAP` and stops with an error. Ways out:
+
+    | Way | |
+    |---|---|
+    | `JDK_JAVA_OPTIONS` | `java` reads it itself. Best for the JVM |
+    | `["sh", "-c", "exec java -Xmx$HEAP -jar app.jar"]` | a shell, that `exec` replaces with Java |
+    | a start script with `exec` | if there's more to do |
+
+    In `COPY`, `WORKDIR`, `USER`, `LABEL` and `EXPOSE`, on the other hand, the builder replaces variables. There, it works without a shell.
+  followUps:
+    - Why does the exec in the second way matter?
+    - What does ${DIR:-/data} do in a WORKDIR line?
+  mistakes:
+    - Changing to the text form to make variables work, and losing the stop signal.
+    - Building paths from other variables and expecting them to follow at the start.
+  docs: https://docs.docker.com/reference/dockerfile/#variable-substitution
+  tags: [env, exec-form, java]
+
+- id: dkf-token-in-the-history
+  level: hard
+  type: output
+  question: Two builds need the same token for a download. One gets it as a build argument, the other as a secret. Where is the token afterwards?
+  code: |
+    cat > arg.Dockerfile <<'EOF'
+    FROM alpine:3.22
+    WORKDIR /src
+    ARG TOKEN
+    RUN echo "download with ${#TOKEN} characters" > /log.txt
+    EOF
+    cat > mount.Dockerfile <<'EOF'
+    FROM alpine:3.22
+    WORKDIR /src
+    RUN --mount=type=secret,id=token \
+      TOKEN=$(cat /run/secrets/token); echo "download with ${#TOKEN} characters" > /log.txt
+    EOF
+    export TOKEN=only-a-test
+    docker build -q -t shop-arg:1 -f arg.Dockerfile --build-arg TOKEN . > /dev/null 2>&1
+    docker build -q -t shop-mount:1 -f mount.Dockerfile --secret id=token,env=TOKEN . > /dev/null
+
+    for i in arg mount; do
+      echo "$i: $(docker run --rm shop-$i:1 cat /log.txt)"
+      if docker history --no-trunc shop-$i:1 | grep -q only-a-test; then echo "  token is in the history"; else echo "  not in the history"; fi
+    done
+  codeLang: bash
+  short: >-
+    Both downloads work. The build argument can be read by everybody with docker history, although the variable is empty in the container. The secret was a file that existed only during this one step. It's in no layer, not in the config and not in the cache.
+  answer: |
+    ```text
+    arg: download with 11 characters
+      token is in the history
+    mount: download with 11 characters
+      not in the history
+    ```
+
+    `ARG` isn't in the environment of the container, and that makes people feel safe. But the config of the image notes for each step with which arguments it ran.
+
+    | Way | Where the secret stays |
+    |---|---|
+    | `ENV TOKEN=…` | in every container and in the config |
+    | `ARG TOKEN` | in the history, perhaps in the provenance record |
+    | `COPY .npmrc`, later `RUN rm` | in the layer of `COPY` |
+    | `--mount=type=secret` | nowhere |
+
+    For npm and Maven:
+
+    ```dockerfile
+    RUN --mount=type=secret,id=npmrc,target=/root/.npmrc npm ci
+    RUN --mount=type=secret,id=settings,target=/root/.m2/settings.xml mvn -B package
+    ```
+
+    ```bash
+    docker build --secret id=npmrc,src=$HOME/.npmrc .
+    ```
+
+    With `env=NPM_TOKEN` in the mount, the secret is a variable for this step instead of a file. If you add `required=true`, the build stops when it's missing.
+
+    What the mount can't prevent: a command that writes the secret somewhere itself, for example into a log or a generated file.
+
+    If a token was in an image that's already pushed, change the token. Deleting the image isn't enough.
+  followUps:
+    - What if only the first stage of a multi-stage build got the token as ARG?
+    - How do you give a build access to a private Git repository?
+  mistakes:
+    - Checking with env in the container and thinking all is well.
+    - Using a build argument because the secret changes every hour anyway.
+  docs: https://docs.docker.com/build/building/secrets/#secret-mounts
+  tags: [secrets, buildkit, security]
+
+- id: dkf-cache-mount
+  level: hard
+  type: output
+  question: The step downloads what's in deps.txt and keeps it in a cache mount. What happens in the three builds, and how much of the cache is in the image?
+  code: |
+    cat > Dockerfile <<'EOF'
+    FROM alpine:3.22
+    WORKDIR /src
+    COPY deps.txt .
+    RUN --mount=type=cache,id=shop-repo,target=/repo \
+      for d in $(cat deps.txt); do \
+        if [ -e /repo/$d ]; then echo "$d: from the cache"; else echo "$d: download"; touch /repo/$d; fi; \
+      done; ls /repo | wc -l > count.txt
+    EOF
+    build() { docker build --progress=plain -t shop-deps:1 . 2>&1 | sed -nE 's/^#[0-9]+ [0-9.]+ (.*: (download|from).*)/  \1/p'; }
+
+    echo "spring jackson" > deps.txt;        echo "first build:"; build
+    echo "spring jackson flyway" > deps.txt; echo "one more:";    build
+    echo "no change:"; build
+    docker run --rm shop-deps:1 sh -c 'cat count.txt; ls /repo | wc -l'
+  codeLang: bash
+  short: >-
+    The first build downloads two, the second one only flyway. The third doesn't run at all, since the layer comes from the cache. In the step, the folder had three files. In the image, it's empty, because a mount is never part of a layer.
+  answer: |
+    ```text
+    first build:
+      spring: download
+      jackson: download
+    one more:
+      spring: from the cache
+      jackson: from the cache
+      flyway: download
+    no change:
+    3
+    0
+    ```
+
+    There are two different caches here:
+
+    | | Layer cache | Cache mount |
+    |---|---|---|
+    | Unit | a complete step | a folder |
+    | After a small change | useless, the step runs again | still full |
+    | In the image | yes, as a layer | never |
+    | With `--cache-to` in CI | is exported | **isn't** exported |
+
+    They work together. The layer cache avoids the step. If the step has to run, the mount makes it short.
+
+    | Tool | Folder |
+    |---|---|
+    | Maven | `/root/.m2` |
+    | npm | `/root/.npm` |
+    | apt | `/var/cache/apt` and `/var/lib/apt`, with `sharing=locked` |
+
+    Rules:
+
+    - Never rely on the content. The folder may be empty, or another build may have changed it.
+    - What the program needs at runtime mustn't be only in the mount. `mvn package` packs the libraries into the jar, so that's fine.
+    - If the step runs as another user, set `uid`. By default, the folder belongs to root.
+  followUps:
+    - Why does it often not help on the machines of GitHub Actions?
+    - What does sharing=locked prevent?
+  mistakes:
+    - Installing the program into the mounted folder and missing it in the image.
+    - Dropping the right order of the steps because there's a cache mount now.
+  docs: https://docs.docker.com/reference/dockerfile/#run---mounttypecache
+  tags: [buildkit, cache-mount, maven, npm]
+
+- id: dkf-the-build-goes-on
+  level: hard
+  type: output
+  question: In all four builds, a command fails, as the file doesn't exist. Which images are built all the same?
+  code: |
+    try() { docker build -q -t shop-try:1 - > /dev/null 2>&1 && echo "$1: image built" || echo "$1: build failed"; }
+
+    try "several lines" <<'EOF'
+    FROM alpine:3.22
+    RUN <<SH
+    cp /no/such/file /app.conf
+    echo done
+    SH
+    EOF
+    try "with set -e" <<'EOF'
+    FROM alpine:3.22
+    RUN <<SH
+    set -e
+    cp /no/such/file /app.conf
+    echo done
+    SH
+    EOF
+    try "pipe" <<'EOF'
+    FROM alpine:3.22
+    RUN cat /no/such/file | wc -l > /count.txt
+    EOF
+    try "pipe with pipefail" <<'EOF'
+    FROM alpine:3.22
+    RUN set -o pipefail; cat /no/such/file | wc -l > /count.txt
+    EOF
+  codeLang: bash
+  short: >-
+    The first and the third are built, with a missing or wrong file inside. BuildKit looks only at the exit code of the whole step, and that's the one of the last command. set -e stops at the first error, pipefail makes a pipe fail if any part of it does.
+  answer: |
+    ```text
+    several lines: image built
+    with set -e: build failed
+    pipe: image built
+    pipe with pipefail: build failed
+    ```
+
+    | Written as | Counts for BuildKit |
+    |---|---|
+    | `a && b` | both |
+    | `a; b` | only `b` |
+    | several lines with `<<EOF` | only the last line |
+    | `a \| b` | only `b` |
+
+    The second form is new and looks like a normal script. People change a long `&&` chain into it and lose the error check without noticing.
+
+    So always write:
+
+    ```dockerfile
+    RUN <<EOF
+    set -eu
+    apt-get update
+    apt-get install -y --no-install-recommends tini
+    rm -rf /var/lib/apt/lists/*
+    EOF
+    ```
+
+    `-u` also stops at unknown variables.
+
+    `pipefail` depends on the shell. The `sh` of Alpine knows it. The one of Debian and Ubuntu is `dash`, and the documentation of Docker advises to use `bash` there:
+
+    ```dockerfile
+    SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
+    ```
+
+    The typical case is `curl … | tar xz`: if the download fails, you want to hear about it from the build, not from the customers.
+  followUps:
+    - Does set -e also work in a line such as a || b?
+    - How does ADD with a checksum avoid the problem?
+  mistakes:
+    - Believing that the build stops at every red line in the output.
+    - Adding || true so that the build passes.
+  docs: https://docs.docker.com/build/building/best-practices/#using-pipes
+  tags: [run, heredoc, shell, errors]
+
+- id: dkf-tests-that-never-ran
+  level: hard
+  type: output
+  question: The Dockerfile has a stage with tests, and the tests fail. Still, the pipeline was green for weeks. What does each of the two builds do?
+  code: |
+    cat > Dockerfile <<'EOF'
+    FROM alpine:3.22 AS build
+    WORKDIR /src
+    RUN echo "compile" && echo app > app.jar
+
+    FROM build AS test
+    RUN echo "run the tests" && exit 1
+
+    FROM alpine:3.22 AS final
+    COPY --from=build /src/app.jar /
+    EOF
+    build() { docker build --progress=plain "$@" . 2>&1 | sed -nE 's/^#[0-9]+ [0-9.]+ (compile|run the tests)$/  \1/p'; }
+
+    echo "docker build:";               build -t shop-app:1
+    docker image inspect shop-app:1 > /dev/null && echo "  image is there"
+    echo "docker build --target test:"; build --target test
+  codeLang: bash
+  short: >-
+    The normal build only compiles and gives an image. Nothing in the last stage needs the stage test, so BuildKit skips it. Only with --target test do the tests run, and fail. In the second build, compile comes from the cache.
+  answer: |
+    ```text
+    docker build:
+      compile
+      image is there
+    docker build --target test:
+      run the tests
+    ```
+
+    BuildKit starts at the target and goes backwards: what does it need? `final` needs `build`. Nobody needs `test`.
+
+    ```mermaid
+    flowchart LR
+      B["build"] --> F["final<br/>the target"]
+      B --> T["test<br/>skipped"]
+    ```
+
+    The old builder ran the stages from top to bottom, and there the tests did run. Many articles still show this pattern.
+
+    What to do:
+
+    ```bash
+    docker build --target test .          # first, its own step in the pipeline
+    docker build -t shop-api:1 .          # then the image
+    ```
+
+    Or make the last stage depend on it, by copying something from the test stage:
+
+    ```dockerfile
+    FROM build AS test
+    RUN ./run-tests.sh && touch /tests-passed
+
+    FROM alpine:3.22 AS final
+    COPY --from=test /tests-passed /tmp/
+    COPY --from=build /src/app.jar /
+    ```
+
+    That's safe, but every build then waits for the tests.
+
+    Often, the simplest way is to run the tests in CI **without** Docker. There, you have a database, reports and a faster cache.
+
+    Skipping is a good thing otherwise: `--target dev` doesn't build anything for production.
+  followUps:
+    - How do you get the test reports out of the build?
+    - What happens to a stage that is needed twice?
+  mistakes:
+    - Trusting a green build without ever having seen the tests fail.
+    - Thinking that every FROM in the file is built.
+  docs: https://docs.docker.com/build/building/multi-stage/#differences-between-legacy-builder-and-buildkit
+  tags: [multi-stage, buildkit, testing, ci]
+
+- id: dkf-chown-costs-space
+  level: hard
+  type: output
+  question: Both images hold the same jar of 20 MB with the same owner. How large are they?
+  code: |
+    head -c 20000000 /dev/urandom > app.jar
+    cat > run.Dockerfile <<'EOF'
+    FROM alpine:3.22
+    COPY app.jar /app/
+    RUN chown -R 10001 /app
+    EOF
+    cat > flag.Dockerfile <<'EOF'
+    FROM alpine:3.22
+    COPY --chown=10001 app.jar /app/
+    EOF
+    for f in run flag; do
+      docker build -q -t shop-$f:1 -f $f.Dockerfile . > /dev/null
+      size=$(docker save shop-$f:1 | wc -c | awk '{ print int($1 / 1000000) " MB" }')
+      echo "$f: $size, owner $(docker run --rm shop-$f:1 stat -c %u /app/app.jar)"
+    done
+  codeLang: bash
+  short: >-
+    44 and 24 MB. A layer stores whole files. If chown changes only the owner, the complete file is copied into the new layer, and the old one stays below. With --chown, it's right from the start.
+  answer: |
+    ```text
+    run: 44 MB, owner 10001
+    flag: 24 MB, owner 10001
+    ```
+
+    The layers of an image are only ever added. There's no "change the owner of a file in the layer below". So each of these steps stores all files again that it touches:
+
+    ```dockerfile
+    RUN chown -R app /app
+    RUN chmod -R 755 /app
+    RUN mv /app/build /srv
+    ```
+
+    With 800 MB of `node_modules`, that's 800 MB more, and nobody sees it in the container.
+
+    | Instead of | Write |
+    |---|---|
+    | `RUN chown` after `COPY` | `COPY --chown=10001:10001` |
+    | `RUN chmod +x start.sh` | `COPY --chmod=755 start.sh ./` |
+    | `RUN mv` | copy to the right place at once |
+
+    How to find such a step:
+
+    ```bash
+    docker history shop-run:1
+    ```
+
+    It shows the size of each layer. Two large ones of the same size, one after the other, are the sign.
+
+    First ask whether the files need another owner at all. If the program only has to **read** its code, root can keep it. Only folders in which it writes need the user.
+  followUps:
+    - Why does a chmod to the same rights also count?
+    - Does it matter in a stage that isn't the last one?
+  mistakes:
+    - Looking for the reason in the base image.
+    - Joining all steps into a single RUN, although a flag would do.
+  docs: https://docs.docker.com/reference/dockerfile/#copy---chown
+  tags: [layers, chown, image-size]
+
+- id: dkf-cmd-of-the-base
+  level: hard
+  type: output
+  question: The base image has a CMD. Three images build on it. What does each one print, without and with an argument?
+  code: |
+    printf 'FROM alpine:3.22\nCMD ["echo", "from the base"]\n'                > base.Dockerfile
+    printf 'FROM shop-base:1\nENV A=1\n'                                       > one.Dockerfile
+    printf 'FROM shop-base:1\nENTRYPOINT ["echo", "app:"]\n'                   > two.Dockerfile
+    printf 'FROM shop-base:1\nENTRYPOINT echo text form\nCMD ["ignored"]\n'    > three.Dockerfile
+
+    docker build -q -t shop-base:1 -f base.Dockerfile . > /dev/null
+    for f in one two three; do
+      docker build -q -t shop-$f:1 -f $f.Dockerfile . > /dev/null 2>&1
+      echo "$f:"
+      docker run --rm shop-$f:1
+      docker run --rm shop-$f:1 echo argument
+    done
+  codeLang: bash
+  short: >-
+    The first one inherits CMD. In the second one, ENTRYPOINT clears the CMD of the base, so there's only app. In the third one, ENTRYPOINT is plain text. It ignores its own CMD and also the arguments of docker run.
+  answer: |
+    ```text
+    one:
+    from the base
+    argument
+    two:
+    app:
+    app: echo argument
+    three:
+    text form
+    text form
+    ```
+
+    | | Rule |
+    |---|---|
+    | one | everything from the config of the base is inherited |
+    | two | a new `ENTRYPOINT` sets the inherited `CMD` back to empty |
+    | three | the text form becomes `/bin/sh -c "echo text form"`. What follows is lost |
+
+    The second rule makes sense: the old `CMD` was a command, and as an argument for another program it would be nonsense. But it surprises people who only wanted to add a start script to `nginx` or `postgres`. Then you have to repeat the `CMD`:
+
+    ```dockerfile
+    FROM nginx:alpine
+    COPY --chmod=755 start.sh /
+    ENTRYPOINT ["/start.sh"]
+    CMD ["nginx", "-g", "daemon off;"]
+    ```
+
+    Look up what a base brings along before you build on it:
+
+    ```bash
+    docker image inspect -f '{{json .Config.Entrypoint}} {{json .Config.Cmd}}' eclipse-temurin:21-jre
+    ```
+
+    This one has an entry point of its own, a script for extra certificates (`USE_SYSTEM_CA_CERTS`). With `ENTRYPOINT ["java", …]`, you replace it, and the feature is off. With `CMD ["java", …]`, it stays.
+
+    Also inherited: `USER`, `WORKDIR`, `ENV`, `EXPOSE`, `VOLUME`, `HEALTHCHECK` and the labels.
+  followUps:
+    - What happens if the child image sets only a new CMD?
+    - How do you get rid of an inherited health check?
+  mistakes:
+    - Writing ENTRYPOINT as text and wondering where the arguments are.
+    - Assuming that a base image has neither user nor entry point.
+  docs: https://docs.docker.com/reference/dockerfile/#understand-how-cmd-and-entrypoint-interact
+  tags: [entrypoint, cmd, base-image]
+
+- id: dkf-not-found-but-there
+  level: hard
+  type: output
+  question: A program from an Ubuntu image is copied into an Alpine image. ls shows it, and it's executable. What happens at the start, and why does the message lead you astray?
+  code: |
+    cat > Dockerfile <<'EOF'
+    FROM eclipse-temurin:21-jre AS ubuntu
+    FROM alpine:3.22
+    COPY --from=ubuntu /usr/bin/env /tool
+    ENTRYPOINT ["/tool"]
+    EOF
+    docker build -q -t shop-tool:1 . > /dev/null
+
+    docker run --rm --entrypoint ls shop-tool:1 -l /tool | cut -c1-10
+    docker run --rm shop-tool:1 2>&1 | grep -o 'exec /tool: .*'
+    docker run --rm --entrypoint sh shop-tool:1 -c '/tool; echo "exit code $?"' 2>&1
+    docker run --rm alpine:3.22 sh -c 'ls /lib/ld-* | sed "s/-[a-z0-9_]*\.so/-<cpu>.so/"'
+  codeLang: bash
+  short: >-
+    No such file or directory, and exit code 127, although the file is there. What's missing is the loader of glibc, whose path is written in the program. Alpine has musl and another loader. Take a program that was built for musl, or a base with glibc.
+  answer: |
+    ```text
+    -rwxr-xr-x
+    exec /tool: no such file or directory
+    sh: /tool: not found
+    exit code 127
+    /lib/ld-musl-<cpu>.so.1
+    ```
+
+    A normal Linux program doesn't start by itself. In its header, there's the path of a **loader** that brings in the shared libraries.
+
+    | | Loader on arm64 |
+    |---|---|
+    | Debian, Ubuntu, distroless | `/lib/ld-linux-aarch64.so.1` |
+    | Alpine | `/lib/ld-musl-aarch64.so.1` |
+
+    The kernel opens the program, reads the path, doesn't find the loader and reports "no such file". It means the loader and not the program.
+
+    Where you meet it:
+
+    - A tool built on the laptop or on Debian is copied into an Alpine image.
+    - The build stage is `node:24`, the last one is `node:24-alpine`. Native modules in `node_modules` don't fit.
+    - A native library within a Java jar was built only for glibc. There, the message is an `UnsatisfiedLinkError`.
+
+    What helps:
+
+    1. The **same family** of base images in the build stage and in the last stage. That avoids most cases.
+    2. A package for musl, from `apk` or from the maker.
+    3. A statically linked program. It needs no loader.
+
+    The same message appears for a script if its first line names a program that isn't there, such as `#!/bin/bash` on Alpine, or if the line ends with a Windows line break.
+  followUps:
+    - Which message do you get if the processor is the wrong one?
+    - How do you find out which loader a program wants?
+  mistakes:
+    - Checking the path in COPY again and again.
+    - Installing a glibc package by hand in Alpine instead of changing the base.
+  docs: https://wiki.musl-libc.org/functional-differences-from-glibc.html
+  tags: [alpine, musl, glibc, debugging]
+
+- id: dkf-options-for-the-jvm
+  level: hard
+  type: output
+  question: The entry point is a list. Somebody wants to change the heap at the start and tries four ways. Which ones work?
+  code: |
+    cat > Heap.java <<'EOF'
+    public class Heap {
+        public static void main(String[] args) {
+            System.out.println(Runtime.getRuntime().maxMemory() / 1024 / 1024 + " MB, " + String.join(" ", args));
+        }
+    }
+    EOF
+    javac --release 21 Heap.java
+    cat > Dockerfile <<'EOF'
+    FROM eclipse-temurin:21-jre
+    COPY Heap.class /
+    ENTRYPOINT ["java", "-XX:+UseSerialGC", "-cp", "/", "Heap"]
+    CMD ["no arguments"]
+    EOF
+    docker build -q -t shop-heap:1 . > /dev/null
+
+    heap() { docker run --rm --memory 512m "$@" 2> /dev/null; }
+    heap shop-heap:1
+    heap -e JAVA_OPTS=-Xmx64m shop-heap:1
+    heap -e JAVA_TOOL_OPTIONS=-Xmx64m shop-heap:1
+    heap -e JDK_JAVA_OPTIONS=-Xmx96m -e JAVA_TOOL_OPTIONS=-Xmx64m shop-heap:1
+    heap shop-heap:1 -Xmx32m
+  codeLang: bash
+  short: >-
+    JAVA_OPTS does nothing, as only start scripts know it. JAVA_TOOL_OPTIONS and JDK_JAVA_OPTIONS work, and the second one wins if both are set. The option after the image name comes too late. It's an argument of the program and not of the JVM.
+  answer: |
+    ```text
+    123 MB, no arguments
+    123 MB, no arguments
+    61 MB, no arguments
+    92 MB, no arguments
+    123 MB, -Xmx32m
+    ```
+
+    The numbers are a little below `-Xmx`, as the Serial collector keeps one of its two survivor areas empty and `maxMemory()` doesn't count it.
+
+    | Variable | Who reads it |
+    |---|---|
+    | `JAVA_OPTS` | only scripts that use it, for example the one of Tomcat |
+    | `JDK_JAVA_OPTIONS` | the command `java`, since version 9 |
+    | `JAVA_TOOL_OPTIONS` | every JVM, also `javac`, `jcmd` and `keytool` |
+
+    If an option is there twice, the later one wins. The order is: `JAVA_TOOL_OPTIONS`, then `JDK_JAVA_OPTIONS`, then the command line. So an `-Xmx` in the entry point can't be changed with either variable. Put such defaults into `ENV`:
+
+    ```dockerfile
+    ENV JDK_JAVA_OPTIONS="-XX:MaxRAMPercentage=70"
+    ENTRYPOINT ["java", "-jar", "app.jar"]
+    ```
+
+    ```bash
+    docker run -e JDK_JAVA_OPTIONS="-XX:MaxRAMPercentage=50 -Xlog:gc" shop-api:1
+    ```
+
+    `-e` replaces the whole value and doesn't add to it.
+
+    A percentage is better than a number. If somebody gives the container more memory, the heap grows along.
+
+    Both variables write a line with `Picked up …` to the error output. That's normal.
+  followUps:
+    - Why shouldn't JAVA_TOOL_OPTIONS contain a debug port in production?
+    - How do you see the options of a running JVM?
+  mistakes:
+    - Setting JAVA_OPTS because it's in an old article, and never checking.
+    - Using the text form of ENTRYPOINT only to get variables in.
+  docs: https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html#using-the-jdk_java_options-launcher-environment-variable
+  tags: [java, jvm, heap, environment-variables]
+
+- id: dkf-layers-of-a-spring-boot-jar
+  level: hard
+  type: code
+  question: Each deployment of a Spring Boot service pushes 60 MB, although only a few classes have changed. Change the last part of the Dockerfile. What are the four layers, and what do you gain?
+  code: |
+    FROM eclipse-temurin:21-jre
+    WORKDIR /app
+    COPY --from=build /src/target/shop-api.jar app.jar
+    ENTRYPOINT ["java", "-jar", "app.jar"]
+  codeLang: dockerfile
+  short: >-
+    Extract the jar in a stage of its own with jarmode tools and --layers. Then copy the four folders one by one, dependencies first and application last. Only the last layer changes with your code, and that's a few KB. The program also starts a little faster, as no nested jars have to be read.
+  answer: |
+    ```dockerfile
+    FROM eclipse-temurin:21-jre AS layers
+    WORKDIR /build
+    COPY --from=build /src/target/shop-api.jar app.jar
+    RUN java -Djarmode=tools -jar app.jar extract --layers --destination out
+
+    FROM eclipse-temurin:21-jre
+    WORKDIR /app
+    COPY --from=layers /build/out/dependencies/ ./
+    COPY --from=layers /build/out/spring-boot-loader/ ./
+    COPY --from=layers /build/out/snapshot-dependencies/ ./
+    COPY --from=layers /build/out/application/ ./
+    USER 10001
+    ENTRYPOINT ["java", "-jar", "app.jar"]
+    ```
+
+    | Layer | Content | Changes |
+    |---|---|---|
+    | `dependencies` | released libraries, in `lib/` | with an update |
+    | `spring-boot-loader` | the launcher. Empty in this layout | with Spring Boot |
+    | `snapshot-dependencies` | libraries with `SNAPSHOT` | often |
+    | `application` | your classes in a small `app.jar` | always |
+
+    Measured with a small web application, one class changed:
+
+    | | New layer | Start |
+    |---|---|---|
+    | complete jar | 22.4 MB | 1.26 s |
+    | extracted | 12 KB | 1.08 s |
+
+    Why it works: the layer with the libraries has the same content, so BuildKit takes it from the cache, and the registry already has it.
+
+    `app.jar` is now a different file. It holds only your classes, and its manifest points to `lib/`. That's why `java -jar` works without the launcher.
+
+    Many own libraries that change with every commit? They're in `dependencies` by default. You can define your own layers in the Maven plugin.
+
+    Old articles start `org.springframework.boot.loader.launch.JarLauncher`. You need that only with the option `--launcher`.
+  followUps:
+    - What happens to the advantage if a CDS archive is made at the end?
+    - Why does a new base image make no problem for the layers above?
+  mistakes:
+    - Copying application first.
+    - Copying the whole folder out in a single COPY.
+  docs: https://docs.spring.io/spring-boot/reference/packaging/container-images/efficient-images.html#packaging.container-images.efficient-images.layering
+  tags: [spring-boot, layers, jarmode, build-cache]
+
+- id: dkf-nextjs-listens-on-its-name
+  level: hard
+  type: debug
+  question: The site can be reached from outside, but its container stays unhealthy. The health check asks 127.0.0.1. What does the log tell you, and what's the fix?
+  code: |
+    $ docker logs shop-web
+    ▲ Next.js 16.5.1
+    - Local:         http://8c5b4f08a8ae:3000
+    - Network:       http://8c5b4f08a8ae:3000
+    $ docker exec shop-web sh -c 'echo $HOSTNAME'
+    8c5b4f08a8ae
+    $ docker exec shop-web curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3000/robots.txt
+    000
+    $ docker exec shop-web curl -s -o /dev/null -w '%{http_code}\n' http://8c5b4f08a8ae:3000/robots.txt
+    200
+  codeLang: bash
+  short: >-
+    Docker sets the variable HOSTNAME to the id of the container, and the standalone server reads it as the address to listen on. So it listens only on the address behind this name and not on 127.0.0.1. Set ENV HOSTNAME=0.0.0.0 in the Dockerfile.
+  answer: |
+    In the generated `server.js`, there's this line:
+
+    ```js
+    const hostname = process.env.HOSTNAME || '0.0.0.0'
+    ```
+
+    The default would be right. But in a container, `HOSTNAME` is always set, even if nobody did it in the Dockerfile. It resolves to the address in the Docker network, for example `172.17.0.2`. A published port goes to exactly this address, so it works from outside. `127.0.0.1` is another one, and nobody listens there.
+
+    ```dockerfile
+    ENV HOSTNAME=0.0.0.0 PORT=3000
+    ```
+
+    With it, both requests answer 200. This was tried with the image of this website.
+
+    Who notices the problem?
+
+    - a `HEALTHCHECK` with `localhost`
+    - a second program in the same container, or a sidecar in the same pod
+    - `kubectl port-forward`, which arrives at `localhost` of the pod
+
+    `PORT` is worth a look, too. If two programs share a container and both read `PORT`, they get in each other's way. Then set it for each one separately, in the start script.
+
+    The general rule: the line "listening on …" in the log is the first thing to read if a port doesn't answer. An address there is a restriction, `0.0.0.0` is none.
+  followUps:
+    - Why does the published port work although 127.0.0.1 doesn't?
+    - What would happen if somebody set HOSTNAME=localhost?
+  mistakes:
+    - Removing the health check because the site "works".
+    - Looking for the reason in the firewall or in the published port.
+  docs: https://nextjs.org/docs/app/api-reference/config/next-config-js/output#running-standalone-output
+  tags: [nextjs, healthcheck, network, debugging]
+
+- id: dkf-nextjs-cannot-write
+  level: hard
+  type: debug
+  question: Since the container no longer runs as root, the site is slow, and this is in the log. Pages and images are still correct. What's happening, and which line of the Dockerfile has to change?
+  code: |
+    ⨯ Failed to write image to cache … Error: EACCES: permission denied, mkdir '/app/web/.next/cache'
+      code: 'EACCES',
+      path: '/app/web/.next/cache'
+
+    # Dockerfile
+    COPY --from=build /app/.next/standalone ./
+    COPY --from=build /app/.next/static ./.next/static
+    USER 1000
+  codeLang: text
+  short: >-
+    COPY wrote the files as root, and the server runs as 1000. It can read everything but not create .next/cache. So each image is worked out again for every visitor. Copy the standalone folder with --chown=1000:1000.
+  answer: |
+    Next.js writes while it runs:
+
+    | Folder | What |
+    |---|---|
+    | `.next/cache` | images in other sizes, results of `fetch` |
+    | `.next/server` | pages that are rendered or renewed at runtime |
+
+    If that fails, the server carries on. It only can't remember anything on the disk. So you see no error page, only a slow site and a busy processor. With the image of this website, the difference shows in a header:
+
+    | Runs as | First request | Second request |
+    |---|---|---|
+    | owner of the files | `X-Nextjs-Cache: MISS` | `HIT` |
+    | another user | `MISS` | `MISS` |
+
+    ```dockerfile
+    COPY --from=build --chown=1000:1000 /app/.next/standalone ./
+    COPY --from=build --chown=1000:1000 /app/.next/static ./.next/static
+    USER 1000
+    ```
+
+    `RUN chown -R` would work, too, but it stores all files twice.
+
+    Two things to know about this cache:
+
+    - It's in the container and gone with the next version. That's mostly right, since the new version has new pages.
+    - With several containers, each one has its own. If `revalidateTag` is called, only one of them hears about it. For that, there's a shared cache through `cacheHandler`.
+
+    If the file system of the container is read-only, mount a `tmpfs` or a volume at `.next/cache`. For the pages in `.next/server`, that's harder, as the build already put files there.
+  followUps:
+    - How would you find this problem before the users do?
+    - Why isn't chmod 777 the answer?
+  mistakes:
+    - Going back to root because "it worked before".
+    - Mounting an empty volume over the whole .next folder.
+  docs: https://nextjs.org/docs/app/guides/self-hosting#configuring-caching
+  tags: [nextjs, permissions, cache, debugging]
+
+- id: dkf-modules-of-the-mac
+  level: hard
+  type: output
+  question: The first RUN stands for npm ci. It installs one package with a compiled file and one with a package per platform. What's in the image without and with a .dockerignore, and which program breaks?
+  code: |
+    mkdir -p node_modules/hash/build node_modules/@img/sharp-darwin-arm64
+    echo "compiled for macOS" > node_modules/hash/build/hash.node
+    touch node_modules/@img/sharp-darwin-arm64/sharp.node server.js
+
+    cat > Dockerfile <<'EOF'
+    FROM alpine:3.22
+    WORKDIR /app
+    RUN mkdir -p node_modules/hash/build node_modules/@img/sharp-linux-arm64 && \
+      echo "compiled for Linux" > node_modules/hash/build/hash.node && \
+      touch node_modules/@img/sharp-linux-arm64/sharp.node
+    COPY . .
+    CMD ["sh", "-c", "cat node_modules/hash/build/hash.node; echo $(ls node_modules/@img)"]
+    EOF
+    for i in 1 2; do
+      docker build -q -t shop-web:$i . > /dev/null
+      docker run --rm shop-web:$i
+      echo "node_modules" > .dockerignore
+    done
+  codeLang: bash
+  short: >-
+    Without the .dockerignore, COPY . . writes the modules of the Mac over the ones for Linux. The compiled file is then the wrong one, and the program can't load it. Packages that have a folder of their own for each platform survive, but the wrong one is dead weight. With node_modules in the .dockerignore, everything is right.
+  answer: |
+    ```text
+    compiled for macOS
+    sharp-darwin-arm64 sharp-linux-arm64
+    compiled for Linux
+    sharp-linux-arm64
+    ```
+
+    `COPY` doesn't delete the target, it **merges** folders. Files with the same name are replaced. So you get a mixture of two installations, and nobody has ever tested it.
+
+    | Kind of package | After the mix-up |
+    |---|---|
+    | only JavaScript | works, if the versions are the same |
+    | compiled into its own folder, `build/…/x.node` | breaks: "invalid ELF header" |
+    | one package per platform, like `sharp` | the right one is still there, the other one is too much |
+
+    ```text
+    # .dockerignore
+    .git
+    **/node_modules
+    **/.next
+    **/.env*
+    ```
+
+    The build also gets faster, as hundreds of megabytes no longer have to be sent.
+
+    `sharp`, which Next.js uses for images, breaks in another way: if the build stage and the last stage have different C libraries. For `node:24-slim`, npm installs `@img/sharp-linux-arm64`, for Alpine it would be `@img/sharp-linuxmusl-arm64`. A `node_modules` from one doesn't work in the other. So take the same family of images in both stages.
+
+    The processor counts as well: if the image is for `linux/amd64`, `npm ci` must run for `linux/amd64`.
+  followUps:
+    - How do you see in the image which platform was installed?
+    - What's the same problem in a Python or Java project?
+  mistakes:
+    - Installing the package a second time in the last stage without knowing why.
+    - Copying node_modules on purpose to save the time for npm ci.
+  docs: https://sharp.pixelplumbing.com/install/#cross-platform
+  tags: [nextjs, sharp, dockerignore, native-modules]
+
+- id: dkf-start-script
+  level: hard
+  type: output
+  question: This start script reads the password from a file, checks a setting and then starts the program. What do the three containers print? Why is the last line of the script so important?
+  code: |
+    cat > entrypoint.sh <<'EOF'
+    #!/bin/sh
+    set -eu
+    if [ -n "${DB_PASSWORD_FILE:-}" ]; then
+      DB_PASSWORD=$(cat "$DB_PASSWORD_FILE")
+      export DB_PASSWORD
+    fi
+    : "${DB_URL:?is missing}"
+    exec "$@"
+    EOF
+    cat > Dockerfile <<'EOF'
+    FROM alpine:3.22
+    COPY --chmod=755 entrypoint.sh /
+    ENTRYPOINT ["/entrypoint.sh"]
+    CMD ["sh", "-c", "echo \"process $$ connects to $DB_URL with ${#DB_PASSWORD} characters\""]
+    EOF
+    docker build -q -t shop-api:1 . > /dev/null
+
+    printf 'only-local' > pw.txt
+    docker run --rm shop-api:1 2>&1; echo "exit code $?"
+    docker run --rm -e DB_URL=db:5432 -e DB_PASSWORD_FILE=/pw -v "$PWD/pw.txt:/pw:ro" shop-api:1
+    docker run --rm -e DB_URL=db:5432 shop-api:1 id -un
+  codeLang: bash
+  short: >-
+    The first one stops at once and names the missing setting. The second one starts the program as process 1, with the password from the file. The third one runs id instead of CMD, but still through the script. exec replaces the shell with the program, so it gets the stop signal.
+  answer: |
+    ```text
+    /entrypoint.sh: line 7: DB_URL: is missing
+    exit code 2
+    process 1 connects to db:5432 with 10 characters
+    root
+    ```
+
+    The script is `ENTRYPOINT`, the program is `CMD`. Docker puts both together: `/entrypoint.sh sh -c "…"`. In the script, `"$@"` is everything after its own name.
+
+    | Line | Why |
+    |---|---|
+    | `set -eu` | stops at an error or an unknown variable |
+    | `DB_PASSWORD_FILE` | secrets come as files. A variable can be seen with `docker inspect` |
+    | `: "${DB_URL:?is missing}"` | stops now, with a clear message, and not after a minute |
+    | `exec "$@"` | the program takes the place of the shell and is process 1 |
+
+    With `"$@"` alone, the shell would stay process 1, and SIGTERM wouldn't reach the program. The quotes matter as well: without them, an argument with a space falls apart.
+
+    What belongs in such a script, and what doesn't?
+
+    - **Good:** read secrets, fill in a template, check settings.
+    - **Better not:** wait for the database in an endless loop, or change the schema. With three containers starting at the same time, three of them do it.
+
+    Spring Boot needs no script for secrets. With `spring.config.import=configtree:/run/secrets/`, it reads the files itself. And a base without a shell, such as distroless, can't run one.
+  followUps:
+    - How do you start a shell in this image to look around?
+    - Why COPY --chmod instead of RUN chmod?
+  mistakes:
+    - Ending the script with the program and an ampersand.
+    - Printing all variables for debugging, with the password among them.
+  docs: https://docs.docker.com/reference/dockerfile/#entrypoint
+  tags: [entrypoint, shell, secrets, signals]
+
+- id: dkf-files-in-the-dockerfile
+  level: hard
+  type: output
+  question: Two small scripts are written directly in the Dockerfile. One of the end marks is in quotes. Which NAME does each script print?
+  code: |
+    cat > Dockerfile <<'EOF'
+    FROM alpine:3.22
+    ARG NAME=build
+    COPY <<A /one.sh
+    echo "one: $NAME"
+    A
+    COPY --chmod=755 <<"B" /two.sh
+    #!/bin/sh
+    echo "two: $NAME"
+    B
+    ENV NAME=start
+    CMD ["sh", "-c", "sh /one.sh; /two.sh"]
+    EOF
+    docker build -q -t shop-files:1 . > /dev/null
+    docker run --rm shop-files:1
+    docker run --rm -e NAME=run shop-files:1
+  codeLang: bash
+  short: >-
+    The first script always prints build. Without quotes, the builder puts in the value while building. The second one prints start and then run, because the quotes leave $NAME in the file, and the shell reads it at the start.
+  answer: |
+    ```text
+    one: build
+    two: start
+    one: build
+    two: run
+    ```
+
+    `COPY <<NAME target` writes the lines up to `NAME` into a file. It's handy for a few lines of configuration that belong to this image only.
+
+    | End mark | `$NAME` in the text |
+    |---|---|
+    | `<<A` | replaced **while building** |
+    | `<<"B"` | stays as it is |
+
+    The shell knows the same rule, so it's easy to remember. In a script, you nearly always want the quotes. In a file with the version of the build, you don't.
+
+    ```dockerfile
+    COPY <<"EOF" /etc/nginx/conf.d/default.conf
+    server {
+      listen 8080;
+      location / { proxy_pass http://api:8080; proxy_set_header Host $host; }
+    }
+    EOF
+    ```
+
+    Without the quotes, `$host` would be empty here, since nginx never gets to see it. There's no error, only a strange behaviour.
+
+    `RUN <<EOF` is the same idea for commands. It replaces the long chains with `&& \`, but it needs `set -e`.
+
+    For larger files, a real file with `COPY` is better. An editor can check it, and it can be tested alone.
+  followUps:
+    - What happens to spaces in front of the lines, and what does <<-EOF do?
+    - Does a changed line make the steps after it run again?
+  mistakes:
+    - Leaving out the quotes for nginx or shell files.
+    - Writing half of the program into the Dockerfile.
+  docs: https://docs.docker.com/reference/dockerfile/#here-documents
+  tags: [heredoc, copy, dockerfile]
+
+- id: dkf-volume-in-the-file
+  level: hard
+  type: output
+  question: The Dockerfile declares /data as a volume. The container writes two files, and then it's stored as a new image. What's in the new image, and what is left on the host?
+  code: |
+    cat > Dockerfile <<'EOF'
+    FROM alpine:3.22
+    RUN mkdir /data && echo "seed" > /data/a.txt
+    VOLUME /data
+    RUN echo "later" > /data/b.txt
+    EOF
+    docker build -q -t shop-vol:1 . > /dev/null
+
+    docker run --name shop-one shop-vol:1 sh -c 'echo x > /data/new.txt; echo y > /new.txt; ls /data'
+    echo "changed in the container's layer: $(docker diff shop-one | grep new)"
+    echo "volumes nobody asked for: $(docker inspect -f '{{len .Mounts}}' shop-one)"
+    docker commit shop-one shop-copy:1 > /dev/null
+    docker run --rm shop-copy:1 sh -c 'echo "new image:" $(ls /data) $(ls /new.txt)'
+    docker rm -v shop-one > /dev/null
+  codeLang: bash
+  short: >-
+    new.txt in /data isn't in the new image, as it was written into an unnamed volume and not into the layer of the container. Every container of this image gets such a volume. With docker rm without -v, it stays on the host.
+  answer: |
+    ```text
+    a.txt
+    b.txt
+    new.txt
+    changed in the container's layer: A /new.txt
+    volumes nobody asked for: 1
+    new image: a.txt b.txt /new.txt
+    ```
+
+    `VOLUME` in a Dockerfile means: whoever starts a container and says nothing about `/data` gets a new volume with a random name.
+
+    That sounds helpful, but:
+
+    - The data isn't lost, but nobody finds it. The next container gets **another** empty volume.
+    - `docker rm` leaves it behind. After some months, there are hundreds. `docker run --rm` and `docker rm -v` remove it.
+    - An image that builds on this one can't take the instruction back in the stable Dockerfile language.
+    - It can't name a volume or a folder of the host. That's only possible at the start.
+
+    `b.txt` shows a difference in the builders. BuildKit keeps changes after `VOLUME`. The old builder threw them away, so many articles warn about it.
+
+    **Better:** leave it out, write into the README which folder needs a volume, and decide at the start:
+
+    ```bash
+    docker run -d -v shop-uploads:/data shop-api:1
+    ```
+
+    The database images use `VOLUME` on purpose. For them, slow and safe is better than writing everything into the layer of the container. With `postgres`, you should still give the volume a name.
+  followUps:
+    - How do you find unnamed volumes that no container uses?
+    - What does Kubernetes do with VOLUME?
+  mistakes:
+    - Believing that VOLUME makes the data safe.
+    - Declaring the folder for uploads and wondering why it's empty after an update.
+  docs: https://docs.docker.com/reference/dockerfile/#notes-about-specifying-volumes
+  tags: [volume, dockerfile, data]
+
+- id: dkf-cache-in-ci
+  level: hard
+  type: code
+  question: On the laptop, a build takes 20 seconds, in GitHub Actions always six minutes. Why, and how do you give the pipeline a cache? What does it not solve?
+  short: >-
+    Each job starts on a fresh machine without any layers. Store the cache outside, in the GitHub cache or in a registry, with cache-to and cache-from. mode=max also stores the build stages. Cache mounts are not included, so the order of the steps in the Dockerfile still decides.
+  answer: |
+    ```yaml
+    steps:
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        with:
+          push: ${{ github.event_name == 'push' }}
+          tags: ghcr.io/acme/shop-api:${{ github.sha }}
+          cache-from: type=gha,scope=shop-api
+          cache-to: type=gha,scope=shop-api,mode=max
+    ```
+
+    | Setting | Meaning |
+    |---|---|
+    | `mode=min` (default) | only the layers of the finished image. With several stages, Maven and npm run again |
+    | `mode=max` | the layers of all stages |
+    | `scope` | one cache per image. Without it, two images overwrite each other |
+
+    The other common place is a registry. Other machines and your laptop can use it, too:
+
+    ```text
+    cache-from: type=registry,ref=ghcr.io/acme/shop-api:buildcache
+    cache-to: type=registry,ref=ghcr.io/acme/shop-api:buildcache,mode=max
+    ```
+
+    What it doesn't solve:
+
+    - **Cache mounts.** `--mount=type=cache` stays on the machine and is empty the next time. If `pom.xml` changes, everything is downloaded again.
+    - **A bad order.** A commit id in an early `ARG` or `COPY . .` at the top makes each cache useless.
+    - **Time for the transfer.** A cache of 2 GB has to be loaded, too. Measure whether it's worth it.
+
+    `mode=max` also stores what was in the build stages. A `.env` that was copied there by mistake is then in the registry.
+
+    This workflow wasn't run for this page. For real use, pin the actions to a commit, as shown in [GitHub Actions](/devops/github-actions).
+  followUps:
+    - Why can a pull request read the cache of main, but not the other way round?
+    - How do you find out which step missed the cache?
+  mistakes:
+    - Adding cache settings before looking at the order of the steps.
+    - Leaving out mode=max and wondering why Maven still downloads.
+  docs: https://docs.docker.com/build/cache/backends/#cache-mode
+  tags: [ci, github-actions, build-cache, buildkit]
+
+- id: dkf-far-too-large
+  level: hard
+  type: scenario
+  question: The image of a Next.js site has 2 GB, and a deployment takes minutes. You have one hour. How do you find out where the space goes, and in which order do you change things?
+  short: >-
+    Look at docker history first, it shows the size of each layer. Usually it's the full node image, node_modules with the development packages and the sources. A second stage with standalone and node slim removes nearly all of it. Then look for double layers from chown and for forgotten files. Measure after each step.
+  answer: |
+    **1. Measure (5 minutes)**
+
+    ```bash
+    docker history --format '{{.Size}}\t{{.CreatedBy}}' shop-web:1
+    docker run --rm --entrypoint sh shop-web:1 -c 'du -sm /app/* /app/.[a-z]* | sort -n | tail'
+    ```
+
+    The first command shows which instruction costs how much, the second one which folder.
+
+    **2. Change, the largest first**
+
+    | Finding | Change | Effect |
+    |---|---|---|
+    | one stage with `node:24` | last stage `node:24-slim` | 401 becomes 81 MB to transfer |
+    | the whole `node_modules` | `output: "standalone"` | for this website 835 becomes 57 MB on the disk |
+    | `.git`, `.next/cache`, videos | `.dockerignore` | depends |
+    | `RUN chown -R` | `COPY --chown` | the folder counts only once |
+    | packages without cleaning up | `--no-install-recommends` and delete the lists in the same `RUN` | some MB each |
+
+    After the first two, you're done in most cases.
+
+    **3. Look at the deployment, not only at the size.** What's sent is what the server **doesn't have yet**. If the base and the libraries are in stable layers, an update sends only your own part. A larger image with good layers can be faster than a small one in a single layer.
+
+    **4. Keep it.** Let the pipeline write down the size, or stop above a limit. Otherwise, it grows back.
+
+    Which number do you look at? `docker image ls` shows the space on the disk and, separately, the size of the content. The registry shows only the packed layers. So 480 MB on the disk and 119 MB of content can be the same image: `eclipse-temurin:21-jre` looks like that.
+  followUps:
+    - Why does deleting files in a later step not help?
+    - When is Alpine worth it here?
+  mistakes:
+    - Starting with Alpine and leaving node_modules as it is.
+    - Pressing everything into a single layer to get a small number.
+  docs: https://docs.docker.com/build/building/best-practices/#use-multi-stage-builds
+  tags: [image-size, nextjs, layers, performance]
+
+- id: dkf-same-input-same-digest
+  level: advanced
+  type: output
+  question: The same files, the same Dockerfile, no cache, built twice in three ways. When do both builds have the same digest? What does it take, and what is it good for?
+  code: |
+    echo "the program" > app.txt
+    cat > Dockerfile <<'EOF'
+    FROM alpine:3.22
+    COPY app.txt /app/
+    RUN echo "settings" > /app/conf.txt
+    EOF
+    digest() {
+      docker build -q --no-cache --provenance=false --output type=oci,dest=image.tar$1 . > /dev/null
+      tar -xOf image.tar index.json | grep -o 'sha256:[0-9a-f]*' | head -1
+    }
+    twice() {
+      one=$(digest $2); sleep 1; touch app.txt; two=$(digest $2)
+      [ -n "$one" ] && [ "$one" = "$two" ] && echo "$1: same digest" || echo "$1: different digests"
+    }
+    twice "plain"
+    export SOURCE_DATE_EPOCH=0
+    twice "SOURCE_DATE_EPOCH"
+    twice "with rewrite-timestamp" ,rewrite-timestamp=true
+  codeLang: bash
+  short: >-
+    Only the third time. A digest is a hash over everything, also over times. SOURCE_DATE_EPOCH fixes the time in the config of the image, but the files in the layers still have the time of the build. rewrite-timestamp sets these as well.
+  answer: |
+    ```text
+    plain: different digests
+    SOURCE_DATE_EPOCH: different digests
+    with rewrite-timestamp: same digest
+    ```
+
+    Where times hide in an image:
+
+    | Place | Fixed by |
+    |---|---|
+    | `created` in the config and in the history | `SOURCE_DATE_EPOCH` |
+    | times of the files in the layers | `rewrite-timestamp=true` |
+    | the provenance record | `--provenance=false`, or compare the image without it |
+
+    In a real project, you take the time of the commit, so that the date still says something:
+
+    ```bash
+    SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct) docker buildx build \
+      --output type=image,name=ghcr.io/acme/shop-api:1.4.2,push=true,rewrite-timestamp=true .
+    ```
+
+    But times are the easy part. A build is repeatable only if its **inputs** are fixed, too:
+
+    - the base image by digest
+    - the libraries through a lock file, or fixed versions in the `pom.xml` without `SNAPSHOT`
+    - no `apt-get install` of whatever is newest today
+    - a build tool that writes no times and no random order. Maven has `project.build.outputTimestamp` for that
+
+    What's it good for? Somebody else can build the same commit and compare the digest. If it's the same, nobody has slipped anything in on the way. And unchanged layers aren't sent again after a build without a cache.
+
+    For most teams, that's too much effort. Fixed inputs alone already give most of the benefit.
+  followUps:
+    - Why was the layer the same in the usual build with a cache?
+    - Is the digest the same if another BuildKit version builds?
+  mistakes:
+    - Thinking that the same Dockerfile gives the same image.
+    - Setting only the variable and not checking the result.
+  docs: https://github.com/moby/buildkit/blob/master/docs/build-repro.md
+  tags: [reproducible-builds, digest, buildkit, supply-chain]
+
+- id: dkf-two-platforms
+  level: advanced
+  type: output
+  question: One build for two platforms. How often does each RUN run, and on which processor? Why does the order of ARG matter here?
+  code: |
+    cat > Dockerfile <<'EOF'
+    FROM --platform=$BUILDPLATFORM alpine:3.22 AS build
+    WORKDIR /src
+    RUN echo "download sources"
+    ARG TARGETOS TARGETARCH
+    RUN echo "compile for $TARGETOS/$TARGETARCH" && echo "program for $TARGETARCH" > app
+
+    FROM scratch
+    COPY --from=build /src/app /app
+    EOF
+    docker build --progress=plain --platform linux/amd64,linux/arm64 -t shop-multi:1 . 2>&1 |
+      sed -nE 's/^#[0-9]+ [0-9.]+ (download|compile)/\1/p' | sort
+
+    for arch in amd64 arm64; do
+      docker create --name shop-$arch --platform linux/$arch shop-multi:1 none > /dev/null
+      docker cp -q shop-$arch:/app $arch.txt; cat $arch.txt
+    done
+  codeLang: bash
+  short: >-
+    The download runs once, compiling runs twice, and both on the processor of the builder. --platform=$BUILDPLATFORM ties the stage to it. Up to the ARG, both platforms are the same graph. From there on, the variable differs, and so do the steps.
+  answer: |
+    ```text
+    compile for linux/amd64
+    compile for linux/arm64
+    download sources
+    program for amd64
+    program for arm64
+    ```
+
+    Without `--platform=$BUILDPLATFORM`, the build stage would run once **per target**, one of them on an emulated processor. That works, but for compiling it's many times slower.
+
+    | Way | Speed | Fits |
+    |---|---|---|
+    | emulation (QEMU) | slow | small steps, such as installing a package |
+    | build stage on the own processor | fast | the result doesn't depend on the processor, or the compiler can build for others |
+    | one machine for each platform | fast | native images, large C projects |
+
+    For Java and Next.js:
+
+    - A **jar** is the same everywhere. So build it once with `$BUILDPLATFORM` and copy it. Only the base of the last stage differs.
+    - The JavaScript of a **Next.js** build is the same, too. But `standalone` contains native parts such as `sharp`, and these must fit the target.
+    - A **GraalVM native image** is made for one processor. It needs a machine of that kind.
+
+    The result is an index with two images. Whoever pulls it gets the right one.
+
+    `TARGETARCH` stands after the download on purpose. In front of it, the download would run twice as well.
+
+    Everything here ran on one arm64 machine, and no amd64 program was ever started. So this build proves nothing about whether the amd64 image works. Start it once in the pipeline.
+  followUps:
+    - How would you build a Go or C program in such a stage?
+    - What does the server need so that it finds the right image under one tag?
+  mistakes:
+    - Writing a fixed platform into FROM, so that everybody else gets the wrong one.
+    - Emulating the whole Maven build.
+  docs: https://docs.docker.com/build/building/multi-platform/#cross-compilation
+  tags: [multi-platform, buildkit, arg, arm64]
+
+- id: dkf-only-a-comment-changed
+  level: advanced
+  type: output
+  question: First only a comment changes in the source, then the code. Why does the last stage not run again the first time, although the stage before it did?
+  code: |
+    cat > Dockerfile <<'EOF'
+    FROM alpine:3.22 AS build
+    WORKDIR /src
+    COPY Main.java .
+    RUN echo "compile" && grep -v '^//' Main.java > Main.class
+
+    FROM alpine:3.22
+    WORKDIR /src
+    COPY --from=build /src/Main.class .
+    RUN echo "warm up"
+    EOF
+    build() { docker build --progress=plain -t shop-app:1 . 2>&1 | sed -nE 's/^#[0-9]+ [0-9.]+ (compile|warm up)$/  \1/p'; }
+
+    printf '// first version\nclass Main {}\n' > Main.java;          echo "first build:"; build
+    printf '// better comment\nclass Main {}\n' > Main.java;         echo "new comment:"; build
+    printf '// better comment\nclass Main { int x; }\n' > Main.java; echo "new code:";    build
+  codeLang: bash
+  short: >-
+    Between stages, the content decides. BuildKit runs the compiler, computes a hash of the file that COPY --from takes, and sees that it's the same as before. So everything after it still comes from the cache. Within one stage, that doesn't happen. There, a step that ran makes all later ones run.
+  answer: |
+    ```text
+    first build:
+      compile
+      warm up
+    new comment:
+      compile
+    new code:
+      compile
+      warm up
+    ```
+
+    BuildKit has two ways to find a step in the cache:
+
+    1. **By its definition:** the same instruction on top of the same steps. That's quick, nothing has to run.
+    2. **By its input:** the files that a `COPY` or a bind mount really brings in have the same hash. For that, the step before must be finished.
+
+    `RUN` in the same stage gets the complete file system of the step before it. There, BuildKit doesn't compare the content, so it runs again.
+
+    So a stage is also a **wall for the cache**. You can use that:
+
+    ```dockerfile
+    FROM eclipse-temurin:21-jre AS layers
+    COPY --from=build /src/target/shop-api.jar app.jar
+    RUN java -Djarmode=tools -jar app.jar extract --layers --destination out
+
+    FROM eclipse-temurin:21-jre
+    COPY --from=layers /build/out/dependencies/ ./
+    ```
+
+    The jar is new each time. But the folder `dependencies` has the same content, so its layer stays the same, although two stages before it ran again. The layers of Spring Boot rest on that.
+
+    What breaks it: a build that isn't stable. If a file contains the time or a random number, the hash is always new. A `BUILD_ID` in Next.js is such a case, or a `build-info.properties` with the time.
+  followUps:
+    - Do file times count in this comparison?
+    - Why can't BuildKit do the same for each RUN?
+  mistakes:
+    - Thinking that a changed first stage makes everything after it new.
+    - Copying the complete folder of the build stage, so that some file always differs.
+  docs: https://docs.docker.com/build/buildkit/#llb
+  tags: [buildkit, build-cache, multi-stage, layers]
+
+- id: dkf-the-cache-in-python
+  level: advanced
+  type: output
+  question: This program plays the layer cache for one stage. Which steps run in each of the six builds? Explain the last three.
+  code: |
+    import hashlib
+
+    def build(steps, files, args, cache):
+        key, ran, declared = "", [], {}
+        for step in steps:
+            word, _, rest = step.partition(" ")
+            if word == "ARG":
+                declared[rest] = args.get(rest, "")
+                continue
+            extra = files[rest] if word == "COPY" else repr(sorted(declared.items())) if word == "RUN" else ""
+            key = hashlib.sha256((key + step + extra).encode()).hexdigest()
+            if key not in cache:
+                ran.append(step)
+                cache.add(key)
+        return ran
+
+    steps = ["FROM jdk", "COPY pom.xml", "RUN download", "ARG REV", "COPY src", "RUN compile", "RUN report"]
+    cache, files = set(), {"pom.xml": "a", "src": "1"}
+
+    for name, change, args in [
+        ("first", {}, {"REV": "x"}),
+        ("same again", {}, {"REV": "x"}),
+        ("code", {"src": "2"}, {"REV": "x"}),
+        ("revision", {}, {"REV": "y"}),
+        ("code back", {"src": "1"}, {"REV": "x"}),
+        ("library", {"pom.xml": "b"}, {"REV": "x"}),
+    ]:
+        files.update(change)
+        print(f"{name}: {', '.join(build(steps, files, args, cache)) or 'nothing'}")
+  codeLang: python
+  short: >-
+    Each key contains the key of the step before. So a new key makes all later ones new, too. A new revision changes only the RUN steps after ARG. Going back to old code finds everything, since the old results are still there. A new library is at the front and makes nearly everything run.
+  answer: |
+    ```text
+    first: FROM jdk, COPY pom.xml, RUN download, COPY src, RUN compile, RUN report
+    same again: nothing
+    code: COPY src, RUN compile, RUN report
+    revision: RUN compile, RUN report
+    code back: nothing
+    library: COPY pom.xml, RUN download, COPY src, RUN compile, RUN report
+    ```
+
+    The whole cache is one idea: **key = hash(key of the step before + instruction + what goes in)**.
+
+    | Build | What happens |
+    |---|---|
+    | revision | `COPY src` doesn't use the variable, so its key stays. `RUN` has the variable in its environment |
+    | code back | the cache isn't "the last build" but a store of all results. Switching between two branches is cheap |
+    | library | the second step is new, so are all keys after it, even `COPY src` with the same files |
+
+    What the program leaves out:
+
+    - Several stages, and the comparison by content between them.
+    - `FROM` with the digest of the image. A moved tag gives another key.
+    - The rights of the files, which count for `COPY`. Their times don't.
+    - Cleaning up. The real store has a limit, and what was used last stays.
+    - Secrets. They aren't in the key, on purpose.
+
+    With this formula, you can answer every question about the cache: go down line by line, and ask at each one whether something in the brackets has changed. The first "yes" is where the build starts to work.
+  followUps:
+    - How would you add COPY --link to the program?
+    - Why is it a good idea that a secret isn't part of the key?
+  mistakes:
+    - Imagining the cache as a comparison with the previous build only.
+    - Expecting that a RUN notices new packages on the internet.
+  docs: https://docs.docker.com/build/cache/invalidation/#general-rules
+  tags: [build-cache, algorithm, python, layers]
+
+- id: dkf-program-without-a-system
+  level: advanced
+  type: output
+  question: FROM scratch means an empty image. The program busybox is copied in, once alone and once with one more file. What works, what doesn't, and which files are in the finished image?
+  code: |
+    cat > Dockerfile <<'EOF'
+    FROM scratch AS alone
+    COPY --from=alpine:3.22 /bin/busybox /bin/
+    ENTRYPOINT ["/bin/busybox"]
+
+    FROM alone AS complete
+    COPY --from=alpine:3.22 /lib/ld-musl-*.so.1 /lib/
+
+    FROM complete AS shell
+    RUN echo hello
+    EOF
+    for t in alone complete shell; do
+      docker build -q -t shop-$t:1 --target $t . > /dev/null 2>&1 && echo "$t: built" || echo "$t: build failed"
+    done
+
+    docker run --rm shop-alone:1 echo hello 2>&1
+    docker run --rm shop-complete:1 echo hello
+    docker run --rm shop-complete:1 id
+    docker run --rm shop-complete:1 find /bin /lib /etc -type f | sed 's/musl-.*\.so/musl-<cpu>.so/' | sort
+  codeLang: bash
+  short: >-
+    Alone, busybox can't start, since its loader is missing. With the one file from /lib, it works. RUN fails, because there's no /bin/sh to run the command. The three files in /etc don't come from the image. Docker mounts them into every container.
+  answer: |
+    ```text
+    alone: built
+    complete: built
+    shell: build failed
+    exec /bin/busybox: no such file or directory
+    hello
+    uid=0 gid=0 groups=0
+    /bin/busybox
+    /etc/hostname
+    /etc/hosts
+    /etc/resolv.conf
+    /lib/ld-musl-<cpu>.so.1
+    ```
+
+    This shows what a program really needs: itself, its loader, its libraries. A distribution is only a comfortable collection around it.
+
+    What's missing in `scratch`, and when you notice it:
+
+    | Missing | Effect |
+    |---|---|
+    | shell | no `RUN`, no text form of `CMD`, no `docker exec … sh` |
+    | `/etc/ssl/certs` | every HTTPS call fails |
+    | `/etc/passwd` | a user has only a number |
+    | time zones | only UTC |
+    | `/tmp` | programs that write there fail |
+
+    **distroless** images are the practical middle: certificates, time zones, a user `nonroot`, glibc, and for Java or Node also the runtime. No shell and no package manager.
+
+    How do you work with that?
+
+    - **Building:** everything with `RUN` happens in the stage before. The last stage has only `COPY`.
+    - **Health check:** no `curl`. Use the runtime: `CMD ["/nodejs/bin/node", "-e", "fetch(…)"]`, or let Kubernetes send the request from outside.
+    - **Looking inside:** `docker cp`, the tag `:debug`, or a second container that joins the network and the processes of the first one.
+
+    Go programs and native images of GraalVM without shared libraries need nothing but themselves. For them, `scratch` really is enough.
+  followUps:
+    - Why is a missing shell good for security, and what doesn't it prevent?
+    - Which user runs in an image from scratch?
+  mistakes:
+    - Using the text form of ENTRYPOINT in a distroless image.
+    - Forgetting the certificates and noticing it in production.
+  docs: https://github.com/GoogleContainerTools/distroless/blob/main/README.md
+  tags: [scratch, distroless, base-image, security]
+
+- id: dkf-archive-that-is-ignored
+  level: advanced
+  type: output
+  question: A CDS archive should make the start of a Java program faster. It's made in the Dockerfile. In which of the three images does the class really come from the archive, and how do you notice if it doesn't?
+  code: |
+    cat > Hello.java <<'EOF'
+    public class Hello { public static void main(String[] a) { System.out.println("hello"); } }
+    EOF
+    javac --release 21 Hello.java
+    printf 'Main-Class: Hello\n' > m.txt
+    jar cfm app.jar m.txt Hello.class
+    cat > Dockerfile <<'EOF'
+    FROM eclipse-temurin:21-jre AS same
+    WORKDIR /app
+    COPY app.jar .
+    RUN java -XX:ArchiveClassesAtExit=app.jsa -jar app.jar 2>/dev/null
+    ENTRYPOINT ["java", "-XX:SharedArchiveFile=app.jsa", "-Xlog:class+load", "-jar", "app.jar"]
+
+    FROM same AS touched
+    RUN touch app.jar
+
+    FROM same AS moved
+    WORKDIR /srv
+    RUN cp -p /app/app.jar /app/app.jsa .
+    EOF
+    for t in same touched moved; do
+      docker build -q -t shop-$t:1 --target $t . > /dev/null
+      echo "$t: $(docker run --rm shop-$t:1 2>&1 | grep -E ' Hello source' | sed 's/.*source: //')"
+    done
+  codeLang: bash
+  short: >-
+    In the first and the third. After touch, the jar has another time than the archive remembers, so the JVM doesn't trust it and loads the class from the jar. The program runs correctly, only slower. You see it with -Xlog:class+load, or you force it with -Xshare:on.
+  answer: |
+    ```text
+    same: shared objects file (top)
+    touched: file:/app/app.jar
+    moved: shared objects file (top)
+    ```
+
+    `shared objects file (top)` means: the class was in the archive. An archive holds classes that are already read and checked. It's valid only for the same JVM and the same jars, checked by size and time.
+
+    For Spring Boot, the complete recipe is:
+
+    ```dockerfile
+    COPY --from=layers /build/out/application/ ./
+    RUN java -XX:ArchiveClassesAtExit=app.jsa -Dspring.context.exit=onRefresh -jar app.jar
+    ENTRYPOINT ["java", "-XX:SharedArchiveFile=app.jsa", "-jar", "app.jar"]
+    ```
+
+    `spring.context.exit=onRefresh` starts the application up to the point where the beans exist, and ends. A small web application started in 0.81 instead of 1.08 seconds that way (two processors, median of five).
+
+    What to look out for:
+
+    | Trap | |
+    |---|---|
+    | the training run needs a database | while building, there's none. Turn off what connects early, with settings only for this run |
+    | made in another image | the JVM must be exactly the same. So make the archive in the **last** stage |
+    | the jar is copied again afterwards | its time may change |
+    | the complete jar instead of the extracted one | the archive has no effect on nested jars |
+    | the size | 38 MB more here, and new in each build |
+
+    From Java 25 on, use the **AOT cache**, as Spring Boot recommends: `-XX:AOTCacheOutput=app.aot` for the training run, `-XX:AOTCache=app.aot` for the start. The rules are similar. That part comes from the documentation and wasn't run.
+  followUps:
+    - Is it worth it for a service that starts once a week?
+    - Why does the archive undo a part of the advantage of the layers?
+  mistakes:
+    - Adding the option and never checking whether the archive is used.
+    - Using -Xshare:on in production, so that a small difference prevents the start.
+  docs: https://docs.spring.io/spring-boot/reference/packaging/container-images/dockerfiles.html#packaging.container-images.dockerfiles.cds
+  tags: [java, cds, aot-cache, spring-boot, startup]
+
+- id: dkf-ten-seconds-are-too-short
+  level: advanced
+  type: scenario
+  question: At every deployment, a few customers get an aborted request. The service is Spring Boot, the entry point is a list, and graceful shutdown is on. Some reports take 20 seconds. What happens, and what do you set where?
+  short: >-
+    Two clocks run. Spring Boot waits up to 30 seconds for running requests, but docker stop kills after 10. So everything between is cut off. The outer time must be longer than the inner one. Set the limit in Spring to what a request really needs, and give Docker or Kubernetes some seconds more.
+  answer: |
+    ```mermaid
+    flowchart LR
+      A["SIGTERM"] --> B["No new requests<br/>running ones go on"]
+      B --> C["Pools are closed<br/>exit code 143"]
+      B -->|time is over| D["SIGKILL<br/>exit code 137"]
+    ```
+
+    Tried with a request of 6 seconds, stopped after one second:
+
+    | | `docker stop -t 10` | `docker stop -t 2` |
+    |---|---|---|
+    | The request | 200, complete | connection cut off |
+    | Log | "Graceful shutdown complete" | only "Commencing graceful shutdown" |
+    | Exit code | 143 | 137 |
+
+    So the graceful shutdown works. It just doesn't get the time. For reports of 20 seconds:
+
+    ```properties
+    spring.lifecycle.timeout-per-shutdown-phase=25s
+    ```
+
+    ```bash
+    docker stop -t 35 shop-api
+    ```
+
+    | Place | Setting | Default |
+    |---|---|---|
+    | Spring Boot | `timeout-per-shutdown-phase` | 30 s |
+    | Docker | `docker stop -t`, or `--stop-timeout` at `docker run` | 10 s |
+    | Kubernetes | `terminationGracePeriodSeconds` | 30 s |
+
+    The rule: **what's outside waits longer**. A Dockerfile can only choose the signal, with `STOPSIGNAL`, not the time.
+
+    Check these, too:
+
+    - Is Java really process 1? `docker exec shop-api cat /proc/1/comm` must say `java`.
+    - Does the proxy still send new requests? It has to take the container out **before** the stop.
+    - Why does a request take 20 seconds at all? A report belongs into a job in the background, and the customer gets a link. Then the whole problem is smaller.
+
+    With Next.js, it's the same: the server finishes running requests after SIGTERM. The documentation advises to give it 10 to 30 seconds.
+  followUps:
+    - What does exit code 143 say, and is it an error?
+    - What changes with virtual threads or with a message queue?
+  mistakes:
+    - Setting a long time in Spring and forgetting the one of Docker.
+    - Reading 137 as out of memory.
+  docs: https://docs.spring.io/spring-boot/reference/web/graceful-shutdown.html
+  tags: [graceful-shutdown, spring-boot, signals, deployment]
+
+- id: dkf-two-programs-in-one
+  level: advanced
+  type: output
+  question: One container should run an API and a site. The API crashes after a second. What does Docker see with the first script, and what with the second one? When is one container for two programs acceptable?
+  code: |
+    cat > one.sh <<'EOF'
+    #!/bin/sh
+    sh -c 'sleep 1; exit 3' &     # the API, it crashes
+    exec sleep 600                # the site
+    EOF
+    cat > two.sh <<'EOF'
+    #!/bin/sh
+    sh -c 'sleep 1; exit 3' & api=$!
+    sleep 600 & web=$!
+    while kill -0 $api 2>/dev/null && kill -0 $web 2>/dev/null; do sleep 0.2; done
+    if kill -0 $api 2>/dev/null; then wait $web; else wait $api; fi
+    code=$?
+    kill $api $web 2>/dev/null
+    exit $code
+    EOF
+    printf 'FROM alpine:3.22\nCOPY --chmod=755 *.sh /\n' > Dockerfile
+    docker build -q -t shop-all:1 . > /dev/null
+
+    for s in one two; do
+      docker run -d --name shop-$s --init shop-all:1 /$s.sh > /dev/null
+      sleep 4
+      echo "$s.sh: $(docker inspect -f '{{.State.Status}}, exit code {{.State.ExitCode}}' shop-$s)"
+    done
+  codeLang: bash
+  short: >-
+    With the first script, the container keeps running, and nobody notices that half of it is dead. The second one watches both and ends with the code of the one that stopped. So a restart rule can act. One program per container is still the better default.
+  answer: |
+    ```text
+    one.sh: running, exit code 0
+    two.sh: exited, exit code 3
+    ```
+
+    Docker looks at **one** process. For it, a container is alive as long as this one lives. All others are the task of whoever starts them.
+
+    A start script for two programs has to do three things:
+
+    | Task | How |
+    |---|---|
+    | notice when one ends | watch both, end the container with its exit code |
+    | pass on SIGTERM | an init such as `tini -g`, which sends the signal to the whole group |
+    | collect finished children | the same init, or `docker run --init` |
+
+    In addition, a health check that asks **both**. And limits for each one: two programs share the memory of the container, and a JVM that takes 70 percent of it doesn't know about Node.
+
+    When is it acceptable?
+
+    - The server platform can run only one container per application.
+    - Both belong together so closely that one alone is useless, and both are always delivered together.
+
+    What you give up:
+
+    - Each one can't be scaled, updated and restarted alone.
+    - The logs are mixed.
+    - A new version of the site also restarts the API.
+
+    This website does it: the API and the Next.js server run in one container with `tini`, a script like `two.sh` and fixed limits for both heaps. For a small site on one server, that's a fair trade. With the next larger step, you'd use two containers.
+  followUps:
+    - Why not simply use supervisord or systemd?
+    - What does the exit code tell a restart rule such as on-failure?
+  mistakes:
+    - Starting programs with an ampersand and ending the script with sleep infinity.
+    - Putting the database into the same container as well.
+  docs: https://docs.docker.com/engine/containers/multi-service_container/
+  tags: [processes, tini, start-script, architecture]
+
+- id: dkf-secret-changed-nothing-happened
+  level: advanced
+  type: output
+  question: A build uses a secret in two steps. Then the secret gets a new value. Does the first step run again? And what did the second step do wrong?
+  code: |
+    cat > Dockerfile <<'EOF'
+    FROM alpine:3.22
+    WORKDIR /src
+    RUN --mount=type=secret,id=token echo "download with $(cat /run/secrets/token)"
+    RUN --mount=type=secret,id=npmrc,target=/root/.npmrc cp /root/.npmrc /src/backup
+    EOF
+    echo "//registry.example.org/:_authToken=only-a-test" > npmrc
+    build() {
+      echo "$1:"
+      docker build --progress=plain -t shop-web:1 --secret id=token,src=token --secret id=npmrc,src=npmrc . 2>&1 |
+        sed -nE 's/^#[0-9]+ [0-9.]+ (download.*)/  \1/p'
+    }
+    echo one > token; build "first build"
+    echo two > token; build "new token"
+
+    docker run --rm shop-web:1 cat /src/backup
+  codeLang: bash
+  short: >-
+    It doesn't run again. The value of a secret isn't part of the cache key, so BuildKit sees no change. And the second step copied the secret into a normal file. The mount is gone after the step, but the copy is in the layer for everybody to read.
+  answer: |
+    ```text
+    first build:
+      download with one
+    new token:
+    //registry.example.org/:_authToken=only-a-test
+    ```
+
+    **1. The cache doesn't know the value.** That's intended. Otherwise, a hash of the secret would be part of the cache, and a token that's new every hour would make each build slow.
+
+    It becomes a problem if the result depends on the secret, for example on the rights of a user. Then give the step a second, harmless input:
+
+    ```dockerfile
+    ARG CACHEBUST
+    RUN --mount=type=secret,id=token ./download.sh
+    ```
+
+    ```bash
+    docker build --secret id=token,src=token --build-arg CACHEBUST=2026-12 .
+    ```
+
+    Or run everything from this stage on again with `--no-cache-filter=<stage>`.
+
+    **2. The mount protects only the file itself.** What the command does with the content is its own business. Typical leaks:
+
+    | Leak | Example |
+    |---|---|
+    | a copy | `cp`, or a tool that stores its login in a settings file |
+    | the output | `echo $TOKEN` or `curl -v`. The log of the build in CI is often public |
+    | an address with a password | `git clone https://user:token@…` stays in `.git/config` |
+    | a cache mount | the tool puts its login there. It isn't in the image, but in the next build |
+
+    The first step in this example makes the second mistake itself: it prints the token.
+
+    Afterwards, look for it, also in the pipeline:
+
+    ```bash
+    docker save shop-web:1 -o image.tar && mkdir image && tar -xf image.tar -C image
+    for f in image/blobs/sha256/*; do gzip -dc "$f" 2>/dev/null | grep -aq only-a-test && echo "found in $f"; done
+    ```
+
+    Scanners such as Trivy also look for texts that have the form of a known secret.
+  followUps:
+    - What do you do if the image was already pushed?
+    - Why is a short-lived token from CI better than a fixed one?
+  mistakes:
+    - Thinking that a secret mount makes every command safe.
+    - Turning off the whole cache because of one step.
+  docs: https://docs.docker.com/build/cache/invalidation/#build-secrets
+  tags: [secrets, build-cache, buildkit, security]
+
+- id: dkf-one-ignore-file-each
+  level: advanced
+  type: output
+  question: One repository, two Dockerfiles, one of them with its own ignore file. What gets into which image?
+  code: |
+    mkdir web api; touch web/page.tsx api/Main.java .env
+    printf '.env\n' > .dockerignore
+    printf '*\n!web\n' > web.Dockerfile.dockerignore
+    printf 'FROM alpine:3.22\nCOPY . /ctx\n' | tee web.Dockerfile > api.Dockerfile
+
+    for f in web api; do
+      docker build -q -t shop-$f:1 -f $f.Dockerfile . > /dev/null
+      echo "$f:"
+      docker run --rm shop-$f:1 sh -c 'cd /ctx; find . -type f | sort'
+    done
+  codeLang: bash
+  short: >-
+    For web.Dockerfile, only web.Dockerfile.dockerignore counts, and it lets in nothing but the folder web. The general .dockerignore isn't added to it. For api.Dockerfile, there's no file of its own, so the general one is used, and everything except .env gets in.
+  answer: |
+    ```text
+    web:
+    ./web/page.tsx
+    api:
+    ./.dockerignore
+    ./api.Dockerfile
+    ./api/Main.java
+    ./web.Dockerfile
+    ./web.Dockerfile.dockerignore
+    ./web/page.tsx
+    ```
+
+    The name is built like this: the name of the Dockerfile plus `.dockerignore`, in the same folder as the Dockerfile. If it exists, it **replaces** the general one.
+
+    That's a trap at the same time. If the general file protects `.env` and the special one forgets it, the protection is gone. Here, the list of what's allowed saves it: `*` first, then the exceptions.
+
+    | Style | Example | New files in the repository |
+    |---|---|---|
+    | list what's forbidden | `.git`, `.env`, `target` | get in without being asked |
+    | list what's allowed | `*`, `!web`, `!shared` | stay outside |
+
+    In a repository with several projects, the second style has two more advantages:
+
+    - **Cache.** `COPY . .` in the build of the site doesn't notice changes in the API.
+    - **Speed.** Fewer files have to be compared and sent.
+
+    BuildKit sends only what the steps ask for, but with `COPY . .` that's everything that isn't left out.
+
+    A detail about exceptions: with `*` and `!web/src`, the folder `web` is searched all the same, and only the matching part gets in. For `!web`, `.env` files **in** `web` get in as well. So add `**/.env*` as the **last** line, since the last match counts.
+  followUps:
+    - Where do you see how much was sent to the builder?
+    - How does the Dockerfile itself get to the builder if it's left out?
+  mistakes:
+    - Expecting that both ignore files are added together.
+    - Putting the rule for .env in front of an exception that lets it in again.
+  docs: https://docs.docker.com/build/concepts/context/#filename-and-location
+  tags: [dockerignore, build-context, monorepo, build-cache]
+
+- id: dkf-from-file-to-graph
+  level: advanced
+  type: internals
+  question: What happens between docker build and the finished image? Explain frontend, graph and solver, and why two stages with a sleep of 3 seconds each don't take 6.
+  short: >-
+    buildx sends the build to BuildKit. A frontend translates the Dockerfile into a graph of small operations. The solver starts at the target, looks up each node in the cache, and runs what's missing, independent nodes at the same time. At the end, an exporter turns the result into an image.
+  answer: |
+    ```mermaid
+    flowchart LR
+      A["Dockerfile"] -->|frontend| B["Graph<br/>LLB"]
+      B -->|solver| C["Results<br/>snapshots"]
+      C -->|exporter| D["Image, tar<br/>or files"]
+    ```
+
+    1. **buildx** is only the client. It opens a session, and through it BuildKit asks for what it needs: the Dockerfile, the `.dockerignore`, single files, secrets.
+    2. The **frontend** reads the Dockerfile. It's a program in an image of its own. `# syntax=docker/dockerfile:1` chooses which one. So new instructions need no new Docker.
+    3. The result is **LLB**, a graph. A node is "take this image", "run this command", "copy these files". Stages are gone by now, there are only dependencies. `ENV` and `LABEL` for the finished image go straight into its config.
+    4. The **solver** goes backwards from the target. What nobody needs isn't in the way at all. For each node, it computes a key and looks into the cache.
+    5. What's missing runs in small containers, in **parallel** where nothing depends on each other.
+    6. The **exporter** makes layers from the differences between the file systems, plus config and manifest.
+
+    Tried with this file:
+
+    ```dockerfile
+    FROM alpine:3.22 AS base
+    FROM base AS api
+    RUN sleep 3; echo api > /api.txt
+    FROM base AS web
+    RUN sleep 3; echo web > /web.txt
+    FROM base
+    COPY --from=api /api.txt /
+    COPY --from=web /web.txt /
+    ```
+
+    The complete build took less than 4 seconds.
+
+    What follows for your own files:
+
+    - Put independent work into stages of their own: the API with Maven, the site with npm. They run side by side.
+    - But memory is shared. Two heavy builds at the same time can bring a small machine to its knees.
+    - `--output type=local,dest=out` gives you files instead of an image, for example only the jar or a test report.
+  followUps:
+    - How do you see the graph of a build, or at least its stages and arguments?
+    - Why is the output of a build with several stages so mixed up?
+  mistakes:
+    - Imagining the build as a script that runs from top to bottom.
+    - Splitting steps that depend on each other into stages and expecting it to be faster.
+  docs: https://docs.docker.com/build/buildkit/#llb
+  tags: [buildkit, llb, internals, parallel]
+
+- id: dkf-pin-or-float
+  level: advanced
+  type: scenario
+  question: One team writes FROM eclipse-temurin:21-jre, another one adds the digest. On Monday, a serious hole in OpenSSL is published. What does each team have to do, and which rule would you introduce for both?
+  short: >-
+    With the tag, a new build with --pull is enough, but nobody knows exactly when which base got in. With the digest, nothing changes by itself, not even the hole. The best rule is to pin the digest and let a bot open a pull request for each new one. Then every change is visible, tested and quick.
+  answer: |
+    | | Tag only | Tag and digest |
+    |---|---|---|
+    | Same base for everybody | no | yes |
+    | Security updates | with the next build, if it uses `--pull` | only after a change to the file |
+    | After a failure: what was different? | hard to say | one line in Git |
+    | Danger | a surprise on a Friday | an old base for years |
+
+    Neither of them is right without a process. What works:
+
+    ```dockerfile
+    FROM eclipse-temurin:21-jre@sha256:…
+    ```
+
+    ```yaml
+    # .github/dependabot.yml
+    version: 2
+    updates:
+      - package-ecosystem: docker
+        directory: /
+        schedule:
+          interval: weekly
+    ```
+
+    If both are there, only the digest counts. The tag is for people, and for the bot.
+
+    **On Monday,** in this order:
+
+    1. Which images have the package at all? That's what a list of the contents (SBOM) or the scanner tells you. An image without OpenSSL has no problem.
+    2. Is there a new base? If not, install the update in your own file for the time being, with a note to remove it again.
+    3. Build, test, deploy. **Building alone changes nothing for running containers.** That's the step that's forgotten most often.
+    4. Check what's running, by digest: `docker inspect -f '{{.Image}}'`.
+
+    **As a rule for everybody:** few base images, chosen together. Digest plus bot. A new build of each service at least once a month, even without changes in the code. And a pipeline that you trust, so that such a pull request doesn't lie around for two weeks.
+  followUps:
+    - How do you handle packages from apt-get in the same way?
+    - What is the difference between rebuilding and the rebase of a buildpack?
+  mistakes:
+    - Pinning a digest without any plan for updates.
+    - Believing that a nightly build is enough, although the cache still has the old base.
+  docs: https://docs.docker.com/build/building/best-practices/#pin-base-image-versions
+  tags: [digest, supply-chain, security, base-image]
+
+- id: dkf-dockerfile-or-buildpack
+  level: advanced
+  type: concept
+  question: A Spring Boot service can become an image through a Dockerfile, through spring-boot:build-image or as a native image. Compare the three. When would you choose which?
+  short: >-
+    A Dockerfile gives full control, and you have to look after it. Buildpacks make a good image without a file, with layers and a user without root rights, but how it's built is decided by others. A native image starts very fast and needs little memory, but takes long to build and restricts reflection. For most services, one of the first two is right.
+  answer: |
+    | | Dockerfile | Buildpack | Native image |
+    |---|---|---|---|
+    | Command | `docker build` | `mvn spring-boot:build-image` | one of the two, with GraalVM |
+    | You write | the file | nothing, a few settings | hints for reflection |
+    | JVM in the image | the one you choose | chosen by the buildpack | none |
+    | Runs as root | if you forget `USER` | no | depends on the way |
+    | Needs a Docker daemon | a builder such as BuildKit | yes | depends on the way |
+    | Start | seconds, less with CDS or AOT cache | the same | much faster |
+    | Build | short | first time long, much is downloaded | long, and needs a lot of memory |
+
+    **Dockerfile:** if you need system packages, have other languages in the repository, or want to understand every line. For a full-stack team, it's the common language: the same tool for Java and for Next.js.
+
+    **Buildpack:** if there are many similar Java services and nobody wants to look after twenty Dockerfiles. A special strength is the **rebase**: the layers of the operating system are exchanged without building the application again.
+
+    **Native image:** for programs that start often and live briefly, such as functions or command line tools, or if memory is what you pay for. The price:
+
+    - What isn't found at build time doesn't exist. Reflection, proxies and resources must be declared. Spring does much of it.
+    - Beans are fixed while building. `@Profile` and `@ConditionalOnProperty` work only in a limited way.
+    - It's built for one processor, and errors show up only in the finished program. So the tests must run natively, too.
+
+    Before you go native because of the start: extract the jar and add an archive. That costs an hour and brings a good part of the gain.
+
+    None of the buildpack and native builds were run for this page. The comparison rests on the documentation of Spring Boot.
+  followUps:
+    - Why does a service with constant load often profit from the JVM?
+    - How do you give a buildpack image other JVM options?
+  mistakes:
+    - Choosing native images for every service because of an impressive number.
+    - Mixing up a GraalVM native image with a Docker image for the own processor.
+  docs: https://docs.spring.io/spring-boot/maven-plugin/build-image.html
+  tags: [spring-boot, buildpacks, native-image, graalvm]
+
+- id: dkf-one-file-for-dev-and-prod
+  level: advanced
+  type: code
+  question: A team has three Dockerfiles for Next.js, for development, tests and production, and they drift apart. Make one of them. Which stage builds on which, and how do you start each one?
+  short: >-
+    A common stage installs the dependencies. dev, test and build start from it, and the last stage takes only the result of build. With --target, you choose. BuildKit builds only what the target needs. The production stage must be the last one, as it's the default.
+  answer: |
+    ```dockerfile
+    # syntax=docker/dockerfile:1
+    FROM node:24-slim AS deps
+    WORKDIR /app
+    COPY package.json package-lock.json ./
+    RUN --mount=type=cache,target=/root/.npm npm ci
+
+    # Development server, the source is mounted
+    FROM deps AS dev
+    CMD ["npm", "run", "dev"]
+
+    FROM deps AS source
+    COPY . .
+
+    # Runs the tests, for the pipeline
+    FROM source AS test
+    RUN npm test
+
+    FROM source AS build
+    RUN npm run build
+
+    # The image for production
+    FROM node:24-slim AS prod
+    WORKDIR /app
+    ENV NODE_ENV=production HOSTNAME=0.0.0.0 PORT=3000
+    COPY --from=build --chown=1000:1000 /app/.next/standalone ./
+    COPY --from=build --chown=1000:1000 /app/.next/static ./.next/static
+    COPY --from=build /app/public ./public
+    USER 1000
+    CMD ["node", "server.js"]
+    ```
+
+    ```mermaid
+    flowchart LR
+      A["deps"] --> B["dev"]
+      A --> C["source"]
+      C --> D["test"]
+      C --> E["build"]
+      E --> F["prod"]
+    ```
+
+    ```bash
+    docker build --target dev -t shop-web:dev .
+    docker run --rm -p 127.0.0.1:3000:3000 -v "$PWD:/app" -v /app/node_modules shop-web:dev
+
+    docker build --target test .
+    docker build -t shop-web:1.4.2 .
+    ```
+
+    - `-v /app/node_modules` protects the modules of the image from the ones of your Mac.
+    - All stages have the same Node version and the same packages. That was the reason to do it.
+    - `NODE_ENV=production` belongs only into the last stage. In `deps`, `npm ci` would leave out the development packages, and the build would fail.
+    - `docker build --call=targets .` lists the stages, with the comment above each one as its description.
+
+    Put `prod` last. Somebody will forget `--target`, and then the right thing should happen. If `dev` were the last one, a development server would go into production.
+
+    The structure with stages and targets was tried with small stand-ins, the npm steps weren't.
+  followUps:
+    - When is it better to have no container at all for development?
+    - How do you avoid that prod gets built if only the tests are wanted?
+  mistakes:
+    - Setting NODE_ENV=production at the very top.
+    - Keeping the test tools in the production image because "it's only one file now".
+  docs: https://docs.docker.com/build/building/multi-stage/#stop-at-a-specific-build-stage
+  tags: [multi-stage, nextjs, development, target]
+
+- id: dkf-what-is-in-this-image
+  level: advanced
+  type: scenario
+  question: A customer asks what's in your image, where it comes from and whether it has known security holes. The first scan shows 180 findings. What do you deliver, and how do you deal with the findings?
+  short: >-
+    Three things answer it. An SBOM lists the packages, a provenance record says from which commit and how it was built, and a scan compares the list with known holes. For the findings, sort by where they come from. Most are in the base image and disappear with a newer or smaller one. The rest is judged by whether a fix exists and whether the code can be reached.
+  answer: |
+    | Question | Answer | How |
+    |---|---|---|
+    | What's in it? | SBOM | `docker buildx build --sbom=true …` |
+    | Where is it from? | provenance, labels | `--provenance=mode=max`, `org.opencontainers.image.revision` |
+    | Is it really yours? | signature | for example with cosign, on the digest |
+    | Are there known holes? | scan | Trivy, Docker Scout, or the one of the registry |
+
+    A small provenance record (`mode=min`) is attached by default. `max` tells more, but it also contains the values of build arguments. One more reason not to put secrets there.
+
+    **The 180 findings, in this order:**
+
+    1. **Which layer?** If they come from the base: build again with `--pull`, then a smaller base. An image without a shell, `curl` and package manager has nothing to report there.
+    2. **Is there a fixed version?** If not, you can only wait, note it, or do without the package.
+    3. **Your own libraries.** Look at the jar and `package-lock.json`. Update them, that's your job and not that of the base.
+    4. **Can the place be reached?** A hole in a program that never runs is less urgent than one in the web server.
+    5. **Write down exceptions,** with a reason and an end date. Otherwise, the list is ignored after two weeks.
+
+    In the pipeline: stop for serious findings **that have a fix**. If it stops for everything, somebody turns it off.
+
+    And scan what's **running**, not only what was just built. New holes become known in old images. An image that was clean in March may have ten findings in June, without a single changed byte.
+
+    A clean scan doesn't prove that an image is safe. It knows only known holes in known packages. A program that was copied in with `curl` in a `RUN` often isn't in the list at all.
+  followUps:
+    - Why is a scanner useless for a wrong access check in your own code?
+    - Where are the SBOM and the provenance stored?
+  mistakes:
+    - Trying to reach zero findings instead of sorting them.
+    - Scanning once before the first release.
+  docs: https://docs.docker.com/build/metadata/attestations/
+  tags: [security, sbom, provenance, scanning, supply-chain]

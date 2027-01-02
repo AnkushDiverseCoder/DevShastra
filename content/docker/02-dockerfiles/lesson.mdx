@@ -1,0 +1,351 @@
+## TL;DR
+
+- A Dockerfile is a **recipe**. `RUN` works while building, `CMD` and `ENTRYPOINT` when the container starts.
+- **What changes rarely comes first:** dependencies before source code. That decides how fast you build.
+- **Several stages:** one builds, the last one runs. Only what you `COPY --from` gets into the image.
+- `.dockerignore` keeps `.git`, `node_modules`, `target` and `.env` out.
+- `ARG` and `ENV` are no place for secrets. Use `RUN --mount=type=secret`.
+- Start programs with the **list form**, as a user without root rights.
+- **Spring Boot:** extract the jar in layers. A change to your code is then a few KB and not the whole jar.
+- **Next.js:** `output: "standalone"`, copy `static` and `public` yourself, and set `HOSTNAME=0.0.0.0`.
+
+## The idea
+
+You could start a container, install things by hand and save the result. Nobody could repeat that. A Dockerfile writes down each step, so everybody gets the same image, and you can review a change to it like code.
+
+```mermaid
+flowchart LR
+  A["Your files<br/>build context"] --> B["BuildKit<br/>runs the steps"]
+  C["Base image<br/>FROM"] --> B
+  B --> D["Image<br/>layers and config"]
+```
+
+```dockerfile
+FROM eclipse-temurin:21-jre
+WORKDIR /app
+COPY target/shop-api.jar app.jar
+ENTRYPOINT ["java", "-jar", "app.jar"]
+```
+
+```bash
+docker build -t shop-api:1 .
+```
+
+This works. But it runs as root, sends the whole jar for each change, and somebody has to build the jar first. The rest of this page fixes that. What layers, tags and digests are is explained in [Images and containers](/docker/images-and-containers).
+
+The builds on this page were run with Docker 29 and BuildKit 0.30 on arm64, the Spring Boot parts with version 4.2 and Java 21. Not run here: the Maven and npm steps, builds in GitHub Actions, buildpacks, Java 25 and native images. What's said about them comes from the documentation, read in December 2026.
+
+## Under the hood
+
+### 1. The instructions
+
+| Instruction | Does | Trap |
+|---|---|---|
+| `FROM` | base image, starts a stage | without a tag, it's `latest` |
+| `WORKDIR` | folder for all later steps. Creates it | it belongs to root |
+| `COPY` | files from the context or a stage | copies what's **in** a folder, not the folder |
+| `ADD` | like `COPY`, also URLs, Git, and unpacks local tar files | unpacks when you don't expect it |
+| `RUN` | a command while building, makes a layer | `cd` and `export` are gone in the next `RUN` |
+| `ENV` | variable for build **and** container | stays in the image |
+| `ARG` | variable for the build only | visible in the history |
+| `USER` | who runs the later steps and the container | `COPY` still writes as root |
+| `EXPOSE` | a note about the port | opens nothing |
+| `CMD` | default command or default arguments | replaced by what follows the image name |
+| `ENTRYPOINT` | the program | setting it clears the `CMD` of the base |
+| `HEALTHCHECK` | a command that says if it works | Kubernetes ignores it and uses its own probes |
+| `LABEL` | notes, such as the commit | inherited from the base |
+| `STOPSIGNAL` | the signal of `docker stop` | rarely needed |
+| `VOLUME` | makes an unnamed volume for each container | leave it out, decide at the start |
+
+Only `FROM`, `WORKDIR`, `COPY`, `ADD` and `RUN` touch files. The others change the config of the image.
+
+A comment needs its own line. In `CMD ["app"] # start`, the comment belongs to the command, and it's no longer a list.
+
+### 2. Text form and list form
+
+| | `CMD java -jar app.jar` | `CMD ["java", "-jar", "app.jar"]` |
+|---|---|---|
+| Starts | `/bin/sh -c "…"` | `java` directly |
+| `$VAR` | is replaced by the shell | stays as it is |
+| Signals | may stop at the shell | arrive |
+| Without a shell in the image | fails | works |
+
+For `RUN`, the text form is normal. For `CMD` and `ENTRYPOINT`, use the list. If `ENTRYPOINT` is plain text, `CMD` and all arguments are ignored.
+
+### 3. ARG and ENV
+
+```dockerfile
+ARG JAVA=21
+FROM eclipse-temurin:${JAVA}-jre
+ARG REVISION=unknown
+ENV APP_REVISION=$REVISION
+```
+
+- An `ARG` before the first `FROM` is known only in `FROM` lines. In a stage, write `ARG JAVA` again.
+- `ENV` beats an `ARG` with the same name.
+- A changed `ARG` runs every later `RUN` of the stage again, even if it doesn't use it. So put the revision at the **end**.
+- `--build-arg` has no effect in a stage that doesn't declare the name.
+
+### 4. The build context
+
+`docker build .` hands the folder `.` to the builder. `COPY` can't leave it: `../shared` isn't found. Then use a larger context with `-f api/Dockerfile .`, or a second one with `--build-context shared=../shared`.
+
+BuildKit transfers only what the steps need. But `COPY . .` needs everything, and that's where the `.dockerignore` matters:
+
+```text
+.git
+**/node_modules
+**/target
+**/.next
+**/.env*
+**/*.log
+```
+
+A pattern without `**/` counts only from the root of the context. That's different from `.gitignore`. The last matching line wins, `!` makes an exception. A file named `web.Dockerfile.dockerignore` is used only for `web.Dockerfile`.
+
+### 5. The cache
+
+For each step, BuildKit asks: have I done exactly this before?
+
+| Step | What is compared |
+|---|---|
+| `COPY`, `ADD`, bind mount | the content and rights of the files, not their time |
+| `RUN` | the text of the command and the variables |
+| secret | nothing. A new value alone runs nothing again |
+
+If one step is new, all steps after it in this stage are, too. That's why a good file has this order: base, system packages, dependency list, install, source, build.
+
+A later stage is different: it compares the **files** that it copies. If you change only a comment and the compiler gives the same class file, the last stage still comes from the cache.
+
+`RUN apt-get update` alone in a step is a trap. It's cached for months, and `install` in the next step works with the old list. Always write both in one `RUN`.
+
+### 6. Stages
+
+```dockerfile
+FROM maven:3-eclipse-temurin-21 AS build
+# …
+FROM eclipse-temurin:21-jre
+COPY --from=build /src/target/shop-api.jar /app/app.jar
+```
+
+- Compiler, sources and downloads stay in the first stage.
+- BuildKit builds only the stages that the target needs, and independent ones **at the same time**.
+- `--target dev` stops at a stage. So one file can give images for development, tests and production.
+- A stage `test` that nobody copies from is **skipped**. Build it with its own `--target test`.
+
+### 7. What BuildKit adds
+
+| | For |
+|---|---|
+| `RUN --mount=type=cache,target=/root/.m2` | a folder that stays between builds, but never gets into the image |
+| `RUN --mount=type=secret,id=token` | a secret as a file under `/run/secrets`, only during this step |
+| `RUN --mount=type=bind,target=/src` | read files without copying them |
+| `RUN --mount=type=ssh` | private Git repositories, without a key in the image |
+| `RUN <<EOF` | several lines. Begin with `set -e`, or errors are ignored |
+| `COPY <<EOF /app/conf` | a small file, written in the Dockerfile |
+| `COPY --chown`, `--chmod` | owner and rights without a second layer |
+
+```bash
+docker build --secret id=token,env=NPM_TOKEN -t shop-web:1 .
+docker build --check .          # finds typical mistakes, builds nothing
+```
+
+The first line `# syntax=docker/dockerfile:1` loads the newest stable version of the Dockerfile language, whatever Docker is installed. It costs a small download. `# check=error=true` turns the warnings of the checks into errors.
+
+### 8. The base image
+
+What has to be transferred, for arm64, read from the registry on 30 December 2026:
+
+| Image | MB | |
+|---|---|---|
+| `maven:3-eclipse-temurin-21` | 258 | only for building |
+| `eclipse-temurin:21-jdk` | 222 | only for building |
+| `eclipse-temurin:21-jre` | 114 | Ubuntu, glibc |
+| `eclipse-temurin:21-jre-alpine` | 76 | Alpine, musl |
+| `gcr.io/distroless/java21-debian13` | 63 | no shell, glibc |
+| `node:24` | 401 | with compilers |
+| `node:24-slim` | 81 | Debian, glibc |
+| `node:24-alpine` | 62 | Alpine, musl |
+
+On the disk, it's three to four times as much. Docker keeps the packed layers and unpacks them, too.
+
+- **Alpine** uses **musl** instead of glibc, another C library. Programs built for glibc don't start there. The message is a confusing `no such file or directory`: the missing file is the loader. Pure Java and JavaScript don't notice, native parts do.
+- **slim** is Debian without extras. A good default for Node.
+- **distroless** holds only the runtime. There's no shell for attackers, and none for you.
+- Base layers are shared. If ten services use the same base, a server loads it once. So the same base everywhere often saves more than the smallest one.
+
+### 9. Tags, digests and the same image twice
+
+`eclipse-temurin:21-jre` gets security updates. So the same Dockerfile gives another image next month. With `FROM eclipse-temurin:21-jre@sha256:…` you decide when, but you also have to do it. Let a bot such as Dependabot open the pull requests.
+
+Even with a fixed base, two builds have different digests, as they contain times. `SOURCE_DATE_EPOCH` with `rewrite-timestamp=true` fixes the times. Lock files fix the packages.
+
+Several platforms in one tag:
+
+```bash
+docker buildx build --platform linux/amd64,linux/arm64 -t ghcr.io/acme/shop-api:1.4.2 --push .
+```
+
+A foreign processor is emulated, and that's slow. Java bytecode and JavaScript bundles are the same everywhere: with `FROM --platform=$BUILDPLATFORM` the build stage runs once, on your own processor.
+
+### 10. Spring Boot: the jar in layers
+
+A Spring Boot jar is mostly libraries. Measured on a service with 64 MB: the libraries have 63 MB, your own classes 0.6 MB. As one file, every deployment sends all of it.
+
+```bash
+java -Djarmode=tools -jar app.jar extract --layers --destination out
+```
+
+This makes four folders, one `COPY` for each, from the one that rarely changes to the one that always does: `dependencies`, `spring-boot-loader`, `snapshot-dependencies`, `application`. Then you start the small `app.jar` with `java -jar app.jar`. It finds the libraries in `lib/`.
+
+The start of a small web application in a container with 512 MB and two processors, median of five:
+
+| | Start | Extra |
+|---|---|---|
+| complete jar | 1.26 s | |
+| extracted | 1.08 s | |
+| extracted, with a CDS archive | 0.81 s | 38 MB |
+
+**CDS** stores loaded classes in a file. You make it with a training run at the end of the Dockerfile. The archive is new in every build, so you pay for the fast start with a larger transfer. From Java 25 on, Spring Boot recommends the **AOT cache** instead, with `-XX:AOTCacheOutput` and `-XX:AOTCache`.
+
+| Other ways | |
+|---|---|
+| `mvn spring-boot:build-image` | buildpacks. No Dockerfile, user without root rights, layers. Needs a Docker daemon |
+| native image | an executable without a JVM. Starts much faster, needs less memory. Long builds, and reflection has to be declared |
+
+### 11. The JVM as process 1
+
+- **Memory:** by default, the heap gets a quarter of the limit. Set `-XX:MaxRAMPercentage`, not a fixed `-Xmx`.
+- **Options:** nobody reads `JAVA_OPTS` by itself. `JDK_JAVA_OPTIONS` works for `java`, `JAVA_TOOL_OPTIONS` for every JVM.
+- **Stopping:** after SIGTERM, Spring Boot finishes the running requests, for up to **30 seconds**. `docker stop` waits only **10**. Make the first number smaller or the second one larger, with `docker stop -t 40`.
+
+### 12. Next.js: standalone
+
+With `output: "standalone"` in `next.config.ts`, the build finds out which files the server needs. For this website, 835 MB of `node_modules` became a folder of 57 MB.
+
+| Question | Answer |
+|---|---|
+| What's missing in `.next/standalone`? | `.next/static` and `public`. Copy both |
+| How does it start? | `node server.js`, without npm |
+| Why does it answer only by its name? | Docker sets `HOSTNAME` to the container id, and `server.js` listens there. Set `HOSTNAME=0.0.0.0` |
+| Why is the public variable old? | `NEXT_PUBLIC_…` is written into the JavaScript at build time. It's a build argument |
+| Who writes at runtime? | the server, to `.next/cache` and `.next/server`. The user needs rights there |
+| What about `sharp`? | it has native code for each platform. Install it in the container, for the same C library as in the last stage |
+
+An `.env` or `.env.production` is copied into `standalone`, too. So it belongs in the `.dockerignore`.
+
+### 13. Healthy, labelled, scanned
+
+- `HEALTHCHECK` runs **in** the container. The tool must be in the image: `eclipse-temurin:21-jre` has `curl`, `node:24-slim` can use `node -e`.
+- `--start-period` protects a slow start. Failures don't count during it.
+- Labels with fixed names say where an image comes from: `org.opencontainers.image.source`, `.revision`, `.version`.
+- A scanner such as Trivy or Docker Scout compares the packages in the image with known security holes. Most findings disappear with a newer or smaller base. So build again regularly, with `--pull`.
+
+### 14. The cache in CI
+
+A fresh CI machine has no cache. Store it outside:
+
+```yaml
+- uses: docker/setup-buildx-action@v4
+- uses: docker/build-push-action@v7
+  with:
+    push: true
+    tags: ghcr.io/acme/shop-api:${{ github.sha }}
+    cache-from: type=gha
+    cache-to: type=gha,mode=max
+```
+
+`mode=max` also stores the build stages, not only the last one. Cache mounts are **not** included. So the right order of the steps is still what counts. In a real workflow, pin the actions as shown in [GitHub Actions](/devops/github-actions).
+
+## Code
+
+Two complete files. First Spring Boot:
+
+```dockerfile
+# syntax=docker/dockerfile:1
+FROM maven:3-eclipse-temurin-21 AS build
+WORKDIR /src
+COPY pom.xml .
+RUN --mount=type=cache,target=/root/.m2 mvn -B dependency:go-offline
+COPY src ./src
+RUN --mount=type=cache,target=/root/.m2 mvn -B package -DskipTests
+
+FROM eclipse-temurin:21-jre AS layers
+WORKDIR /build
+COPY --from=build /src/target/shop-api.jar app.jar
+RUN java -Djarmode=tools -jar app.jar extract --layers --destination out
+
+FROM eclipse-temurin:21-jre
+WORKDIR /app
+COPY --from=layers /build/out/dependencies/ ./
+COPY --from=layers /build/out/spring-boot-loader/ ./
+COPY --from=layers /build/out/snapshot-dependencies/ ./
+COPY --from=layers /build/out/application/ ./
+USER 10001
+EXPOSE 8080
+ENV JDK_JAVA_OPTIONS="-XX:MaxRAMPercentage=70 -XX:+ExitOnOutOfMemoryError"
+HEALTHCHECK --interval=15s --timeout=3s --start-period=60s --start-interval=1s \
+  CMD curl -fsS -o /dev/null http://127.0.0.1:8080/actuator/health/readiness || exit 1
+ENTRYPOINT ["java", "-jar", "app.jar"]
+```
+
+Everything after the Maven stage was built and started. The files in `/app` belong to root, and the program runs as 10001. It can read its own code but not change it.
+
+Then Next.js:
+
+```dockerfile
+# syntax=docker/dockerfile:1
+FROM node:24-slim AS build
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci
+COPY . .
+ARG NEXT_PUBLIC_SHOP_NAME
+RUN npm run build
+
+FROM node:24-slim
+WORKDIR /app
+ENV NODE_ENV=production HOSTNAME=0.0.0.0 PORT=3000
+COPY --from=build --chown=1000:1000 /app/.next/standalone ./
+COPY --from=build --chown=1000:1000 /app/.next/static ./.next/static
+COPY --from=build /app/public ./public
+USER 1000
+EXPOSE 3000
+HEALTHCHECK --interval=15s --timeout=3s --start-period=30s --start-interval=1s \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:3000/').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+CMD ["node", "server.js"]
+```
+
+The `node` images bring the user `node` with the number 1000. A number is better than a name, since Kubernetes can only check a number for "not root".
+
+What does a change to the code cost? Both variants of the Spring Boot image, built twice with one changed class:
+
+| | New layers | Their size, unpacked |
+|---|---|---|
+| complete jar | 1 | 22.4 MB |
+| extracted | 1 | 12 KB |
+| extracted, with a CDS archive | 2 | 38 MB |
+
+## Gotchas
+
+- **`COPY . .` before `npm ci`** makes every change to the code install everything again.
+- **No `node_modules` in the `.dockerignore`:** `COPY . .` writes the modules of your Mac over the ones that were just installed for Linux.
+- **`RUN chown -R` after `COPY`** stores all files a second time. Use `COPY --chown`.
+- **`RUN a | b`** succeeds if `b` does. `a` may have failed.
+- **A `.env` in the build stage** isn't in the final image, but it's in the cache, also in the one that you push with `mode=max`.
+- **`VOLUME` in the Dockerfile** leaves an unnamed volume behind for each container that's removed without `-v` or `--rm`.
+- **`docker build` with a changed secret** uses the old result.
+- **`latest` as a base** is a new major version one morning.
+- **`npm start` as the command** puts npm between Docker and your program. Signals may not arrive.
+- **Tests in the Dockerfile that need a database** don't work. Run them in CI before the build.
+
+## What changed
+
+- **BuildKit** has been the default since Docker Engine 23. Older articles describe the old builder, which built every stage.
+- **Build checks** (`docker build --check`) came with Dockerfile 1.8.
+- **`COPY --exclude`, `COPY --parents` and `ADD --unpack`** are in the stable language now. You need no `-labs` version for them.
+- **`FROM --reset`** and `LABEL --unset` can drop what the base has set. They were still in the labs channel in December 2026.
+- **Spring Boot:** `-Djarmode=layertools` was the old name. Now it's `tools`, and `java -jar app.jar` starts the extracted program.
+- **Attestations:** images get a small provenance record by default. That's why a one-platform image can show up as a list with two entries.
+
+Building the image in a pipeline is the subject of [CI/CD and delivery](/devops/ci-cd-and-delivery), running it on many machines that of [Kubernetes core](/devops/kubernetes-core).
