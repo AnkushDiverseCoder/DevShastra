@@ -1,0 +1,3785 @@
+# 50 questions: 15 Medium, 20 Hard, 15 Advanced.
+# Every output below was run on PostgreSQL 17.12, each question in a new, empty database, with
+# psql -X -q -P null=NULL -P footer=off. Autovacuum, JIT and parallel queries were switched off and the
+# time zone was UTC, so that the plans are the same on each run. Buffers are those of a second run,
+# when all pages are in the cache. Java programs ran on JDK 21 with pgJDBC 42.7.14.
+# Db is the small helper from the lesson. Db.open() connects to an empty test database.
+# What is said about PostgreSQL 18 and 19 comes from the documentation.
+
+- id: pg-order-of-the-clauses
+  level: medium
+  type: output
+  question: The first query works, the next four fail. In which order does PostgreSQL work through the clauses, and how does that explain each error?
+  code: |
+    CREATE TABLE orders (id int, customer text, state text, total numeric);
+    INSERT INTO orders VALUES (1, 'Asha', 'paid', 100), (2, 'Asha', 'paid', 300),
+                              (3, 'Ben',  'paid', 250), (4, 'Ben', 'open', 900);
+
+    SELECT customer, sum(total) AS revenue
+    FROM orders
+    WHERE state = 'paid'
+    GROUP BY customer
+    HAVING sum(total) > 200
+    ORDER BY revenue DESC
+    LIMIT 1;
+
+    SELECT customer, total AS revenue FROM orders WHERE revenue > 200;
+    SELECT customer, sum(total) AS s FROM orders GROUP BY customer HAVING s > 200;
+    SELECT customer FROM orders WHERE sum(total) > 200 GROUP BY customer;
+    SELECT customer, state, sum(total) FROM orders GROUP BY customer;
+  codeLang: sql
+  short: >-
+    FROM and JOIN, WHERE, GROUP BY, HAVING, the expressions of SELECT, DISTINCT, ORDER BY, LIMIT. WHERE and HAVING come before the list of SELECT, so they don't know its names, but ORDER BY does. WHERE sees single rows, so it can't use sum. After GROUP BY, only grouped columns and aggregates are left.
+  answer: |
+    ```text
+     customer | revenue
+    ----------+---------
+     Asha     |     400
+
+    ERROR:  column "revenue" does not exist
+    LINE 1: ...LECT customer, total AS revenue FROM orders WHERE revenue > ...
+                                                                 ^
+    ERROR:  column "s" does not exist
+    LINE 1: ...um(total) AS s FROM orders GROUP BY customer HAVING s > 200;
+                                                                   ^
+    ERROR:  aggregate functions are not allowed in WHERE
+    LINE 1: SELECT customer FROM orders WHERE sum(total) > 200 GROUP BY ...
+                                              ^
+    ERROR:  column "orders.state" must appear in the GROUP BY clause or be used in an aggregate function
+    LINE 1: SELECT customer, state, sum(total) FROM orders GROUP BY cust...
+                             ^
+    ```
+
+    | Step | Clause | Works on |
+    |---|---|---|
+    | 1 | `FROM`, `JOIN` | all combinations of rows that fit |
+    | 2 | `WHERE` | single rows |
+    | 3 | `GROUP BY` | puts rows together |
+    | 4 | `HAVING` | whole groups |
+    | 5 | `SELECT` | computes the columns, also window functions |
+    | 6 | `DISTINCT` | removes equal results |
+    | 7 | `ORDER BY` | may use the new names |
+    | 8 | `LIMIT` | cuts off the rest |
+
+    - **`WHERE revenue`** fails, because step 2 doesn't know a name from step 5. Repeat the expression, or put the query into a subquery or a CTE.
+    - **`HAVING s`** fails for the same reason. Write `HAVING sum(total) > 200`.
+    - **`WHERE sum(total)`** asks for a sum before there are groups.
+    - **`state`** has two values in Ben's group. PostgreSQL doesn't guess which one you mean.
+
+    There's one exception to the last rule: if you group by the **primary key**, you may select all other columns of this table.
+
+    `GROUP BY` may also use a name of the `SELECT` list. That's an extension of PostgreSQL. If a column of the table has the same name, the column wins.
+
+    A condition on single rows belongs in `WHERE`, not in `HAVING`. Then fewer rows have to be grouped, and an index can help.
+
+    This order describes the **result**. The planner may work differently, as long as the same rows come out. So don't rely on `WHERE b <> 0 AND a / b > 1` to avoid a division by zero. Use `CASE` or `nullif(b, 0)`.
+  followUps:
+    - In which step are window functions computed?
+    - Why may HAVING be used without GROUP BY?
+  mistakes:
+    - Filtering single rows in HAVING.
+    - Thinking that the order of the text is the order of the work.
+  docs: https://www.postgresql.org/docs/17/sql-select.html
+  tags: [select, clauses, group-by, having, basics]
+
+- id: pg-filter-of-a-left-join
+  level: medium
+  type: output
+  question: The same condition stands once in ON and once in WHERE. Chen has no orders at all. What do these three queries print?
+  code: |
+    CREATE TABLE customer (id int PRIMARY KEY, name text);
+    CREATE TABLE orders (id int PRIMARY KEY, customer_id int, state text);
+    INSERT INTO customer VALUES (1, 'Asha'), (2, 'Ben'), (3, 'Chen');
+    INSERT INTO orders VALUES (10, 1, 'paid'), (11, 1, 'open'), (12, 2, 'open');
+
+    SELECT c.name, o.id
+    FROM customer c LEFT JOIN orders o ON o.customer_id = c.id AND o.state = 'paid'
+    ORDER BY c.id;
+
+    SELECT c.name, o.id
+    FROM customer c LEFT JOIN orders o ON o.customer_id = c.id
+    WHERE o.state = 'paid'
+    ORDER BY c.id;
+
+    SELECT c.name, count(*) AS a, count(o.id) AS b
+    FROM customer c LEFT JOIN orders o ON o.customer_id = c.id
+    GROUP BY c.id
+    ORDER BY c.id;
+  codeLang: sql
+  short: >-
+    In ON, the condition decides which orders fit, and every customer stays. In WHERE, it removes the filled-up rows with NULL, so only Asha is left and the LEFT JOIN has become an inner join. count(*) counts Chen's empty row as 1, count(o.id) gives 0.
+  answer: |
+    ```text
+     name |  id
+    ------+------
+     Asha |   10
+     Ben  | NULL
+     Chen | NULL
+
+     name | id
+    ------+----
+     Asha | 10
+
+     name | a | b
+    ------+---+---
+     Asha | 2 | 2
+     Ben  | 1 | 1
+     Chen | 1 | 0
+    ```
+
+    A `LEFT JOIN` has two steps: find the rows that fit the `ON` condition, then add each left row without a partner once, with `NULL` on the right side. `WHERE` comes **after** that.
+
+    In the second query, Ben's row has the state `open` and Chen's has `NULL`. `NULL = 'paid'` isn't true, so both disappear. The planner even notices it: it turns this `LEFT JOIN` into a normal one.
+
+    | Condition about | Place |
+    |---|---|
+    | the right table, all left rows should stay | `ON` |
+    | the left table | `WHERE` |
+    | "has no partner" | `WHERE o.id IS NULL` |
+
+    A condition on the **left** table in `ON` is the opposite trap: `LEFT JOIN … ON o.customer_id = c.id AND c.id = 1` still returns all customers.
+
+    For an inner join, it makes no difference where the condition stands.
+
+    **Counting:** `count(*)` counts rows, and Chen has one, the filled-up one. `count(o.id)` counts only values that aren't `NULL`. Take a column that can't be `NULL` by itself, best the primary key. For a sum, it's `coalesce(sum(o.total), 0)`.
+
+    `GROUP BY c.id` is enough for showing `c.name`, because `id` is the primary key.
+  followUps:
+    - What happens if another inner join on a column of orders follows?
+    - When do you need a FULL JOIN?
+  mistakes:
+    - Repairing it with WHERE o.state = 'paid' OR o.state IS NULL, which loses Ben.
+    - Using count(*) after a left join.
+  docs: https://www.postgresql.org/docs/17/queries-table-expressions.html#QUERIES-JOIN
+  tags: [left-join, on-vs-where, count, null-values]
+
+- id: pg-blocked-list-blocks-all
+  level: medium
+  type: debug
+  question: The query should show all customers who aren't blocked. Since an import last night, it shows nobody. Nothing in the query has changed. What is wrong?
+  code: |
+    CREATE TABLE customer (id int PRIMARY KEY, name text);
+    CREATE TABLE blocked (customer_id int, reason text);
+    INSERT INTO customer VALUES (1, 'Asha'), (2, 'Ben'), (3, 'Chen');
+    INSERT INTO blocked VALUES (2, 'fraud'), (NULL, 'unknown customer');
+
+    SELECT name FROM customer
+    WHERE id NOT IN (SELECT customer_id FROM blocked);      -- 0 rows
+  codeLang: sql
+  short: >-
+    The import added a row with NULL. 3 NOT IN (2, NULL) means 3 <> 2 AND 3 <> NULL, and that is unknown, never true. So no row passes. Use NOT EXISTS, which only asks if a fitting row exists, and declare the column NOT NULL.
+  answer: |
+    ```sql
+    SELECT 2 NOT IN (2, NULL) AS ben, 3 NOT IN (2, NULL) AS chen;
+
+    SELECT name FROM customer c
+    WHERE NOT EXISTS (SELECT 1 FROM blocked b WHERE b.customer_id = c.id);
+    ```
+
+    ```text
+     ben | chen
+    -----+------
+     f   | NULL
+
+     name
+    ------
+     Asha
+     Chen
+    ```
+
+    `NULL` means *unknown*. Is 3 different from an unknown number? Nobody can say. So the answer for Chen is `NULL`, and `WHERE` only lets **true** through. A single `NULL` in the list is enough to empty the whole result, and there's no error.
+
+    `NOT EXISTS` asks another question: *is there a row with this id?* For Chen, no row fits, so the answer is a clear yes.
+
+    There's a second reason, the speed:
+
+    ```sql
+    EXPLAIN (COSTS OFF) SELECT name FROM customer
+    WHERE id NOT IN (SELECT customer_id FROM blocked);
+
+    EXPLAIN (COSTS OFF) SELECT name FROM customer c
+    WHERE NOT EXISTS (SELECT 1 FROM blocked b WHERE b.customer_id = c.id);
+    ```
+
+    ```text
+                          QUERY PLAN
+    ------------------------------------------------------
+     Seq Scan on customer
+       Filter: (NOT (ANY (id = (hashed SubPlan 1).col1)))
+       SubPlan 1
+         ->  Seq Scan on blocked
+
+                 QUERY PLAN
+    -------------------------------------
+     Hash Right Anti Join
+       Hash Cond: (b.customer_id = c.id)
+       ->  Seq Scan on blocked b
+       ->  Hash
+             ->  Seq Scan on customer c
+    ```
+
+    `NOT EXISTS` becomes an **anti join**, and the planner can choose between all join methods. `NOT IN` stays a list that's compared for each row. If this list doesn't fit into `work_mem`, it's read again for every single row, and the query practically never ends.
+
+    PostgreSQL 19 can turn `NOT IN` into an anti join if it's certain that no `NULL` is possible. The wrong result with a `NULL` stays, since the SQL standard demands it.
+
+    `IN` without `NOT` is harmless: `2 IN (2, NULL)` is true. And repair the cause: `ALTER TABLE blocked ALTER COLUMN customer_id SET NOT NULL`.
+  followUps:
+    - What does id NOT IN (an empty list) return?
+    - How would you write it with a LEFT JOIN?
+  mistakes:
+    - Adding WHERE customer_id IS NOT NULL in one query and forgetting the other ten.
+    - Thinking that IN and NOT IN are exact opposites.
+  docs: https://www.postgresql.org/docs/17/functions-subquery.html#FUNCTIONS-SUBQUERY-NOTIN
+  tags: [not-in, null-values, anti-join, not-exists, debugging]
+
+- id: pg-three-answers
+  level: medium
+  type: output
+  question: The age of one person is unknown. Three persons, but the two counts of adults and others don't add up to three. What does this print?
+  code: |
+    CREATE TABLE person (name text, age int);
+    INSERT INTO person VALUES ('Asha', 30), ('Ben', 17), ('Chen', NULL);
+
+    SELECT count(*) AS a, count(age) AS b, sum(age) AS c, avg(age)::numeric(4,1) AS d FROM person;
+    SELECT count(*) AS adults FROM person WHERE age >= 18;
+    SELECT count(*) AS others FROM person WHERE NOT (age >= 18);
+    SELECT count(*) AS not_30 FROM person WHERE age <> 30;
+    SELECT count(*) AS really_not_30 FROM person WHERE age IS DISTINCT FROM 30;
+    SELECT NULL = NULL AS e, NULL AND false AS f, NULL OR true AS g, 'x' || NULL AS h;
+  codeLang: sql
+  short: >-
+    A comparison with NULL is neither true nor false but unknown, and NOT unknown is still unknown. So Chen is missing in both counts. Aggregates skip NULL, except count(*). IS DISTINCT FROM treats NULL like a normal value and always answers true or false.
+  answer: |
+    ```text
+     a | b | c  |  d
+    ---+---+----+------
+     3 | 2 | 47 | 23.5
+
+     adults
+    --------
+          1
+
+     others
+    --------
+          1
+
+     not_30
+    --------
+          1
+
+     really_not_30
+    ---------------
+                 2
+
+      e   | f | g |  h
+    ------+---+---+------
+     NULL | f | t | NULL
+    ```
+
+    SQL has three truth values. For `NULL`, each comparison gives *unknown*, which is shown as `NULL`.
+
+    | | Result | Why |
+    |---|---|---|
+    | `NULL AND false` | false | false, whatever the unknown is |
+    | `NULL OR true` | true | the same |
+    | `NULL AND true` | `NULL` | it depends |
+    | `NOT (NULL)` | `NULL` | the opposite of unknown is unknown |
+
+    What the clauses do with *unknown*:
+
+    - `WHERE`, `HAVING` and `ON` keep only **true**. Chen is out.
+    - A `CHECK` constraint rejects only **false**. So `CHECK (age >= 0)` accepts `NULL`. Add `NOT NULL`.
+    - `UNIQUE` allows several `NULL`, unless you write `NULLS NOT DISTINCT` (since version 15).
+    - `GROUP BY`, `DISTINCT` and `UNION` treat all `NULL` as equal, as one group.
+    - `ORDER BY` puts `NULL` last, with `DESC` first. `NULLS LAST` changes it.
+
+    The average is 47 / **2**. If an unknown age should count as 0, write `avg(coalesce(age, 0))`. That's a different question, so decide it on purpose.
+
+    The safe comparisons: `age IS NULL`, `a IS DISTINCT FROM b`, `a IS NOT DISTINCT FROM b`. The last one is *equal, or both unknown*. In PostgreSQL 17, it can't use a B-tree index, except in the form `IS NULL`.
+
+    An empty string isn't `NULL` in PostgreSQL. In Oracle, it is.
+  followUps:
+    - What does sum return for no rows at all?
+    - Why does concat('x', NULL) give x?
+  mistakes:
+    - Writing age = NULL.
+    - Forgetting the unknown rows when a report splits into yes and no.
+  docs: https://www.postgresql.org/docs/17/functions-comparison.html
+  tags: [null-values, three-valued-logic, aggregates, is-distinct-from]
+
+- id: pg-paid-twice
+  level: medium
+  type: debug
+  question: Order 1 costs 100 and was paid in two parts of 50. The report says 200 and 200. Where does the factor two come from, and how do you write the query correctly?
+  code: |
+    CREATE TABLE orders (id int PRIMARY KEY, customer text);
+    CREATE TABLE line (order_id int, amount numeric);
+    CREATE TABLE payment (order_id int, amount numeric);
+    INSERT INTO orders VALUES (1, 'Asha'), (2, 'Ben');
+    INSERT INTO line VALUES (1, 60), (1, 40), (2, 30);
+    INSERT INTO payment VALUES (1, 50), (1, 50);
+
+    SELECT o.id, sum(l.amount) AS ordered, sum(p.amount) AS paid
+    FROM orders o
+    LEFT JOIN line l ON l.order_id = o.id
+    LEFT JOIN payment p ON p.order_id = o.id
+    GROUP BY o.id
+    ORDER BY o.id;
+  codeLang: sql
+  short: >-
+    Lines and payments have nothing to do with each other, so the join combines each line with each payment. Two times two are four rows, and every amount is counted twice. Sum each table on its own first, then join the sums.
+  answer: |
+    Take the `GROUP BY` away and look at the rows. That's the first step for every strange sum:
+
+    ```sql
+    SELECT o.id, l.amount AS line, p.amount AS payment
+    FROM orders o
+    LEFT JOIN line l ON l.order_id = o.id
+    LEFT JOIN payment p ON p.order_id = o.id
+    ORDER BY 1, 2, 3;
+    ```
+
+    ```text
+     id | line | payment
+    ----+------+---------
+      1 |   40 |      50
+      1 |   40 |      50
+      1 |   60 |      50
+      1 |   60 |      50
+      2 |   30 |    NULL
+    ```
+
+    **The repair:** aggregate first, join afterwards. Then there's at most one row for each order on both sides.
+
+    ```sql
+    SELECT o.id, l.ordered, coalesce(p.paid, 0) AS paid
+    FROM orders o
+    LEFT JOIN (SELECT order_id, sum(amount) AS ordered FROM line GROUP BY order_id) l ON l.order_id = o.id
+    LEFT JOIN (SELECT order_id, sum(amount) AS paid FROM payment GROUP BY order_id) p ON p.order_id = o.id
+    ORDER BY o.id;
+    ```
+
+    ```text
+     id | ordered | paid
+    ----+---------+------
+      1 |     100 |  100
+      2 |      30 |    0
+    ```
+
+    For a few orders out of a large table, subqueries in the `SELECT` list or a `LATERAL` join are better. They only read the lines of the orders you show:
+
+    ```sql
+    SELECT o.id,
+           (SELECT sum(amount) FROM line WHERE order_id = o.id) AS ordered,
+           (SELECT coalesce(sum(amount), 0) FROM payment WHERE order_id = o.id) AS paid
+    FROM orders o
+    WHERE o.id = 1;
+    ```
+
+    **`sum(DISTINCT …)` is no repair.** It would count the two equal payments of 50 only once and return 50. `count(DISTINCT p.id)` with a primary key is correct, but the large intermediate result stays.
+
+    The rule: two *1 to many* relations from the same table never belong in the same `GROUP BY`. In JPA, the same thing happens when you fetch two collections with one query.
+  followUps:
+    - Why is the wrong result often not noticed in tests?
+    - Which of the two repairs reads less for one single order?
+  mistakes:
+    - Dividing the result by the number of payments.
+    - Adding DISTINCT until the number looks right.
+  docs: https://www.postgresql.org/docs/17/queries-table-expressions.html#QUERIES-SUBQUERIES
+  tags: [joins, aggregates, row-multiplication, subquery, debugging]
+
+- id: pg-newest-price
+  level: medium
+  type: code
+  question: The table holds the history of all prices. Return the newest row for each product, with all its columns. Why does max(valid_from) alone not solve it?
+  code: |
+    CREATE TABLE price (product text, valid_from date, amount numeric);
+    INSERT INTO price VALUES ('pen', '2026-01-01', 10), ('pen', '2026-06-01', 12),
+                             ('ink', '2026-03-01', 50), ('ink', '2026-04-01', 55),
+                             ('pad', '2026-02-01', 30);
+
+    -- SELECT product, max(valid_from), amount FROM price GROUP BY product;
+    -- ERROR:  column "price.amount" must appear in the GROUP BY clause
+    --         or be used in an aggregate function
+  codeLang: sql
+  short: >-
+    max gives the date but not the row it came from. In PostgreSQL, DISTINCT ON (product) with ORDER BY product, valid_from DESC keeps the first row of each product. The portable way is row_number with PARTITION BY in a subquery, then WHERE nr = 1.
+  answer: |
+    ```sql
+    SELECT DISTINCT ON (product) product, valid_from, amount
+    FROM price
+    ORDER BY product, valid_from DESC;
+    ```
+
+    ```text
+     product | valid_from | amount
+    ---------+------------+--------
+     ink     | 2026-04-01 |     55
+     pad     | 2026-02-01 |     30
+     pen     | 2026-06-01 |     12
+    ```
+
+    `DISTINCT ON` keeps the **first** row of each group, and `ORDER BY` decides which one is first. So the sort has to begin with the same columns:
+
+    ```sql
+    SELECT DISTINCT ON (product) product, amount FROM price ORDER BY valid_from DESC;
+    ```
+
+    ```text
+    ERROR:  SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+    LINE 1: SELECT DISTINCT ON (product) product, amount FROM price ORDE...
+                                ^
+    ```
+
+    If the result should be sorted differently, put it into a subquery and sort outside.
+
+    The same with standard SQL, which also works in MySQL 8 and Oracle, and for *the newest three*:
+
+    ```sql
+    SELECT product, valid_from, amount
+    FROM (SELECT p.*, row_number() OVER (PARTITION BY product ORDER BY valid_from DESC) AS nr
+          FROM price p) x
+    WHERE nr = 1
+    ORDER BY product;
+    ```
+
+    | Way | Good for |
+    |---|---|
+    | `DISTINCT ON` | one row for each group, short |
+    | `row_number()` | n rows for each group, portable |
+    | `LATERAL … LIMIT 1` | few groups with very many rows each |
+    | correlated `NOT EXISTS (a newer one)` | old databases |
+
+    All of them profit from the index `(product, valid_from DESC)`.
+
+    **Two rows with the same date?** Then any of them can win, and another one tomorrow. Add a unique column at the end: `ORDER BY product, valid_from DESC, id DESC`. Better still, forbid it with `UNIQUE (product, valid_from)`.
+
+    For the price on a certain day, add `WHERE valid_from <= date '2026-05-01'` inside.
+  followUps:
+    - How do you also list products without any price?
+    - Would you store a valid_to as well?
+  mistakes:
+    - Joining with the maximum and getting two rows for the same date.
+    - Leaving out ORDER BY, so that any row can come first.
+  docs: https://www.postgresql.org/docs/17/sql-select.html#SQL-DISTINCT
+  tags: [distinct-on, row-number, latest-row, greatest-n-per-group]
+
+- id: pg-places-on-the-podium
+  level: medium
+  type: output
+  question: Ben and Chen have the same number of points. What do the three ranking functions return, and who is in the first two? What does this print?
+  code: |
+    CREATE TABLE score (player text, points int);
+    INSERT INTO score VALUES ('Asha', 90), ('Ben', 80), ('Chen', 80), ('Dora', 70);
+
+    SELECT player, points,
+           row_number() OVER (ORDER BY points DESC, player) AS a,
+           rank()       OVER (ORDER BY points DESC)         AS b,
+           dense_rank() OVER (ORDER BY points DESC)         AS c
+    FROM score
+    ORDER BY points DESC, player;
+
+    SELECT player FROM score WHERE rank() OVER (ORDER BY points DESC) <= 2;
+
+    SELECT player FROM score ORDER BY points DESC FETCH FIRST 2 ROWS WITH TIES;
+  codeLang: sql
+  short: >-
+    row_number gives 1, 2, 3, 4. rank gives 1, 2, 2, 4, so it leaves a gap. dense_rank gives 1, 2, 2, 3. The second query fails, because window functions are computed after WHERE. WITH TIES returns three players, since the last place is shared.
+  answer: |
+    ```text
+     player | points | a | b | c
+    --------+--------+---+---+---
+     Asha   |     90 | 1 | 1 | 1
+     Ben    |     80 | 2 | 2 | 2
+     Chen   |     80 | 3 | 2 | 2
+     Dora   |     70 | 4 | 4 | 3
+
+    ERROR:  window functions are not allowed in WHERE
+    LINE 1: SELECT player FROM score WHERE rank() OVER (ORDER BY points ...
+                                           ^
+     player
+    --------
+     Asha
+     Ben
+     Chen
+    ```
+
+    | Function | For Dora | Meaning |
+    |---|---|---|
+    | `row_number()` | 4 | position, always different |
+    | `rank()` | 4 | 1 + number of those who are better |
+    | `dense_rank()` | 3 | how many different values up to here |
+
+    `row_number()` with equal values is random if nothing else decides. That's why the first column sorts by `player` as well.
+
+    Window functions belong to the `SELECT` step, after `WHERE`, `GROUP BY` and `HAVING`. So the filter needs a level above:
+
+    ```sql
+    SELECT player
+    FROM (SELECT player, rank() OVER (ORDER BY points DESC) AS place FROM score) s
+    WHERE place <= 2;
+    ```
+
+    Some databases have `QUALIFY` for this. PostgreSQL doesn't.
+
+    | Question | Use |
+    |---|---|
+    | exactly 2 rows | `LIMIT 2` with a unique order |
+    | 2 places, with all equal ones | `rank() <= 2` or `WITH TIES` |
+    | the 2 highest different values | `dense_rank() <= 2` |
+
+    The last one is the interview question about *the second highest salary*: `dense_rank() = 2`. If there may be no second one, and `NULL` is wanted, `SELECT max(salary) FROM e WHERE salary < (SELECT max(salary) FROM e)` is shorter.
+
+    `WITH TIES` needs an `ORDER BY` and exists since PostgreSQL 13. `LIMIT` has no such addition.
+
+    The basics of windows are in the [portal lesson](/learn/database/intermediate/window-functions).
+  followUps:
+    - What does ntile(4) do?
+    - How do you get the two best of each team?
+  mistakes:
+    - Taking LIMIT 2 and losing Chen by chance.
+    - Mixing up rank and dense_rank.
+  docs: https://www.postgresql.org/docs/17/functions-window.html
+  tags: [window-functions, ranking, with-ties, interview]
+
+- id: pg-five-numbers-one-pass
+  level: medium
+  type: code
+  question: The dashboard needs five numbers for each team, and today it sends five queries. Write a single one. What is the difference between FILTER and WHERE?
+  code: |
+    CREATE TABLE ticket (id int, team text, opened date, closed date, urgent boolean);
+    INSERT INTO ticket VALUES
+      (1, 'web', '2026-03-02', '2026-03-04', true),
+      (2, 'web', '2026-03-05', NULL,         false),
+      (3, 'web', '2026-03-09', '2026-03-19', false),
+      (4, 'api', '2026-03-03', NULL,         true),
+      (5, 'api', '2026-03-08', NULL,         false);
+
+    -- wanted for each team: all tickets, open ones, open and urgent ones,
+    -- average days until closed, the ids of the open ones
+  codeLang: sql
+  short: >-
+    Write the condition behind each aggregate, such as count(*) FILTER (WHERE closed IS NULL). FILTER decides for this one aggregate which rows count, WHERE removes rows for all of them. The table is read once instead of five times.
+  answer: |
+    ```sql
+    SELECT team,
+           count(*)                                          AS total,
+           count(*) FILTER (WHERE closed IS NULL)            AS open,
+           count(*) FILTER (WHERE closed IS NULL AND urgent) AS urgent,
+           avg(closed - opened)::numeric(5,1)                AS days,
+           string_agg(id::text, ',' ORDER BY id) FILTER (WHERE closed IS NULL) AS ids
+    FROM ticket
+    GROUP BY team
+    ORDER BY team;
+    ```
+
+    ```text
+     team | total | open | urgent | days | ids
+    ------+-------+------+--------+------+-----
+     api  |     2 |    2 |      1 | NULL | 4,5
+     web  |     3 |    1 |      0 |  6.0 | 2
+    ```
+
+    - `closed - opened` is the number of days, since both are a `date`. For open tickets, it's `NULL`, and `avg` skips it. No filter is needed there.
+    - The `api` team has closed nothing yet. So its average is unknown and not 0. Decide in the frontend how to show that.
+    - `string_agg` has its own `ORDER BY`. Without it, the order isn't defined. Its relatives are `array_agg` and `jsonb_agg`.
+
+    Older code, and databases without `FILTER`, use `CASE`:
+
+    ```sql
+    SELECT team, sum(CASE WHEN closed IS NULL THEN 1 ELSE 0 END) AS open,
+                 count(CASE WHEN closed IS NULL THEN 1 END)      AS same
+    FROM ticket GROUP BY team;
+    ```
+
+    Here's a classic trap: `count(CASE WHEN … THEN 1 ELSE 0 END)` counts **all** rows, because 0 isn't `NULL`.
+
+    The same technique turns rows into columns, for example one column for each quarter: `sum(total) FILTER (WHERE extract(quarter FROM day) = 1) AS q1`.
+
+    **When is `WHERE` better?** If all numbers need the same rows, for example only this year. Then put this condition in `WHERE`, where an index can help. A `FILTER` never makes the scan shorter.
+
+    Teams without any ticket don't appear. For them, start from the `team` table with a `LEFT JOIN`.
+  followUps:
+    - Can FILTER be used with window functions?
+    - How do you get the totals of all teams in an extra row?
+  mistakes:
+    - Writing count(CASE … ELSE 0 END).
+    - Sending one query for each number.
+  docs: https://www.postgresql.org/docs/17/sql-expressions.html#SYNTAX-AGGREGATES
+  tags: [filter, aggregates, group-by, pivot]
+
+- id: pg-seven-divided-by-two
+  level: medium
+  type: output
+  question: Prices, shares and roundings with three number types. What does this print, and which type belongs to money?
+  code: |
+    SELECT 0.1::float8 + 0.2::float8 AS a, 0.1 + 0.2 AS b;
+    SELECT 7 / 2 AS a, round(7 / 2.0, 2) AS b, 100 * (1 / 3) AS c;
+    SELECT round(2.5) AS a, round(2.5::float8) AS b, 2.675::numeric(5,2) AS c;
+    SELECT sum(0.1) = 1 AS a, sum(0.1::float8) = 1 AS b FROM generate_series(1, 10);
+    SELECT 1234.567::numeric(5,2);
+  codeLang: sql
+  short: >-
+    float8 gives 0.30000000000000004, numeric gives 0.3. Two integers are divided without a remainder, so 7 / 2 is 3 and 100 * (1 / 3) is 0. numeric rounds 2.5 to 3, float8 to the even 2. Money belongs in numeric or in a bigint with cents.
+  answer: |
+    ```text
+              a          |  b
+    ---------------------+-----
+     0.30000000000000004 | 0.3
+
+     a |  b   | c
+    ---+------+---
+     3 | 3.50 | 0
+
+     a | b |  c
+    ---+---+------
+     3 | 2 | 2.68
+
+     a | b
+    ---+---
+     t | f
+
+    ERROR:  numeric field overflow
+    DETAIL:  A field with precision 5, scale 2 must round to an absolute value less than 10^3.
+    ```
+
+    - **Integers** stay integers. Divide at the end, or make one side a `numeric`: `100.0 * 1 / 3`.
+    - **`float8`** is a Java `double`. It can't store 0.1 exactly. Sums depend on the order of the rows.
+    - **`round`** differs by type: `numeric` rounds away from zero, `float8` to the nearest even number on most machines.
+    - **`numeric(5,2)`** means 5 digits in total, 2 of them after the point. So 999.99 is the largest value. Too many decimals are rounded **silently**, too many digits before the point are an error.
+
+    | Type | Size | For |
+    |---|---|---|
+    | `int`, `bigint` | 4, 8 bytes | numbers of things, ids, cents |
+    | `numeric(12,2)` | variable | money, tax, anything that's checked |
+    | `float8` | 8 bytes | measurements, statistics |
+    | `money` | 8 bytes | nothing |
+
+    The type `money` depends on a setting of the server, `lc_monetary`. The same value can be read with another currency symbol after a restore on another server. And it has no place for the currency itself.
+
+    In Java, `numeric` is a `BigDecimal`. Compare it with `compareTo`, since `equals` sees a difference between 2.0 and 2.00.
+
+    Cents in a `bigint` are fast and exact. Their disadvantages: everybody has to know the unit, some currencies have no or three decimals, and percentages need a rule for rounding anyway.
+
+    **Store the currency too.** An amount without a currency isn't a price: `price numeric(12,2) NOT NULL, currency char(3) NOT NULL`.
+  followUps:
+    - How do you split 100 into three parts without losing a cent?
+    - What does numeric without numbers in brackets allow?
+  mistakes:
+    - Using float8 for prices, because double is normal in Java.
+    - Dividing two integers for a percentage.
+  docs: https://www.postgresql.org/docs/17/datatype-numeric.html
+  tags: [numeric, float, money, rounding, types]
+
+- id: pg-ten-o-clock-somewhere
+  level: medium
+  type: output
+  question: The same text is stored in a timestamp and in a timestamptz column. Then the time zone of the session changes. What does this print, and which zone does the table remember?
+  code: |
+    CREATE TABLE meeting (id int, plain timestamp, moment timestamptz);
+    SET timezone = 'Asia/Kolkata';
+    INSERT INTO meeting VALUES (1, '2026-07-01 10:00',    '2026-07-01 10:00'),
+                               (2, '2026-07-01 10:00+02', '2026-07-01 10:00+02');
+    SET timezone = 'UTC';
+    SELECT * FROM meeting ORDER BY id;
+    SELECT id, moment AT TIME ZONE 'Europe/Berlin' AS berlin, pg_column_size(moment) AS bytes
+    FROM meeting ORDER BY id;
+  codeLang: sql
+  short: >-
+    None. timestamptz converts the input to UTC and stores only the moment, in 8 bytes. On output, it's shown in the zone of the session. A plain timestamp stores the digits and silently ignores an offset in the text. So use timestamptz for everything that has happened.
+  answer: |
+    ```text
+     id |        plain        |         moment
+    ----+---------------------+------------------------
+      1 | 2026-07-01 10:00:00 | 2026-07-01 04:30:00+00
+      2 | 2026-07-01 10:00:00 | 2026-07-01 08:00:00+00
+
+     id |       berlin        | bytes
+    ----+---------------------+-------
+      1 | 2026-07-01 06:30:00 |     8
+      2 | 2026-07-01 10:00:00 |     8
+    ```
+
+    - Row 1, `moment`: the text has no offset, so the zone of the session counts. 10:00 in India is 04:30 UTC.
+    - Row 2, `moment`: 10:00+02 is 08:00 UTC.
+    - `plain`: 10:00 both times. The `+02` was **thrown away without a warning**. Nobody can find out afterwards which moment was meant.
+
+    The name is misleading: *with time zone* doesn't mean that a zone is stored. It means that the value is a point in time, like an `Instant` in Java.
+
+    | What | Type | Java |
+    |---|---|---|
+    | something happened | `timestamptz` | `OffsetDateTime`, `Instant` through JPA |
+    | a birthday, a due day | `date` | `LocalDate` |
+    | shop opens at 9 | `time` | `LocalTime` |
+    | an appointment next year at 10 in Berlin | `timestamp` plus a column with `Europe/Berlin` | `LocalDateTime` and `ZoneId` |
+
+    The last row is the exception. Governments change the rules, and the appointment stays at 10 o'clock local time.
+
+    `AT TIME ZONE` works in both directions: a `timestamptz` becomes the local time in this zone, and a `timestamp` is read as local time of this zone and becomes a moment.
+
+    **Days need a zone.** `moment::date` takes the zone of the session. A report *for each day in Germany* needs `(moment AT TIME ZONE 'Europe/Berlin')::date`.
+
+    `now()` is the start of the transaction and stays the same inside it. `clock_timestamp()` is the real clock. For ranges, write `at >= '2026-07-01' AND at < '2026-08-01'`. `BETWEEN` includes the end.
+  followUps:
+    - Which zone does pgJDBC set for the session?
+    - Why is a fixed offset such as +02 not a time zone?
+  mistakes:
+    - Using timestamp because the name timestamptz sounds like extra storage.
+    - Converting to the local time in Java before saving.
+  docs: https://www.postgresql.org/docs/17/datatype-datetime.html#DATATYPE-DATETIME-INPUT-TIME-STAMPS
+  tags: [timestamptz, time-zone, types, dates]
+
+- id: pg-number-uuid-or-email
+  level: medium
+  type: scenario
+  question: A new table for customers needs a primary key. The team discusses these four. What do you choose, and what is the e-mail address then?
+  code: |
+    a)  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY
+    b)  id uuid DEFAULT gen_random_uuid() PRIMARY KEY      -- random, version 4
+    c)  id uuid PRIMARY KEY                                -- version 7, starts with the time
+    d)  email text PRIMARY KEY
+  codeLang: sql
+  short: >-
+    bigint is the good default, small, fast and sorted by time. A UUID makes sense if ids are created outside the database or shouldn't be guessable, and version 7 is kinder to the index than version 4. An e-mail address changes, so it's a UNIQUE NOT NULL column and not the key.
+  answer: |
+    | | Size | New entries go | Guessable | Created by |
+    |---|---|---|---|---|
+    | `bigint` | 8 bytes | to the end of the index | yes | the database |
+    | UUID v4 | 16 bytes | anywhere | no | anybody |
+    | UUID v7 | 16 bytes | to the end | hardly, but shows the time | anybody |
+
+    **Why "anywhere" costs something.** With 300,000 rows on one computer, the index of the `bigint` key had 6.4 MB, UUID v7 had 9.0 MB and UUID v4 11.3 MB. Random values split pages in the middle and leave them partly empty. While the index fits into memory, the speed is similar. Once it doesn't, each insert with v4 touches another page on the disk. The ids also stand in **every** foreign key and its index.
+
+    **A natural key** such as the e-mail address looks elegant. But people change it, and then all tables that point to it change too. It's personal data that would appear in URLs and logs. So:
+
+    ```sql
+    CREATE TABLE customer (
+        id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        public_id uuid NOT NULL DEFAULT gen_random_uuid() UNIQUE,
+        email     text NOT NULL
+    );
+    CREATE UNIQUE INDEX customer_email ON customer (lower(email));
+    ```
+
+    Here, the number is for joins, and the UUID is for the outside. Don't forget the unique index on the natural key. Without it, the table accepts the same customer twice.
+
+    - `gen_random_uuid()` is built in since version 13. `uuidv7()` comes with PostgreSQL 18. In 17, the application creates version 7.
+    - `GENERATED ALWAYS AS IDENTITY` is the standard. `serial` is the older form.
+    - Take `bigint` and not `int`. 2.1 billion is reached sooner than expected, also because rolled back inserts use up numbers.
+    - An id that can't be guessed doesn't replace the check if the caller may see this customer.
+
+    A natural key is fine for things that don't change and come from a standard, such as the country code `DE`.
+  followUps:
+    - What does an increasing number tell a competitor?
+    - When do you need a key made of two columns?
+  mistakes:
+    - Storing a UUID as varchar(36).
+    - Leaving out the unique constraint on the e-mail, because there's an id now.
+  docs: https://www.postgresql.org/docs/17/ddl-identity-columns.html
+  tags: [primary-key, uuid, identity, natural-key, design]
+
+- id: pg-three-plus-five-pens
+  level: medium
+  type: output
+  question: A delivery adds to the stock, or creates the product if it doesn't exist yet. What do these statements print?
+  code: |
+    CREATE TABLE stock (sku text PRIMARY KEY, amount int NOT NULL);
+    INSERT INTO stock VALUES ('pen', 5);
+
+    INSERT INTO stock VALUES ('pen', 3) ON CONFLICT DO NOTHING RETURNING *;
+
+    INSERT INTO stock AS s VALUES ('pen', 3), ('ink', 7)
+    ON CONFLICT (sku) DO UPDATE SET amount = s.amount + excluded.amount
+    RETURNING *;
+
+    INSERT INTO stock VALUES ('pad', 1), ('pad', 2)
+    ON CONFLICT (sku) DO UPDATE SET amount = excluded.amount;
+
+    INSERT INTO stock VALUES ('pen', 1) ON CONFLICT (amount) DO NOTHING;
+
+    SELECT * FROM stock ORDER BY sku;
+  codeLang: sql
+  short: >-
+    DO NOTHING returns no row for the existing pen. DO UPDATE returns pen 8 and ink 7. excluded is the row that wanted to get in. The same key twice in one command is an error, and ON CONFLICT needs a unique index on exactly these columns.
+  answer: |
+    ```text
+     sku | amount
+    -----+--------
+
+     sku | amount
+    -----+--------
+     pen |      8
+     ink |      7
+
+    ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+    HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
+    ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification
+     sku | amount
+    -----+--------
+     ink |      7
+     pen |      8
+    ```
+
+    - **`DO NOTHING … RETURNING`** returns only rows that were really written. Code that expects the id of the existing row gets nothing.
+    - **`excluded`** is the proposed row, `s` the stored one. `SET amount = amount + 3` would be enough here, but `excluded` also works for many rows.
+    - **`pad` twice:** a command may change a row only once. Put the input together first, with `GROUP BY sku` and `sum`.
+    - **`ON CONFLICT (amount)`:** the columns must have a unique index. That's how the database notices the conflict at all.
+
+    The whole statement is safe with many users at the same time. Compare it with the usual Java code:
+
+    ```text
+    SELECT … WHERE sku = 'pen'    -- not there
+    INSERT …                      -- in the meantime, somebody else was faster: 23505
+    ```
+
+    **Getting the existing row as well** is a common wish. Three ways:
+
+    ```sql
+    WITH new AS (
+        INSERT INTO stock VALUES ('pen', 1) ON CONFLICT DO NOTHING RETURNING *
+    )
+    SELECT * FROM new
+    UNION ALL
+    SELECT * FROM stock WHERE sku = 'pen' AND NOT EXISTS (SELECT 1 FROM new);
+    ```
+
+    ```text
+     sku | amount
+    -----+--------
+     pen |      8
+    ```
+
+    This one can still return nothing if another transaction is just adding the same row. An honest `DO UPDATE SET sku = excluded.sku` always returns the row, but writes a new version of it each time. PostgreSQL 19 has the clean solution: `ON CONFLICT (sku) DO SELECT … RETURNING`.
+
+    Each attempt uses up a number of an identity column, also with `DO NOTHING`.
+
+    More about it, and about `MERGE`, is in the [portal lesson](/learn/database/intermediate/upserts-and-merge).
+  followUps:
+    - How do you see in the result if a row was inserted or updated?
+    - What does a WHERE after DO UPDATE SET do?
+  mistakes:
+    - Asking with SELECT first and then inserting.
+    - Expecting an id from DO NOTHING RETURNING.
+  docs: https://www.postgresql.org/docs/17/sql-insert.html#SQL-ON-CONFLICT
+  tags: [upsert, on-conflict, returning, concurrency]
+
+- id: pg-which-side-of-the-index
+  level: medium
+  type: concept
+  question: There is one index on (customer_id, created). For which of these six queries is it good, and for which only half good?
+  code: |
+    CREATE INDEX orders_customer_created ON orders (customer_id, created);
+
+    1  WHERE customer_id = 7
+    2  WHERE customer_id = 7 AND created >= '2026-06-01'
+    3  WHERE customer_id = 7 ORDER BY created DESC LIMIT 5
+    4  WHERE created = '2026-06-01'
+    5  WHERE customer_id > 150 AND created = '2026-06-01'
+    6  WHERE customer_id = 7 OR created = '2026-06-01'
+  codeLang: sql
+  short: >-
+    Good for 1, 2 and 3, since the entries of one customer stand together, sorted by date. For 4, the whole index has to be read. In 5, the range on the first column decides how much is read. 6 needs a second index that starts with created. Columns with = come first, then one range or the sort order.
+  answer: |
+    An index on two columns is sorted like a phone book: by last name, and within one name by first name. All people called *Rao* stand together. All people called *Asha* are spread over the whole book.
+
+    | Query | Entry point | Pages read in the index |
+    |---|---|---|
+    | 1 | first entry of customer 7 | 2 |
+    | 2 | customer 7, June | 2 |
+    | 3 | last entry of customer 7, five steps back | 2, no sort |
+    | 4 | none | 20, all leaf pages |
+    | 5 | customer 151, then to the end | 7 |
+    | 6 | 1 and 4 together | 22 |
+
+    The numbers come from `EXPLAIN (ANALYZE, BUFFERS)` with 20,000 rows and 200 customers.
+
+    Query 4 is interesting: the plan says *Index Cond: (created = …)*, and that looks fine. Still, PostgreSQL 17 reads every entry of the index. With 20 pages, it's cheaper than the table. With 200,000 pages, it isn't. Only `BUFFERS` shows the difference.
+
+    PostgreSQL 18 adds the **skip scan**: it jumps from customer to customer and looks up the date in each. That helps if the first column has few different values.
+
+    **The rule for the order:**
+
+    1. columns that are compared with `=`,
+    2. then the column for `ORDER BY` or a range,
+    3. then, at most, columns with `INCLUDE`.
+
+    *The most selective column first* is a common advice, but it's wrong if all columns are compared with `=`. Then the order doesn't matter for this query. What matters is which **other** queries can use the beginning.
+
+    So with this index, an extra one on `(customer_id)` alone is usually superfluous. For query 4, you need `(created)`. And with both, query 6 works too, as a *BitmapOr*.
+  followUps:
+    - What changes for ORDER BY customer_id, created DESC?
+    - Why isn't an index for each column just as good?
+  mistakes:
+    - Believing a plan only because it says Index.
+    - Creating an index for each single column.
+  docs: https://www.postgresql.org/docs/17/indexes-multicolumn.html
+  tags: [indexes, multicolumn, b-tree, column-order]
+
+- id: pg-five-plans
+  level: medium
+  type: output
+  question: Two of the columns have an index. 1 percent of the users come from Switzerland, all others from India. Which plan does PostgreSQL choose for each of these queries, and where does it leave an index unused?
+  code: |
+    CREATE TABLE users (id int PRIMARY KEY, email text, country text);
+    INSERT INTO users SELECT n, 'user' || n || '@example.com',
+                             CASE WHEN n % 100 = 0 THEN 'CH' ELSE 'IN' END
+    FROM generate_series(1, 10000) n;
+    CREATE INDEX users_country ON users (country);
+    VACUUM ANALYZE users;
+
+    EXPLAIN (COSTS OFF) SELECT * FROM users WHERE id = 77;
+    EXPLAIN (COSTS OFF) SELECT * FROM users WHERE email = 'user77@example.com';
+    EXPLAIN (COSTS OFF) SELECT * FROM users WHERE country = 'CH';
+    EXPLAIN (COSTS OFF) SELECT * FROM users WHERE country = 'IN';
+    EXPLAIN (COSTS OFF) SELECT count(*) FROM users WHERE id < 500;
+  codeLang: sql
+  short: >-
+    The primary key and the rare country use an index. The e-mail has none, so the table is read. For the country of 99 percent of the rows, the index would be a detour, so it's a Seq Scan too. The count only needs the id, which is in the index, so the table isn't visited at all.
+  answer: |
+    ```text
+                  QUERY PLAN
+    --------------------------------------
+     Index Scan using users_pkey on users
+       Index Cond: (id = 77)
+
+                       QUERY PLAN
+    ------------------------------------------------
+     Seq Scan on users
+       Filter: (email = 'user77@example.com'::text)
+
+                   QUERY PLAN
+    -----------------------------------------
+     Index Scan using users_country on users
+       Index Cond: (country = 'CH'::text)
+
+                QUERY PLAN
+    ----------------------------------
+     Seq Scan on users
+       Filter: (country = 'IN'::text)
+
+                       QUERY PLAN
+    -------------------------------------------------
+     Aggregate
+       ->  Index Only Scan using users_pkey on users
+             Index Cond: (id < 500)
+    ```
+
+    | Node | What it does |
+    |---|---|
+    | `Seq Scan` | reads all pages of the table, one after the other |
+    | `Index Scan` | finds entries in the index and fetches each row from the table |
+    | `Index Only Scan` | takes the values from the index alone |
+    | `Bitmap Heap Scan` | collects the places from the index, sorts them by page, and then reads the pages |
+
+    The planner calculates the cost of every possible way and takes the cheapest. It knows the values from the **statistics** that `ANALYZE` collects: `CH` has about 1 percent, `IN` about 99.
+
+    For 9,900 of 10,000 rows, an index scan would read the index **and** practically the whole table. So *Seq Scan* isn't a mistake. It's only bad if the line below says *Rows Removed by Filter* with a large number, and few rows are left.
+
+    `Index Cond` is used for searching in the index. `Filter` is checked afterwards, for rows that have already been read. Good plans have the strong conditions in `Index Cond`.
+
+    `EXPLAIN` only shows the plan. `EXPLAIN ANALYZE` **runs** the query, also an `UPDATE` or `DELETE`. Put these between `BEGIN` and `ROLLBACK`.
+
+    With a small table of some hundred rows, you'll always see a Seq Scan. Test with realistic amounts of data, or you learn nothing about production.
+
+    The first steps are explained in the [portal lesson about EXPLAIN](/learn/database/advanced/reading-explain).
+  followUps:
+    - From which share of rows is the index no longer worth it?
+    - What does a partial index for the rare country look like?
+  mistakes:
+    - Treating every Seq Scan as an error.
+    - Running EXPLAIN ANALYZE DELETE on real data.
+  docs: https://www.postgresql.org/docs/17/using-explain.html
+  tags: [explain, seq-scan, index-scan, statistics, basics]
+
+- id: pg-percent-in-the-search
+  level: medium
+  type: output
+  question: Asha has two files. Three texts are typed into the search field, once pasted into the SQL and once sent as a parameter. What does this print, and what does the parameter not protect you from?
+  code: |
+    import java.sql.*;
+
+    public class Search {
+        public static void main(String[] args) throws SQLException {
+            try (Connection con = Db.open(); Statement st = con.createStatement()) {
+                st.execute("CREATE TABLE file (owner text, name text)");
+                st.execute("INSERT INTO file VALUES ('asha', 'plan_a'), ('asha', 'planBa'), ('ben', 'salary')");
+
+                for (String typed : new String[] {"plan_a", "x' OR 'a' = 'a", "%"}) {
+                    try (ResultSet rs = st.executeQuery(
+                            "SELECT count(*) FROM file WHERE owner = 'asha' AND name LIKE '" + typed + "'")) {
+                        rs.next();
+                        System.out.print(rs.getInt(1) + " ");
+                    }
+                    try (PreparedStatement ps = con.prepareStatement(
+                            "SELECT count(*) FROM file WHERE owner = 'asha' AND name LIKE ?")) {
+                        ps.setString(1, typed);
+                        try (ResultSet rs = ps.executeQuery()) {
+                            rs.next();
+                            System.out.println(rs.getInt(1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    2 2, then 3 0, then 2 2. Pasted into the SQL, the quote ends the text and OR finds Ben's file too. As a parameter, it's only a strange name that nobody has. But % and _ are wildcards of LIKE in both cases. Escape them if the user should search for exactly these characters.
+  answer: |
+    ```text
+    2 2
+    3 0
+    2 2
+    ```
+
+    **Line 2** is the injection. The database gets this:
+
+    ```sql
+    SELECT count(*) FROM file WHERE owner = 'asha' AND name LIKE 'x' OR 'a' = 'a'
+    ```
+
+    `AND` binds more strongly than `OR`, so the condition is true for every row. Ben's file is counted, although it says `owner = 'asha'`.
+
+    **Why a parameter is safe.** pgJDBC sends the SQL with `$1` in its place, and the value separately in the protocol. The server parses the SQL **first**. When the value arrives, the structure of the query is fixed. No character in it can become SQL. It isn't a matter of escaping quotes.
+
+    **Lines 1 and 3** show the limit. In `LIKE`, `_` means *any character* and `%` *any text*. `plan_a` finds `planBa`, too. With a parameter, this is no security hole, but the wrong result, and `%` alone reads everything. The repair:
+
+    ```java
+    static String literal(String typed) {
+        return typed.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+    }
+    // ps.setString(1, literal(typed) + "%");      // begins with
+    ```
+
+    The backslash is the standard escape character of `LIKE`. Escape it first.
+
+    What a parameter **can't** be: a table, a column, `ASC` or `DESC`. Choose those from a fixed list in the code.
+
+    The same applies to Spring and JPA: `@Query("… WHERE name = :name")` is safe, `"… WHERE name = '" + name + "'"` isn't, whatever the framework. And functions in the database that build SQL with `EXECUTE` need `format('%I', …)` or `USING`.
+  followUps:
+    - What could the attacker do with UNION SELECT here?
+    - How do you find such places in a large code base?
+  mistakes:
+    - Doubling the quotes by hand.
+    - Building only the sort column with +, because it isn't a value.
+  docs: https://www.postgresql.org/docs/17/functions-matching.html#FUNCTIONS-LIKE
+  tags: [sql-injection, prepared-statement, like, security, jdbc]
+
+- id: pg-running-totals-six-ways
+  level: hard
+  type: output
+  question: Two bookings are from the same day, and two days are missing. Six window functions look at the same four rows. What does each column show?
+  code: |
+    CREATE TABLE booking (id int, day date, amount int);
+    INSERT INTO booking VALUES (1, '2026-03-01', 10), (2, '2026-03-02', 20),
+                               (3, '2026-03-02', 30), (4, '2026-03-05', 40);
+
+    SELECT id, day, amount,
+           sum(amount) OVER (ORDER BY day)                                          AS a,
+           sum(amount) OVER (ORDER BY day, id)                                      AS b,
+           sum(amount) OVER (ORDER BY day ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS c,
+           sum(amount) OVER (ORDER BY day
+                             RANGE BETWEEN '1 day' PRECEDING AND CURRENT ROW)       AS d,
+           last_value(id) OVER (ORDER BY day)                                       AS e,
+           sum(amount) OVER ()                                                      AS f
+    FROM booking
+    ORDER BY id;
+  codeLang: sql
+  short: >-
+    With ORDER BY, the default frame goes from the start to the current row and all rows with the same day, so a shows 60 twice. With a unique order, b runs up one by one. ROWS counts rows, RANGE compares values. last_value only sees the end of the frame, and without ORDER BY the frame is everything.
+  answer: |
+    ```text
+     id |    day     | amount |  a  |  b  | c  | d  | e |  f
+    ----+------------+--------+-----+-----+----+----+---+-----
+      1 | 2026-03-01 |     10 |  10 |  10 | 10 | 10 | 1 | 100
+      2 | 2026-03-02 |     20 |  60 |  30 | 30 | 60 | 3 | 100
+      3 | 2026-03-02 |     30 |  60 |  60 | 50 | 60 | 3 | 100
+      4 | 2026-03-05 |     40 | 100 | 100 | 70 | 40 | 4 | 100
+    ```
+
+    | Column | Frame |
+    |---|---|
+    | a | `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`, the default. Rows with an equal `day` are *peers* and belong together |
+    | b | the same, but `id` makes each row unique |
+    | c | this row and the one before it |
+    | d | this day and the day before it. On 5 March, there's no row for 4 March, so only 40 |
+    | e | last row of the **default** frame, so not the last row of all |
+    | f | no order, so all rows |
+
+    Column c has a hidden problem. Rows 2 and 3 have the same day, and nothing says which one comes first. Another plan could swap them. For a stable result, write `ORDER BY day, id`.
+
+    The three units:
+
+    - `ROWS` counts rows.
+    - `RANGE` compares the value in `ORDER BY`. With an interval, it's the right one for *the last 7 days*, also with gaps.
+    - `GROUPS` counts groups of peers.
+
+    For the value of the last row, there are two ways:
+
+    ```sql
+    SELECT id, last_value(id) OVER (ORDER BY day, id ROWS BETWEEN UNBOUNDED PRECEDING
+                                                         AND UNBOUNDED FOLLOWING) AS last,
+               first_value(id) OVER (ORDER BY day DESC, id DESC)                  AS same
+    FROM booking ORDER BY id LIMIT 1;
+    ```
+
+    ```text
+     id | last | same
+    ----+------+------
+      1 |    4 |    4
+    ```
+
+    `first_value` has no trap, since the frame always begins at the start.
+
+    `row_number`, `rank`, `lag` and `lead` ignore the frame.
+
+    `ROWS` is also faster than `RANGE` for running totals, because the peers don't have to be found. Since version 16, the planner makes this change by itself for functions such as `row_number`, where the result is the same.
+  followUps:
+    - What does EXCLUDE CURRENT ROW do?
+    - How do you restart the total each month?
+  mistakes:
+    - Ordering by a day or a name that isn't unique and expecting a total for each row.
+    - Using last_value with the default frame.
+  docs: https://www.postgresql.org/docs/17/sql-expressions.html#SYNTAX-WINDOW-FUNCTIONS
+  tags: [window-functions, frame, range, rows, last-value]
+
+- id: pg-average-of-missing-days
+  level: hard
+  type: code
+  question: Show the sales of each day in the week and the average of the last three days. On some days, nothing was sold, and they're missing in the table. Why is the first attempt wrong?
+  code: |
+    CREATE TABLE sale (day date, amount int);
+    INSERT INTO sale VALUES ('2026-03-01', 10), ('2026-03-01', 5), ('2026-03-03', 30),
+                            ('2026-03-04', 20), ('2026-03-07', 70);
+
+    SELECT day, sum(amount) AS total,
+           round(avg(sum(amount)) OVER (ORDER BY day ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), 1) AS avg
+    FROM sale
+    GROUP BY day
+    ORDER BY day;
+  codeLang: sql
+  short: >-
+    The frame counts rows, not days, so three rows can cover a week. A missing day isn't a row with 0 either. Create all days with generate_series, join the sales with LEFT JOIN, and turn the missing sum into 0. Then three rows really are three days.
+  answer: |
+    ```sql
+    SELECT d::date AS day,
+           coalesce(sum(s.amount), 0) AS total,
+           round(avg(coalesce(sum(s.amount), 0))
+                 OVER (ORDER BY d ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), 1) AS avg
+    FROM generate_series(timestamp '2026-03-01', '2026-03-07', '1 day') AS d
+    LEFT JOIN sale s ON s.day = d::date
+    GROUP BY d
+    ORDER BY d;
+    ```
+
+    ```text
+        day     | total | avg
+    ------------+-------+------
+     2026-03-01 |    15 | 15.0
+     2026-03-02 |     0 |  7.5
+     2026-03-03 |    30 | 15.0
+     2026-03-04 |    20 | 16.7
+     2026-03-05 |     0 | 16.7
+     2026-03-06 |     0 |  6.7
+     2026-03-07 |    70 | 23.3
+    ```
+
+    The first attempt returns 40.0 for 7 March: the average of the days 3, 4 and 7. The correct value is 23.3.
+
+    - `generate_series` creates a row for each step. A calendar table does the same and can also know holidays.
+    - **Aggregates run before windows.** So `avg(sum(…)) OVER …` is allowed: first the sum for each day, then the average over these sums.
+    - The condition on `sale` belongs in `ON`. In `WHERE`, the empty days would disappear again.
+
+    Would `RANGE BETWEEN '2 days' PRECEDING AND CURRENT ROW` have been enough? It takes the right days, but divides by the number of **existing** rows. For 7 March, it would give 70.0. For a sum over the last three days, it's correct, for an average with zeros, it isn't.
+
+    The first two rows have fewer than three days behind them. If you don't want to show these values, start the series two days earlier and cut them off outside.
+
+    `timestamp` and not `timestamptz` is used for the series. With `timestamptz`, the steps follow the zone of the session, and on the day the clocks change, conversions to a date can surprise you.
+
+    With years of data, add `WHERE s.day >= …` **inside** a subquery for `sale`, or as part of `ON`, and an index on `day`.
+  followUps:
+    - How do you get the same for each product?
+    - How do you compare each day with the same day of last week?
+  mistakes:
+    - Filling the gaps in Java, in every client again.
+    - Thinking that ROWS 2 PRECEDING means two days.
+  docs: https://www.postgresql.org/docs/17/functions-srf.html
+  tags: [generate-series, moving-average, window-functions, gaps, reporting]
+
+- id: pg-which-total-is-this
+  level: hard
+  type: output
+  question: The report shows sums for each product, each region and everything. One sale has no region. What does this print, and how do you tell the row without a region from the total?
+  code: |
+    CREATE TABLE sale (region text, product text, amount int);
+    INSERT INTO sale VALUES ('north', 'pen', 10), ('north', 'ink', 20),
+                            ('south', 'pen', 30), (NULL, 'pen', 5);
+
+    SELECT region, product, sum(amount), grouping(region, product) AS g
+    FROM sale
+    GROUP BY ROLLUP (region, product)
+    ORDER BY grouping(region), region, grouping(product), product;
+  codeLang: sql
+  short: >-
+    ROLLUP adds a subtotal for each region and a grand total. In these rows, the column that was summed over is NULL, just like the unknown region. grouping() tells them apart. It's a bit mask with 0 for a normal row, 1 for the sum over products, and 3 for the total.
+  answer: |
+    ```text
+     region | product | sum | g
+    --------+---------+-----+---
+     north  | ink     |  20 | 0
+     north  | pen     |  10 | 0
+     north  | NULL    |  30 | 1
+     south  | pen     |  30 | 0
+     south  | NULL    |  30 | 1
+     NULL   | pen     |   5 | 0
+     NULL   | NULL    |   5 | 1
+     NULL   | NULL    |  65 | 3
+    ```
+
+    `NULL` has two meanings here. In the sixth row, the region is unknown. In the last one, it means *all regions*. `grouping(region)` returns 1 if the column was **left out** of the grouping, and with several columns, the bits are put together.
+
+    For the output, write names:
+
+    ```sql
+    SELECT CASE WHEN grouping(region) = 1 THEN 'all' ELSE coalesce(region, 'unknown') END AS region,
+           sum(amount)
+    FROM sale
+    GROUP BY ROLLUP (region)
+    ORDER BY grouping(region), region;
+    ```
+
+    ```text
+     region  | sum
+    ---------+-----
+     north   |  30
+     south   |  30
+     unknown |   5
+     all     |  65
+    ```
+
+    | Short form | Groups |
+    |---|---|
+    | `ROLLUP (a, b)` | `(a, b)`, `(a)`, `()` |
+    | `CUBE (a, b)` | `(a, b)`, `(a)`, `(b)`, `()` |
+    | `GROUPING SETS ((a), (b), ())` | exactly these |
+
+    `ROLLUP` fits hierarchies such as year, month, day. `CUBE` with five columns gives 32 groupings, so be careful.
+
+    Without these, people write several queries with `UNION ALL`. This reads the table once for each of them. With grouping sets, it's read once.
+
+    `ORDER BY grouping(region)` puts the total at the end. Sorting by `region` alone would put it next to the unknown one, because both are `NULL`.
+
+    A good alternative for reports in an application: return only the detailed rows and add up the totals in Java. Then nobody has to recognise special rows. With a million detailed rows, the database is the better place.
+  followUps:
+    - How do you get the share of each product in its region?
+    - What does HAVING grouping(product) = 1 return?
+  mistakes:
+    - Using coalesce(region, 'total') and mixing both meanings.
+    - Adding up a result that already contains subtotals.
+  docs: https://www.postgresql.org/docs/17/queries-table-expressions.html#QUERIES-GROUPING-SETS
+  tags: [rollup, grouping-sets, aggregates, null-values, reporting]
+
+- id: pg-two-newest-of-each
+  level: hard
+  type: code
+  question: The page shows all customers with their two newest orders. There are 20 customers and 100,000 orders. With row_number, the whole index is read. Write a query that reads only what it shows.
+  code: |
+    CREATE TABLE customer (id int PRIMARY KEY, name text);
+    CREATE TABLE orders (id int PRIMARY KEY, customer_id int, created date);
+    INSERT INTO customer SELECT n, 'c' || n FROM generate_series(1, 20) n;
+    INSERT INTO orders SELECT n, n % 19 + 1, date '2026-01-01' + n % 365
+    FROM generate_series(1, 100000) n;
+    CREATE INDEX orders_newest ON orders (customer_id, created DESC, id DESC);
+    VACUUM ANALYZE customer, orders;
+  codeLang: sql
+  short: >-
+    Use LATERAL. The subquery on the right may use the columns of the customer on the left and runs once for each. With the index on customer, date and id, each run jumps to the newest order and stops after two. LEFT JOIN with ON true keeps customers without orders.
+  answer: |
+    ```sql
+    SELECT c.name, o.id, o.created
+    FROM customer c
+    LEFT JOIN LATERAL (
+        SELECT id, created FROM orders
+        WHERE customer_id = c.id
+        ORDER BY created DESC, id DESC
+        LIMIT 2
+    ) o ON true
+    WHERE c.id >= 19
+    ORDER BY c.id, o.created DESC, o.id DESC;
+    ```
+
+    ```text
+     name |  id   |  created
+    ------+-------+------------
+     c19  | 97089 | 2026-12-31
+     c19  | 90154 | 2026-12-31
+     c20  |  NULL | NULL
+    ```
+
+    Without `LATERAL`, a subquery in `FROM` can't see `c`. With it, the subquery is like the body of a loop over the customers. The plan for all 20 shows that:
+
+    ```sql
+    EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+    SELECT c.name, o.id, o.created
+    FROM customer c
+    LEFT JOIN LATERAL (
+        SELECT id, created FROM orders WHERE customer_id = c.id
+        ORDER BY created DESC, id DESC LIMIT 2
+    ) o ON true;
+    ```
+
+    ```text
+                                         QUERY PLAN
+    ------------------------------------------------------------------------------------
+     Nested Loop Left Join (actual rows=39 loops=1)
+       Buffers: shared hit=62
+       ->  Seq Scan on customer c (actual rows=20 loops=1)
+             Buffers: shared hit=1
+       ->  Limit (actual rows=2 loops=20)
+             Buffers: shared hit=61
+             ->  Index Only Scan using orders_newest on orders (actual rows=2 loops=20)
+                   Index Cond: (customer_id = c.id)
+                   Heap Fetches: 0
+                   Buffers: shared hit=61
+    ```
+
+    `loops=20`, two rows each. 62 pages in total. The version with `row_number() … WHERE nr <= 2` reads all 100,000 entries of the index, 387 pages. With a million orders, it's ten times as much, while `LATERAL` stays at about 60.
+
+    **It isn't always better.** With 50,000 customers and three orders each, 50,000 single searches are slower than reading everything once. The rule: few groups with many rows, take `LATERAL`. Many groups with few rows, take `row_number`. Ask `EXPLAIN` for the cases in between.
+
+    `LATERAL` is also useful for functions, for example `CROSS JOIN LATERAL jsonb_array_elements(d.data -> 'tags')`. For functions in `FROM`, the word may be left out.
+
+    Compared with Java code that runs one query for each customer, it's the same work for the database, but one trip over the network instead of 21.
+  followUps:
+    - What changes with CROSS JOIN LATERAL for the customer without orders?
+    - How would you do it for the customers of page 7 only?
+  mistakes:
+    - Using it without an index that fits both the filter and the order.
+    - Loading all orders and cutting the list in Java.
+  docs: https://www.postgresql.org/docs/17/queries-table-expressions.html#QUERIES-LATERAL
+  tags: [lateral, top-n, index, loops, n-plus-1]
+
+- id: pg-asha-appears-twice
+  level: hard
+  type: output
+  question: Which customers have ordered something, and which haven't? Four ways to ask. What does each one print, and why is DISTINCT the wrong repair for the first?
+  code: |
+    CREATE TABLE customer (id int PRIMARY KEY, name text);
+    CREATE TABLE orders (id int PRIMARY KEY, customer_id int, total int);
+    INSERT INTO customer VALUES (1, 'Asha'), (2, 'Ben'), (3, 'Asha'), (4, 'Dora');
+    INSERT INTO orders VALUES (10, 1, 50), (11, 1, 70), (12, 2, 90), (13, 3, 20);
+
+    SELECT c.name FROM customer c JOIN orders o ON o.customer_id = c.id ORDER BY o.id;
+
+    SELECT DISTINCT c.name FROM customer c JOIN orders o ON o.customer_id = c.id ORDER BY c.name;
+
+    SELECT c.name FROM customer c
+    WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id) ORDER BY c.id;
+
+    SELECT c.name FROM customer c LEFT JOIN orders o ON o.customer_id = c.id
+    WHERE o.id IS NULL;
+  codeLang: sql
+  short: >-
+    The join returns a row for each order, so the first Asha appears twice. DISTINCT merges two different persons with the same name. EXISTS only asks whether there is an order and returns each customer at most once, as a semi join. The last one is the anti join and finds Dora.
+  answer: |
+    ```text
+     name
+    ------
+     Asha
+     Asha
+     Ben
+     Asha
+
+     name
+    ------
+     Asha
+     Ben
+
+     name
+    ------
+     Asha
+     Ben
+     Asha
+
+     name
+    ------
+     Dora
+    ```
+
+    There are two customers called Asha. `DISTINCT c.name` turns them into one, and nobody notices this in the tests. `DISTINCT` over `c.id, c.name` would be right, but the database first creates all pairs and then throws most of them away.
+
+    | Question | Join | Written as |
+    |---|---|---|
+    | customers **with** their orders | inner join | `JOIN` |
+    | customers **that have** an order | semi join | `EXISTS`, `IN` |
+    | customers **without** an order | anti join | `NOT EXISTS`, `LEFT JOIN … IS NULL` |
+
+    SQL has no keyword for semi and anti joins, but the planner has them. It recognises the forms on the right. `EXISTS` and `IN` give the same plan:
+
+    ```sql
+    INSERT INTO customer SELECT n, 'c' || n FROM generate_series(5, 1000) n;
+    INSERT INTO orders SELECT n, n % 900 + 1, 10 FROM generate_series(14, 20000) n;
+    CREATE INDEX orders_customer ON orders (customer_id);
+    VACUUM ANALYZE customer, orders;
+    ```
+
+    ```sql
+    EXPLAIN (COSTS OFF) SELECT name FROM customer c
+    WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id);
+    EXPLAIN (COSTS OFF) SELECT name FROM customer c
+    WHERE c.id IN (SELECT customer_id FROM orders);
+    ```
+
+    ```text
+                           QUERY PLAN
+    ---------------------------------------------------------
+     Nested Loop Semi Join
+       ->  Seq Scan on customer c
+       ->  Index Only Scan using orders_customer on orders o
+             Index Cond: (customer_id = c.id)
+
+                          QUERY PLAN
+    -------------------------------------------------------
+     Nested Loop Semi Join
+       ->  Seq Scan on customer c
+       ->  Index Only Scan using orders_customer on orders
+             Index Cond: (customer_id = c.id)
+    ```
+
+    A semi join may stop at the first order that fits. It doesn't matter what stands in the `SELECT` of `EXISTS`, `1` or `*`.
+
+    For the anti join, choose `NOT EXISTS`. `LEFT JOIN … IS NULL` needs a column that's never `NULL`, otherwise it returns wrong rows. And `NOT IN` fails as soon as the list contains a `NULL`.
+  followUps:
+    - What does the semi join show if you need the date of the newest order too?
+    - When is DISTINCT the right choice?
+  mistakes:
+    - Putting DISTINCT into every query as a precaution.
+    - Checking IS NULL on a column that can be empty.
+  docs: https://www.postgresql.org/docs/17/functions-subquery.html#FUNCTIONS-SUBQUERY-EXISTS
+  tags: [semi-join, anti-join, exists, distinct, joins]
+
+- id: pg-wall-in-the-query
+  level: hard
+  type: output
+  question: The same CTE three times, once used once, once with MATERIALIZED, and once used twice. What do the plans look like, and why can the third one become slow?
+  code: |
+    CREATE TABLE event (id int PRIMARY KEY, payload text);
+    INSERT INTO event SELECT n, repeat('x', 50) FROM generate_series(1, 20000) n;
+    VACUUM ANALYZE event;
+
+    EXPLAIN (COSTS OFF)
+    WITH e AS (SELECT * FROM event)
+    SELECT * FROM e WHERE id = 7;
+
+    EXPLAIN (COSTS OFF)
+    WITH e AS MATERIALIZED (SELECT * FROM event)
+    SELECT * FROM e WHERE id = 7;
+
+    EXPLAIN (COSTS OFF)
+    WITH e AS (SELECT * FROM event)
+    SELECT * FROM e a JOIN e b ON b.id = a.id + 1 WHERE a.id = 7;
+  codeLang: sql
+  short: >-
+    A CTE that is used once becomes part of the query, and the index is used. MATERIALIZED computes it first and filters afterwards, so all 20,000 rows are read. Used twice, it's materialized automatically. NOT MATERIALIZED prevents that.
+  answer: |
+    ```text
+                  QUERY PLAN
+    --------------------------------------
+     Index Scan using event_pkey on event
+       Index Cond: (id = 7)
+
+            QUERY PLAN
+    ---------------------------
+     CTE Scan on e
+       Filter: (id = 7)
+       CTE e
+         ->  Seq Scan on event
+
+                QUERY PLAN
+    ----------------------------------
+     Hash Join
+       Hash Cond: (b.id = (a.id + 1))
+       CTE e
+         ->  Seq Scan on event
+       ->  CTE Scan on e b
+       ->  Hash
+             ->  CTE Scan on e a
+                   Filter: (id = 7)
+    ```
+
+    *Materialized* means that the result is computed once and kept, without any index. The condition `id = 7` from outside doesn't get in.
+
+    The default since version 12: a CTE is merged into the query if it's used **once**, isn't recursive and has no side effects, such as `INSERT` or `random()`. Otherwise it's computed separately. Before version 12, this was always the case. So old advice such as *CTEs are slow* or *CTEs are a fence for the planner* is half true today.
+
+    For the third query:
+
+    ```sql
+    EXPLAIN (COSTS OFF)
+    WITH e AS NOT MATERIALIZED (SELECT * FROM event)
+    SELECT * FROM e a JOIN e b ON b.id = a.id + 1 WHERE a.id = 7;
+    ```
+
+    ```text
+                         QUERY PLAN
+    ----------------------------------------------------
+     Nested Loop
+       ->  Index Scan using event_pkey on event
+             Index Cond: (id = 7)
+       ->  Index Scan using event_pkey on event event_1
+             Index Cond: (id = (event.id + 1))
+    ```
+
+    | Write | If |
+    |---|---|
+    | nothing | normally |
+    | `NOT MATERIALIZED` | it's used several times, but each use needs only a few rows |
+    | `MATERIALIZED` | it's expensive and used several times, or the planner goes wrong and you want to fix the order |
+
+    A subquery in `FROM` behaves like a CTE that's used once. A **view** does too: it's text that is put into the query.
+
+    For a large intermediate result that is used many times, a temporary table can be better. It can have an index, and after `ANALYZE`, the planner knows its content. A CTE has neither.
+
+    `MATERIALIZED` is sometimes used as protection: the expensive function runs only for the rows that are left after the CTE. For conditions that would fail on certain rows, such as a division by zero, `CASE` is the documented way.
+  followUps:
+    - Where in the plan do you see how often the CTE was computed?
+    - What is different for a materialized view?
+  mistakes:
+    - Splitting a query into ten CTEs and using each one twice.
+    - Avoiding CTEs because of advice from the time before version 12.
+  docs: https://www.postgresql.org/docs/17/queries-with.html#QUERIES-WITH-CTE-MATERIALIZATION
+  tags: [cte, materialized, planner, explain]
+
+- id: pg-boss-of-the-boss
+  level: hard
+  type: code
+  question: Write a query that returns Ben and everybody below him, with the level. Then somebody enters Emil as Ben's boss by mistake. What happens, and how do you protect the query?
+  code: |
+    CREATE TABLE employee (id int PRIMARY KEY, name text, boss_id int REFERENCES employee);
+    INSERT INTO employee VALUES (1, 'Asha', NULL), (2, 'Ben', 1), (3, 'Chen', 1),
+                                (4, 'Dora', 2), (5, 'Emil', 4);
+  codeLang: sql
+  short: >-
+    Use WITH RECURSIVE. The first part returns Ben, the second part joins the employees to the rows found in the last round, until no new ones come. With a circle in the data it never ends. The CYCLE clause remembers the path and stops when a row appears in it again.
+  answer: |
+    ```sql
+    WITH RECURSIVE team AS (
+        SELECT id, name, 0 AS depth FROM employee WHERE id = 2
+        UNION ALL
+        SELECT e.id, e.name, t.depth + 1
+        FROM employee e JOIN team t ON e.boss_id = t.id
+    )
+    SELECT depth, name FROM team ORDER BY depth, id;
+    ```
+
+    ```text
+     depth | name
+    -------+------
+         0 | Ben
+         1 | Dora
+         2 | Emil
+    ```
+
+    It's a loop, not a real recursion. `team` in the second part means only the rows of the **last round**:
+
+    1. Ben
+    2. everybody whose boss is Ben, so Dora
+    3. everybody whose boss is Dora, so Emil
+    4. nobody, the end
+
+    Now the wrong entry, and the same query with protection:
+
+    ```sql
+    UPDATE employee SET boss_id = 5 WHERE id = 2;
+
+    WITH RECURSIVE team AS (
+        SELECT id, name, 0 AS depth FROM employee WHERE id = 2
+        UNION ALL
+        SELECT e.id, e.name, t.depth + 1
+        FROM employee e JOIN team t ON e.boss_id = t.id
+    ) CYCLE id SET is_cycle USING path
+    SELECT depth, name, is_cycle, path FROM team ORDER BY depth;
+    ```
+
+    ```text
+     depth | name | is_cycle |       path
+    -------+------+----------+-------------------
+         0 | Ben  | f        | {(2)}
+         1 | Dora | f        | {(2),(4)}
+         2 | Emil | f        | {(2),(4),(5)}
+         3 | Ben  | t        | {(2),(4),(5),(2)}
+    ```
+
+    Without `CYCLE`, the query runs until the disk for temporary files is full or `statement_timeout` ends it. `CYCLE` exists since version 14. Before, you collected the ids in an array and checked `NOT e.id = ANY (path)`.
+
+    - `UNION` instead of `UNION ALL` removes rows that were there before. Here it doesn't help, since `depth` is different each time.
+    - A limit for the depth, `WHERE t.depth < 20`, is a cheap extra protection.
+    - The join needs an index on `boss_id`. It runs once for each round.
+    - `SEARCH DEPTH FIRST BY id SET o` gives an order for showing a tree.
+
+    With JPA, people load such trees level by level, one query for each node. One native query replaces them all.
+
+    More examples are in the [portal lesson](/learn/database/intermediate/ctes-and-recursion).
+  followUps:
+    - How do you go upwards, from Emil to the top?
+    - How do you prevent the circle when writing?
+  mistakes:
+    - Forgetting that a hierarchy can contain wrong data.
+    - Filtering with WHERE outside and expecting that the loop stops earlier.
+  docs: https://www.postgresql.org/docs/17/queries-with.html#QUERIES-WITH-RECURSIVE
+  tags: [recursive-cte, tree, cycle, hierarchy]
+
+- id: pg-price-list-from-supplier
+  level: hard
+  type: output
+  question: Each night, the supplier sends the complete price list. New products are added, changed prices are taken over, and missing products are switched off. What does this MERGE print?
+  code: |
+    CREATE TABLE product (sku text PRIMARY KEY, price int, active boolean DEFAULT true);
+    CREATE TABLE feed (sku text, price int);
+    INSERT INTO product VALUES ('ink', 50), ('pad', 30), ('pen', 10);
+    INSERT INTO feed VALUES ('pen', 12), ('pad', 30), ('cup', 80);
+
+    WITH m AS (
+        MERGE INTO product p
+        USING feed f ON f.sku = p.sku
+        WHEN MATCHED AND p.price <> f.price THEN UPDATE SET price = f.price
+        WHEN NOT MATCHED THEN INSERT (sku, price) VALUES (f.sku, f.price)
+        WHEN NOT MATCHED BY SOURCE THEN UPDATE SET active = false
+        RETURNING merge_action() AS action, p.*
+    )
+    SELECT * FROM m ORDER BY sku;
+
+    INSERT INTO feed VALUES ('pen', 13);
+    MERGE INTO product p
+    USING feed f ON f.sku = p.sku
+    WHEN MATCHED THEN UPDATE SET price = f.price;
+  codeLang: sql
+  short: >-
+    cup is inserted, ink is switched off and pen gets the new price. pad isn't in the output, because no rule applied to it. The second MERGE fails, since two rows of the source fit the same product and PostgreSQL doesn't guess which one wins.
+  answer: |
+    ```text
+     action | sku | price | active
+    --------+-----+-------+--------
+     INSERT | cup |    80 | t
+     UPDATE | ink |    50 | f
+     UPDATE | pen |    12 | t
+
+    ERROR:  MERGE command cannot affect row a second time
+    HINT:  Ensure that not more than one source row matches any one target row.
+    ```
+
+    `MERGE` joins both tables and takes the **first** `WHEN` branch that fits for each pair.
+
+    | Branch | Row is in |
+    |---|---|
+    | `WHEN MATCHED` | both |
+    | `WHEN NOT MATCHED` (`BY TARGET`) | only the source |
+    | `WHEN NOT MATCHED BY SOURCE` | only the target |
+
+    `p.price <> f.price` has an effect beyond the output: `pad` doesn't get a new row version. Without this condition, each night rewrites the whole table and leaves as many dead rows behind. If prices can be `NULL`, write `IS DISTINCT FROM`.
+
+    `MERGE` exists since version 15. `RETURNING`, `merge_action()` and `BY SOURCE` are new in **17**.
+
+    | | `INSERT … ON CONFLICT` | `MERGE` |
+    |---|---|---|
+    | Needs a unique index | yes | no |
+    | Two inserts at the same moment | safe, one becomes an update | the second can fail with `23505` |
+    | Can delete | no | yes |
+    | Good for | single rows from the application | comparing two tables |
+
+    The second line is important. `MERGE` decides at the beginning if a row is there. If another transaction inserts the same key meanwhile, it runs into the unique constraint. For *insert or update* from many requests, `ON CONFLICT` is the right tool.
+
+    **Protect the job against a bad delivery.** An empty file would switch off all products here. Compare the number of rows first, for example: stop if the list has less than 80 percent of yesterday's.
+
+    Load the file with `COPY` into a staging table, run `ANALYZE` on it, and do the `MERGE` in one transaction. Then nobody sees half a price list.
+  followUps:
+    - How would you write it without MERGE, with three statements?
+    - Which index helps the join?
+  mistakes:
+    - Using MERGE for upserts of parallel requests.
+    - Updating rows that haven't changed.
+  docs: https://www.postgresql.org/docs/17/sql-merge.html
+  tags: [merge, sync, returning, postgresql-17]
+
+- id: pg-index-nobody-uses
+  level: hard
+  type: debug
+  question: Each of these columns has an index, yet all six queries read the whole table. Find the reason for each, and write it so that the index is used.
+  code: |
+    CREATE TABLE users (id int PRIMARY KEY, email text, phone text, created timestamptz);
+    INSERT INTO users SELECT n, 'User' || n || '@example.com', '0' || 7000000 + n,
+                             timestamptz '2026-01-01 00:00+00' + n * interval '10 minutes'
+    FROM generate_series(1, 20000) n;
+    CREATE INDEX users_email ON users (email);
+    CREATE INDEX users_phone ON users (phone);
+    CREATE INDEX users_created ON users (created);
+    VACUUM ANALYZE users;
+
+    EXPLAIN (COSTS OFF) SELECT id FROM users WHERE lower(email) = 'user77@example.com';
+    EXPLAIN (COSTS OFF) SELECT id FROM users WHERE email LIKE 'User77%';
+    EXPLAIN (COSTS OFF) SELECT id FROM users WHERE email LIKE '%77@example.com';
+    EXPLAIN (COSTS OFF) SELECT id FROM users WHERE phone::int = 7000077;
+    EXPLAIN (COSTS OFF) SELECT id FROM users WHERE created::date = '2026-02-03';
+    EXPLAIN (COSTS OFF) SELECT id FROM users WHERE id = 77::numeric;
+  codeLang: sql
+  short: >-
+    The index is sorted by the column, not by lower(email), phone as a number or the day. Any function or cast around the column makes it useless. LIKE needs text_pattern_ops unless the collation is C, and a % at the start needs a trigram index. Leave the column alone and change the other side.
+  answer: |
+    | Query | What is compared | Repair |
+    |---|---|---|
+    | 1 | `lower(email)` | index on `(lower(email))` |
+    | 2 | order of the language, not of the characters | index with `text_pattern_ops` |
+    | 3 | the end of the text | trigram index with `pg_trgm` |
+    | 4 | `phone` converted to a number | compare with the text `'07000077'` |
+    | 5 | the day | a range on `created` |
+    | 6 | `id` converted to `numeric` | send an integer |
+
+    ```sql
+    CREATE INDEX users_email_lower ON users (lower(email));
+    CREATE INDEX users_email_prefix ON users (email text_pattern_ops);
+    ANALYZE users;
+
+    EXPLAIN (COSTS OFF) SELECT id FROM users WHERE lower(email) = 'user77@example.com';
+    EXPLAIN (COSTS OFF) SELECT id FROM users WHERE email LIKE 'User77%';
+    EXPLAIN (COSTS OFF) SELECT id FROM users
+    WHERE created >= timestamptz '2026-02-03' AND created < timestamptz '2026-02-04';
+    ```
+
+    ```text
+                            QUERY PLAN
+    -----------------------------------------------------------
+     Index Scan using users_email_lower on users
+       Index Cond: (lower(email) = 'user77@example.com'::text)
+
+                                     QUERY PLAN
+    ----------------------------------------------------------------------------
+     Index Scan using users_email_prefix on users
+       Index Cond: ((email ~>=~ 'User77'::text) AND (email ~<~ 'User78'::text))
+       Filter: (email ~~ 'User77%'::text)
+
+                                                                         QUERY PLAN
+    ----------------------------------------------------------------------------------------------------------------------------------------------------
+     Index Scan using users_created on users
+       Index Cond: ((created >= '2026-02-03 00:00:00+00'::timestamp with time zone) AND (created < '2026-02-04 00:00:00+00'::timestamp with time zone))
+    ```
+
+    Why doesn't an index on `(created::date)` work? `ERROR:  functions in index expression must be marked IMMUTABLE`. The day of a `timestamptz` depends on the zone of the session, so the index could become wrong. With a fixed zone, `((created AT TIME ZONE 'UTC')::date)`, it works. The range is simpler.
+
+    **Number 6 happens in Java.** `setBigDecimal` or a `BigDecimal` field for an integer column makes the database convert every row. An `int` or `long` for a `bigint` column is fine, since these types share their index operators.
+
+    Other reasons why an index isn't used:
+
+    - **Too many rows fit.** Then the Seq Scan is right.
+    - **The statistics are old**, for example directly after an import. Run `ANALYZE`.
+    - **The index is `INVALID`** after a failed `CREATE INDEX CONCURRENTLY`.
+    - **The first column of the index** isn't in the condition.
+    - **The table is tiny.**
+
+    An index on an expression also gives the planner statistics about it. That's a reason to run `ANALYZE` after creating it.
+
+    To find out if the index *could* be used, try `SET enable_seqscan = off` in your session, never in production.
+  followUps:
+    - How do you find indexes that are never used?
+    - What is citext, and what would you use instead?
+  mistakes:
+    - Creating a second index without knowing why the first one is ignored.
+    - Wrapping the column in a function, because it's shorter.
+  docs: https://www.postgresql.org/docs/17/indexes-expressional.html
+  tags: [indexes, expression-index, like, sargable, type-conversion, debugging]
+
+- id: pg-visits-to-the-table
+  level: hard
+  type: output
+  question: The index contains the e-mail and, through INCLUDE, the name. Watch the line Heap Fetches before and after an UPDATE that changes neither of them. What do the three plans show?
+  code: |
+    CREATE TABLE users (id int PRIMARY KEY, email text NOT NULL, name text, bio text);
+    INSERT INTO users SELECT n, 'u' || n || '@example.com', 'Name ' || n, repeat('x', 200)
+    FROM generate_series(1, 10000) n;
+    CREATE UNIQUE INDEX users_email ON users (email) INCLUDE (name);
+    VACUUM ANALYZE users;
+
+    EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
+    SELECT name FROM users WHERE email = 'u77@example.com';
+
+    UPDATE users SET bio = 'new' WHERE id = 77;
+    EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
+    SELECT name FROM users WHERE email = 'u77@example.com';
+
+    VACUUM users;
+    EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
+    SELECT name FROM users WHERE email = 'u77@example.com';
+  codeLang: sql
+  short: >-
+    0, then 1, then 0. An index doesn't know which row versions are visible. Only the visibility map says that everything on a page is visible to all. An UPDATE clears the bit of its page, so the table must be visited. VACUUM sets it again.
+  answer: |
+    ```text
+                                 QUERY PLAN
+    --------------------------------------------------------------------
+     Index Only Scan using users_email on users (actual rows=1 loops=1)
+       Index Cond: (email = 'u77@example.com'::text)
+       Heap Fetches: 0
+
+                                 QUERY PLAN
+    --------------------------------------------------------------------
+     Index Only Scan using users_email on users (actual rows=1 loops=1)
+       Index Cond: (email = 'u77@example.com'::text)
+       Heap Fetches: 1
+
+                                 QUERY PLAN
+    --------------------------------------------------------------------
+     Index Only Scan using users_email on users (actual rows=1 loops=1)
+       Index Cond: (email = 'u77@example.com'::text)
+       Heap Fetches: 0
+    ```
+
+    An **Index Only Scan** needs two things:
+
+    1. All columns of the query are in the index, here `email` for searching and `name` for the result.
+    2. The page of the table is marked as *all-visible*.
+
+    Without the second one, the plan still says *Index Only Scan*, but it visits the table for each row. So the name of the node isn't enough. Look at `Heap Fetches`.
+
+    `INCLUDE` puts a column only into the leaf pages. It can't be used for searching or sorting. Advantages over `(email, name)`:
+
+    - `UNIQUE` is valid for `email` alone.
+    - The upper pages of the index stay small.
+
+    **When is it worth it?** For queries that read many rows through the index, for example 5,000 entries of one customer, spread over 5,000 pages. For a single row, one visit more or less doesn't matter, as in this example.
+
+    **What it costs:** the index gets larger, and every change of `name` now has to write into the index too. Large columns aren't suitable. An entry of more than about 2,700 bytes is an error.
+
+    On tables that are changed all the time, the pages are seldom all-visible. Then autovacuum has to come more often: `ALTER TABLE users SET (autovacuum_vacuum_scale_factor = 0.02)`.
+
+    The best-known case is `SELECT count(*)`. It reads the smallest index, if the table was vacuumed recently. But it still has to read **all** entries. PostgreSQL doesn't store the number of rows.
+
+    And one more reason against `SELECT *`: with it, an Index Only Scan is practically never possible. JPA loads the whole entity, so use a projection there.
+  followUps:
+    - Why does a query on a GIN index never become an Index Only Scan?
+    - How do you get an estimated number of rows quickly?
+  mistakes:
+    - Adding five columns with INCLUDE for one rare query.
+    - Measuring right after an import, before VACUUM has run.
+  docs: https://www.postgresql.org/docs/17/indexes-index-only-scans.html
+  tags: [covering-index, index-only-scan, visibility-map, vacuum, include]
+
+- id: pg-only-one-active
+  level: hard
+  type: code
+  question: A user can have many ended subscriptions, but at most one active one. An active one has no end date. Let the database guarantee it. Why does UNIQUE (user_id, ended) not do that?
+  code: |
+    CREATE TABLE subscription (
+        id      int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        user_id int NOT NULL,
+        plan    text NOT NULL,
+        ended   date                      -- NULL: active
+    );
+    INSERT INTO subscription (user_id, plan, ended) VALUES
+        (7, 'basic', '2026-01-31'), (7, 'basic', '2026-02-28'), (7, 'pro', NULL);
+  codeLang: sql
+  short: >-
+    Create a partial unique index on user_id WHERE ended IS NULL. Only active rows are in it, so there can be one for each user. A normal UNIQUE treats two NULL as different and lets two active ones in.
+  answer: |
+    ```sql
+    CREATE UNIQUE INDEX one_active ON subscription (user_id) WHERE ended IS NULL;
+
+    INSERT INTO subscription (user_id, plan) VALUES (7, 'team');
+
+    INSERT INTO subscription (user_id, plan) VALUES (7, 'team')
+    ON CONFLICT (user_id) WHERE ended IS NULL
+    DO UPDATE SET plan = excluded.plan
+    RETURNING id, user_id, plan;
+    ```
+
+    ```text
+    ERROR:  duplicate key value violates unique constraint "one_active"
+    DETAIL:  Key (user_id)=(7) already exists.
+     id | user_id | plan
+    ----+---------+------
+      3 |       7 | team
+    ```
+
+    - The index contains only rows that fulfil its condition. Ended subscriptions don't count and take no space.
+    - With `ON CONFLICT`, repeat the `WHERE`. Otherwise you get *there is no unique or exclusion constraint matching the ON CONFLICT specification*.
+    - A check in Java before the insert can't guarantee it. Two requests at the same time both see *no active one*.
+
+    **The detail with `NULL`:** `UNIQUE (user_id, ended)` compares `(7, NULL)` with `(7, NULL)`. By the standard, two `NULL` aren't equal, so both rows are allowed. Since version 15, `UNIQUE NULLS NOT DISTINCT (user_id, ended)` treats them as equal. That solves this case too, but it also forbids two subscriptions that ended on the same day.
+
+    The same pattern for **deleted rows that are only marked**:
+
+    ```sql
+    CREATE TABLE users (id int PRIMARY KEY, email text NOT NULL, deleted_at timestamptz);
+    CREATE UNIQUE INDEX users_email ON users (lower(email)) WHERE deleted_at IS NULL;
+    ```
+
+    Now somebody can register again with the same address after the deletion.
+
+    Partial indexes are also good for **speed**: an index on jobs `WHERE state = 'open'` stays tiny, even with a hundred million finished ones. The query must contain the condition literally. With a parameter, `state = $1`, the planner can't know that it fits, at least in a generic plan.
+
+    A foreign key can't point to a partial unique index.
+  followUps:
+    - How do you forbid periods that overlap, and not just two open ones?
+    - Which SQLState does the error have?
+  mistakes:
+    - Storing 9999-12-31 only to make UNIQUE work.
+    - Relying on a check in the service.
+  docs: https://www.postgresql.org/docs/17/indexes-partial.html
+  tags: [partial-index, unique, null-values, soft-delete, constraints]
+
+- id: pg-page-one-thousand
+  level: hard
+  type: code
+  question: The list is sorted by date, newest first, and several posts have the same date. Page 1,001 is slow with OFFSET. Write the query that continues after the last post shown. Why doesn't created < ? alone work?
+  code: |
+    CREATE TABLE post (id int PRIMARY KEY, created timestamptz NOT NULL, title text);
+    INSERT INTO post SELECT n, timestamptz '2026-01-01 00:00+00' + n / 3 * interval '1 minute', 'Post ' || n
+    FROM generate_series(1, 25000) n;
+    CREATE INDEX post_newest ON post (created DESC, id DESC);
+    VACUUM ANALYZE post;
+
+    -- SELECT id, title FROM post ORDER BY created DESC, id DESC OFFSET 20000 LIMIT 20;
+  codeLang: sql
+  short: >-
+    Compare both columns as a pair, WHERE (created, id) < (?, ?) with ORDER BY created DESC, id DESC. The index jumps to this place and reads 20 entries. With the date alone, posts with the same date as the last one are lost. OFFSET has to read all skipped rows first.
+  answer: |
+    ```sql
+    EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+    SELECT id, title FROM post
+    ORDER BY created DESC, id DESC
+    OFFSET 20000 LIMIT 20;
+
+    EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+    SELECT id, title FROM post
+    WHERE (created, id) < ('2026-01-02 03:47+00', 5001)
+    ORDER BY created DESC, id DESC
+    LIMIT 20;
+    ```
+
+    ```text
+                                   QUERY PLAN
+    ------------------------------------------------------------------------
+     Limit (actual rows=20 loops=1)
+       Buffers: shared hit=226
+       ->  Index Scan using post_newest on post (actual rows=20020 loops=1)
+             Buffers: shared hit=226
+
+                                                   QUERY PLAN
+    --------------------------------------------------------------------------------------------------------
+     Limit (actual rows=20 loops=1)
+       Buffers: shared hit=3
+       ->  Index Scan using post_newest on post (actual rows=20 loops=1)
+             Index Cond: (ROW(created, id) < ROW('2026-01-02 03:47:00+00'::timestamp with time zone, 5001))
+             Buffers: shared hit=3
+    ```
+
+    20,020 rows read against 20, and 226 pages against 3. Both return the same 20 posts. And the second one costs the same for page 2 and page 100,000.
+
+    `(a, b) < (x, y)` is a **row comparison**: first by `a`, and by `b` only if `a` is equal. PostgreSQL uses it as an index condition. The long form, `a < x OR (a = x AND b < y)`, has the same meaning, but PostgreSQL 17 only uses it as a filter and reads from the beginning again.
+
+    The rules:
+
+    1. The order must be **unique**. Add the primary key at the end.
+    2. Both columns in the **same direction**. For `created DESC, id ASC`, a row comparison isn't possible.
+    3. An index with the same columns.
+    4. Columns without `NULL`.
+
+    The client gets the last `created` and `id` as a *cursor*, best as one encoded text, so that nobody builds something on its content. Use the full precision: PostgreSQL stores microseconds, and a date in JavaScript has only milliseconds.
+
+    | | `OFFSET` | Keyset |
+    |---|---|---|
+    | New posts while reading | entries appear twice | no effect |
+    | "Go to page 37" | yes | no |
+    | Number of pages | needs `count(*)` too | only "there's more" |
+
+    `OFFSET` is fine for the first pages and small tables, such as an admin screen.
+
+    For *about 25,000 results*, the estimate is often enough: `SELECT reltuples::bigint FROM pg_class WHERE relname = 'post'`.
+
+    How to build the API around it is in [REST APIs](/full-stack-java/rest-apis). Spring Data has `ScrollPosition.keyset()` for it.
+  followUps:
+    - How do you go one page back?
+    - What changes if the user may sort by price?
+  mistakes:
+    - Sorting by a column that isn't unique.
+    - Counting all rows for each page.
+  docs: https://www.postgresql.org/docs/17/functions-comparisons.html#ROW-WISE-COMPARISON
+  tags: [paging, keyset, offset, index, row-comparison]
+
+- id: pg-price-nine-as-text
+  level: hard
+  type: output
+  question: Three products in a jsonb column, each written a bit differently. What do these queries print?
+  code: |
+    CREATE TABLE doc (id int, data jsonb);
+    INSERT INTO doc VALUES
+      (1, '{"name": "pen", "price": 10, "tags": ["blue", "new"]}'),
+      (2, '{"name": "ink", "price": "9", "size": null}'),
+      (3, '{"price": 100, "name": "pad", "price": 30}');
+
+    SELECT id, data -> 'name' AS a, data ->> 'name' AS b,
+           data ->> 'size' AS c, data -> 'size' AS d, data ? 'size' AS e
+    FROM doc ORDER BY id;
+
+    SELECT id FROM doc WHERE data @> '{"tags": ["new"]}';
+    SELECT id FROM doc WHERE data @> '{"price": 9}';
+    SELECT data ->> 'price' AS price FROM doc ORDER BY data ->> 'price';
+    SELECT data FROM doc WHERE id = 3;
+  codeLang: sql
+  short: >-
+    -> returns JSON, so the name keeps its quotes, ->> returns text. A JSON null becomes an SQL NULL only with ->>. The price "9" is a text and not equal to the number 9. ->> also sorts as text, so 9 comes last. Of two equal keys, jsonb keeps the last.
+  answer: |
+    ```text
+     id |   a   |  b  |  c   |  d   | e
+    ----+-------+-----+------+------+---
+      1 | "pen" | pen | NULL | NULL | f
+      2 | "ink" | ink | NULL | null | t
+      3 | "pad" | pad | NULL | NULL | f
+
+     id
+    ----
+      1
+
+     id
+    ----
+
+     price
+    -------
+     10
+     30
+     9
+
+                 data
+    ------------------------------
+     {"name": "pad", "price": 30}
+    ```
+
+    - **Lower-case `null`** in column d is the JSON value `null`. It isn't `NULL`. `data -> 'size' IS NULL` is false for row 2 and true for the others.
+    - **`@>`** asks if the left document contains the right one. Types must be equal: `"9"` isn't `9`.
+    - **Sorting:** convert first, `ORDER BY (data ->> 'price')::int`.
+    - `jsonb` stores a parsed form: no spaces, its own order of the keys, no double keys. The type `json` keeps the original text. You need that only if a signature has to be checked.
+
+    **Indexes for `jsonb`:**
+
+    ```sql
+    CREATE INDEX doc_all   ON doc USING gin (data jsonb_path_ops);
+    CREATE INDEX doc_price ON doc (((data ->> 'price')::int));
+    ```
+
+    The first one helps `@>` with any key. It does **not** help `data ->> 'name' = 'pen'`. The second one is for exactly this expression, also with `<` and `ORDER BY`.
+
+    **From Java**, there are two traps. `setString` for a `jsonb` column fails with *column "j" is of type jsonb but expression is of type character varying*, so write `?::jsonb`. And the operator `?` collides with the parameter. In pgJDBC, write `??`.
+
+    **When is `jsonb` a good idea?** For data whose form you don't control or that differs for each row: answers of other systems, settings, attributes of products. Everything you search, join or check belongs in a normal column. There, you have types, `NOT NULL`, foreign keys and statistics. The planner can only guess how often a value appears inside of `jsonb`.
+
+    An update writes the whole document again, even if only one key changes. With documents of 100 kB and a counter inside, that gets expensive.
+  followUps:
+    - How do you turn an array in JSON into rows?
+    - How do you guarantee that price is always a number?
+  mistakes:
+    - Storing everything in jsonb to avoid migrations.
+    - Comparing -> with a text without quotes.
+  docs: https://www.postgresql.org/docs/17/datatype-json.html
+  tags: [jsonb, json, gin, operators, types]
+
+- id: pg-two-rows-expected
+  level: hard
+  type: debug
+  question: Each city has its own zip codes. For the city alone, the estimate is perfect. With the zip code as well, the planner expects 2 rows and gets 200. Where does this come from, why is it dangerous, and what helps?
+  code: |
+    CREATE TABLE address (id int PRIMARY KEY, city text, zip int);
+    INSERT INTO address SELECT n, 'city ' || n % 100, n % 100 * 10 + n % 2
+    FROM generate_series(1, 20000) n;
+    ANALYZE address;
+
+    EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF)
+    SELECT * FROM address WHERE city = 'city 7';
+
+    EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF)
+    SELECT * FROM address WHERE city = 'city 7' AND zip = 71;
+  codeLang: sql
+  short: >-
+    The planner keeps statistics for each column alone and multiplies the shares, as if they were independent. 1 percent times 1 percent of 20,000 rows is 2. But the zip code already implies the city. CREATE STATISTICS on both columns and ANALYZE tell the planner about it.
+  answer: |
+    The two plans:
+
+    ```text
+     Seq Scan on address  (cost=0.00..359.00 rows=200 width=15) (actual rows=200 loops=1)
+     Seq Scan on address  (cost=0.00..409.00 rows=2 width=15) (actual rows=200 loops=1)
+    ```
+
+    `rows=` in the first bracket is the **estimate**, in the second the **truth**. Compare them from the inside to the outside. The first node where they differ by a factor of ten or more is the cause. Everything above is built on this error.
+
+    Here, the scan itself isn't the problem. But if three more joins follow, the planner prepares for 2 rows and takes nested loops. With 200 or 200,000 rows, each join is then repeated that often. That's the usual story behind *the query has suddenly needed minutes since Monday*.
+
+    ```sql
+    CREATE STATISTICS address_city_zip (dependencies, ndistinct, mcv) ON city, zip FROM address;
+    ANALYZE address;
+
+    EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF)
+    SELECT * FROM address WHERE city = 'city 7' AND zip = 71;
+    ```
+
+    ```text
+                                          QUERY PLAN
+    --------------------------------------------------------------------------------------
+     Seq Scan on address  (cost=0.00..409.00 rows=200 width=15) (actual rows=200 loops=1)
+       Filter: ((city = 'city 7'::text) AND (zip = 71))
+       Rows Removed by Filter: 19800
+    ```
+
+    | Kind | Knows |
+    |---|---|
+    | `dependencies` | one column determines the other |
+    | `ndistinct` | number of combinations, for `GROUP BY city, zip` |
+    | `mcv` | the most frequent combinations with their share |
+
+    Other reasons for wrong estimates:
+
+    - **Old statistics** after an import. Autovacuum runs `ANALYZE` only after about 10 percent of changes. So do it yourself at the end of each import.
+    - **Too coarse** for skewed columns: `ALTER TABLE address ALTER COLUMN city SET STATISTICS 1000`. The default is 100 entries.
+    - **Functions and expressions**: the planner uses fixed assumptions, for example 0.5 percent for `=`. An index or `CREATE STATISTICS` on the expression helps.
+    - **Partly filled by a date**: today's rows aren't in the statistics yet.
+
+    What the planner knows is in the view `pg_stats`: `n_distinct`, `most_common_vals`, `histogram_bounds`, `correlation`.
+
+    PostgreSQL has no hints in the SQL by default. Version 19 brings an extension for it, `pg_plan_advice`. Repair the statistics first, not the plan.
+  followUps:
+    - Why isn't the estimate 1 for two conditions that exclude each other?
+    - What does correlation in pg_stats say?
+  mistakes:
+    - Looking only at the times and not at the rows.
+    - Switching off nested loops for the whole server.
+  docs: https://www.postgresql.org/docs/17/planner-stats.html#PLANNER-STATS-EXTENDED
+  tags: [statistics, estimates, explain, extended-statistics, planner, debugging]
+
+- id: pg-three-ways-to-join
+  level: hard
+  type: output
+  question: The same two tables, 2,000 customers with 10 orders each, in three queries. The planner takes a different join method each time. What is the reason for each choice?
+  code: |
+    CREATE TABLE customer (id int PRIMARY KEY, name text);
+    CREATE TABLE orders (id int PRIMARY KEY, customer_id int, total int);
+    INSERT INTO customer SELECT n, 'c' || n FROM generate_series(1, 2000) n;
+    INSERT INTO orders SELECT n, n * 7 % 2000 + 1, n % 500 FROM generate_series(1, 20000) n;
+    CREATE INDEX orders_customer ON orders (customer_id);
+    VACUUM ANALYZE customer, orders;
+
+    EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
+    SELECT * FROM customer c JOIN orders o ON o.customer_id = c.id WHERE c.id <= 2;
+
+    EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
+    SELECT * FROM customer c JOIN orders o ON o.customer_id = c.id;
+
+    EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
+    SELECT c.id, o.customer_id FROM customer c JOIN orders o ON o.customer_id = c.id ORDER BY c.id;
+  codeLang: sql
+  short: >-
+    Two customers are few, so a nested loop looks up their orders in the index. For all rows, a hash join reads both tables once and puts the smaller one into a hash table. In the third, both sides come sorted out of an index, so a merge join walks through them side by side and needs no sort.
+  answer: |
+    ```text
+                                     QUERY PLAN
+    ----------------------------------------------------------------------------
+     Nested Loop (actual rows=20 loops=1)
+       ->  Index Scan using customer_pkey on customer c (actual rows=2 loops=1)
+             Index Cond: (id <= 2)
+       ->  Bitmap Heap Scan on orders o (actual rows=10 loops=2)
+             Recheck Cond: (c.id = customer_id)
+             Heap Blocks: exact=20
+             ->  Bitmap Index Scan on orders_customer (actual rows=10 loops=2)
+                   Index Cond: (customer_id = c.id)
+
+                              QUERY PLAN
+    ---------------------------------------------------------------
+     Hash Join (actual rows=20000 loops=1)
+       Hash Cond: (o.customer_id = c.id)
+       ->  Seq Scan on orders o (actual rows=20000 loops=1)
+       ->  Hash (actual rows=2000 loops=1)
+             Buckets: 2048  Batches: 1  Memory Usage: 97kB
+             ->  Seq Scan on customer c (actual rows=2000 loops=1)
+
+                                         QUERY PLAN
+    -------------------------------------------------------------------------------------
+     Merge Join (actual rows=20000 loops=1)
+       Merge Cond: (c.id = o.customer_id)
+       ->  Index Only Scan using customer_pkey on customer c (actual rows=2000 loops=1)
+             Heap Fetches: 0
+       ->  Index Only Scan using orders_customer on orders o (actual rows=20000 loops=1)
+             Heap Fetches: 0
+    ```
+
+    | Method | Idea | Strong if | Weak if |
+    |---|---|---|---|
+    | Nested Loop | for each row on the left, search on the right | few rows on the left, index on the right | the left side is larger than estimated |
+    | Hash Join | hash table of the smaller side, then read the other | many rows, condition with `=` | the hash table doesn't fit into memory |
+    | Merge Join | both sorted, read them in parallel | sorted input from indexes | both have to be sorted first |
+
+    How to read the first plan: the upper child is the **outer** side, 2 customers. The lower child is the **inner** side and runs once for each of them, `loops=2`. `actual rows=10` is the **average of one run**. So the node returned 20 rows. In the same way, multiply the time in `actual time` by `loops`. That's the most common mistake when reading plans.
+
+    In the second plan, `Hash` is built from the smaller table. `Batches: 1` means that it fits into memory. A larger number means that parts were written to the disk. Then more `work_mem` helps, or fewer columns.
+
+    Nested loops also work for conditions such as `a.x BETWEEN b.from AND b.to`. Hash joins need `=`.
+
+    The order in the SQL text has no influence. The planner tries the orders itself, up to `join_collapse_limit`, 8 tables. Only with more does the text begin to matter.
+
+    **Foreign keys have no index by themselves.** Without `orders_customer`, the first plan would read all orders. Deleting a customer would read them too, in order to check the key. So create an index on the referencing column in nearly all cases.
+  followUps:
+    - Why is the inner table in the nested loop read with a bitmap?
+    - Which of the three can return the first row immediately?
+  mistakes:
+    - Reading the rows of an inner node without multiplying by loops.
+    - Thinking that nested loops are always bad.
+  docs: https://www.postgresql.org/docs/17/planner-optimizer.html
+  tags: [joins, nested-loop, hash-join, merge-join, explain]
+
+- id: pg-read-this-plan-aloud
+  level: hard
+  type: internals
+  question: A query for the three best Swiss customers returned this plan. Explain it line by line, from the inside to the outside. Where is most of the work, and would you change something?
+  code: |
+    EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, SUMMARY OFF)
+    SELECT c.name, sum(o.total)
+    FROM customer c JOIN orders o ON o.customer_id = c.id
+    WHERE c.country = 'CH' AND o.state = 'paid'
+    GROUP BY c.id ORDER BY sum(o.total) DESC LIMIT 3;
+
+     Limit  (cost=435.16..435.17 rows=3 width=24) (actual rows=3 loops=1)
+       Buffers: shared hit=227
+       ->  Sort  (cost=435.16..435.19 rows=10 width=24) (actual rows=3 loops=1)
+             Sort Key: (sum(o.total)) DESC
+             Sort Method: top-N heapsort  Memory: 25kB
+             Buffers: shared hit=227
+             ->  HashAggregate  (cost=434.94..435.04 rows=10 width=24) (actual rows=10 loops=1)
+                   Group Key: c.id
+                   Batches: 1  Memory Usage: 24kB
+                   Buffers: shared hit=227
+                   ->  Nested Loop  (cost=4.04..434.19 rows=150 width=20) (actual rows=200 loops=1)
+                         Buffers: shared hit=227
+                         ->  Seq Scan on customer c  (cost=0.00..19.50 rows=10 width=16) (actual rows=10 loops=1)
+                               Filter: (country = 'CH'::text)
+                               Rows Removed by Filter: 990
+                               Buffers: shared hit=7
+                         ->  Bitmap Heap Scan on orders o  (cost=4.04..41.32 rows=15 width=8) (actual rows=20 loops=10)
+                               Recheck Cond: (c.id = customer_id)
+                               Filter: (state = 'paid'::text)
+                               Heap Blocks: exact=200
+                               Buffers: shared hit=220
+                               ->  Bitmap Index Scan on orders_customer  (cost=0.00..4.04 rows=20 width=0) (actual rows=20 loops=10)
+                                     Index Cond: (customer_id = c.id)
+                                     Buffers: shared hit=20
+  codeLang: text
+  short: >-
+    It reads 1,000 customers and keeps 10. For each, it finds 20 orders through the index and fetches them from 20 different pages. That's 220 of the 227 pages. Then it groups, sorts and keeps three. The estimates are close. An index on (customer_id, state) INCLUDE (total) would save the visits to the table.
+  answer: |
+    The tables have 1,000 customers and 20,000 orders, with an index on `orders (customer_id)`.
+
+    | Step | Node | What it says |
+    |---|---|---|
+    | 1 | `Seq Scan on customer` | reads 7 pages, throws away 990 rows, 10 are left |
+    | 2 | `Bitmap Index Scan` | runs 10 times, finds 20 entries each, 2 pages for each run |
+    | 3 | `Bitmap Heap Scan` | fetches the rows from the table, 200 different pages in all |
+    | 4 | `Nested Loop` | puts both together, 10 × 20 = 200 rows |
+    | 5 | `HashAggregate` | one group for each customer, 10 groups |
+    | 6 | `Sort` | *top-N heapsort* only remembers the best three |
+    | 7 | `Limit` | the end |
+
+    **How to read the numbers:**
+
+    - `cost=4.04..434.19` is the cost until the first and until the last row. The unit isn't time. Reading one page in sequence costs 1.
+    - Costs and buffers contain everything **below**. The node's own work is its number minus that of its children.
+    - `rows` is for **one** loop, `Buffers` is the sum of **all** loops. So 20 × 10 rows, but 220 is already the total.
+    - `hit` was found in the cache of PostgreSQL. `read` came from outside, from the operating system or the disk. One page has 8 kB.
+
+    **Judgement:** expected 150, got 200. That's good enough. The work is in step 3, as the orders of one customer are spread over the whole table. With this index, the table isn't needed any more:
+
+    ```sql
+    CREATE INDEX orders_paid ON orders (customer_id, state) INCLUDE (total); -- not run
+    ```
+
+    Would you really do it? 227 pages from the cache are far below a millisecond. Only if the query runs thousands of times a second, or if there are millions of orders. An index on `country` saves at most 7 pages.
+
+    **The order for each plan:** first the estimates, then the node with the most buffers or time of its own, then *Rows Removed by Filter*, then files on the disk (`temp read`, `external merge`). Don't look at the top line first. It only has the total.
+
+    `TIMING OFF` was used here so that the plan looks the same each time. In real life, leave the times on.
+  followUps:
+    - What does a high value for read mean if the second run shows only hit?
+    - Where does the time for sending the result appear?
+  mistakes:
+    - Comparing costs with milliseconds.
+    - Adding up the buffers of all lines.
+  docs: https://www.postgresql.org/docs/17/using-explain.html#USING-EXPLAIN-ANALYZE
+  tags: [explain, buffers, cost, loops, performance]
+
+- id: pg-who-sets-the-number
+  level: hard
+  type: output
+  question: The invoice has an identity column of each kind and a computed column. Some inserts fail. What does this print, and which number does the last invoice get?
+  code: |
+    CREATE TABLE invoice (
+        id    bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        nr    int GENERATED BY DEFAULT AS IDENTITY UNIQUE,
+        net   numeric(10,2) NOT NULL,
+        gross numeric(10,2) GENERATED ALWAYS AS (net * 1.19) STORED
+    );
+    INSERT INTO invoice (net) VALUES (100) RETURNING *;
+    INSERT INTO invoice (id, net) VALUES (50, 10);
+    INSERT INTO invoice (nr, net) VALUES (2, 20) RETURNING *;
+    INSERT INTO invoice (net) VALUES (30);
+    INSERT INTO invoice (net) VALUES (40) RETURNING *;
+    UPDATE invoice SET net = 200 WHERE id = 1 RETURNING gross;
+    UPDATE invoice SET gross = 1 WHERE id = 1;
+  codeLang: sql
+  short: >-
+    ALWAYS refuses a value of your own, BY DEFAULT accepts it, but the sequence doesn't notice. So the next invoice also wants nr 2 and fails. The failed insert has used up its numbers, and the last one gets id 4 and nr 3. gross follows net and can't be set.
+  answer: |
+    ```text
+     id | nr |  net   | gross
+    ----+----+--------+--------
+      1 |  1 | 100.00 | 119.00
+
+    ERROR:  cannot insert a non-DEFAULT value into column "id"
+    DETAIL:  Column "id" is an identity column defined as GENERATED ALWAYS.
+    HINT:  Use OVERRIDING SYSTEM VALUE to override.
+     id | nr |  net  | gross
+    ----+----+-------+-------
+      2 |  2 | 20.00 | 23.80
+
+    ERROR:  duplicate key value violates unique constraint "invoice_nr_key"
+    DETAIL:  Key (nr)=(2) already exists.
+     id | nr |  net  | gross
+    ----+----+-------+-------
+      4 |  3 | 40.00 | 47.60
+
+     gross
+    --------
+     238.00
+
+    ERROR:  column "gross" can only be updated to DEFAULT
+    DETAIL:  Column "gross" is a generated column.
+    ```
+
+    What happened to the two sequences:
+
+    | Insert | `id` | `nr` |
+    |---|---|---|
+    | 100 | 1 | 1 |
+    | 10 with `id` 50 | refused before a number was taken | |
+    | 20 with `nr` 2 | 2 | not asked |
+    | 30 | 3 | 2, already there, error |
+    | 40 | 4 | 3 |
+
+    A sequence never goes back, not even after a rollback. Otherwise, all inserts would have to wait for each other. So numbers have **gaps**, and that's no error. If the tax office wants invoice numbers without gaps, they need a table with a counter that's locked in the same transaction.
+
+    **After an import with own ids**, the sequence still stands at 1. Set it:
+
+    ```sql
+    SELECT setval(pg_get_serial_sequence('invoice', 'nr'), (SELECT max(nr) FROM invoice));
+    ```
+
+    `ALWAYS` protects you from this mistake. For a copy of data, there's `INSERT … OVERRIDING SYSTEM VALUE`. In JPA, `GenerationType.IDENTITY` works with both kinds.
+
+    **Generated columns**
+
+    - The expression may only use columns of the same row and immutable functions. `now()` isn't possible.
+    - `STORED` computes when writing. The column needs space and can have an index.
+    - A rate such as 1.19 in the definition is a bad example, in fact. If it changes, the table has to be rewritten, and old invoices would change too. Better are derived values that are always true, such as `lower(email)`, a `tsvector`, or `quantity * unit_price`.
+    - PostgreSQL 18 adds `VIRTUAL`, computed when reading. It's the default there if you write neither. So always write `STORED` or `VIRTUAL`.
+
+    `RETURNING` saves the second query for generated values. PostgreSQL 18 can also return the previous ones: `RETURNING old.net, new.net`.
+  followUps:
+    - Why does Hibernate often ask a sequence for 50 numbers at once?
+    - How does a generated column differ from a trigger?
+  mistakes:
+    - Treating gaps as lost data.
+    - Importing ids and not adjusting the sequence.
+  docs: https://www.postgresql.org/docs/17/ddl-generated-columns.html
+  tags: [identity, sequence, generated-column, returning]
+
+- id: pg-list-of-states
+  level: hard
+  type: scenario
+  question: An order has the states open, paid and sent, and soon more. Compare these four ways to store it. Which one do you choose for a Java application that maps the state to an enum?
+  code: |
+    a)  state text NOT NULL
+    b)  state text NOT NULL CHECK (state IN ('open', 'paid', 'sent'))
+    c)  CREATE TYPE order_state AS ENUM ('open', 'paid', 'sent');
+    d)  state_id smallint NOT NULL REFERENCES order_state (id)
+  codeLang: text
+  short: >-
+    Text with CHECK is the best default. It's readable, easy to extend and works with EnumType.STRING. An enum type is compact and sorted, but values can't be removed. A table fits if the states have more data or if users edit them. Text without a check lets typing errors in.
+  answer: |
+    | | a) text | b) text + `CHECK` | c) enum type | d) table |
+    |---|---|---|---|---|
+    | Wrong value | accepted | error | error | error |
+    | Add a value | nothing to do | replace the constraint | `ALTER TYPE … ADD VALUE` | `INSERT` |
+    | Remove a value | nothing to do | replace the constraint | **not possible** | `DELETE` |
+    | Readable in SQL | yes | yes | yes | only with a join |
+    | More data for each state | no | no | no | yes |
+    | From Java | `setString` | `setString` | needs a cast | a number |
+
+    What an enum type does:
+
+    ```sql
+    CREATE TYPE order_state AS ENUM ('open', 'paid', 'sent');
+    CREATE TABLE orders (id int, state order_state);
+    INSERT INTO orders VALUES (1, 'sent'), (2, 'open'), (3, 'paid');
+    SELECT * FROM orders WHERE state > 'open' ORDER BY state;
+    INSERT INTO orders VALUES (4, 'Open');
+    ALTER TYPE order_state ADD VALUE 'packed' BEFORE 'sent';
+    SELECT enum_range(NULL::order_state);
+    ALTER TYPE order_state DROP VALUE 'packed';
+    ```
+
+    ```text
+     id | state
+    ----+-------
+      3 | paid
+      1 | sent
+
+    ERROR:  invalid input value for enum order_state: "Open"
+    LINE 1: INSERT INTO orders VALUES (4, 'Open');
+                                          ^
+           enum_range
+    -------------------------
+     {open,paid,packed,sent}
+
+    ERROR:  dropping an enum value is not implemented
+    LINE 1: ALTER TYPE order_state DROP VALUE 'packed';
+                                   ^
+    ```
+
+    - It sorts in the order of its **definition**, not by the alphabet. Sometimes that's practical.
+    - 4 bytes for each value. `'sent'` as text has 5 in a table. So space is no argument with short words.
+    - A new value can't be used in the same transaction in which it was added. For Flyway, that means two migrations.
+    - `ps.setString(…)` fails with *column "state" is of type order_state but expression is of type character varying*. Write `?::order_state`, or use `@JdbcTypeCode(SqlTypes.NAMED_ENUM)` in Hibernate.
+
+    **The choice:** b) for states that the code knows. A new state needs new code anyway, and the migration comes with it. For large tables, replace the constraint with `NOT VALID` and `VALIDATE`. d) if somebody maintains the list in the application, or if it has names in several languages.
+
+    Never store `EnumType.ORDINAL`, the position in the Java enum. Somebody sorts the constants one day, and every paid order becomes an open one.
+
+    The list of allowed values says nothing about the allowed **changes**. That *sent* can't become *open* again is a rule for the service, or for an `UPDATE … WHERE state = 'paid'` that checks the number of rows.
+  followUps:
+    - How do you rename a value?
+    - Is an index on state useful?
+  mistakes:
+    - Using a boolean for something that soon has a third state.
+    - Storing the number of the Java enum constant.
+  docs: https://www.postgresql.org/docs/17/datatype-enum.html
+  tags: [enum, check-constraint, lookup-table, design, types]
+
+- id: pg-one-column-stops-the-shop
+  level: hard
+  type: debug
+  question: Adding a column takes a few milliseconds in the test. In production, the whole shop stands still for four minutes, even for simple reads. This is what pg_stat_activity shows. What is going on, and how do you prevent it next time?
+  code: |
+    -- three of the sessions during the outage
+     application_name |        state        | waits_for |                  query                   | blocked_by
+    ------------------+---------------------+-----------+------------------------------------------+-------------
+     report           | idle in transaction | Client    | select count(*) from orders;             | {}
+     migration        | active              | Lock      | alter table orders add column note text; | {report}
+     shop             | active              | Lock      | select * from orders where id=1;         | {migration}
+  codeLang: text
+  short: >-
+    ALTER TABLE needs an ACCESS EXCLUSIVE lock and waits for the open transaction of the report. Everybody who comes later queues behind it, even readers. End the report's transaction now. Next time, set lock_timeout for the migration and repeat it, so it gives up instead of blocking everyone.
+  answer: |
+    Three sessions, one queue:
+
+    1. **report** has read `orders` and not ended its transaction. It holds an `ACCESS SHARE` lock, the weakest one. Normally, it disturbs nobody.
+    2. **migration** needs `ACCESS EXCLUSIVE`. This is in conflict with every other lock, so it waits.
+    3. **shop** only wants to read. Its lock wouldn't be in conflict with the report. But it *is* in conflict with the migration, which stands before it in the queue. So it waits too.
+
+    The change itself would take milliseconds. The **waiting** is the outage.
+
+    Find out who blocks whom:
+
+    ```sql
+    SELECT a.pid, a.application_name, a.state, a.wait_event_type AS waits_for, left(a.query, 40) AS query,
+           pg_blocking_pids(a.pid) AS blocked_by, now() - a.xact_start AS since
+    FROM pg_stat_activity a
+    WHERE a.datname = current_database() AND a.pid <> pg_backend_pid()
+    ORDER BY a.xact_start;
+    ```
+
+    **Now:** cancel the migration with `pg_cancel_backend(pid)`. Then the shop works again at once. After that, take care of the report. It's *idle in transaction*, so there's no query to cancel, and only `pg_terminate_backend(pid)` helps.
+
+    **Next time:**
+
+    ```sql
+    SET lock_timeout = '2s';
+    ALTER TABLE orders ADD COLUMN note text; -- not run
+    ```
+
+    After two seconds, it stops with *canceling statement due to lock timeout*, SQLState `55P03`. The queue dissolves, and the migration is tried again a little later. With Flyway, the `SET` stands in the script or in the start settings of the connection.
+
+    | Operation | Blocks reads | Blocks writes |
+    |---|---|---|
+    | `ALTER TABLE … ADD COLUMN`, `DROP COLUMN` | yes, shortly | yes |
+    | `CREATE INDEX` | no | **yes, during the build** |
+    | `CREATE INDEX CONCURRENTLY` | no | no |
+    | `ADD FOREIGN KEY` | no | yes, on both tables |
+    | `VALIDATE CONSTRAINT` | no | no |
+    | `VACUUM FULL`, `CLUSTER` | yes, for hours | yes |
+
+    And against the cause: `idle_in_transaction_session_timeout = '60s'` for the application, and no transactions that wait for a person or a mail server. More about the locks is in the [portal lesson](/learn/database/advanced/locks-and-deadlocks) and in [Transactions](/full-stack-java/transactions).
+  followUps:
+    - Why may CREATE INDEX CONCURRENTLY not run in a transaction?
+    - What do you do with an index that is INVALID afterwards?
+  mistakes:
+    - Testing a migration only on a database without traffic.
+    - Killing the shop's sessions instead of the migration.
+  docs: https://www.postgresql.org/docs/17/explicit-locking.html#LOCKING-TABLES
+  tags: [locks, migration, lock-timeout, ddl, debugging, operations]
+
+- id: pg-not-null-without-downtime
+  level: hard
+  type: code
+  question: The table has 200 million rows, and the shop is open all day. The column country has gaps and should become NOT NULL. Write the steps of the migration so that nobody waits for long.
+  code: |
+    CREATE TABLE users (id int PRIMARY KEY, email text, country text);
+    INSERT INTO users SELECT n, 'u' || n, CASE WHEN n % 10 > 0 THEN 'IN' END
+    FROM generate_series(1, 20000) n;
+
+    -- ALTER TABLE users ALTER COLUMN country SET NOT NULL;
+    -- needs ACCESS EXCLUSIVE and reads the whole table meanwhile
+  codeLang: sql
+  short: >-
+    First a CHECK constraint with NOT VALID, which only applies to new rows and is set in an instant. Then fill the gaps in small portions. Then VALIDATE CONSTRAINT, which reads everything but lets others read and write. After that, SET NOT NULL uses the proof and needs no scan. Finally drop the CHECK.
+  answer: |
+    ```sql
+    -- 1. from now on, no new gaps
+    ALTER TABLE users ADD CONSTRAINT country_set CHECK (country IS NOT NULL) NOT VALID;
+
+    -- 2. fill the old ones, in portions, each in its own transaction
+    UPDATE users SET country = 'XX' WHERE country IS NULL AND id BETWEEN 1 AND 10000;
+    UPDATE users SET country = 'XX' WHERE country IS NULL AND id BETWEEN 10001 AND 20000;
+
+    -- 3. check everything, without blocking writers
+    ALTER TABLE users VALIDATE CONSTRAINT country_set;
+
+    -- 4. takes the proof from the constraint, no scan
+    ALTER TABLE users ALTER COLUMN country SET NOT NULL;
+    ALTER TABLE users DROP CONSTRAINT country_set;
+
+    SELECT attname, attnotnull FROM pg_attribute
+    WHERE attrelid = 'users'::regclass AND attname = 'country';
+    ```
+
+    ```text
+     attname | attnotnull
+    ---------+------------
+     country | t
+    ```
+
+    With `client_min_messages = debug1`, step 4 says so itself: *existing constraints on column "users.country" are sufficient to prove that it does not contain nulls*.
+
+    Before step 1, the new version of the application must already fill the column. Otherwise its inserts fail. So the order is: deploy the code, then the constraint.
+
+    PostgreSQL 18 can do it directly: `ADD CONSTRAINT … NOT NULL country NOT VALID`, then `VALIDATE`.
+
+    **What is fast and what rewrites the table:**
+
+    | Change | Cost |
+    |---|---|
+    | `ADD COLUMN x int` | instantly |
+    | `ADD COLUMN x int NOT NULL DEFAULT 0` | instantly, since version 11 |
+    | `… DEFAULT gen_random_uuid()` | **rewrites**, each row needs another value |
+    | `varchar(50)` to `varchar(100)` or `text` | instantly |
+    | `varchar(100)` to `varchar(50)` | **rewrites**, and fails if a text is too long |
+    | `int` to `bigint` | **rewrites** table and indexes |
+    | `DROP COLUMN` | instantly, the space is freed later |
+
+    A rewrite holds `ACCESS EXCLUSIVE` the whole time. For `int` to `bigint`, do it in steps: a new column, a trigger that keeps both equal, fill in portions, swap the names.
+
+    **Why portions?** One `UPDATE` of 200 million rows creates 200 million dead rows, holds its row locks until the end, and a rollback wastes everything. With 10,000 rows for each transaction and a short pause, autovacuum and the replicas can keep up.
+
+    Each step gets `SET lock_timeout`, since even an instant change has to wait for its lock.
+  followUps:
+    - How do you add a foreign key in the same way?
+    - Why don't the portions belong into one Flyway script?
+  mistakes:
+    - Doing all steps in one transaction.
+    - Testing with 1,000 rows and finding it fast.
+  docs: https://www.postgresql.org/docs/17/sql-altertable.html#SQL-ALTERTABLE-NOTES
+  tags: [migration, not-null, not-valid, zero-downtime, ddl]
+
+- id: pg-two-levels-down
+  level: advanced
+  type: internals
+  question: The extension pageinspect shows the pages of an index. 100,000 rows, three indexes. What does this print roughly, how many pages does a search visit, and why is the index on kind so small?
+  code: |
+    CREATE EXTENSION pageinspect;
+    CREATE TABLE t (id int, kind int, code text);
+    INSERT INTO t SELECT n, n % 10, md5(n::text) FROM generate_series(1, 100000) n;
+    CREATE INDEX t_id ON t (id);
+    CREATE INDEX t_kind ON t (kind);
+    CREATE INDEX t_code ON t (code);
+
+    SELECT i AS index, (SELECT level FROM bt_metap(i)) AS level, pg_relation_size(i) / 8192 AS pages
+    FROM unnest(ARRAY['t_id', 't_kind', 't_code']) i;
+
+    SELECT type, live_items, btpo_prev, btpo_next FROM bt_page_stats('t_id', 1);
+    SELECT itemoffset, ctid, data FROM bt_page_items('t_id', 3) LIMIT 3;
+  codeLang: sql
+  short: >-
+    Level 1 means a root and leaves below it, so a search visits two pages and then the table. The long texts need three levels. Equal keys are stored once with a list of rows, so the index on kind is a third of the size. The leaves are linked to their neighbours, which makes ranges cheap.
+  answer: |
+    ```text
+     index  | level | pages
+    --------+-------+-------
+     t_id   |     1 |   276
+     t_kind |     1 |    87
+     t_code |     2 |   724
+
+     type | live_items | btpo_prev | btpo_next
+    ------+------------+-----------+-----------
+     l    |        367 |         0 |         2
+
+     itemoffset | ctid  |          data
+    ------------+-------+-------------------------
+              1 | (1,0) |
+              2 | (2,1) | 6f 01 00 00 00 00 00 00
+              3 | (4,1) | dd 02 00 00 00 00 00 00
+    ```
+
+    How a B-tree is built in PostgreSQL:
+
+    - Page 0 is the **metapage**. It knows where the **root** is.
+    - Inner pages contain keys and point to the page below. The third query shows the root: entry 2 says that page 2 begins with the key `6f 01`, which is 367.
+    - **Leaf pages** contain each key with its `ctid`, the place of the row in the table. Here 367 entries on the first one.
+    - `btpo_next` is the right neighbour. A range query finds the start and then walks along the leaves. Backwards works too.
+
+    The height grows slowly. With about 300 entries on a page, two levels reach 300 × 300 = 90,000 entries, three levels 27 million, four levels 8 billion. So looking up one row by a number costs about 3 or 4 pages in the index plus one in the table. The upper pages are nearly always in the cache.
+
+    **Why the width of the key matters.** The `md5` texts are 32 characters long. So fewer fit on a page, and the index needs 724 pages instead of 276. Inner pages shorten the keys as far as possible, but the leaves need them completely.
+
+    **Deduplication** (since version 13) stores an equal key once, followed by a sorted list of `ctid`. That's why an index on a foreign key is smaller than it used to be.
+
+    If a page is full, it's **split**. Half of the entries move to a new page, and the page above gets another pointer. With ascending keys, only the last page is split, and the old one stays 90 percent full. With random keys, such as UUID v4, splits happen everywhere.
+
+    A B-tree can do `=`, `<`, `>`, `BETWEEN`, `IN`, `IS NULL`, `ORDER BY` and the beginning of a text. It can't do *contains* or *overlaps*. For that, there are GIN and GiST.
+  followUps:
+    - What happens to the entry when a row is deleted?
+    - Why does a B-tree not get smaller by itself?
+  mistakes:
+    - Thinking that an index has only two children for each node, like a binary tree.
+    - Ignoring the width of the key.
+  docs: https://www.postgresql.org/docs/17/btree.html#BTREE-IMPLEMENTATION
+  tags: [b-tree, index-internals, pageinspect, deduplication, page-split]
+
+- id: pg-hot-or-not
+  level: advanced
+  type: output
+  question: One row is updated five times. Twice in the middle, the indexes change something. hot counts the updates that didn't have to touch an index. What does this print?
+  code: |
+    CREATE TABLE users (id int PRIMARY KEY, email text, seen int);
+    CREATE INDEX users_email ON users (email);
+    INSERT INTO users VALUES (1, 'a@example.com', 0);
+    SELECT ctid, seen FROM users;
+
+    UPDATE users SET seen = 1;
+    UPDATE users SET seen = 2;
+    SELECT ctid, seen FROM users;
+
+    UPDATE users SET email = 'b@example.com';
+    CREATE INDEX users_seen ON users (seen);
+    UPDATE users SET seen = 3;
+    UPDATE users SET seen = 3;
+
+    DO $$ BEGIN PERFORM pg_stat_force_next_flush(); END $$;
+    SELECT n_tup_upd AS updates, n_tup_hot_upd AS hot, n_dead_tup AS dead FROM pg_stat_user_tables;
+  codeLang: sql
+  short: >-
+    5 updates, 3 of them hot, 5 dead versions. The first two change no indexed column. The change of the e-mail does, and so does the first seen = 3, after the new index. The last one writes the same value again, so the index needs no change. But it still creates a new version of the row.
+  answer: |
+    ```text
+     ctid  | seen
+    -------+------
+     (0,1) |    0
+
+     ctid  | seen
+    -------+------
+     (0,3) |    2
+
+     updates | hot | dead
+    ---------+-----+------
+           5 |   3 |    5
+    ```
+
+    An `UPDATE` never changes a row in place. It writes a **new version** and marks the old one. `ctid` shows the place: page 0, entry 1, and after two updates entry 3.
+
+    Normally, each index needs a new entry that points to the new version. With five indexes, one changed number means six writes. **HOT** (*heap-only tuple*) avoids it if two conditions are met:
+
+    1. No indexed column has a **different value**. Since version 16, BRIN indexes don't count.
+    2. The new version fits on the **same page**.
+
+    Then the indexes keep pointing to the old place, and from there, a chain leads to the new version. And a later query can clean up such chains on its page by itself, without waiting for `VACUUM`.
+
+    What follows from it:
+
+    - An index on a column that changes all the time, such as `last_seen` or a counter, makes **every** update expensive. Ask if the query is worth it.
+    - Leave room on the pages for tables with many updates: `ALTER TABLE users SET (fillfactor = 80)`. It applies to new pages.
+    - Updates that change nothing still cost a version, WAL and a trigger call. Add `AND seen IS DISTINCT FROM 3`. Hibernate writes only entities that have changed, but then, by default, all their columns. Since equal values don't count, HOT still works.
+
+    Look at real numbers:
+
+    ```sql
+    SELECT relname, n_tup_upd, round(100.0 * n_tup_hot_upd / nullif(n_tup_upd, 0)) AS hot_percent
+    FROM pg_stat_user_tables ORDER BY n_tup_upd DESC LIMIT 10;
+    ```
+
+    With a low percentage on a table with many updates, look for superfluous indexes first, then at `fillfactor`.
+  followUps:
+    - Where does the old version go, and who still needs it?
+    - Why don't you set fillfactor to 50 everywhere?
+  mistakes:
+    - Thinking that an UPDATE with the same value costs nothing.
+    - Creating indexes on counters and time stamps without need.
+  docs: https://www.postgresql.org/docs/17/storage-hot.html
+  tags: [hot, mvcc, update, fillfactor, indexes, internals]
+
+- id: pg-space-that-stays
+  level: advanced
+  type: output
+  question: The sizes are counted in pages after each step. The table has 20,000 rows all the time, until most of them are deleted at the end. What does this print, and when do the files get smaller?
+  code: |
+    CREATE TABLE event (id int PRIMARY KEY, state text);
+    CREATE FUNCTION pages() RETURNS TABLE ("table" bigint, "index" bigint) LANGUAGE sql AS
+      $$ SELECT pg_relation_size('event') / 8192, pg_relation_size('event_pkey') / 8192 $$;
+    INSERT INTO event SELECT n, 'new' FROM generate_series(1, 20000) n;
+    SELECT * FROM pages();
+    UPDATE event SET state = 'old';
+    SELECT * FROM pages();
+    VACUUM event;
+    UPDATE event SET state = 'new';
+    SELECT * FROM pages();
+    DELETE FROM event WHERE id <= 19000;
+    VACUUM event;
+    SELECT * FROM pages();
+    VACUUM FULL event;
+    SELECT * FROM pages();
+  codeLang: sql
+  short: >-
+    The first UPDATE doubles both files, since each row gets a second version. VACUUM makes the old space free for reuse, so the next UPDATE needs no more. After the DELETE, the files keep their size. Only VACUUM FULL writes them new and small, but it locks the table.
+  answer: |
+    ```text
+     table | index
+    -------+-------
+        89 |    57
+
+     table | index
+    -------+-------
+       177 |   112
+
+     table | index
+    -------+-------
+       177 |   112
+
+     table | index
+    -------+-------
+       177 |   112
+
+     table | index
+    -------+-------
+         5 |     5
+    ```
+
+    - **After the first `UPDATE`:** 20,000 old and 20,000 new versions. The index has doubled too, although `id` hasn't changed, because the new versions didn't fit on the same page.
+    - **After `VACUUM` and the second `UPDATE`:** the same size. The space of the dead versions was used again. That's the normal state of a healthy table: some air inside, but stable.
+    - **After the `DELETE`:** 95 percent of the rows are gone. `VACUUM` gives space back to the system only if the **last** pages of the file are completely empty. The rows that are left stand at the end here.
+    - **`VACUUM FULL`** writes a new file with the living rows.
+
+    **Bloat** is the part that is empty but isn't used again. It appears if more dead rows come in than `VACUUM` can remove, or after one large deletion. A Seq Scan then reads empty pages, and the cache is filled with air.
+
+    | Problem | Measure |
+    |---|---|
+    | autovacuum comes too late on a large table | `autovacuum_vacuum_scale_factor` of 0.01 or 0.02 for this table. The default is 0.2, that's 20 percent of the rows |
+    | an index is bloated | `REINDEX INDEX CONCURRENTLY` |
+    | a table is bloated | `VACUUM FULL` in a maintenance window, or the extension `pg_repack` |
+    | old data is deleted every month | partitions, then `DROP TABLE` instead of `DELETE` |
+
+    `VACUUM FULL` needs `ACCESS EXCLUSIVE`, so nobody can even read, and it needs space for the second file. PostgreSQL 19 brings `REPACK (CONCURRENTLY)`, which lets others read and write.
+
+    `VACUUM` has more tasks: it maintains the visibility map for Index Only Scans, and it *freezes* old rows, so that the transaction numbers don't run out. So never switch autovacuum off. Make it faster instead.
+
+    The background is in the [portal lesson about MVCC](/learn/database/advanced/mvcc-and-vacuum).
+  followUps:
+    - How do you measure bloat?
+    - What does TRUNCATE do differently from DELETE?
+  mistakes:
+    - Running VACUUM FULL every night.
+    - Expecting that DELETE makes the disk emptier.
+  docs: https://www.postgresql.org/docs/17/routine-vacuuming.html#VACUUM-FOR-SPACE-RECOVERY
+  tags: [vacuum, bloat, mvcc, storage, autovacuum]
+
+- id: pg-dead-but-not-removable
+  level: advanced
+  type: debug
+  question: The job table has 1,000 rows but grows and gets slower every hour. Autovacuum is running. By hand, VACUUM reports this. What holds the dead rows, and where do you look?
+  code: |
+    VACUUM (VERBOSE) job;
+
+    INFO:  finished vacuuming "shop.public.job": index scans: 0
+    pages: 0 removed, 14 remain, 14 scanned (100.00% of total)
+    tuples: 0 removed, 3000 remain, 2000 are dead but not yet removable
+    removable cutoff: 1089, which was 2 XIDs old when operation ended
+  codeLang: text
+  short: >-
+    Somebody could still see the old versions, so VACUUM must not remove them. Usually it's a transaction that has been open for hours, in any table of this database. Others are a forgotten prepared transaction, a replication slot, or a replica with hot_standby_feedback. Find the oldest xmin and end its owner.
+  answer: |
+    A dead row may go when no running transaction can see it any more. `VACUUM` calculates this limit for the whole database, not for each table. So a report that reads **another** table also stops the cleaning of `job`.
+
+    This output comes from exactly this situation: one session had started a `REPEATABLE READ` transaction and read a different table. In the meantime, all 1,000 jobs were updated twice. After the `COMMIT` of the first session, the next `VACUUM` removed all dead rows.
+
+    **Look at the four places:**
+
+    ```sql
+    SELECT pid, application_name, state, now() - xact_start AS open_for, backend_xmin
+    FROM pg_stat_activity
+    WHERE backend_xmin IS NOT NULL OR backend_xid IS NOT NULL
+    ORDER BY greatest(age(backend_xmin), age(backend_xid)) DESC;
+
+    SELECT gid, prepared FROM pg_prepared_xacts ORDER BY prepared;
+
+    SELECT slot_name, active, xmin, catalog_xmin FROM pg_replication_slots;
+
+    SELECT application_name, backend_xmin FROM pg_stat_replication;
+    ```
+
+    | Cause | Typical in Java |
+    |---|---|
+    | *idle in transaction* | an exception without rollback, a call to another service in `@Transactional` |
+    | a long query | report or export on the main server |
+    | prepared transaction | a broken two-phase commit |
+    | replication slot | a consumer such as Debezium was switched off |
+
+    **Why a job table suffers so much:** each job is updated several times, so nearly all versions are dead. `SELECT … WHERE state = 'open' ORDER BY id LIMIT 1` begins at the oldest entry and has to step over all of them, each time.
+
+    **Prevent it:**
+
+    - `idle_in_transaction_session_timeout` for the application. Since version 17, `transaction_timeout` limits the whole transaction too.
+    - Long reports on a replica, without `hot_standby_feedback`, or in short portions.
+    - An alarm on the age of the oldest transaction, for example above 10 minutes.
+    - `max_slot_wal_keep_size` for slots, so that a dead consumer doesn't fill the disk as well.
+
+    More about transactions and snapshots is in [Transactions](/full-stack-java/transactions).
+  followUps:
+    - Does an open transaction in READ COMMITTED hold something too?
+    - What does transaction id wraparound have to do with it?
+  mistakes:
+    - Making autovacuum more aggressive, although it isn't allowed to remove anything.
+    - Searching only among the sessions that use this table.
+  docs: https://www.postgresql.org/docs/17/routine-vacuuming.html#VACUUM-BASICS
+  tags: [vacuum, long-transactions, xmin, monitoring, debugging]
+
+- id: pg-sixth-time-is-different
+  level: advanced
+  type: output
+  question: Tenant 1 owns half of the orders, each of the others about 20. The same prepared statement runs seven times. What is the plan for tenant 1 the first and the last time, and why isn't it the same?
+  code: |
+    CREATE TABLE orders (id int PRIMARY KEY, tenant int, note text);
+    INSERT INTO orders SELECT n, CASE WHEN n % 2 = 0 THEN 1 ELSE n % 1000 END, repeat('x', 40)
+    FROM generate_series(1, 20000) n;
+    CREATE INDEX orders_tenant ON orders (tenant);
+    VACUUM ANALYZE orders;
+    PREPARE find (int) AS SELECT * FROM orders WHERE tenant = $1;
+
+    EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) EXECUTE find(1);
+    \o /dev/null
+    EXECUTE find(33); EXECUTE find(35); EXECUTE find(37); EXECUTE find(39); EXECUTE find(41);
+    \o
+    EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) EXECUTE find(1);
+
+    SELECT custom_plans, generic_plans FROM pg_prepared_statements;
+  codeLang: sql
+  short: >-
+    First a Seq Scan, planned for the value 1, with a correct estimate of 10,000 rows. After five executions, PostgreSQL compares the costs and switches to a generic plan for $1. It assumes an average tenant with 40 rows, and uses the index for half of the table.
+  answer: |
+    ```text
+                                           QUERY PLAN
+    -----------------------------------------------------------------------------------------
+     Seq Scan on orders  (cost=0.00..457.00 rows=10020 width=49) (actual rows=10020 loops=1)
+       Filter: (tenant = 1)
+       Rows Removed by Filter: 9980
+
+                                                   QUERY PLAN
+    ---------------------------------------------------------------------------------------------------------
+     Bitmap Heap Scan on orders  (cost=4.60..106.17 rows=40 width=49) (actual rows=10020 loops=1)
+       Recheck Cond: (tenant = $1)
+       Heap Blocks: exact=207
+       ->  Bitmap Index Scan on orders_tenant  (cost=0.00..4.59 rows=40 width=0) (actual rows=10020 loops=1)
+             Index Cond: (tenant = $1)
+
+     custom_plans | generic_plans
+    --------------+---------------
+                5 |             2
+    ```
+
+    | | Custom plan | Generic plan |
+    |---|---|---|
+    | Planned | for each execution, with the real value | once, with `$1` |
+    | Costs | planning time each time | nothing |
+    | Estimate | from the statistics of this value | average: rows divided by the number of different values |
+
+    The rule with `plan_cache_mode = auto`: the first five executions get a custom plan. After that, the generic plan is taken if its estimated cost isn't much higher than the average of the custom ones. You recognise it by `$1` in the plan.
+
+    Most of the time, this is a gain. It hurts with **skewed** data, such as one huge tenant, or a state that 1 percent of the rows have.
+
+    **From Java, it happens at the tenth execution.** pgJDBC only creates a prepared statement on the server from the fifth execution on (`prepareThreshold=5`), and then PostgreSQL counts to five again. In a test with tenant 1 each time, `generic_plans` went up for the first time at number 10. That explains reports such as *fast at first, slow after some minutes, fast again after a restart*. The counter belongs to the **connection**, so in a pool, some connections are slow and others aren't.
+
+    **What to do:**
+
+    ```sql
+    SET plan_cache_mode = force_custom_plan;
+    ```
+
+    - For one query, `SET LOCAL` in its transaction. For the whole application, `ALTER ROLE app SET plan_cache_mode = …`. That costs some planning time.
+    - `prepareThreshold=0` in the URL keeps the driver from using named statements at all.
+    - Better statistics or another index can make both plans equal.
+
+    To see the bad plan in `psql`, use `EXPLAIN (GENERIC_PLAN) SELECT … WHERE tenant = $1`, since version 16. With a value typed in by hand, you always test the custom plan and find no error.
+  followUps:
+    - What does auto_explain show in this case?
+    - Why does a partial index not fit a generic plan?
+  mistakes:
+    - Testing with a constant and concluding that the database isn't the reason.
+    - Switching off prepared statements everywhere because of one query.
+  docs: https://www.postgresql.org/docs/17/sql-prepare.html#SQL-PREPARE-NOTES
+  tags: [prepared-statement, generic-plan, plan-cache, skew, jdbc]
+
+- id: pg-thousand-rows-six-commands
+  level: advanced
+  type: output
+  question: A trigger counts how many INSERT commands reach the table. 1,000 rows are sent as a batch, first normally and then with a switch in the URL, and two more with COPY. What does this print?
+  code: |
+    import java.io.StringReader;
+    import java.sql.*;
+    import org.postgresql.PGConnection;
+
+    public class Batch {
+        static final String SET_UP = """
+            CREATE TABLE item (id int, name text);
+            CREATE TABLE seen (commands int);
+            INSERT INTO seen VALUES (0);
+            CREATE FUNCTION add_one() RETURNS trigger LANGUAGE plpgsql AS
+                $$ BEGIN UPDATE seen SET commands = commands + 1; RETURN NULL; END $$;
+            CREATE TRIGGER counter AFTER INSERT ON item FOR EACH STATEMENT EXECUTE FUNCTION add_one();
+            """;
+
+        static void batch(String parameters) throws SQLException {
+            try (Connection con = Db.open(parameters);
+                 PreparedStatement ps = con.prepareStatement("INSERT INTO item VALUES (?, ?)")) {
+                for (int i = 1; i <= 1000; i++) {
+                    ps.setInt(1, i);
+                    ps.setString(2, "item " + i);
+                    ps.addBatch();
+                }
+                int[] counts = ps.executeBatch();
+                show(con, "batch, counts[0] = " + counts[0]);
+            }
+        }
+
+        static void show(Connection con, String text) throws SQLException {
+            try (Statement st = con.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT commands FROM seen")) {
+                rs.next();
+                System.out.println(text + ", commands " + rs.getInt(1));
+                st.execute("UPDATE seen SET commands = 0");
+            }
+        }
+
+        public static void main(String[] args) throws Exception {
+            try (Connection con = Db.open(); Statement st = con.createStatement()) {
+                st.execute(SET_UP);
+                batch("");
+                batch("?reWriteBatchedInserts=true");
+                long rows = con.unwrap(PGConnection.class).getCopyAPI()
+                        .copyIn("COPY item FROM STDIN (FORMAT csv)", new StringReader("1,pen\n2,ink\n"));
+                show(con, "copied " + rows);
+            }
+        }
+    }
+  codeLang: java
+  short: >-
+    1000, 6 and 1. A normal batch saves trips over the network, but the server still runs 1,000 single commands. With reWriteBatchedInserts, the driver builds INSERTs with many rows, always powers of two, so 512, 256, 128, 64, 32 and 8. The counts are then -2. COPY is one command for any number of rows.
+  answer: |
+    ```text
+    batch, counts[0] = 1, commands 1000
+    batch, counts[0] = -2, commands 6
+    copied 2, commands 1
+    ```
+
+    | Way | Trips | Commands on the server |
+    |---|---|---|
+    | single `executeUpdate` | 1,000 | 1,000 |
+    | `executeBatch` | few | 1,000 |
+    | the same, rewritten | few | 6 |
+    | `COPY` | few | 1 |
+
+    `-2` is `Statement.SUCCESS_NO_INFO`: it worked, but the number for each entry is unknown. Code that checks `counts[i] == 1` fails after switching it on.
+
+    Why powers of two? Each size is a different SQL text and needs its own prepared statement. With powers of two, there are only a few.
+
+    100,000 small rows in portions of 1,000 took about 0.6 s as a normal batch on one computer, 0.2 s rewritten and 0.06 s with `COPY`, without a network and indexes.
+
+    **An alternative without the switch** is one command with arrays. It works in every driver setting, can be combined with `ON CONFLICT`, and its SQL text is always the same:
+
+    ```java
+    String sql = "INSERT INTO item SELECT * FROM unnest(?::int[], ?::text[])";
+    try (PreparedStatement ps = con.prepareStatement(sql)) {
+        ps.setArray(1, con.createArrayOf("int", ids));
+        ps.setArray(2, con.createArrayOf("text", names));
+        int rows = ps.executeUpdate();
+    }
+    ```
+
+    **For really large imports:**
+
+    1. `COPY` into a staging table without indexes, best `UNLOGGED`.
+    2. Check and clean with SQL.
+    3. `INSERT … SELECT … ON CONFLICT` into the real table.
+    4. `ANALYZE`.
+
+    `COPY` stops at the first wrong row by default. Since version 17, `ON_ERROR ignore` skips rows that can't be converted.
+
+    **With JPA**, none of this works if the entity uses `GenerationType.IDENTITY`. Hibernate needs the id immediately and sends every insert alone. Take a sequence and set `hibernate.jdbc.batch_size`. See [Spring Data JPA](/full-stack-java/spring-data-jpa).
+  followUps:
+    - What is the largest number of parameters in one command?
+    - What happens to the others if one row of a rewritten batch is wrong?
+  mistakes:
+    - Assuming that a batch is one command.
+    - Checking the counts for 1.
+  docs: https://jdbc.postgresql.org/documentation/use/
+  tags: [batch, rewritebatchedinserts, copy, jdbc, performance]
+
+- id: pg-five-kinds-of-index
+  level: advanced
+  type: concept
+  question: Choose the type of index for each of these six queries. Which of them can't a B-tree help with, and why?
+  code: |
+    1  WHERE customer_id = ?                          orders
+    2  WHERE tags @> ARRAY['java']                    posts, text[]
+    3  WHERE title ILIKE '%postgres%'                 posts
+    4  WHERE during && '[2026-05-04, 2026-05-05)'     bookings, tstzrange
+    5  WHERE at >= now() - interval '1 hour'          measurements, 2 billion rows, only appended
+    6  ORDER BY location <-> point(47, 8) LIMIT 5     shops
+  codeLang: text
+  short: >-
+    1 B-tree, 2 GIN, 3 GIN with pg_trgm, 4 GiST, 5 BRIN or a B-tree, 6 GiST. Only 1 and 5 suit a B-tree. It doesn't know the operators of 2, 4 and 6, and for 3 the beginning of the text is missing. GIN is for values that contain many parts, GiST for ranges, places and the nearest, BRIN for huge tables in the order of time.
+  answer: |
+    A B-tree needs an order in which all hits stand together. *Contains*, *overlaps* and *nearest* have no such order.
+
+    | Type | Idea | Good for |
+    |---|---|---|
+    | **B-tree** | sorted keys | `=`, `<`, `>`, sorting, uniqueness. The default, and right in 90 percent of the cases |
+    | **GIN** | for each part, a list of the rows that contain it | arrays, `jsonb`, full text, trigrams |
+    | **GiST** | tree of areas that enclose everything below | ranges, geometry, *nearest*, exclusion constraints |
+    | **BRIN** | smallest and largest value for each 128 pages | huge tables that are physically sorted |
+    | **Hash** | hash value to row | only `=`, seldom better than a B-tree |
+
+    For 100,000 measurements, one per second, these were the sizes:
+
+    | Index | Size |
+    |---|---|
+    | B-tree on `at` | 2,208 kB |
+    | BRIN on `at` | 24 kB |
+    | GIN on a small `jsonb` column | 408 kB |
+    | the table | 8,248 kB |
+
+    BRIN is so small because it only remembers that the blocks 0 to 127 contain the times from … to …. The query then reads all blocks that could fit:
+
+    ```sql
+    CREATE TABLE reading (id int, at timestamptz, sensor int, note text);
+    INSERT INTO reading SELECT n, timestamptz '2026-01-01' + n * interval '1 second', n % 100, 'ok'
+    FROM generate_series(1, 100000) n;
+    CREATE INDEX reading_at ON reading USING brin (at);
+    VACUUM ANALYZE reading;
+    ```
+
+    ```sql
+    EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
+    SELECT count(*) FROM reading WHERE at < '2026-01-01 00:10+00';
+    ```
+
+    ```text
+                                         QUERY PLAN
+    -------------------------------------------------------------------------------------
+     Aggregate (actual rows=1 loops=1)
+       ->  Bitmap Heap Scan on reading (actual rows=599 loops=1)
+             Recheck Cond: (at < '2026-01-01 00:10:00+00'::timestamp with time zone)
+             Rows Removed by Index Recheck: 19497
+             Heap Blocks: lossy=128
+             ->  Bitmap Index Scan on reading_at (actual rows=1280 loops=1)
+                   Index Cond: (at < '2026-01-01 00:10:00+00'::timestamp with time zone)
+    ```
+
+    599 rows wanted, one block range read. If the rows are mixed, for example after many updates, every range fits every query, and BRIN is useless. `correlation` in `pg_stats` should be close to 1 or -1.
+
+    **GIN is slow to write**, since one row with 50 words means 50 entries. New entries are collected in a *pending list* first. And it can't sort: `ORDER BY` a date needs all hits first.
+
+    Every additional type of index has to earn its place. `pg_stat_user_indexes.idx_scan` shows after some weeks which ones are never used.
+  followUps:
+    - Which index fits vectors from an AI model?
+    - How do you combine tenant = ? with an array in one index?
+  mistakes:
+    - Creating a B-tree on an array or a jsonb column.
+    - Using BRIN on a column without a natural order, such as a name.
+  docs: https://www.postgresql.org/docs/17/indexes-types.html
+  tags: [indexes, gin, gist, brin, index-types]
+
+- id: pg-room-booked-once
+  level: advanced
+  type: code
+  question: Two bookings of the same room must not overlap. A check in the service fails under load. Let the database guarantee it. A meeting may begin exactly when the last one ends, and cancelled ones don't count.
+  code: |
+    -- in the service, and not safe:
+    SELECT count(*) FROM booking
+    WHERE room = ? AND starts < ? AND ends > ?;     -- 0, so free
+    INSERT INTO booking …                           -- two requests at the same time
+  codeLang: sql
+  short: >-
+    Store the time as a tstzrange and add an exclusion constraint with GiST, room WITH = and during WITH &&. No two rows may fulfil all these conditions. The extension btree_gist is needed for the = on a number. Half-open ranges touch without overlapping.
+  answer: |
+    ```sql
+    CREATE EXTENSION IF NOT EXISTS btree_gist;
+
+    CREATE TABLE booking (
+        id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        room      int NOT NULL,
+        during    tstzrange NOT NULL CHECK (NOT isempty(during)),
+        cancelled boolean NOT NULL DEFAULT false,
+        CONSTRAINT one_at_a_time EXCLUDE USING gist (room WITH =, during WITH &&) WHERE (NOT cancelled)
+    );
+
+    INSERT INTO booking (room, during) VALUES (1, '[2026-05-04 10:00+00, 2026-05-04 11:00+00)');
+    INSERT INTO booking (room, during) VALUES (1, '[2026-05-04 11:00+00, 2026-05-04 12:00+00)');
+    INSERT INTO booking (room, during) VALUES (2, '[2026-05-04 10:30+00, 2026-05-04 11:30+00)');
+    INSERT INTO booking (room, during) VALUES (1, '[2026-05-04 10:30+00, 2026-05-04 10:45+00)');
+    SELECT id, room FROM booking ORDER BY id;
+    ```
+
+    ```text
+    ERROR:  conflicting key value violates exclusion constraint "one_at_a_time"
+    DETAIL:  Key (room, during)=(1, ["2026-05-04 10:30:00+00","2026-05-04 10:45:00+00")) conflicts with existing key (room, during)=(1, ["2026-05-04 10:00:00+00","2026-05-04 11:00:00+00")).
+     id | room
+    ----+------
+      1 |    1
+      2 |    1
+      3 |    2
+    ```
+
+    An exclusion constraint is a generalised `UNIQUE`. `UNIQUE (room)` says that no two rows may have an **equal** room. Here it says that no two rows may have an equal room **and** times that overlap (`&&`).
+
+    - `[` includes the border, `)` excludes it. So 11:00 belongs only to the second booking. Always use this form for times.
+    - The constraint also holds between transactions that run at the same time. The second one waits for the first and then fails or goes on.
+    - The error has its own SQLState, `23P01`, *exclusion violation*. In Spring, it becomes a `DataIntegrityViolationException`. Translate it into a 409.
+    - The index behind it also answers *is the room free?* and *what's on today?*, with `during && …`.
+
+    **From Java:** keep two fields and let SQL build the range: `tstzrange(?, ?)`, with two `OffsetDateTime`. The default borders are `[)`. For reading, `lower(during)` and `upper(during)`.
+
+    If you have to keep the columns `starts` and `ends`, the constraint can use an expression: `tstzrange(starts, ends) WITH &&`.
+
+    PostgreSQL 18 has a shorter form for keys: `UNIQUE (room, during WITHOUT OVERLAPS)`. It has no `WHERE`, though.
+
+    **Alternatives** are a lock on the row of the room, `SELECT … FROM room WHERE id = ? FOR UPDATE`, or the isolation level `SERIALIZABLE`. Both work only if **every** program does it. A constraint can't be forgotten.
+  followUps:
+    - How would you allow up to three bookings at the same time?
+    - Why must a WHERE condition on now() not be used here?
+  mistakes:
+    - Closed ranges on both sides, so that following bookings collide.
+    - Trusting @Transactional to prevent it.
+  docs: https://www.postgresql.org/docs/17/rangetypes.html#RANGETYPES-CONSTRAINT
+  tags: [exclusion-constraint, range-types, gist, concurrency, constraints]
+
+- id: pg-search-box-with-typos
+  level: advanced
+  type: code
+  question: The help pages need a search. indexed should also find Indexing, hits in the title count more, and maraton should find the marathon. Solve it with PostgreSQL, without another server. Where are the limits?
+  code: |
+    CREATE TABLE article (id int PRIMARY KEY, title text, body text);
+    INSERT INTO article VALUES
+      (1, 'Indexing in PostgreSQL', 'How a database finds rows quickly.'),
+      (2, 'Running a marathon',     'He ran for hours and indexed nothing.'),
+      (3, 'Backups',                'A database without backups is a risk.');
+  codeLang: sql
+  short: >-
+    Full-text search reduces words to their stem. Store a tsvector as a generated column with weights, put a GIN index on it, and search with websearch_to_tsquery. Typing errors need something else, the extension pg_trgm, which compares groups of three characters.
+  answer: |
+    ```sql
+    ALTER TABLE article ADD COLUMN words tsvector GENERATED ALWAYS AS (
+        setweight(to_tsvector('english', title), 'A') || setweight(to_tsvector('english', body), 'B')
+    ) STORED;
+    CREATE INDEX article_words ON article USING gin (words);
+
+    SELECT to_tsvector('english', 'He ran for hours and indexed nothing.');
+
+    SELECT id, title, round(ts_rank(words, q)::numeric, 2) AS rank
+    FROM article, websearch_to_tsquery('english', 'indexed') AS q
+    WHERE words @@ q
+    ORDER BY rank DESC;
+    ```
+
+    ```text
+                 to_tsvector
+    -------------------------------------
+     'hour':4 'index':6 'noth':7 'ran':2
+
+     id |         title          | rank
+    ----+------------------------+------
+      1 | Indexing in PostgreSQL | 0.61
+      2 | Running a marathon     | 0.24
+    ```
+
+    The first result shows what is stored: *indexed* became `index`, *hours* became `hour`, and words such as *he* and *for* were left out. The number is the position. The question is treated in the same way, so *indexed* finds *Indexing*. Article 1 wins, because title words have the weight A.
+
+    - **`websearch_to_tsquery`** understands what people type: `"exact phrase"`, `or`, `-without`. It never throws a syntax error, in contrast to `to_tsquery`.
+    - **Write the language.** Without it, a setting of the session decides, and a generated column doesn't even allow that.
+    - *ran* isn't reduced to *run*. The stemmer works with rules for endings and doesn't know irregular verbs.
+
+    Now the typing errors:
+
+    ```sql
+    CREATE EXTENSION pg_trgm;
+    CREATE INDEX article_title ON article USING gin (title gin_trgm_ops);
+
+    SELECT title, round(word_similarity('maraton', title)::numeric, 2) AS sim
+    FROM article
+    WHERE 'maraton' <% title
+    ORDER BY sim DESC;
+    ```
+
+    ```text
+           title        | sim
+    --------------------+------
+     Running a marathon | 0.63
+    ```
+
+    `<%` is true if a part of the title is similar enough, from 0.6 on by default. The same index also makes `ILIKE '%gres%'` fast, for three characters or more.
+
+    **The limits:** `ts_rank` has to visit each hit and read its `tsvector`. If a word appears in a million articles, sorting by rank takes seconds. There are no statistics about how rare a word is, so a rare word doesn't count more. Facets, synonyms and suggestions are manual work.
+
+    For up to some hundred thousand documents, this is usually enough. And it saves a second system that has to be kept up to date. For a search by meaning instead of words, there are [embeddings](/ai/embeddings-and-vector-search).
+  followUps:
+    - How do you show the place in the text where it was found?
+    - How do you search while the user is still typing?
+  mistakes:
+    - Computing to_tsvector in the WHERE clause for each row.
+    - Passing the input of the user to to_tsquery.
+  docs: https://www.postgresql.org/docs/17/textsearch-controls.html
+  tags: [full-text-search, pg-trgm, gin, tsvector, search]
+
+- id: pg-which-months-are-read
+  level: advanced
+  type: output
+  question: The events are stored in one partition for each month. What does this print? Which of the three queries profits from it, and what does the first error mean for the design?
+  code: |
+    CREATE TABLE event (id bigint, at timestamptz NOT NULL, kind text) PARTITION BY RANGE (at);
+    CREATE TABLE event_2026_01 PARTITION OF event FOR VALUES FROM ('2026-01-01') TO ('2026-02-01');
+    CREATE TABLE event_2026_02 PARTITION OF event FOR VALUES FROM ('2026-02-01') TO ('2026-03-01');
+    CREATE TABLE event_2026_03 PARTITION OF event FOR VALUES FROM ('2026-03-01') TO ('2026-04-01');
+
+    ALTER TABLE event ADD PRIMARY KEY (id);
+    INSERT INTO event VALUES (1, '2026-02-28 23:59', 'a'), (2, '2026-03-01', 'b');
+    SELECT tableoid::regclass AS stored_in, id FROM event ORDER BY id;
+    INSERT INTO event VALUES (3, '2026-04-01', 'c');
+
+    EXPLAIN (COSTS OFF) SELECT * FROM event WHERE at >= '2026-02-10' AND at < '2026-02-11';
+    EXPLAIN (COSTS OFF) SELECT * FROM event WHERE at::date = '2026-02-10';
+    EXPLAIN (COSTS OFF) SELECT * FROM event WHERE id = 1;
+  codeLang: sql
+  short: >-
+    Only the first query, which has the partition key without a function around it, reads a single partition. The other two read all. A primary key must contain the partition key, so uniqueness of id alone can't be guaranteed. And there's no partition for April, so the insert fails.
+  answer: |
+    ```text
+    ERROR:  unique constraint on partitioned table must include all partitioning columns
+    DETAIL:  PRIMARY KEY constraint on table "event" lacks column "at" which is part of the partition key.
+       stored_in   | id
+    ---------------+----
+     event_2026_02 |  1
+     event_2026_03 |  2
+
+    ERROR:  no partition of relation "event" found for row
+    DETAIL:  Partition key of the failing row contains (at) = (2026-04-01 00:00:00+00).
+                                                                  QUERY PLAN
+    --------------------------------------------------------------------------------------------------------------------------------------
+     Seq Scan on event_2026_02 event
+       Filter: ((at >= '2026-02-10 00:00:00+00'::timestamp with time zone) AND (at < '2026-02-11 00:00:00+00'::timestamp with time zone))
+
+                        QUERY PLAN
+    ---------------------------------------------------
+     Append
+       ->  Seq Scan on event_2026_01 event_1
+             Filter: ((at)::date = '2026-02-10'::date)
+       ->  Seq Scan on event_2026_02 event_2
+             Filter: ((at)::date = '2026-02-10'::date)
+       ->  Seq Scan on event_2026_03 event_3
+             Filter: ((at)::date = '2026-02-10'::date)
+
+                   QUERY PLAN
+    -----------------------------------------
+     Append
+       ->  Seq Scan on event_2026_01 event_1
+             Filter: (id = 1)
+       ->  Seq Scan on event_2026_02 event_2
+             Filter: (id = 1)
+       ->  Seq Scan on event_2026_03 event_3
+             Filter: (id = 1)
+    ```
+
+    - The upper border doesn't belong to the partition. Midnight on 1 March is in March.
+    - `PRIMARY KEY (id, at)` would work. Each partition has its **own** index, and the database can't check quickly if an `id` is in another one. So foreign keys to this table need both columns.
+    - **A missing partition** stops the application on the first of the month. Create them for several months in advance, with a job or the extension `pg_partman`. A `DEFAULT` partition catches such rows. But then, adding a new partition has to check all its rows first.
+    - Leaving out partitions is called **pruning**. With a parameter, it happens at execution, and the plan shows *Subplans Removed*.
+
+    **What partitions are really good for:**
+
+    1. **Deleting old data.** `DROP TABLE event_2026_01` takes milliseconds. A `DELETE` of 100 million rows takes hours and leaves dead rows and bloat.
+    2. **Maintenance in parts.** `VACUUM` and `REINDEX` work on one month.
+    3. Old months on cheaper storage, or loading a complete month with `ATTACH PARTITION`.
+
+    **What they don't do:** they don't make `WHERE id = 1` faster. On the contrary, three small indexes are searched instead of one large one. With 500 partitions, 500. A B-tree for a billion rows has about one level more than one for ten million, that's all.
+
+    | Kind | For |
+    |---|---|
+    | `RANGE` | time, the normal case |
+    | `LIST` | a few fixed values, for example a country or one large customer |
+    | `HASH` | even distribution of many keys |
+
+    Rule of thumb: think about it above roughly 100 GB for one table, or as soon as data has an expiry date. Converting a large table later is possible but laborious. So for logs and events, decide early.
+
+    Every query should contain the partition key. If most of them don't, it's the wrong key.
+  followUps:
+    - How do you remove a partition without blocking readers?
+    - What is the difference between partitioning and sharding?
+  mistakes:
+    - Partitioning in the hope that every query gets faster.
+    - Forgetting the partition for next month.
+  docs: https://www.postgresql.org/docs/17/ddl-partitioning.html
+  tags: [partitioning, pruning, retention, primary-key, scaling]
+
+- id: pg-days-in-a-row
+  level: advanced
+  type: code
+  question: For each user, find the periods in which they logged in every day, with start, end and length. Two logins on the same day count once. It's a favourite in interviews. What is the trick?
+  code: |
+    CREATE TABLE login (user_id int, day date);
+    INSERT INTO login VALUES
+      (1, '2026-03-01'), (1, '2026-03-02'), (1, '2026-03-02'), (1, '2026-03-03'), (1, '2026-03-06'),
+      (2, '2026-03-05'), (2, '2026-03-07'), (2, '2026-03-08');
+
+    -- wanted:  user 1: 1 to 3 March (3 days), 6 March (1)
+    --          user 2: 5 March (1), 7 to 8 March (2)
+  codeLang: sql
+  short: >-
+    Number the days of each user with row_number and subtract the number from the date. As long as the days follow each other, both grow by one, so the difference stays the same. After a gap, it changes. Then group by user and this difference. Remove duplicates first.
+  answer: |
+    First the trick, made visible:
+
+    ```sql
+    SELECT user_id, day, nr, day - nr AS island
+    FROM (
+        SELECT user_id, day, row_number() OVER (PARTITION BY user_id ORDER BY day)::int AS nr
+        FROM (SELECT DISTINCT user_id, day FROM login) d
+    ) n
+    ORDER BY user_id, day;
+    ```
+
+    ```text
+     user_id |    day     | nr |   island
+    ---------+------------+----+------------
+           1 | 2026-03-01 |  1 | 2026-02-28
+           1 | 2026-03-02 |  2 | 2026-02-28
+           1 | 2026-03-03 |  3 | 2026-02-28
+           1 | 2026-03-06 |  4 | 2026-03-02
+           2 | 2026-03-05 |  1 | 2026-03-04
+           2 | 2026-03-07 |  2 | 2026-03-05
+           2 | 2026-03-08 |  3 | 2026-03-05
+    ```
+
+    The value of `island` has no meaning. It's only the same for all days of one period. So:
+
+    ```sql
+    SELECT user_id, min(day) AS "from", max(day) AS "to", count(*) AS days
+    FROM (
+        SELECT user_id, day, day - row_number() OVER (PARTITION BY user_id ORDER BY day)::int AS island
+        FROM (SELECT DISTINCT user_id, day FROM login) d
+    ) n
+    GROUP BY user_id, island
+    ORDER BY user_id, "from";
+    ```
+
+    ```text
+     user_id |    from    |     to     | days
+    ---------+------------+------------+------
+           1 | 2026-03-01 | 2026-03-03 |    3
+           1 | 2026-03-06 | 2026-03-06 |    1
+           2 | 2026-03-05 | 2026-03-05 |    1
+           2 | 2026-03-07 | 2026-03-08 |    2
+    ```
+
+    Without `DISTINCT`, the 2 March would get the numbers 2 and 3, and the period would break there. `dense_rank()` instead of `row_number()` is another way, but then `count(DISTINCT day)` is needed.
+
+    **The more general way** also works for *less than 30 minutes between two clicks is one session*. Mark each beginning, then add up the marks:
+
+    ```sql
+    SELECT user_id, day, count(*) FILTER (WHERE is_new) OVER (PARTITION BY user_id ORDER BY day) AS period
+    FROM (
+        SELECT user_id, day,
+               day - lag(day) OVER (PARTITION BY user_id ORDER BY day) IS DISTINCT FROM 1 AS is_new
+        FROM (SELECT DISTINCT user_id, day FROM login) d
+    ) m
+    WHERE user_id = 1
+    ORDER BY day;
+    ```
+
+    ```text
+     user_id |    day     | period
+    ---------+------------+--------
+           1 | 2026-03-01 |      1
+           1 | 2026-03-02 |      1
+           1 | 2026-03-03 |      1
+           1 | 2026-03-06 |      2
+    ```
+
+    For the first row, `lag` returns `NULL`. `IS DISTINCT FROM 1` turns that into *new period*.
+
+    This family of tasks is called **gaps and islands**. Others from it: the longest winning streak, times without a value from a sensor, free numbers in a sequence. All of them compare a row with its neighbour.
+
+    An index on `(user_id, day)` saves the sort. With a unique constraint on both, `DISTINCT` isn't needed either.
+  followUps:
+    - How do you find only users with at least seven days in a row?
+    - How do you list the gaps instead of the islands?
+  mistakes:
+    - Joining the table with itself for each possible length.
+    - Forgetting PARTITION BY, so that users are mixed.
+  docs: https://www.postgresql.org/docs/17/functions-window.html
+  tags: [gaps-and-islands, window-functions, row-number, lag, interview]
+
+- id: pg-twenty-rows-take-longest
+  level: advanced
+  type: debug
+  question: Chat 7 is old and quiet. Without LIMIT, its messages come at once. With LIMIT 20, the query gets slower instead of faster. There's an index on chat. What does the planner think, and what is the repair?
+  code: |
+    CREATE TABLE message (id int PRIMARY KEY, chat int, body text);
+    INSERT INTO message SELECT n, CASE WHEN n <= 100 THEN 7 ELSE 100 + n % 200 END, repeat('x', 40)
+    FROM generate_series(1, 20000) n;
+    CREATE INDEX message_chat ON message (chat);
+    VACUUM ANALYZE message;
+
+    EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF)
+    SELECT * FROM message WHERE chat = 7 ORDER BY id DESC LIMIT 20;
+  codeLang: sql
+  short: >-
+    The planner walks backwards through the primary key and hopes to find 20 messages of chat 7 soon, since it assumes that they're spread evenly. But they're all at the other end, so it reads 19,900 rows in vain. An index on (chat, id) gives both the filter and the order.
+  answer: |
+    ```sql
+    EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF)
+    SELECT * FROM message WHERE chat = 7 ORDER BY id DESC LIMIT 20;
+    ```
+
+    ```text
+                                                           QUERY PLAN
+    -------------------------------------------------------------------------------------------------------------------------
+     Limit  (cost=0.29..157.89 rows=20 width=49) (actual rows=20 loops=1)
+       ->  Index Scan Backward using message_pkey on message  (cost=0.29..788.29 rows=100 width=49) (actual rows=20 loops=1)
+             Filter: (chat = 7)
+             Rows Removed by Filter: 19900
+    ```
+
+    *Rows Removed by Filter: 19900* is the signal. The planner had two ways:
+
+    | Way | Work |
+    |---|---|
+    | index on `chat` | fetch all 100 messages, sort, keep 20 |
+    | primary key backwards | already sorted, stop after 20 hits |
+
+    Chat 7 has 0.5 percent of the rows. If they were spread evenly, 20 hits would come after about 4,000 rows. The estimated total cost of 788 is therefore reduced to a fifth, 157.89. The statistics don't know that all messages of this chat are old. The estimate `rows=100` is even correct. What's wrong is the assumption about **where** they are.
+
+    ```sql
+    CREATE INDEX message_chat_id ON message (chat, id DESC);
+    EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF)
+    SELECT * FROM message WHERE chat = 7 ORDER BY id DESC LIMIT 20;
+    ```
+
+    ```text
+                                                        QUERY PLAN
+    -------------------------------------------------------------------------------------------------------------------
+     Limit  (cost=0.29..66.22 rows=20 width=49) (actual rows=20 loops=1)
+       ->  Index Scan using message_chat_id on message  (cost=0.29..329.95 rows=100 width=49) (actual rows=20 loops=1)
+             Index Cond: (chat = 7)
+    ```
+
+    Now all hits stand together, in the right order. 20 entries are read, for every chat, old or new. The index on `chat` alone can be dropped, because the new one begins with the same column. `id DESC` isn't even necessary: a B-tree can be read backwards.
+
+    **If you can't create an index right now**, `ORDER BY id + 0 DESC` prevents the use of the primary key. It's ugly and needs a comment.
+
+    Typical places for this trap:
+
+    - *The newest n of a customer, tenant or state*, if this one has been inactive for a long time.
+    - `SELECT max(id) … WHERE chat = 7`. Internally, it's the same as `ORDER BY id DESC LIMIT 1`.
+    - `existsBy…` and `findFirst…` in Spring Data, which add a limit.
+
+    It depends on the **value**. For most chats, the query is fast. So the average time looks fine, and only the slowest percent shows it. In the log, `auto_explain` with `log_min_duration` catches the plan together with the parameters.
+  followUps:
+    - What does the plan look like for a chat without any messages?
+    - Why would CREATE STATISTICS not help here?
+  mistakes:
+    - Believing that LIMIT always makes a query cheaper.
+    - Testing only with an active chat.
+  docs: https://www.postgresql.org/docs/17/indexes-ordering.html
+  tags: [limit, order-by, planner, multicolumn, explain, debugging]
+
+- id: pg-or-over-two-tables
+  level: advanced
+  type: debug
+  question: The support searches for an order number or an e-mail address in the same field. Both columns have an index, each condition alone is fast, but with OR both tables are read completely. Why, and how do you write it?
+  code: |
+    CREATE TABLE customer (id int PRIMARY KEY, email text);
+    CREATE TABLE orders (id int PRIMARY KEY, customer_id int, ref text);
+    INSERT INTO customer SELECT n, 'c' || n || '@example.com' FROM generate_series(1, 5000) n;
+    INSERT INTO orders SELECT n, n % 5000 + 1, 'R' || n FROM generate_series(1, 20000) n;
+    CREATE INDEX customer_email ON customer (email);
+    CREATE INDEX orders_ref ON orders (ref);
+    CREATE INDEX orders_customer ON orders (customer_id);
+    VACUUM ANALYZE customer, orders;
+
+    EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
+    SELECT o.id, c.email FROM orders o JOIN customer c ON c.id = o.customer_id
+    WHERE o.ref = 'R77' OR c.email = 'c42@example.com';
+  codeLang: sql
+  short: >-
+    The condition needs columns of both tables, so it can only be checked after the join, and nothing can be left out before. Within one table, PostgreSQL combines two indexes with a BitmapOr. Across tables, write two queries with UNION. Each one can use its own index.
+  answer: |
+    The plan of the query above:
+
+    ```sql
+    EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
+    SELECT o.id, c.email FROM orders o JOIN customer c ON c.id = o.customer_id
+    WHERE o.ref = 'R77' OR c.email = 'c42@example.com';
+    ```
+
+    ```text
+                                      QUERY PLAN
+    -------------------------------------------------------------------------------
+     Hash Join (actual rows=5 loops=1)
+       Hash Cond: (o.customer_id = c.id)
+       Join Filter: ((o.ref = 'R77'::text) OR (c.email = 'c42@example.com'::text))
+       Rows Removed by Join Filter: 19995
+       ->  Seq Scan on orders o (actual rows=20000 loops=1)
+       ->  Hash (actual rows=5000 loops=1)
+             Buckets: 8192  Batches: 1  Memory Usage: 338kB
+             ->  Seq Scan on customer c (actual rows=5000 loops=1)
+    ```
+
+    *Rows Removed by Join Filter: 19995*. An order with another number might still belong to the right customer. So no row can be excluded while reading one table.
+
+    ```sql
+    EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
+    SELECT o.id, c.email FROM orders o JOIN customer c ON c.id = o.customer_id WHERE o.ref = 'R77'
+    UNION
+    SELECT o.id, c.email FROM orders o JOIN customer c ON c.id = o.customer_id WHERE c.email = 'c42@example.com';
+    ```
+
+    ```text
+                                               QUERY PLAN
+    -------------------------------------------------------------------------------------------------
+     Unique (actual rows=5 loops=1)
+       ->  Sort (actual rows=5 loops=1)
+             Sort Key: o.id, c.email
+             Sort Method: quicksort  Memory: 25kB
+             ->  Append (actual rows=5 loops=1)
+                   ->  Nested Loop (actual rows=1 loops=1)
+                         ->  Index Scan using orders_ref on orders o (actual rows=1 loops=1)
+                               Index Cond: (ref = 'R77'::text)
+                         ->  Index Scan using customer_pkey on customer c (actual rows=1 loops=1)
+                               Index Cond: (id = o.customer_id)
+                   ->  Nested Loop (actual rows=4 loops=1)
+                         ->  Index Scan using customer_email on customer c_1 (actual rows=1 loops=1)
+                               Index Cond: (email = 'c42@example.com'::text)
+                         ->  Bitmap Heap Scan on orders o_1 (actual rows=4 loops=1)
+                               Recheck Cond: (customer_id = c_1.id)
+                               Heap Blocks: exact=4
+                               ->  Bitmap Index Scan on orders_customer (actual rows=4 loops=1)
+                                     Index Cond: (customer_id = c_1.id)
+    ```
+
+    Instead of 25,000 rows, it reads 7. `UNION` also removes the double entry if an order fits both conditions. With `UNION ALL`, it would appear twice. But `UNION` merges **all** equal rows, so the primary key has to be in the result.
+
+    **Within one table**, `OR` is no problem:
+
+    ```sql
+    EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
+    SELECT id FROM orders WHERE ref = 'R77' OR customer_id = 42;
+    ```
+
+    ```text
+                                    QUERY PLAN
+    --------------------------------------------------------------------------
+     Bitmap Heap Scan on orders (actual rows=5 loops=1)
+       Recheck Cond: ((ref = 'R77'::text) OR (customer_id = 42))
+       Heap Blocks: exact=4
+       ->  BitmapOr (actual rows=0 loops=1)
+             ->  Bitmap Index Scan on orders_ref (actual rows=1 loops=1)
+                   Index Cond: (ref = 'R77'::text)
+             ->  Bitmap Index Scan on orders_customer (actual rows=4 loops=1)
+                   Index Cond: (customer_id = 42)
+    ```
+
+    Both parts need an index. If one is missing, the whole table is read anyway.
+
+    **Better still: decide in Java.** If the input contains an `@`, it's an e-mail address. Then there are two simple queries, and no `OR` at all.
+
+    The related pattern `WHERE (? IS NULL OR o.ref = ?) AND (? IS NULL OR …)` for a form with optional fields has the same illness. With a generic plan, the planner doesn't know which fields are filled in, and can't rely on any index. Build the SQL only from the filled fields, with a `Specification`, the Criteria API or your own list of conditions.
+  followUps:
+    - Why is an OR with EXISTS in one part also slow?
+    - When can a LEFT JOIN plus OR return wrong rows?
+  mistakes:
+    - Adding more indexes, although the existing ones would be enough.
+    - Using UNION ALL without thinking about double hits.
+  docs: https://www.postgresql.org/docs/17/indexes-bitmap-scans.html
+  tags: [or-condition, union, bitmap-or, joins, performance, debugging]
+
+- id: pg-moved-but-still-there
+  level: advanced
+  type: output
+  question: Finished jobs are moved to an archive in one statement. The same statement counts both tables afterwards. What does this print, and why does nothing seem to have happened at first?
+  code: |
+    CREATE TABLE job (id int PRIMARY KEY, state text);
+    CREATE TABLE archive (id int, state text);
+    INSERT INTO job VALUES (1, 'done'), (2, 'open'), (3, 'done');
+
+    WITH gone AS (
+        DELETE FROM job WHERE state = 'done' RETURNING *
+    ), stored AS (
+        INSERT INTO archive SELECT * FROM gone RETURNING id
+    )
+    SELECT (SELECT count(*) FROM gone)    AS gone,
+           (SELECT count(*) FROM stored)  AS stored,
+           (SELECT count(*) FROM job)     AS job,
+           (SELECT count(*) FROM archive) AS archive;
+
+    SELECT (SELECT count(*) FROM job) AS job, (SELECT count(*) FROM archive) AS archive;
+
+    WITH n AS (INSERT INTO job VALUES (9, 'new') RETURNING id)
+    UPDATE job SET state = 'started' FROM n WHERE job.id = n.id;
+    SELECT * FROM job ORDER BY id;
+  codeLang: sql
+  short: >-
+    gone 2 and stored 2, but job still 3 and archive 0. All parts of one statement see the same snapshot from its beginning. Only RETURNING passes changes on. The next statement sees 1 and 2. For the same reason, the UPDATE doesn't find the job that was just inserted.
+  answer: |
+    ```text
+     gone | stored | job | archive
+    ------+--------+-----+---------
+        2 |      2 |   3 |       0
+
+     job | archive
+    -----+---------
+       1 |       2
+
+     id | state
+    ----+-------
+      2 | open
+      9 | new
+    ```
+
+    The rules for `INSERT`, `UPDATE`, `DELETE` and `MERGE` inside `WITH`:
+
+    1. All parts use the **same snapshot**. They don't see each other's changes in the tables.
+    2. The only way between them is `RETURNING`.
+    3. They always run completely, even if the main query doesn't read their result.
+    4. The order in which they run isn't defined, except where one reads from the other.
+    5. Changing the same row twice in one statement isn't supported. Only one of the changes happens, and it's hard to predict which one.
+
+    **What it's good for:** moving rows in one step. There's no moment in which a job is in both tables or in none, and no row can slip through that became *done* between an `INSERT … SELECT` and a `DELETE`.
+
+    With two statements in a transaction at `READ COMMITTED`, exactly that can happen: the `DELETE` sees rows that the `INSERT` before didn't see yet, and they're lost. With `RETURNING`, only what was really deleted gets stored.
+
+    For a large table, move it in portions:
+
+    ```sql
+    WITH part AS (
+        SELECT id FROM job WHERE state = 'done' ORDER BY id LIMIT 1000 FOR UPDATE SKIP LOCKED
+    ), gone AS (
+        DELETE FROM job USING part WHERE job.id = part.id RETURNING job.*
+    )
+    INSERT INTO archive SELECT * FROM gone;
+    ```
+
+    Repeat it until no more rows are moved. Each run is a short transaction of its own, and several workers can do it at the same time.
+
+    The same pattern creates an order and its lines with one trip: `WITH o AS (INSERT INTO orders … RETURNING id) INSERT INTO line SELECT o.id, … FROM o, unnest(…)`. The foreign key is checked at the end of the statement, so the new order counts.
+
+    In JPA, this needs a native query with `@Modifying`. Entities that are already loaded don't notice the change, so clear the persistence context.
+  followUps:
+    - What is different inside a trigger or a PL/pgSQL function?
+    - How would you write the last UPDATE correctly?
+  mistakes:
+    - Reading the table instead of the result of RETURNING.
+    - Relying on the order in which the parts are written.
+  docs: https://www.postgresql.org/docs/17/queries-with.html#QUERIES-WITH-MODIFYING
+  tags: [data-modifying-cte, returning, snapshot, archive, with]
+
+- id: pg-store-the-price-again
+  level: advanced
+  type: scenario
+  question: Review this table. Which columns break the normal forms, which copies are right all the same, and which would you remove? How do you keep the ones that stay correct?
+  code: |
+    CREATE TABLE order_line (
+        order_id       bigint,
+        product_id     bigint,
+        quantity       int,
+        unit_price     numeric(10,2),     -- also in product.price
+        product_name   text,              -- also in product.name
+        customer_email text,              -- also in customer.email
+        line_total     numeric(12,2),     -- quantity * unit_price
+        order_total    numeric(12,2),     -- sum of all lines
+        PRIMARY KEY (order_id, product_id)
+    );
+  codeLang: sql
+  short: >-
+    unit_price and product_name are the values at the time of the order, so they're facts of their own and stay. customer_email and order_total depend only on the order and don't belong here. line_total can be a generated column. Copies for speed need one place that updates them, in the same transaction.
+  answer: |
+    Ask for each column: **what does it depend on, and may it change later?**
+
+    | Column | Depends on | Judgement |
+    |---|---|---|
+    | `quantity` | the whole key | right |
+    | `unit_price` | the whole key. It's the price **on that day** | right, no duplicate |
+    | `product_name` | the same, if the invoice must show the old name | right for an invoice |
+    | `customer_email` | only `order_id` | breaks 2NF, into `orders` |
+    | `order_total` | only `order_id` | breaks 2NF, into `orders` or computed |
+    | `line_total` | `quantity` and `unit_price` | breaks 3NF, generated column |
+
+    The first two look like duplicates, but `product.price` means *the price today*. If you join it in an old invoice, the past changes with each new price. That's one of the most expensive mistakes in shop systems.
+
+    ```sql
+    CREATE TABLE order_line (
+        order_id     bigint NOT NULL, -- REFERENCES orders
+        product_id   bigint NOT NULL, -- REFERENCES product
+        quantity     int NOT NULL CHECK (quantity > 0),
+        unit_price   numeric(10,2) NOT NULL CHECK (unit_price >= 0),
+        product_name text NOT NULL,
+        line_total   numeric(12,2) GENERATED ALWAYS AS (quantity * unit_price) STORED,
+        PRIMARY KEY (order_id, product_id)
+    );
+    ```
+
+    **When is a copy for speed allowed?** Start normalized. Then measure. Joining over a primary key costs very little. If a list with 50 orders and their totals is fast enough with `sum`, there's nothing to do. An index on the lines is the first step, the copy is the last.
+
+    If `order_total` is really needed, for example for sorting by it:
+
+    | Way | Price |
+    |---|---|
+    | update it in the same transaction as the lines, by one service | every writer has to know it |
+    | trigger | can't be forgotten, but is invisible, and orders with many changes wait for each other |
+    | materialized view | simple, but old until the next `REFRESH` |
+
+    And a job that compares both at night: `… HAVING sum(line_total) <> o.order_total`. Copies diverge sooner or later, and you want to notice it first.
+
+    Other good reasons for a copy are a history, an archive for which the law demands the original document, and data of another service that you may not query.
+
+    The normal forms step by step are in the [portal lesson](/learn/database/intermediate/keys-and-normalization).
+  followUps:
+    - The same product appears twice in one order with different discounts. What does the key say to that?
+    - Would you store the lines as jsonb in the order?
+  mistakes:
+    - Reading the current price in old invoices.
+    - Adding copies before anything has been measured.
+  docs: https://www.postgresql.org/docs/17/ddl-constraints.html
+  tags: [normalization, denormalization, design, history, generated-column]
